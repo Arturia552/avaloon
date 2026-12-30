@@ -2,28 +2,29 @@
 
 use super::types::{
     CanvasAction, CanvasActionResult, CanvasAuthorKind, CanvasDetail, CanvasExportRepoResult,
-    CanvasKind, CanvasPatchResult, CanvasReadPage, CanvasSummary, CanvasTheme, CanvasVersionMeta,
-    ExportedCanvas, ExportedCanvasVersion, PatchCanvasInput, UpsertCanvasInput,
+    CanvasKind, CanvasPatchResult, CanvasReadPage, CanvasStateResult, CanvasSummary, CanvasTheme,
+    CanvasVersionMeta, ExportedCanvas, ExportedCanvasVersion, PatchCanvasInput, UpsertCanvasInput,
 };
 use crate::{
     files,
     state::{id as new_uuid, now},
 };
 use anyhow::{Context, Result, bail, ensure};
+use avaloon_canvas::{
+    CANVAS_CONTENT_ENCODING_PLAIN, CANVAS_MAX_ACTIVE_PER_SESSION, CANVAS_MAX_CONTENT_BYTES,
+    CANVAS_MAX_VERSIONS_PER_CANVAS, CANVAS_UI_STATE_MAX_BYTES, apply_canvas_patch_edits,
+    canvas_render_cache_key, compress_canvas_content, compute_line_diff_hunks, count_canvas_lines,
+    decompress_canvas_content, merge_canvas_ui_state, sanitize_svg, sha256_hex, slice_canvas_lines,
+    validate_canvas_ui_state, validate_chart_canvas, validate_react_canvas, validate_vue_canvas,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{self, Write as _},
     path::{Component, Path, PathBuf},
     str::FromStr,
-};
-use avaloon_canvas::{
-    CANVAS_CONTENT_ENCODING_PLAIN, CANVAS_MAX_ACTIVE_PER_SESSION, CANVAS_MAX_CONTENT_BYTES,
-    CANVAS_MAX_VERSIONS_PER_CANVAS, apply_canvas_patch_edits, canvas_render_cache_key,
-    compress_canvas_content, compute_line_diff_hunks, count_canvas_lines,
-    decompress_canvas_content, sanitize_svg, sha256_hex, slice_canvas_lines,
-    validate_chart_canvas, validate_react_canvas, validate_vue_canvas,
 };
 
 const MAX_SLUG_CHARS: usize = 128;
@@ -217,6 +218,26 @@ fn load_cached_svg(
     Ok(svg)
 }
 
+fn parse_stored_ui_state(raw: Option<String>) -> Option<Value> {
+    let text = raw?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|value| validate_canvas_ui_state(&value).ok().flatten())
+}
+
+fn load_ui_state_by_id(db: &Connection, canvas_id: &str) -> Result<Option<Value>> {
+    let raw: Option<String> = db
+        .prepare_cached("SELECT ui_state FROM session_canvases WHERE id = ?1")?
+        .query_row([canvas_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(parse_stored_ui_state(raw))
+}
+
 fn load_detail(
     db: &Connection,
     summary: CanvasSummary,
@@ -228,12 +249,14 @@ fn load_detail(
         return Ok(None);
     };
     let rendered_svg = load_cached_svg(db, summary.kind, &content, theme)?;
+    let ui_state = load_ui_state_by_id(db, &summary.id)?;
     let versions = load_version_metas(db, &summary.id)?;
     Ok(Some(CanvasDetail {
         summary,
         version: target_version,
         content,
         rendered_svg,
+        ui_state,
         versions,
     }))
 }
@@ -436,6 +459,7 @@ pub(crate) fn read_canvas_page(
         summary: detail.summary,
         version: detail.version,
         content: slice,
+        ui_state: detail.ui_state,
         offset_chars: start_char,
         returned_chars,
         total_chars,
@@ -487,6 +511,7 @@ pub(crate) fn read_canvas_lines(
         summary: detail.summary,
         version: detail.version,
         content: slice.content,
+        ui_state: detail.ui_state,
         offset_chars,
         returned_chars: slice.returned_chars,
         total_chars,
@@ -1229,18 +1254,77 @@ pub(crate) fn cache_rendered_svg(
     Ok(sanitized.svg)
 }
 
+/// Reads the persisted cross-version `ui_state` JSON object for one canvas.
+pub(crate) fn get_canvas_ui_state(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+    canvas_id: &str,
+) -> Result<CanvasStateResult> {
+    ensure_session_in_root(db, root, requirement)?;
+    let existing = load_summary_by_id(db, root, requirement, canvas_id.trim())?
+        .context("画布不存在或不属于当前会话")?;
+    let ui_state = load_ui_state_by_id(db, &existing.id)?;
+    Ok(CanvasStateResult {
+        ok: true,
+        canvas_id: existing.id,
+        ui_state,
+    })
+}
+
+/// Merges, replaces, or clears `session_canvases.ui_state` via `avaloon_canvas::merge_canvas_ui_state`
+/// without incrementing `current_version`.
+pub(crate) fn set_canvas_ui_state(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+    canvas_id: &str,
+    patch: &Value,
+    replace: bool,
+) -> Result<CanvasStateResult> {
+    ensure_session_in_root(db, root, requirement)?;
+    let existing = load_summary_by_id(db, root, requirement, canvas_id.trim())?
+        .context("画布不存在或不属于当前会话")?;
+    let current = load_ui_state_by_id(db, &existing.id)?;
+    let next = merge_canvas_ui_state(current.as_ref(), patch, replace)?;
+    let serialized = match &next {
+        Some(value) => {
+            let raw = serde_json::to_string(value).context("画布状态序列化失败")?;
+            ensure!(
+                raw.len() <= CANVAS_UI_STATE_MAX_BYTES,
+                "画布状态超过 64 KiB 上限"
+            );
+            Some(raw)
+        }
+        None => None,
+    };
+    db.execute(
+        "UPDATE session_canvases SET ui_state = ?1 WHERE id = ?2",
+        params![serialized, existing.id],
+    )?;
+    Ok(CanvasStateResult {
+        ok: true,
+        canvas_id: existing.id,
+        ui_state: next,
+    })
+}
+
 /// Exports all canvases and version rows belonging to `requirement` for cross-PC handoff.
 pub(crate) fn export_session_canvases(
     db: &Connection,
     requirement: &str,
 ) -> Result<Vec<ExportedCanvas>> {
     let mut canvas_stmt = db.prepare_cached(&format!(
-        "SELECT {SUMMARY_COLUMNS} FROM session_canvases
+        "SELECT {SUMMARY_COLUMNS}, ui_state FROM session_canvases
          WHERE requirement = ?1
          ORDER BY created_at ASC, id ASC"
     ))?;
     let summaries = canvas_stmt
-        .query_map([requirement], summary_from_row)?
+        .query_map([requirement], |r| {
+            let summary = summary_from_row(r)?;
+            let ui_state_raw: Option<String> = r.get(14)?;
+            Ok((summary, parse_stored_ui_state(ui_state_raw)))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut ver_stmt = db.prepare_cached(
         "SELECT version, content, content_encoding, content_sha256, change_note,
@@ -1250,7 +1334,7 @@ pub(crate) fn export_session_canvases(
          ORDER BY version ASC",
     )?;
     let mut out = Vec::with_capacity(summaries.len());
-    for summary in summaries {
+    for (summary, ui_state) in summaries {
         let versions = ver_stmt
             .query_map([&summary.id], |r| {
                 let author_raw: String = r.get(5)?;
@@ -1283,6 +1367,7 @@ pub(crate) fn export_session_canvases(
             source_message_id: summary.source_message_id,
             created_at: summary.created_at,
             updated_at: summary.updated_at,
+            ui_state,
             versions,
         });
     }
@@ -1302,8 +1387,8 @@ pub(crate) fn import_session_canvases(
         "INSERT INTO session_canvases(
             id, root, requirement, slug, title, kind, language, current_version,
             pinned, archived, created_by_kind, created_by_key, source_message_id,
-            created_at, updated_at
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            created_at, updated_at, ui_state
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
     )?;
     let mut ver_stmt = db.prepare_cached(
         "INSERT INTO session_canvas_versions(
@@ -1321,6 +1406,14 @@ pub(crate) fn import_session_canvases(
         let mapped_msg = item
             .source_message_id
             .and_then(|old_id| message_ids.get(&old_id).copied());
+        let ui_state_json = match item.ui_state.as_ref() {
+            Some(value) => validate_canvas_ui_state(value)
+                .context("迁移画布 uiState 无效")?
+                .map(|valid| serde_json::to_string(&valid))
+                .transpose()
+                .context("迁移画布 uiState 序列化失败")?,
+            None => None,
+        };
 
         canvas_stmt.execute(params![
             item.id,
@@ -1338,6 +1431,7 @@ pub(crate) fn import_session_canvases(
             mapped_msg,
             item.created_at,
             item.updated_at,
+            ui_state_json,
         ])?;
 
         for ver in &item.versions {

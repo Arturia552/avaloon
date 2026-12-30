@@ -54,6 +54,8 @@ pub(crate) struct CanvasDetail {
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rendered_svg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_state: Option<serde_json::Value>,
     pub versions: Vec<CanvasVersionMeta>,
 }
 
@@ -66,6 +68,8 @@ pub(crate) struct CanvasReadPage {
     pub summary: CanvasSummary,
     pub version: i64,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_state: Option<serde_json::Value>,
     pub offset_chars: usize,
     pub returned_chars: usize,
     pub total_chars: usize,
@@ -182,6 +186,15 @@ pub(crate) struct CanvasActionResult {
     pub canvas: Option<CanvasSummary>,
 }
 
+/// Result returned by `POST /canvas/state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasStateResult {
+    pub ok: bool,
+    pub canvas_id: String,
+    pub ui_state: Option<serde_json::Value>,
+}
+
 /// Result returned by [`super::export_canvas_detail_to_repo`] and `POST /canvas/export-repo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -230,5 +243,7 @@ pub(crate) struct ExportedCanvas {
     pub source_message_id: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_state: Option<serde_json::Value>,
     pub versions: Vec<ExportedCanvasVersion>,
 }

@@ -1,16 +1,18 @@
 import {Animated,batch,cleanup,computed,createAnimatedValue,effect,ErrorBoundary,keyboardFrame,keymap,linkedSignal,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type CompositeAnimation,type JSX,type Signal,type ViewRef} from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  Action,AppMenu,AppMenuItem,AppMenuSeparator,AppPopover,AppScroll,AppSheet,Glyph,IconButton,MobileEdgeDrawer,MobileStageDepth,MotionScope,RemoteStatusPill,ResizablePanel,Spinner,SplitGroup,StatusDot,StatusHint,Toolbar,TopProgressBar,
-  captionClass,chatLayout,chatType,codeFont,color,createMobileEdgeOpenResponder,createMobileStageDepth,focusRingClass,headingClass,layoutSpace,
+  Action,AppMenu,AppMenuItem,AppMenuSeparator,AppPopover,AppScroll,AppSheet,AppTab,AppTabs,Glyph,IconButton,MobileEdgeDrawer,MobileStageDepth,MotionScope,RemoteStatusPill,ResizablePanel,Spinner,SplitGroup,StatusDot,StatusHint,Toolbar,TopProgressBar,
+  captionClass,chatLayout,chatType,codeFont,color,createMobileEdgeOpenResponder,createMobileStageDepth,focusRingClass,hapticSelection,headingClass,layoutSpace,
   mobileFloatingHeaderFadeTail,mobileFloatingHeaderOffset,mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileHeaderBackdropSurface,mobileHeaderIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
   pressScale,pressTransition,radius,softShadow,space,spring,springLayout,tabular,textScale,tooltip,typeClass,typeScale,type MobileStageDepthController,type SemanticTone,type SymbolName
 } from '../shared/ui';
 import {CoordinatorPanel,createComposerDrop,requirementStateTone,requirementStatusLabel} from './CoordinatorPanel';
+import {CanvasStageStatusBar} from './components/CanvasStageStatusBar';
 import {RepoComposer} from './components/RepoComposer';
 import {AttachmentPreviewDialog} from './components/AttachmentPreviewDialog';
 import {createWorkbenchPreviewState} from './store/mediaPlayback';
 import {RepoInspector} from './components/RepoInspector';
+import {RepoInspectorCanvas} from './components/RepoInspectorCanvas';
 import {requirementActivity} from './components/inspectorShared';
 import {RepoTerminal} from './components/RepoTerminal';
 import {ToolbarTitle} from './components/ToolbarTitle';
@@ -18,7 +20,7 @@ import {RepositoryWelcomeFolder} from './components/RepositoryWelcomeFolder';
 import {RepositoryLoadState} from './components/RepositoryLoadState';
 import {
   isDisconnectErrorMessage,isRequirementActive,parseWorkspaceChanges,repoBasename,
-  type BoardPost,type CanvasSummary,type PeerRole,type RepoInfo,type RepoInspectorItem,type RepoInspectorTab,type RepoSnapshot,type RepoStore,type Requirement,type SessionBoardAttention
+  type BoardPost,type MainViewMode,type PeerRole,type RepoInfo,type RepoInspectorItem,type RepoInspectorTab,type RepoSnapshot,type RepoStore,type Requirement,type SessionBoardAttention
 } from './store/repoStore';
 import type {PetStore} from './store/petStore';
 import {petFocusModeLabel} from '../shared/pet';
@@ -74,57 +76,19 @@ export function bindWorkbenchNavigationReset(
 }
 
 export function bindCanvasAutoPresent(
-  repo:Pick<RepoStore,'mobile'|'activeRepo'|'requirement'|'snapshot'|'activeInspector'|'openCanvasInspector'|'canvas'>
+  repo:Pick<RepoStore,'activeRepo'|'requirement'|'snapshot'|'canvas'|'evaluateCanvasAutoPresent'>
 ){
-  if(repo.mobile)return;
   let disposed=false;
-  let lastSession='';
-  const seenVersions=new Map<string,number>();
-  const hasSnapshot=computed(()=>!!repo.snapshot());
   cleanup(()=>{disposed=true;});
   effect(()=>{
     const root=repo.activeRepo();
     const currentRid=repo.requirement();
-    const ready=hasSnapshot();
-    const list=repo.canvas.snapshotCanvases();
-    if(!root || !currentRid || !ready){
-      lastSession='';
-      seenVersions.clear();
-      return;
-    }
-    const sessionKey=`${root}\0${currentRid}`;
-    if(sessionKey!==lastSession){
-      lastSession=sessionKey;
-      seenVersions.clear();
-      for(const item of list)seenVersions.set(item.id,item.currentVersion);
-      return;
-    }
-    let target:CanvasSummary|null=null;
-    let mapChanged=seenVersions.size!==list.length;
-    for(const item of list){
-      const prevVer=seenVersions.get(item.id);
-      if(prevVer!==item.currentVersion)mapChanged=true;
-      if(item.archived)continue;
-      const changed=prevVer===undefined || item.currentVersion>prevVer;
-      if(changed && item.createdByKind!=='user'){
-        if(!target || item.updatedAt>target.updatedAt){
-          target=item;
-        }
-      }
-    }
-    if(mapChanged){
-      seenVersions.clear();
-      for(const item of list)seenVersions.set(item.id,item.currentVersion);
-    }
-    if(!target)return;
-    const chosenId=target.id;
+    void repo.snapshot();
+    void repo.canvas.snapshotCanvases();
     queueMicrotask(()=>{
       if(disposed)return;
       if(untracked(repo.activeRepo)!==root || untracked(repo.requirement)!==currentRid)return;
-      const cur=untracked(repo.activeInspector);
-      if(!cur || (cur.kind==='canvas' && cur.canvasId!==chosenId)){
-        repo.openCanvasInspector(chosenId);
-      }
+      repo.evaluateCanvasAutoPresent({root,requirement:currentRid});
     });
   });
 }
@@ -163,6 +127,7 @@ export type WorkbenchTopbarRepo={
   snapshot:()=>RepoSnapshot|null|undefined;
   peerRole:()=>PeerRole;
   activeInspector:()=>RepoInspectorItem|null;
+  mainView?:()=>MainViewMode;
   hasSessionCanvases?:()=>boolean;
   sessionAttention:()=>SessionBoardAttention;
 };
@@ -212,6 +177,13 @@ export function createWorkbenchTopbarState(options:{
   const showDesktopMore=computed(()=>showDesktopSource() || showDesktopMoreTerminal() || showDesktopRetro());
   const showDesktopInspector=computed(()=>!r.mobile && !!repo() && !!rid());
   const desktopMoreSelected=computed(()=>(showDesktopMoreTerminal() && options.terminalOpen()) || r.activeInspector()?.kind==='source');
+  const inCanvasMainView=computed(()=>r.mainView?.()==='canvas');
+  const showMainViewSwitch=computed(()=>
+    !!repo()
+    && !!rid()
+    && !options.terminalOpen()
+    && (!!r.hasSessionCanvases?.() || inCanvasMainView())
+  );
 
   const showMobileInspector=computed(()=>!!repo() && !!rid() && !options.terminalOpen());
   const showMobileRepoMemory=computed(()=>!options.terminalOpen() && !!repo() && !!options.hasOpenRepoMemory?.());
@@ -282,6 +254,7 @@ export function createWorkbenchTopbarState(options:{
   return {
     canTerminal,canRetro,visibleInspector,pendingMemoryCount,pendingMemoryBadge,
     showDesktopRepoMemory,showDesktopSource,showDesktopMoreTerminal,showDesktopRetro,showDesktopMore,showDesktopInspector,desktopMoreSelected,
+    inCanvasMainView,showMainViewSwitch,
     showMobileInspector,showMobileRepoMemory,showMobileTerminal,showHandoff,hasHeavyMobileMenuItems,showMobileMore,showMobileActionsIsland,handoffWarning,
     inspectorAttentionDot,mobileMoreDot,
     desktopTopbarItems,desktopMoreItems,mobileActionsIslandItems,mobileMoreItems
@@ -404,6 +377,7 @@ export function RepositoryWorkbench(p:{
   }
   const canDock=p.canDock;
   const isWideDiff=()=>!mobileTerminalOpen() && canDock() && r.diffExpanded() && visibleInspector()?.kind==='diff';
+  const inCanvasStage=computed(()=>!!repo() && !!rid() && !mobileTerminalOpen() && !isWideDiff() && r.mainView()==='canvas');
   const inspectorSheetOpen=computed(()=>!!repo() && !mobileTerminalOpen() && !desktopTerminalMaximized() && !isWideDiff() && !canDock() && !!visibleInspector());
   const lastInspectorTab=createLastInspectorTab(r);
   bindCanvasAutoPresent(r);
@@ -578,6 +552,30 @@ export function RepositoryWorkbench(p:{
     if(waitingOnUserPrompt())return 'warning';
     return base;
   });
+  const chatTabDot=computed<{tone:SemanticTone;activity:'static'|'running'|'waiting'}|undefined>(()=>{
+    const current=req();
+    if(!current)return undefined;
+    const exec=current.executionState??current.state;
+    if(sessionTone()==='danger' || !!current.error || !!r.deliveryError()){
+      return {tone:'danger',activity:'static'};
+    }
+    if(waitingOnUserPrompt() || current.state==='ready' || current.state==='paused'){
+      return {tone:'warning',activity:'waiting'};
+    }
+    if(
+      r.discussing()
+      || r.interrupting()
+      || !!current.nativeLive
+      || !!r.liveStream()?.text.trim()
+      || sessionActivity()==='running'
+    ){
+      return {tone:'primary',activity:'running'};
+    }
+    if(exec==='artifact_ready'){
+      return {tone:'success',activity:'static'};
+    }
+    return undefined;
+  });
   const hasMobileSessionMeta=()=>!!repo() && !!rid() && !!req();
   const mobileRemoteInfo=()=>p.remoteStatus?.();
   const mobileRemoteVisible=()=>!!mobileRemoteInfo() && mobileRemoteInfo()!.status!=='已加密连接';
@@ -600,9 +598,9 @@ export function RepositoryWorkbench(p:{
   const headerScale=headerClamp.interpolate({inputRange:[0,28],outputRange:[1,0.97],extrapolate:'clamp'});
   const headerOpacity=headerClamp.interpolate({inputRange:[0,28],outputRange:[1,0.92],extrapolate:'clamp'});
   if(r.mobile){
-    let lastScrollKey=untracked(()=>`${r.activeRepo()}\0${rid()}\0${terminalOpen()?1:0}\0${isWideDiff()?1:0}`);
+    let lastScrollKey=untracked(()=>`${r.activeRepo()}\0${rid()}\0${terminalOpen()?1:0}\0${isWideDiff()?1:0}\0${inCanvasStage()?1:0}`);
     effect(()=>{
-      const nextKey=`${r.activeRepo()}\0${rid()}\0${terminalOpen()?1:0}\0${isWideDiff()?1:0}`;
+      const nextKey=`${r.activeRepo()}\0${rid()}\0${terminalOpen()?1:0}\0${isWideDiff()?1:0}\0${inCanvasStage()?1:0}`;
       if(nextKey===lastScrollKey)return;
       lastScrollKey=nextKey;
       let active=true;
@@ -617,6 +615,8 @@ export function RepositoryWorkbench(p:{
   const petAlert=computed(()=>p.pet?.frame().mood==='alert');
 
   let convContainerRef:ViewRef|null=null;
+  let canvasStageRef:ViewRef|null=null;
+  let canvasComposerRef:ViewRef|null=null;
   let dockedInspectorRef:ViewRef|null=null;
   let wideDiffContainerRef:ViewRef|null=null;
   let wideComposerRef:ViewRef|null=null;
@@ -661,6 +661,7 @@ export function RepositoryWorkbench(p:{
       petStore.unregisterLandmark('candidate-card');
       petStore.unregisterLandmark('inspector');
       petStore.unregisterAvoidZone('composer-typing');
+      petStore.unregisterAvoidZone('canvas-stage');
       petStore.unregisterAvoidZone('inspector-reading');
       petStore.unregisterAvoidZone('terminal-drawer');
     });
@@ -670,6 +671,7 @@ export function RepositoryWorkbench(p:{
       const editing=r.composerEditing() || r.composerComposing();
       const insp=visibleInspector();
       const wide=isWideDiff();
+      const stage=inCanvasStage();
       const dockOpen=dockExpanded();
       const termOpen=desktopTerminalOpen();
       const curReq=req();
@@ -694,6 +696,7 @@ export function RepositoryWorkbench(p:{
           petStore.unregisterLandmark('candidate-card');
           petStore.unregisterLandmark('inspector');
           petStore.unregisterAvoidZone('composer-typing');
+          petStore.unregisterAvoidZone('canvas-stage');
           petStore.unregisterAvoidZone('inspector-reading');
           petStore.unregisterAvoidZone('terminal-drawer');
         });
@@ -721,8 +724,10 @@ export function RepositoryWorkbench(p:{
             }
           };
 
-          const [convRect,inspRect,wideRect,wideCompRect,termRect]=await Promise.all([
-            !wide && hasRepo?measureLocal(convContainerRef):Promise.resolve(null),
+          const [convRect,stageRect,stageCompRect,inspRect,wideRect,wideCompRect,termRect]=await Promise.all([
+            !wide && !stage && hasRepo?measureLocal(convContainerRef):Promise.resolve(null),
+            stage && hasRepo?measureLocal(canvasStageRef):Promise.resolve(null),
+            stage && hasRepo?measureLocal(canvasComposerRef):Promise.resolve(null),
             dockOpen && !wide?measureLocal(dockedInspectorRef):Promise.resolve(null),
             wide?measureLocal(wideDiffContainerRef):Promise.resolve(null),
             wide?measureLocal(wideComposerRef):Promise.resolve(null),
@@ -731,7 +736,7 @@ export function RepositoryWorkbench(p:{
           if(dockDisposed || gen!==petMeasureGen || untracked(petStore.escaped) || !untracked(petStore.visible))return;
 
           // 1. Composer landmark + typing avoidance zone
-          let composerBox=wideCompRect;
+          let composerBox=wideCompRect??stageCompRect;
           if(!composerBox && convRect){
             const padX=r.mobile || untracked(p.compact)?space.md:g;
             const maxW=Math.max(200,convRect.width-padX*2);
@@ -769,7 +774,7 @@ export function RepositoryWorkbench(p:{
             || curReq.state==='ready'
             || curReq.state==='failed'
           ));
-          if(hasCandidate && convRect && composerBox && !wide && !untracked(mobileTerminalOpen)){
+          if(hasCandidate && convRect && composerBox && !wide && !stage && !untracked(mobileTerminalOpen)){
             const cardW=Math.min(chatLayout.column,Math.max(220,composerBox.width));
             const cardH=112;
             const cardX=convRect.x+(convRect.width-cardW)*0.5;
@@ -786,11 +791,18 @@ export function RepositoryWorkbench(p:{
             petStore.unregisterLandmark('candidate-card');
           }
 
-          // 3. Inspector / Diff / Source landmark & reading avoidance zone
+          // 3. Canvas stage avoidance zone
+          if(stageRect){
+            petStore.registerAvoidZone('canvas-stage',{...stageRect,priority:2.8});
+          }else{
+            petStore.unregisterAvoidZone('canvas-stage');
+          }
+
+          // 4. Inspector / Diff / Source landmark & reading avoidance zone
           const activeInspRect=wide?wideRect:inspRect;
           if(activeInspRect){
             petStore.registerLandmark({id:'inspector',kind:'inspector',...activeInspRect});
-            if(wide || insp?.kind==='diff' || insp?.kind==='source'){
+            if(wide || insp?.kind==='diff' || insp?.kind==='source' || insp?.kind==='canvas'){
               petStore.registerAvoidZone('inspector-reading',{
                 ...activeInspRect,
                 priority:wide?2.8:2.4
@@ -803,7 +815,7 @@ export function RepositoryWorkbench(p:{
             petStore.unregisterAvoidZone('inspector-reading');
           }
 
-          // 4. Desktop terminal drawer avoidance zone
+          // 5. Desktop terminal drawer avoidance zone
           if(termRect){
             petStore.registerAvoidZone('terminal-drawer',{...termRect,priority:2.0});
           }else{
@@ -928,6 +940,103 @@ export function RepositoryWorkbench(p:{
         </If>
       </View>
     </AppScroll>;
+  }
+
+  function MainViewSwitcher(opt:{glass?:boolean}){
+    return <AppTabs
+      testID={opt.glass?'mobile-main-view-switcher':'desktop-main-view-switcher'}
+      variant="segmented"
+      compact={!opt.glass}
+      glass={opt.glass}
+      align={opt.glass?'center':undefined}
+      orientation="horizontal"
+      accessibilityLabel="对话与画布主视图切换">
+      <AppTab
+        testID="main-view-tab-chat"
+        label="对话"
+        selected={r.mainView()!=='canvas'}
+        dot={chatTabDot()?.tone}
+        dotActivity={chatTabDot()?.activity}
+        onPress={()=>{
+          hapticSelection();
+          if(r.mainView()==='canvas')r.exitCanvasStage(true);
+        }}/>
+      <AppTab
+        testID="main-view-tab-canvas"
+        label="画布"
+        selected={r.mainView()==='canvas'}
+        onPress={()=>{
+          hapticSelection();
+          if(r.mobile && keyboardFrame().height>0)r.blurComposer();
+          if(r.mainView()!=='canvas')r.enterCanvasStage();
+        }}/>
+    </AppTabs>;
+  }
+
+  function CanvasStagePanel(){
+    const drop=createComposerDrop(r);
+    const stagePicked=signal({key:'',options:[] as number[]});
+    const {activeQuestion,questionKey}=r;
+    cleanup(()=>{
+      canvasStageRef=null;
+      canvasComposerRef=null;
+    });
+    effect(()=>{
+      if(!activeQuestion() && untracked(stagePicked).options.length){
+        stagePicked.set({key:'',options:[]});
+      }
+    });
+    const stageSelected=()=>activeQuestion() && stagePicked().key===questionKey()?stagePicked().options:[];
+    const stageSelectedOptions=()=>{
+      const opts=activeQuestion()?.options;
+      if(!opts)return [] as {index:number;label:string}[];
+      return stageSelected().filter(i=>i>=0 && i<opts.length).map(index=>({index,label:opts[index]}));
+    };
+    const toggleStageOption=(index:number)=>{
+      const q=activeQuestion();
+      if(!q)return;
+      const old=stageSelected();
+      const options=q.mode==='single'?[index]:old.includes(index)?old.filter(v=>v!==index):[...old,index].sort((a,b)=>a-b);
+      stagePicked.set({key:questionKey(),options});
+    };
+    const removeStageOption=(index:number)=>{
+      const next=stageSelected().filter(v=>v!==index);
+      stagePicked.set(next.length?{key:questionKey(),options:next}:{key:'',options:[]});
+    };
+    const clearStageOptions=()=>{stagePicked.set({key:'',options:[]});};
+    const stageBottomInset=computed(()=>r.mobile && keyboardFrame().height<=0?safeArea().bottom:0);
+
+    return <View testID="canvas-stage-panel" class="flex-1 bg-background"
+      style={{minWidth:0,minHeight:0,flexDirection:'column',paddingTop:headerHeight()}}
+      {...drop.files}>
+      <MotionScope active={baseMotionActive}>
+        <View ref={v=>{canvasStageRef=v;}} onLayout={bumpPetGeometry}
+          class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
+          <RepoInspectorCanvas repo={r} variant="stage" compact={p.compact() || r.mobile}/>
+        </View>
+        <View class="border-t border-border/50 bg-background" style={{minWidth:0}}>
+          <CanvasStageStatusBar
+            repo={r}
+            compact={p.compact}
+            gutter={gutter}
+            selected={stageSelected}
+            onToggleOption={toggleStageOption}
+            onBackToChat={()=>r.exitCanvasStage(true)}/>
+          <View ref={v=>{canvasComposerRef=v;}} onLayout={bumpPetGeometry} {...drop.refs}>
+            <RepoComposer review repo={r} compact={p.compact} gutter={gutter}
+              bottomInset={stageBottomInset}
+              agentSheetOpen={mobileAgentSheetOpen}
+              optionsSheetOpen={mobileOptionsSheetOpen}
+              onPreview={openPreview}
+              dragOver={drop.dragOver}
+              selectedOptions={stageSelectedOptions}
+              onRemoveOption={removeStageOption}
+              onClearOptions={clearStageOptions}
+              autoFocusBlocked={()=>!!previewRequest() || !!p.autoFocusBlocked?.()}/>
+          </View>
+        </View>
+      </MotionScope>
+    </View>;
   }
 
   function WorkspaceContent(){
@@ -1110,6 +1219,18 @@ export function RepositoryWorkbench(p:{
               </View>
             </If>
           </View>
+          <If when={!isWideDiff() && topbar.showMainViewSwitch()}>
+            <View class="items-center justify-center"
+              style={{
+                paddingBottom:mobileFloatingHeaderPadBottom,
+                paddingLeft:space.md,
+                paddingRight:space.md,
+                pointerEvents:'box-none',
+                ...(reduceMotion()?{}:{opacity:headerOpacity,transform:[{translateY:headerTranslateY},{scale:headerScale}]})
+              }}>
+              <MainViewSwitcher glass/>
+            </View>
+          </If>
           </View>
           </MotionScope>
         </If>
@@ -1199,6 +1320,12 @@ export function RepositoryWorkbench(p:{
               </View>
             </If>
           </View>
+
+          <If when={!isWideDiff() && topbar.showMainViewSwitch()}>
+            <View class="shrink-0">
+              <MainViewSwitcher/>
+            </View>
+          </If>
 
             <If when={isWideDiff()} else={
               <Toolbar axis="horizontal" accessibilityLabel="仓库操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
@@ -1312,18 +1439,22 @@ export function RepositoryWorkbench(p:{
               </MotionScope>
             </If>
             <If when={!mobileTerminalOpen() && !isWideDiff()}>
-              <View ref={v=>{convContainerRef=v;}} onLayout={bumpPetGeometry} class="flex-1 flex-row" style={{minHeight:0}}>
-                <MotionScope active={baseMotionActive}>
-                  <CoordinatorPanel repo={r} compact={p.compact} gutter={gutter}
-                    topOverlayOffset={headerHeight}
-                    scrollValue={r.mobile?threadScrollY:undefined}
-                    mobileAgentSheetOpen={mobileAgentSheetOpen}
-                    mobileOptionsSheetOpen={mobileOptionsSheetOpen}
-                    pet={p.pet}
-                    onPreview={openPreview}
-                    autoFocusBlocked={()=>!!previewRequest() || !!p.autoFocusBlocked?.()}/>
-                </MotionScope>
-              </View>
+              <If when={inCanvasStage()} else={
+                <View ref={v=>{convContainerRef=v;}} onLayout={bumpPetGeometry} class="flex-1 flex-row" style={{minHeight:0}}>
+                  <MotionScope active={baseMotionActive}>
+                    <CoordinatorPanel repo={r} compact={p.compact} gutter={gutter}
+                      topOverlayOffset={headerHeight}
+                      scrollValue={r.mobile?threadScrollY:undefined}
+                      mobileAgentSheetOpen={mobileAgentSheetOpen}
+                      mobileOptionsSheetOpen={mobileOptionsSheetOpen}
+                      pet={p.pet}
+                      onPreview={openPreview}
+                      autoFocusBlocked={()=>!!previewRequest() || !!p.autoFocusBlocked?.()}/>
+                  </MotionScope>
+                </View>
+              }>
+                <CanvasStagePanel/>
+              </If>
             </If>
             <If when={!mobileTerminalOpen() && isWideDiff()}>
               <View class="flex-1" style={{minHeight:0,flexDirection:'column',paddingTop:headerHeight()}}>
@@ -1471,7 +1602,8 @@ export function RepositoryWorkbench(p:{
           onOpenChange={e=>{
             if(e.open){
               if(!!repo() && !!rid() && !terminalOpen()){
-                r.openInspector({kind:lastInspectorTab()});
+                const tab=lastInspectorTab();
+                r.openInspector({kind:r.mainView()==='canvas' && tab==='canvas'?'tasks':tab});
               }
               return;
             }

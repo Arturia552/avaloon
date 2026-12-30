@@ -1,7 +1,14 @@
 import type {DiffSide} from 'nsh/base';
 import type {AgentConfig,SessionAgents} from '../../shared/agents';
 import type {
-  CanvasActionKind,CanvasAuthorKind,CanvasDetail,CanvasKind,CanvasSummary,CanvasTheme,CanvasVersionMeta
+  BridgeDispatchAction,BridgeDispatchPlan,BridgeMessageEvalInput,
+  CanvasActionKind,CanvasAuthorKind,CanvasAutoPresentAction,CanvasAutoPresentCanvas,
+  CanvasAutoPresentDecision,CanvasAutoPresentInput,CanvasBridgeAck,CanvasBridgeAckStatus,
+  CanvasBridgeActionInput,CanvasBridgeContext,CanvasBridgePromptInput,CanvasBridgePromptMode,
+  CanvasBridgeStateSetInput,CanvasBridgeToastTone,CanvasDetail,CanvasKind,CanvasMainView,
+  CanvasStageEngineHandle,CanvasStageStatusInput,CanvasStageStatusKind,CanvasStageStatusModel,
+  CanvasStageStatusTone,CanvasStageViewState,CanvasStateRequest,CanvasStateResponse,
+  CanvasSummary,CanvasTheme,CanvasVersionMeta,CanvasViewSurface,MergedCanvasUiState
 } from '../../shared/canvas';
 import type {ChoiceQuestion} from '../../shared/chat';
 import type {ChatStreamEvent,RequirementLiveStream} from '../../shared/stream';
@@ -12,8 +19,17 @@ import type {
 } from '../../shared/remote-protocol';
 import type {CodeReference} from './diffReference';
 
+export type MainViewMode=CanvasMainView;
+
 export type {
-  CanvasActionKind,CanvasAuthorKind,CanvasDetail,CanvasKind,CanvasSummary,CanvasTheme,CanvasVersionMeta,
+  BridgeDispatchAction,BridgeDispatchPlan,BridgeMessageEvalInput,
+  CanvasActionKind,CanvasAuthorKind,CanvasAutoPresentAction,CanvasAutoPresentCanvas,
+  CanvasAutoPresentDecision,CanvasAutoPresentInput,CanvasBridgeAck,CanvasBridgeAckStatus,
+  CanvasBridgeActionInput,CanvasBridgeContext,CanvasBridgePromptInput,CanvasBridgePromptMode,
+  CanvasBridgeStateSetInput,CanvasBridgeToastTone,CanvasDetail,CanvasKind,CanvasMainView,
+  CanvasStageEngineHandle,CanvasStageStatusInput,CanvasStageStatusKind,CanvasStageStatusModel,
+  CanvasStageStatusTone,CanvasStageViewState,CanvasStateRequest,CanvasStateResponse,
+  CanvasSummary,CanvasTheme,CanvasVersionMeta,CanvasViewSurface,MergedCanvasUiState,
   ChatStreamEvent,CodeReference,DiffSide,PeerRole,RemotePeerSummary,RequirementLiveStream
 };
 export type FederationBindings={

@@ -32,6 +32,14 @@ pub const CANVAS_APP_SANDBOX_CSP: &str = "default-src 'none'; script-src 'unsafe
 pub const CHART_DOWNSAMPLE_THRESHOLD: usize = 500;
 /// Maximum UTF-8 byte length of runtime error / link click bridge payloads.
 pub const CANVAS_POST_MESSAGE_MAX_BYTES: usize = 2_048;
+/// Maximum UTF-8 byte length of persisted canvas UI state JSON (64 KiB).
+pub const CANVAS_UI_STATE_MAX_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 byte length of `window.avaloon` prompt and action bridge payloads (16 KiB).
+pub const CANVAS_BRIDGE_PROMPT_MAX_BYTES: usize = 16 * 1024;
+/// Host cooldown window in milliseconds for `sendPrompt` / `emitAction` per canvas.
+pub const CANVAS_BRIDGE_COOLDOWN_MS: u64 = 1_000;
+/// Trusted user gesture validity window in milliseconds inside the sandbox.
+pub const CANVAS_BRIDGE_GESTURE_WINDOW_MS: u64 = 1_500;
 /// Content encoding identifier for uncompressed UTF-8 canvas versions.
 pub const CANVAS_CONTENT_ENCODING_PLAIN: &str = "plain";
 /// Content encoding identifier for raw-deflate + base64 compressed canvas versions.
@@ -90,6 +98,12 @@ impl CanvasKind {
             Self::React => "react",
             Self::Vue => "vue",
         }
+    }
+
+    /// Returns whether this canvas kind runs in an interactive `window.avaloon`-capable sandbox.
+    #[must_use]
+    pub const fn is_interactive_sandbox(self) -> bool {
+        matches!(self, Self::Html | Self::React | Self::Vue)
     }
 }
 

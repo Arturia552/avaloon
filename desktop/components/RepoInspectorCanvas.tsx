@@ -4,19 +4,23 @@ import {FileDialog,isAvailable as desktopAvailable} from 'nsh/desktop';
 import {writeFile} from 'fs/promises';
 import {
   canvasKindLabel,
+  formatBridgeAckMessage,
   isWebSandboxKind,
   supportsViewportSwitch,
+  type BridgeDispatchPlan,
+  type CanvasBridgeContext,
   type CanvasDetail,
   type CanvasInlineEditResponse,
   type CanvasKind,
   type CanvasSummary,
   type CanvasTheme,
+  type CanvasViewSurface,
   type CanvasViewportMode,
   type SandboxCanvasProps
 } from '../../shared/canvas';
 import {formatAccessError} from '../../shared/request';
 import {sourceCodeReference} from '../store/diffReference';
-import type {RepoStore} from '../store/repoStore';
+import {isRequirementActive,type RepoStore} from '../store/repoStore';
 import {
   Action,AppDialog,AppInput,AppMenu,AppMenuItem,AppMenuSeparator,AppSelect,AppTab,AppTabs,Glyph,IconButton,Spinner,
   captionClass,codeFont,confirmAlert,dialogStyles,hapticImpact,hapticSelection,mobileGlassCardSurface,mobileTouchSize,
@@ -30,9 +34,11 @@ import {SandboxWebCanvasView} from './canvas/SandboxWebCanvasView';
 import {SvgCanvasView} from './canvas/SvgCanvasView';
 
 export type CanvasViewMode='preview'|'source'|'diff';
+export type CanvasContainerVariant='inspector'|'stage';
 
 export type RepoInspectorCanvasProps={
   repo:RepoStore;
+  variant?:CanvasContainerVariant;
   compact?:boolean;
   mobileGlass?:boolean;
   topInset?:()=>number;
@@ -140,6 +146,8 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   const exportRepoConfirming=signal(false);
   let disposed=false;
 
+  const isStage=()=>p.variant==='stage';
+  const viewSurface=():CanvasViewSurface=>isStage()?'stage':'inspector';
   const isCompact=()=>!!p.compact || r.mobile;
   const isPhone=()=>r.mobile;
   const effectiveViewport=computed<CanvasViewportMode>(()=>isPhone()?'desktop':viewport());
@@ -149,14 +157,15 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   const theme=computed<CanvasTheme>(()=>colorScheme()==='dark'?'dark':'light');
   const canvases=computed<CanvasSummary[]>(()=>r.canvas.canvasesForSession(includeArchived()));
 
-  const inspectorCanvasId=computed(()=>{
+  const boundCanvasId=computed(()=>{
+    if(isStage())return r.stageCanvasId()??'';
     const item=r.activeInspector();
     return item?.kind==='canvas'?item.canvasId??'':'';
   });
 
   const selectedId=linkedSignal<string>(()=>{
     const list=canvases();
-    const explicit=inspectorCanvasId();
+    const explicit=boundCanvasId();
     if(explicit && list.some(item=>item.id===explicit))return explicit;
     return list[0]?.id??'';
   });
@@ -438,9 +447,15 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         selectedVersion.set(0);
       }
     });
-    const curInsp=r.activeInspector();
-    if(curInsp?.kind==='canvas' && curInsp.canvasId===deletedId){
-      r.openInspector(nextTarget?{kind:'canvas',canvasId:nextTarget.id}:{kind:'canvas'},{replace:true});
+    if(isStage()){
+      if(nextTarget && !nextTarget.archived){
+        r.setStageCanvasId(nextTarget.id);
+      }
+    }else{
+      const curInsp=r.activeInspector();
+      if(curInsp?.kind==='canvas' && curInsp.canvasId===deletedId){
+        r.openInspector(nextTarget?{kind:'canvas',canvasId:nextTarget.id}:{kind:'canvas'},{replace:true});
+      }
     }
     pushToast(`已删除画布「${deletedTitle}」`,'success');
   }
@@ -536,7 +551,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     const line=`[画布 ${d.slug} v${d.version}：${d.title} (${canvasKindLabel(d.kind)})] `;
     if(!r.appendDraftText(r.draftKey(),line))void r.fillDraft(line);
     hapticImpact('light');
-    if(p.compact)r.closeInspector();
+    if(p.compact && !isStage())r.closeInspector();
     r.focusComposer();
   }
 
@@ -552,7 +567,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     });
     const res=r.addCodeRef(ref);
     if(res.status==='limit_reached')return;
-    if(p.compact)r.closeInspector();
+    if(p.compact && !isStage())r.closeInspector();
     r.focusComposer();
   }
 
@@ -563,8 +578,118 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     const prompt=`[画布 ${d.slug} v${d.version}] 渲染报错：${msg}\n请修复后更新画布。`;
     if(!r.appendDraftText(r.draftKey(),prompt))void r.fillDraft(prompt);
     hapticImpact('light');
-    if(p.compact)r.closeInspector();
+    if(p.compact && !isStage())r.closeInspector();
     r.focusComposer();
+  }
+
+  const latestReplyExcerpt=computed<string|undefined>(()=>{
+    const list=r.messages();
+    for(let i=list.length-1;i>=0;i--){
+      const m=list[i];
+      if(m.role!=='user' && m.content.trim()){
+        return m.content.trim().slice(0,240);
+      }
+    }
+    return undefined;
+  });
+
+  function buildBridgeContext(d:CanvasDetail,surface:CanvasViewSurface):CanvasBridgeContext{
+    const req=r.selectedRequirement();
+    const sessionBusy=Boolean(
+      r.discussing()
+      || r.interrupting()
+      || req?.nativeLive
+      || r.actionBusy('discuss')
+      || isRequirementActive(req?.state)
+      || isRequirementActive(req?.executionState)
+    );
+    const excerpt=latestReplyExcerpt();
+    return {
+      canvasId:d.id,
+      slug:d.slug,
+      title:d.title,
+      kind:d.kind,
+      version:d.version,
+      theme:theme(),
+      viewMode:surface,
+      sessionBusy,
+      sessionState:req?.executionState??req?.state??'',
+      readOnly:r.readOnly(),
+      ...(excerpt?{lastReplyExcerpt:excerpt}:{})
+    };
+  }
+
+  function evaluateBridgeMessageFor(d:CanvasDetail,raw:string):BridgeDispatchPlan{
+    return r.evaluateCanvasBridgeMessage({
+      raw,
+      canvasId:d.id,
+      slug:d.slug,
+      kind:d.kind,
+      version:d.version,
+      allowPromptDispatch:true,
+      allowFillDraft:true,
+      allowStatePersist:true
+    });
+  }
+
+  async function handleBridgeDispatch(
+    d:CanvasDetail,
+    plan:BridgeDispatchPlan,
+    reply:(ackJson:string)=>void
+  ){
+    switch(plan.action){
+      case 'sendPrompt':{
+        if(!plan.requestId || !plan.text)return;
+        const req=r.selectedRequirement();
+        const live=Boolean(req?.nativeLive || req?.state==='planning' || r.interrupting());
+        const mode=plan.mode??(live?'queue':undefined);
+        const ok=await r.sendDiscussion(plan.text,[],null,mode);
+        if(ok){
+          const queued=live && mode!=='interrupt';
+          pushToast(queued?'画布交互已加入发送队列':'已发送画布交互到对话','success');
+          reply(formatBridgeAckMessage(plan.requestId,{ok:true,status:queued?'queued':'sent'}));
+        }else{
+          const reason=untracked(r.composerError) || untracked(r.status) || '发送消息失败';
+          pushToast(reason,'warning');
+          reply(formatBridgeAckMessage(plan.requestId,{ok:false,status:'rejected',reason}));
+        }
+        return;
+      }
+      case 'fillDraft':{
+        if(!plan.text || r.readOnly())return;
+        await r.fillDraft(plan.text);
+        if(p.compact && !isStage())r.closeInspector();
+        r.focusComposer();
+        return;
+      }
+      case 'toast':{
+        if(!plan.text)return;
+        pushToast(plan.text,plan.tone??'default');
+        return;
+      }
+      case 'copyText':{
+        if(!plan.requestId || !plan.text)return;
+        try{
+          await Clipboard.writeText(plan.text);
+          pushToast('已复制内容到剪贴板','success');
+          reply(formatBridgeAckMessage(plan.requestId,{ok:true,status:'copied'}));
+        }catch{
+          reply(formatBridgeAckMessage(plan.requestId,{ok:false,status:'rejected',reason:'剪贴板写入失败'}));
+        }
+        return;
+      }
+      case 'persistState':{
+        if(!plan.requestId)return;
+        const nextState=(plan.state??null) as Record<string,unknown>|null;
+        const ack=await r.canvas.setUiState(
+          d.id,
+          nextState,
+          plan.replace!==undefined && plan.replace!==null?{replace:plan.replace}:undefined
+        );
+        reply(formatBridgeAckMessage(plan.requestId,ack));
+        return;
+      }
+    }
   }
 
   function handleSandboxRuntimeError(msg:string,line?:number,col?:number){
@@ -594,8 +719,12 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
       version:d.version,
       content:d.content,
       renderedSvg:d.renderedSvg??null,
+      uiState:r.canvas.getUiState(d.id),
       theme:theme(),
       viewport:effectiveViewport(),
+      viewSurface:viewSurface(),
+      bridgeContext:buildBridgeContext(d,viewSurface()),
+      stageEngine:r.canvasStageEngine(),
       reloadKey:reloadKey(),
       onRuntimeError:handleSandboxRuntimeError,
       onLinkClick:handleSandboxLinkClick,
@@ -661,7 +790,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     const next=canvases().find(item=>item.id===id);
     if(next)selectedVersion.set(next.currentVersion);
     runtimeError.set('');
-    if(r.activeInspector()?.kind==='canvas' && r.activeInspector()?.canvasId!==id){
+    if(isStage()){
+      r.setStageCanvasId(id);
+    }else if(r.activeInspector()?.kind==='canvas' && r.activeInspector()?.canvasId!==id){
       r.openInspector({kind:'canvas',canvasId:id},{replace:true});
     }
   }
@@ -788,37 +919,85 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
 
   function renderCanvasActions(summary:()=>CanvasSummary){
     return <View class="flex-row flex-wrap items-center gap-1.5" style={{minWidth:0}}>
+      <If when={!isStage() && !summary().archived}>
+        <Action size="sm" compact variant="tonal" leadingIcon="expand" label="主区直面交互"
+          onPress={()=>{hapticSelection();r.enterCanvasStage(summary().id);}}/>
+      </If>
       <If when={!!detail() && detail()!.version!==summary().currentVersion && !r.readOnly()}>
         <Action size="sm" compact variant="tonal" leadingIcon="reuse" label={`恢复 v${detail()!.version}`}
           busy={r.canvas.acting()} onPress={()=>void restoreViewingVersion()}/>
       </If>
       <If when={!r.readOnly()}>
-        <Action size="sm" compact variant="secondary" leadingIcon="quote" label="引用到对话"
-          disabled={!detail()}
-          onPress={quoteCanvasToChat}/>
+        <If when={isStage()} else={
+          <Action size="sm" compact variant="secondary" leadingIcon="quote" label="引用到对话"
+            disabled={!detail()}
+            onPress={quoteCanvasToChat}/>
+        }>
+          <IconButton size="sm" compact touch={isCompact()} icon="quote" label="引用到对话"
+            disabled={!detail()}
+            onPress={quoteCanvasToChat}/>
+        </If>
       </If>
       {renderMoreMenu()}
     </View>;
   }
 
-  return <View testID="repo-inspector-canvas" class="flex-1" style={{minWidth:0,minHeight:0,paddingTop:topPad()}}>
-    <View
-      class={p.mobileGlass
-        ? 'px-3 pb-2 gap-2 border-b border-border/50'
-        : 'border-b border-border/70 bg-card/85 px-3 py-2 gap-2'}
-      style={{minWidth:0}}>
-      <If when={isCompact()} else={
-        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-          <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+  return <View testID={isStage()?'canvas-stage-view':'repo-inspector-canvas'} class="flex-1" style={{minWidth:0,minHeight:0,paddingTop:topPad()}}>
+    <If when={isStage()} else={
+      <View
+        class={p.mobileGlass
+          ? 'px-3 pb-2 gap-2 border-b border-border/50'
+          : 'border-b border-border/70 bg-card/85 px-3 py-2 gap-2'}
+        style={{minWidth:0}}>
+        <If when={isCompact()} else={
+          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+            <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+              <If when={canvasSelectItems().length>0} else={
+                <Text class={captionClass}>暂无画布产物</Text>
+              }>
+                <AppSelect compact accessibilityLabel="选择画布产物"
+                  items={canvasSelectItems()}
+                  value={selectedSummary()?.id??''}
+                  minWidth={160} maxWidth={320}
+                  class={selectClass('flex-1')}
+                  style={{minWidth:0,...selectSurfaceStyle()}}
+                  onChange={handleCanvasChange}/>
+              </If>
+
+              <If when={versionSelectItems().length>0}>
+                <AppSelect compact accessibilityLabel="选择画布版本"
+                  items={versionSelectItems()}
+                  value={String(selectedVersion())}
+                  minWidth={104} maxWidth={240}
+                  class={selectClass('shrink-0')}
+                  style={{maxWidth:136,...selectSurfaceStyle()}}
+                  onChange={handleVersionChange}/>
+              </If>
+            </View>
+
+            <View class="shrink-0 flex-row items-center gap-1">
+              <IconButton size="sm" compact icon="refresh" label="刷新画布"
+                busy={r.canvas.listLoading() || detailLoading()}
+                onPress={refreshActiveCanvas}/>
+              <If when={!selectedSummary()}>
+                {renderMoreMenu()}
+              </If>
+            </View>
+          </View>
+        }>
+          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
             <If when={canvasSelectItems().length>0} else={
-              <Text class={captionClass}>暂无画布产物</Text>
+              <View class="flex-1 flex-row items-center" style={{minWidth:0}}>
+                <Text class={captionClass}>暂无画布产物</Text>
+              </View>
             }>
               <AppSelect compact accessibilityLabel="选择画布产物"
                 items={canvasSelectItems()}
                 value={selectedSummary()?.id??''}
-                minWidth={160} maxWidth={320}
+                minWidth={200} maxWidth={320}
                 class={selectClass('flex-1')}
-                style={{minWidth:0,...selectSurfaceStyle()}}
+                style={{minWidth:0,paddingVertical:0,...selectSurfaceStyle()}}
+                trigger={compactCanvasTrigger()}
                 onChange={handleCanvasChange}/>
             </If>
 
@@ -826,36 +1005,50 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
               <AppSelect compact accessibilityLabel="选择画布版本"
                 items={versionSelectItems()}
                 value={String(selectedVersion())}
-                minWidth={104} maxWidth={240}
+                minWidth={140} maxWidth={260}
                 class={selectClass('shrink-0')}
-                style={{maxWidth:136,...selectSurfaceStyle()}}
+                style={{minWidth:0,paddingVertical:0,...selectSurfaceStyle()}}
+                trigger={compactVersionTrigger()}
                 onChange={handleVersionChange}/>
             </If>
-          </View>
 
-          <View class="shrink-0 flex-row items-center gap-1">
-            <IconButton size="sm" compact icon="refresh" label="刷新画布"
-              busy={r.canvas.listLoading() || detailLoading()}
-              onPress={refreshActiveCanvas}/>
-            <If when={!selectedSummary()}>
-              {renderMoreMenu()}
-            </If>
-          </View>
-        </View>
-      }>
-        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-          <If when={canvasSelectItems().length>0} else={
-            <View class="flex-1 flex-row items-center" style={{minWidth:0}}>
-              <Text class={captionClass}>暂无画布产物</Text>
+            <View class="shrink-0 flex-row items-center gap-1">
+              <IconButton size="sm" compact touch icon="refresh" label="刷新画布"
+                busy={r.canvas.listLoading() || detailLoading()}
+                onPress={refreshActiveCanvas}/>
+              <If when={!selectedSummary()}>
+                {renderMoreMenu()}
+              </If>
             </View>
+          </View>
+        </If>
+
+        <If when={selectedSummary()}>
+          {summary=><View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+            {renderViewControls(summary)}
+            {renderCanvasActions(summary)}
+          </View>}
+        </If>
+      </View>
+    }>
+      <View testID="canvas-stage-toolbar"
+        class={isCompact()
+          ? 'border-b border-border/60 bg-background/95 px-3 py-1.5 gap-1.5'
+          : 'border-b border-border/60 bg-background/95 px-3 py-1.5 flex-row flex-wrap items-center justify-between gap-2'}
+        style={{minWidth:0}}>
+        <View class="flex-row items-center gap-2" style={{minWidth:0,flexGrow:1,flexShrink:1}}>
+          <If when={canvasSelectItems().length>0} else={
+            <Text class={captionClass}>暂无画布产物</Text>
           }>
             <AppSelect compact accessibilityLabel="选择画布产物"
               items={canvasSelectItems()}
               value={selectedSummary()?.id??''}
-              minWidth={200} maxWidth={320}
-              class={selectClass('flex-1')}
-              style={{minWidth:0,paddingVertical:0,...selectSurfaceStyle()}}
-              trigger={compactCanvasTrigger()}
+              minWidth={160} maxWidth={320}
+              class={selectClass(isCompact()?'flex-1':'')}
+              style={isCompact()
+                ? {minWidth:0,paddingVertical:0,...selectSurfaceStyle()}
+                : {minWidth:0,maxWidth:280,...selectSurfaceStyle()}}
+              trigger={isCompact()?compactCanvasTrigger():undefined}
               onChange={handleCanvasChange}/>
           </If>
 
@@ -863,31 +1056,51 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
             <AppSelect compact accessibilityLabel="选择画布版本"
               items={versionSelectItems()}
               value={String(selectedVersion())}
-              minWidth={140} maxWidth={260}
+              minWidth={isCompact()?120:96} maxWidth={240}
               class={selectClass('shrink-0')}
-              style={{minWidth:0,paddingVertical:0,...selectSurfaceStyle()}}
-              trigger={compactVersionTrigger()}
+              style={isCompact()
+                ? {minWidth:0,paddingVertical:0,...selectSurfaceStyle()}
+                : {maxWidth:124,...selectSurfaceStyle()}}
+              trigger={isCompact()?compactVersionTrigger():undefined}
               onChange={handleVersionChange}/>
           </If>
 
-          <View class="shrink-0 flex-row items-center gap-1">
-            <IconButton size="sm" compact touch icon="refresh" label="刷新画布"
-              busy={r.canvas.listLoading() || detailLoading()}
-              onPress={refreshActiveCanvas}/>
-            <If when={!selectedSummary()}>
-              {renderMoreMenu()}
-            </If>
-          </View>
+          <If when={isCompact()}>
+            <View class="shrink-0 flex-row items-center gap-1">
+              <IconButton size="sm" compact touch icon="refresh" label="刷新画布"
+                busy={r.canvas.listLoading() || detailLoading()}
+                onPress={refreshActiveCanvas}/>
+              <If when={!selectedSummary()}>
+                {renderMoreMenu()}
+              </If>
+            </View>
+          </If>
         </View>
-      </If>
 
-      <If when={selectedSummary()}>
-        {summary=><View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-          {renderViewControls(summary)}
-          {renderCanvasActions(summary)}
-        </View>}
-      </If>
-    </View>
+        <If when={selectedSummary()} else={
+          <If when={!isCompact()}>
+            <View class="shrink-0 flex-row items-center gap-1">
+              <IconButton size="sm" compact icon="refresh" label="刷新画布"
+                busy={r.canvas.listLoading() || detailLoading()}
+                onPress={refreshActiveCanvas}/>
+              {renderMoreMenu()}
+            </View>
+          </If>
+        }>
+          {summary=><View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0,flexShrink:isCompact()?1:0}}>
+            {renderViewControls(summary)}
+            <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+              <If when={!isCompact()}>
+                <IconButton size="sm" compact icon="refresh" label="刷新画布"
+                  busy={r.canvas.listLoading() || detailLoading()}
+                  onPress={refreshActiveCanvas}/>
+              </If>
+              {renderCanvasActions(summary)}
+            </View>
+          </View>}
+        </If>
+      </View>
+    </If>
 
     <If when={!!runtimeError()}>
       <View testID="canvas-runtime-error-banner"
@@ -983,6 +1196,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                       version={loaded().version}
                       content={loaded().content}
                       renderedSvg={loaded().renderedSvg??null}
+                      uiState={r.canvas.getUiState(loaded().id)}
+                      viewSurface={viewSurface()}
+                      bridgeContext={buildBridgeContext(loaded(),viewSurface())}
                       theme={theme()}
                       viewport={effectiveViewport()}
                       reloadKey={reloadKey()}
@@ -996,6 +1212,8 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                         const cur=loaded();
                         void r.canvas.cacheMermaidSvg(cur.id,cur.version,theme(),svg);
                       }}
+                      onEvaluateBridgeMessage={raw=>evaluateBridgeMessageFor(loaded(),raw)}
+                      onBridgeDispatch={(plan,reply)=>handleBridgeDispatch(loaded(),plan,reply)}
                       onSwitchToSource={()=>mode.set('source')}/>
                   }>
                     <View class="flex-1" style={{minWidth:0,minHeight:0}}>
@@ -1144,6 +1362,8 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         version={d().version}
         content={d().content}
         renderedSvg={d().renderedSvg??null}
+        uiState={r.canvas.getUiState(d().id)}
+        bridgeContext={buildBridgeContext(d(),'standalone')}
         theme={theme()}
         onClose={()=>{
           cancelInlineEdit(d().id);
@@ -1155,6 +1375,8 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           const cur=d();
           void r.canvas.cacheMermaidSvg(cur.id,cur.version,theme(),svg);
         }}
+        onEvaluateBridgeMessage={raw=>evaluateBridgeMessageFor(d(),raw)}
+        onBridgeDispatch={(plan,reply)=>handleBridgeDispatch(d(),plan,reply)}
         onQuoteToChat={r.readOnly()?undefined:()=>{standaloneOpen.set(false);quoteCanvasToChat();}}
         renderBody={isWebSandboxKind(d().kind)?undefined:()=><View class="flex-1" style={{minWidth:0,minHeight:0}}>
           {()=>renderNativeStandaloneBody(d())}

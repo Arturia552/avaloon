@@ -382,6 +382,7 @@ CREATE TABLE session_canvases(
     source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    ui_state TEXT,
     UNIQUE(requirement,slug)
 ) STRICT;
 CREATE INDEX session_canvases_session ON session_canvases(requirement,archived,pinned DESC,updated_at DESC);

@@ -2,8 +2,8 @@
 //! and CDN-backed WebView sandbox HTML shell builders.
 
 use crate::sandbox::{
-    SANDBOX_CDN_TIMEOUT_MS, SANDBOX_IS_CDN_ERROR_JS, sandbox_monitor_bridge_script,
-    sandbox_storage_isolation_script,
+    BridgeSandboxKind, SANDBOX_CDN_TIMEOUT_MS, SANDBOX_IS_CDN_ERROR_JS,
+    sandbox_monitor_bridge_script, sandbox_storage_isolation_script,
 };
 use crate::types::{
     CANVAS_APP_SANDBOX_CSP, CANVAS_MAX_CONTENT_BYTES, CanvasTheme, WrappedAppSandbox,
@@ -79,6 +79,13 @@ impl AppFramework {
         match self {
             Self::React => "react,react-dom",
             Self::Vue => "vue",
+        }
+    }
+
+    const fn bridge_kind(self) -> BridgeSandboxKind {
+        match self {
+            Self::React => BridgeSandboxKind::React,
+            Self::Vue => BridgeSandboxKind::Vue,
         }
     }
 }
@@ -215,7 +222,12 @@ fn escape_style_closing_tags(css: &str) -> String {
     out
 }
 
-fn app_sandbox_head(theme: CanvasTheme, import_map_json: &str, extra_css: &str) -> String {
+fn app_sandbox_head(
+    framework: AppFramework,
+    theme: CanvasTheme,
+    import_map_json: &str,
+    extra_css: &str,
+) -> String {
     let dark_class = match theme {
         CanvasTheme::Light => "",
         CanvasTheme::Dark => " class=\"dark\"",
@@ -227,7 +239,7 @@ fn app_sandbox_head(theme: CanvasTheme, import_map_json: &str, extra_css: &str) 
         format!("<style>{}</style>", escape_style_closing_tags(extra_css))
     };
     let isolation = sandbox_storage_isolation_script();
-    let bridge = sandbox_monitor_bridge_script(true);
+    let bridge = sandbox_monitor_bridge_script(framework.bridge_kind(), theme);
 
     format!(
         "<!doctype html><html lang=\"zh-CN\"{dark_class} data-avaloon-theme=\"{theme_attr}\"><head>\
@@ -285,7 +297,7 @@ fn assemble_app_html(
 ) -> String {
     let label = framework.label();
     let import_map_json = build_import_map_json(framework, imports);
-    let head = app_sandbox_head(theme, &import_map_json, extra_css);
+    let head = app_sandbox_head(framework, theme, &import_map_json, extra_css);
     let code_json = json_for_script_tag(compiled_js);
     format!(
         "{head}<body><div id=\"{root_id}\"></div><pre id=\"avaloon-error\"></pre>\

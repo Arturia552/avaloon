@@ -1,11 +1,27 @@
 import {
   getNativeCanvasEngine,
+  getNativeCanvasStageEngine,
+  type NativeBridgeDispatchAction,
+  type NativeBridgeDispatchPlan,
+  type NativeBridgeMessageEvalInput,
+  type NativeCanvasAutoPresentAction,
+  type NativeCanvasAutoPresentCanvas,
+  type NativeCanvasAutoPresentDecision,
+  type NativeCanvasAutoPresentInput,
   type NativeCanvasDiffHunk,
+  type NativeCanvasMainView,
+  type NativeCanvasStageEngine,
+  type NativeCanvasStageStatusInput,
+  type NativeCanvasStageStatusKind,
+  type NativeCanvasStageStatusModel,
+  type NativeCanvasStageStatusTone,
+  type NativeCanvasStageViewState,
   type NativeCanvasTheme,
   type NativeComposedInlineDiffReview,
   type NativeInlineDiffBlockLayout,
   type NativeInlineDiffDecision,
   type NativeInlineDiffDecorationRange,
+  type NativeMergedCanvasUiState,
   type NativeSanitizedSvg,
   type NativeUtf16Range,
   type NativeWrappedAppSandbox,
@@ -20,6 +36,25 @@ export type CanvasTheme=NativeCanvasTheme;
 export type CanvasActionKind='pin'|'unpin'|'archive'|'restore_archive'|'restore_version'|'delete';
 export type ChartType='bar'|'line'|'area'|'pie'|'sankey'|'treemap';
 export type CanvasViewportMode='desktop'|'mobile';
+export type CanvasMainView=NativeCanvasMainView;
+export type CanvasViewSurface='stage'|'inspector'|'standalone';
+export type CanvasBridgePromptMode='queue'|'interrupt';
+export type CanvasBridgeToastTone='default'|'success'|'warning'|'danger';
+export type CanvasBridgeAckStatus='sent'|'queued'|'saved'|'copied'|'rejected';
+export type CanvasAutoPresentAction=NativeCanvasAutoPresentAction;
+export type BridgeDispatchAction=NativeBridgeDispatchAction;
+export type CanvasStageStatusKind=NativeCanvasStageStatusKind;
+export type CanvasStageStatusTone=NativeCanvasStageStatusTone;
+export type MergedCanvasUiState=NativeMergedCanvasUiState;
+export type CanvasStageViewState=NativeCanvasStageViewState;
+export type CanvasAutoPresentCanvas=NativeCanvasAutoPresentCanvas;
+export type CanvasAutoPresentInput=NativeCanvasAutoPresentInput;
+export type CanvasAutoPresentDecision=NativeCanvasAutoPresentDecision;
+export type BridgeMessageEvalInput=NativeBridgeMessageEvalInput;
+export type BridgeDispatchPlan=NativeBridgeDispatchPlan;
+export type CanvasStageStatusInput=NativeCanvasStageStatusInput;
+export type CanvasStageStatusModel=NativeCanvasStageStatusModel;
+export type CanvasStageEngineHandle=NativeCanvasStageEngine;
 
 export const CANVAS_MAX_CONTENT_BYTES=512*1024;
 export const CANVAS_MAX_ACTIVE_PER_SESSION=32;
@@ -27,6 +62,10 @@ export const CANVAS_MAX_VERSIONS_PER_CANVAS=32;
 export const CANVAS_MAX_WRITES_PER_TURN=6;
 export const CHART_DOWNSAMPLE_THRESHOLD=500;
 export const CANVAS_POST_MESSAGE_MAX_BYTES=2048;
+export const CANVAS_UI_STATE_MAX_BYTES=64*1024;
+export const CANVAS_BRIDGE_PROMPT_MAX_BYTES=16*1024;
+export const CANVAS_BRIDGE_COOLDOWN_MS=1000;
+export const CANVAS_BRIDGE_GESTURE_WINDOW_MS=1500;
 export const CANVAS_SANDBOX_HOST='canvas.avaloon.invalid';
 export const CANVAS_SANDBOX_ORIGIN='https://canvas.avaloon.invalid/';
 export const CANVAS_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
@@ -39,6 +78,7 @@ export const CANVAS_ROUTES={
   get:'/canvas/get',
   save:'/canvas/save',
   patch:'/canvas/patch',
+  state:'/canvas/state',
   action:'/canvas/action',
   cacheSvg:'/canvas/cache-svg',
   exportRepo:'/canvas/export-repo',
@@ -77,7 +117,61 @@ export type CanvasDetail=CanvasSummary & {
   version:number;
   content:string;
   renderedSvg?:string|null;
+  uiState?:Record<string,unknown>|null;
   versions:CanvasVersionMeta[];
+};
+
+export type CanvasBridgeContext={
+  canvasId:string;
+  slug:string;
+  title:string;
+  kind:CanvasKind;
+  version:number;
+  theme:CanvasTheme;
+  viewMode:CanvasViewSurface;
+  sessionBusy:boolean;
+  sessionState:string;
+  readOnly:boolean;
+  lastReplyExcerpt?:string;
+};
+
+export type CanvasBridgeAck={
+  ok:boolean;
+  status:CanvasBridgeAckStatus;
+  reason?:string;
+  state?:Record<string,unknown>|null;
+};
+
+export type CanvasBridgePromptInput={
+  text:string;
+  mode?:CanvasBridgePromptMode;
+  userActivated:boolean;
+};
+
+export type CanvasBridgeActionInput={
+  action:string;
+  payload?:unknown;
+  mode?:CanvasBridgePromptMode;
+  userActivated:boolean;
+};
+
+export type CanvasBridgeStateSetInput={
+  state:Record<string,unknown>|null;
+  replace?:boolean;
+};
+
+export type CanvasStateRequest={
+  root:string;
+  requirement:string;
+  canvasId:string;
+  state?:Record<string,unknown>|null;
+  replace?:boolean;
+};
+
+export type CanvasStateResponse={
+  ok:true;
+  canvasId:string;
+  uiState:Record<string,unknown>|null;
 };
 
 export type CanvasListRequest={
@@ -287,7 +381,19 @@ export type SandboxPostMessage=
   | {type:'resize';height:number}
   | {type:'runtime_error';message:string;line?:number;col?:number}
   | {type:'link_click';href:string}
-  | {type:'mermaid_svg';svg:string};
+  | {type:'mermaid_svg';svg:string}
+  | {type:'avaloon_prompt';requestId:string;text:string;mode?:CanvasBridgePromptMode;userActivated:boolean}
+  | {type:'avaloon_fill_draft';text:string}
+  | {type:'avaloon_action';requestId:string;action:string;payload?:unknown;mode?:CanvasBridgePromptMode;userActivated:boolean}
+  | {type:'avaloon_toast';message:string;tone?:CanvasBridgeToastTone}
+  | {type:'avaloon_copy';requestId:string;text:string}
+  | {type:'avaloon_state_set';requestId:string;state:Record<string,unknown>|null;replace?:boolean};
+
+export type SandboxHostMessage=
+  | {type:'avaloon_theme';theme:CanvasTheme}
+  | {type:'avaloon_context';context:CanvasBridgeContext}
+  | {type:'avaloon_state_sync';state:Record<string,unknown>|null}
+  | ({type:'avaloon_bridge_ack';requestId:string} & CanvasBridgeAck);
 
 export type SandboxCanvasProps={
   kind:'html'|'mermaid'|'react'|'vue';
@@ -297,13 +403,23 @@ export type SandboxCanvasProps={
   version:number;
   content:string;
   renderedSvg?:string|null;
+  uiState?:Record<string,unknown>|null;
   theme:CanvasTheme;
   viewport?:CanvasViewportMode;
+  viewSurface?:CanvasViewSurface;
+  bridgeContext?:CanvasBridgeContext|null;
+  stageEngine?:CanvasStageEngineHandle|null;
   reloadKey?:number;
   onRuntimeError?:(message:string,line?:number,col?:number)=>void;
   onLinkClick?:(href:string)=>void;
   onMermaidSvg?:(svg:string)=>void;
   onSwitchToSource?:()=>void;
+  onBridgePrompt?:(input:CanvasBridgePromptInput)=>Promise<CanvasBridgeAck>|CanvasBridgeAck;
+  onBridgeFillDraft?:(text:string)=>void;
+  onBridgeAction?:(input:CanvasBridgeActionInput)=>Promise<CanvasBridgeAck>|CanvasBridgeAck;
+  onBridgeToast?:(message:string,tone?:CanvasBridgeToastTone)=>void;
+  onBridgeCopy?:(text:string)=>Promise<CanvasBridgeAck>|CanvasBridgeAck;
+  onBridgeStateSet?:(input:CanvasBridgeStateSetInput)=>Promise<CanvasBridgeAck>|CanvasBridgeAck;
 };
 
 export function isCanvasKind(value:unknown):value is CanvasKind{
@@ -331,7 +447,58 @@ export function canvasKindLabel(kind:CanvasKind):string{
   }
 }
 
+const utf8ByteEncoder=typeof TextEncoder==='function'?new TextEncoder():null;
+
+function utf8ByteLength(value:string):number{
+  if(utf8ByteEncoder)return utf8ByteEncoder.encode(value).length;
+  let bytes=0;
+  for(let i=0;i<value.length;i++){
+    const code=value.charCodeAt(i);
+    if(code<0x80)bytes+=1;
+    else if(code<0x800)bytes+=2;
+    else if(code>=0xd800 && code<=0xdbff && i+1<value.length){
+      const next=value.charCodeAt(i+1);
+      if(next>=0xdc00 && next<=0xdfff){i++;bytes+=4;}
+      else bytes+=3;
+    }else bytes+=3;
+  }
+  return bytes;
+}
+
+function isPlainJsonObject(value:unknown):value is Record<string,unknown>{
+  return !!value && typeof value==='object' && !Array.isArray(value);
+}
+
+function parseBridgeRequestId(value:unknown):string|null{
+  if(typeof value!=='string')return null;
+  const trimmed=value.trim();
+  if(!trimmed || trimmed.length>128)return null;
+  return trimmed;
+}
+
+function parseBridgePromptMode(value:unknown):CanvasBridgePromptMode|undefined|null{
+  if(value===undefined)return undefined;
+  if(value==='queue' || value==='interrupt')return value;
+  return null;
+}
+
+function parseBridgeToastTone(value:unknown):CanvasBridgeToastTone|undefined|null{
+  if(value===undefined)return undefined;
+  if(value==='default' || value==='success' || value==='warning' || value==='danger')return value;
+  return null;
+}
+
 export function parseSandboxPostMessage(raw:string):SandboxPostMessage|null{
+  if(!raw || typeof raw!=='string')return null;
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.parseSandboxPostMessage==='function'){
+    const parsed=native.parseSandboxPostMessage(raw);
+    return parsed && typeof parsed==='object'?(parsed as SandboxPostMessage):null;
+  }
+  return parseSandboxPostMessageFallback(raw);
+}
+
+function parseSandboxPostMessageFallback(raw:string):SandboxPostMessage|null{
   if(!raw || typeof raw!=='string')return null;
   let parsed:unknown;
   try{parsed=JSON.parse(raw);}catch{return null;}
@@ -359,6 +526,80 @@ export function parseSandboxPostMessage(raw:string):SandboxPostMessage|null{
     case 'mermaid_svg':{
       if(typeof obj.svg!=='string' || !obj.svg.trim() || obj.svg.length>CANVAS_MAX_CONTENT_BYTES)return null;
       return {type:'mermaid_svg',svg:obj.svg};
+    }
+    case 'avaloon_prompt':{
+      const requestId=parseBridgeRequestId(obj.requestId);
+      if(!requestId || typeof obj.text!=='string' || !obj.text.trim())return null;
+      if(utf8ByteLength(obj.text)>CANVAS_BRIDGE_PROMPT_MAX_BYTES)return null;
+      const mode=parseBridgePromptMode(obj.mode);
+      if(mode===null || typeof obj.userActivated!=='boolean')return null;
+      return {
+        type:'avaloon_prompt',
+        requestId,
+        text:obj.text,
+        ...(mode!==undefined?{mode}:{}),
+        userActivated:obj.userActivated
+      };
+    }
+    case 'avaloon_fill_draft':{
+      if(typeof obj.text!=='string' || !obj.text.trim())return null;
+      if(utf8ByteLength(obj.text)>CANVAS_BRIDGE_PROMPT_MAX_BYTES)return null;
+      return {type:'avaloon_fill_draft',text:obj.text};
+    }
+    case 'avaloon_action':{
+      const requestId=parseBridgeRequestId(obj.requestId);
+      if(!requestId || typeof obj.action!=='string' || !obj.action.trim())return null;
+      const action=obj.action.trim();
+      const mode=parseBridgePromptMode(obj.mode);
+      if(mode===null || typeof obj.userActivated!=='boolean')return null;
+      const hasPayload=Object.prototype.hasOwnProperty.call(obj,'payload') && obj.payload!==undefined;
+      let totalBytes=utf8ByteLength(action);
+      if(hasPayload){
+        let serialized:string;
+        try{serialized=JSON.stringify(obj.payload);}catch{return null;}
+        if(typeof serialized!=='string')return null;
+        totalBytes+=utf8ByteLength(serialized);
+      }
+      if(totalBytes>CANVAS_BRIDGE_PROMPT_MAX_BYTES)return null;
+      return {
+        type:'avaloon_action',
+        requestId,
+        action,
+        ...(hasPayload?{payload:obj.payload}:{}),
+        ...(mode!==undefined?{mode}:{}),
+        userActivated:obj.userActivated
+      };
+    }
+    case 'avaloon_toast':{
+      if(typeof obj.message!=='string' || !obj.message.trim())return null;
+      const message=obj.message.trim();
+      if(utf8ByteLength(message)>CANVAS_POST_MESSAGE_MAX_BYTES)return null;
+      const tone=parseBridgeToastTone(obj.tone);
+      if(tone===null)return null;
+      return {type:'avaloon_toast',message,...(tone!==undefined?{tone}:{})};
+    }
+    case 'avaloon_copy':{
+      const requestId=parseBridgeRequestId(obj.requestId);
+      if(!requestId || typeof obj.text!=='string' || !obj.text.length)return null;
+      if(utf8ByteLength(obj.text)>CANVAS_BRIDGE_PROMPT_MAX_BYTES)return null;
+      return {type:'avaloon_copy',requestId,text:obj.text};
+    }
+    case 'avaloon_state_set':{
+      const requestId=parseBridgeRequestId(obj.requestId);
+      if(!requestId)return null;
+      if(obj.replace!==undefined && typeof obj.replace!=='boolean')return null;
+      if(obj.state!==null && !isPlainJsonObject(obj.state))return null;
+      if(obj.state!==null){
+        let serialized:string;
+        try{serialized=JSON.stringify(obj.state);}catch{return null;}
+        if(typeof serialized!=='string' || utf8ByteLength(serialized)>CANVAS_UI_STATE_MAX_BYTES)return null;
+      }
+      return {
+        type:'avaloon_state_set',
+        requestId,
+        state:obj.state===null?null:obj.state,
+        ...(obj.replace!==undefined?{replace:obj.replace}:{})
+      };
     }
     default:
       return null;
@@ -706,6 +947,8 @@ const SANDBOX_STORAGE_ISOLATION_SCRIPT=`<script>(function(){`
   +`try{Object.defineProperty(document,'cookie',{configurable:true,enumerable:true,get:function(){return '';},set:function(){}});}catch(_){}`
   +`})();</script>`;
 
+const SANDBOX_BRIDGE_ACK_TIMEOUT_MS=15000;
+
 function htmlPreamble(theme:CanvasTheme):string{
   const dark=theme==='dark';
   const bg=dark?'#141514':'#f6f5f1';
@@ -718,16 +961,51 @@ function htmlPreamble(theme:CanvasTheme):string{
     +SANDBOX_STORAGE_ISOLATION_SCRIPT
     +`<style>:where(html,body){color-scheme:${theme};background:${bg};color:${fg};margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;}:where(*,*::before,*::after){box-sizing:inherit;}:where(hr){border:0;border-top:1px solid ${border};}:where(small){color:${muted};}</style>`
     +`<script>(function(){var sent=0,lastErr=0,lastH=-1,resizeTimer=0;`
-    +`function post(o){try{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}catch(_){}}`
+    +`var PROMPT_MAX=${CANVAS_BRIDGE_PROMPT_MAX_BYTES},STATE_MAX=${CANVAS_UI_STATE_MAX_BYTES},MSG_MAX=${CANVAS_POST_MESSAGE_MAX_BYTES},GESTURE_MS=${CANVAS_BRIDGE_GESTURE_WINDOW_MS},ACK_TIMEOUT_MS=${SANDBOX_BRIDGE_ACK_TIMEOUT_MS};`
+    +`var INIT_KIND='html',INIT_THEME='${theme}';`
+    +`var te=typeof TextEncoder==='function'?new TextEncoder():null;`
+    +`function canPost(){return !!(window.nsh&&typeof window.nsh.postMessage==='function');}`
+    +`function post(o){try{if(canPost())window.nsh.postMessage(JSON.stringify(o));}catch(_){}}`
     +`function trunc(s){s=String(s==null?'':s);return s.length>1800?s.slice(0,1800):s;}`
+    +`function utf8Bytes(s){if(te)return te.encode(s).length;var n=0;for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);if(c<128)n+=1;else if(c<2048)n+=2;else if(c>=0xd800&&c<=0xdbff&&i+1<s.length){var nx=s.charCodeAt(i+1);if(nx>=0xdc00&&nx<=0xdfff){i++;n+=4;}else n+=3;}else n+=3;}return n;}`
+    +`function truncUtf8(s,maxB){s=String(s==null?'':s);if(utf8Bytes(s)<=maxB)return s;var out='',used=0;for(var i=0;i<s.length;i++){var c=s.charCodeAt(i),ch=s.charAt(i),step=1;if(c>=0xd800&&c<=0xdbff&&i+1<s.length){var nx=s.charCodeAt(i+1);if(nx>=0xdc00&&nx<=0xdfff){ch+=s.charAt(++i);step=4;}else step=3;}else if(c>=2048)step=3;else if(c>=128)step=2;if(used+step>maxB)break;out+=ch;used+=step;}return out;}`
+    +`function isPlainObj(v){return !!v&&typeof v==='object'&&!Array.isArray(v)&&Object.prototype.toString.call(v)==='[object Object]';}`
+    +`function cloneJson(v){if(v===null||v===undefined)return null;return JSON.parse(JSON.stringify(v));}`
     +`function emitErr(msg,line,col){var now=Date.now();if(sent>=20)return;if(sent>=5&&now-lastErr<100)return;sent++;lastErr=now;var p={type:'runtime_error',message:trunc(msg)};if(typeof line==='number'&&isFinite(line)&&line>0)p.line=Math.trunc(line);if(typeof col==='number'&&isFinite(col)&&col>0)p.col=Math.trunc(col);post(p);}`
+    +`function reportHeight(){var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0&&h!==lastH){lastH=h;post({type:'resize',height:h});}}`
+    +`function watchResize(){reportHeight();if(typeof ResizeObserver==='function'&&document.body){try{new ResizeObserver(function(){if(resizeTimer)clearTimeout(resizeTimer);resizeTimer=setTimeout(reportHeight,80);}).observe(document.body);}catch(_){}}}`
     +`window.addEventListener('error',function(e){emitErr(e&&(e.message||(e.error&&e.error.message))||'Script error',e&&e.lineno,e&&e.colno);});`
     +`window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;emitErr(r&&r.message?r.message:String(r||'Unhandled promise rejection'));});`
     +`var origErr=console&&console.error?console.error.bind(console):null;`
     +`if(console){console.error=function(){try{var parts=[];for(var i=0;i<arguments.length;i++)parts.push(typeof arguments[i]==='string'?arguments[i]:String(arguments[i]));emitErr(parts.join(' '));}catch(_){}if(origErr)origErr.apply(console,arguments);};}`
     +`document.addEventListener('click',function(e){var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(!el)return;var href=el.getAttribute('href');if(!href||href.charAt(0)==='#')return;e.preventDefault();post({type:'link_click',href:trunc(href)});},true);`
-    +`function reportHeight(){var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0&&h!==lastH){lastH=h;post({type:'resize',height:h});}}`
-    +`function onReady(){post({type:'ready'});reportHeight();if(typeof ResizeObserver==='function'&&document.body){try{new ResizeObserver(function(){if(resizeTimer)clearTimeout(resizeTimer);resizeTimer=setTimeout(reportHeight,80);}).observe(document.body);}catch(_){}}}`
+    +`var lastGestureAt=0;`
+    +`function markGesture(e){if(e&&e.isTrusted===true)lastGestureAt=Date.now();}`
+    +`var gestureEvents=['pointerdown','click','keydown','submit'];for(var gi=0;gi<gestureEvents.length;gi++){window.addEventListener(gestureEvents[gi],markGesture,true);}`
+    +`function isUserActivated(){var dt=Date.now()-lastGestureAt;var recent=lastGestureAt>0&&dt>=0&&dt<=GESTURE_MS;var ua=false;try{ua=!!(navigator&&navigator.userActivation&&navigator.userActivation.isActive);}catch(_){}return recent||ua;}`
+    +`var bridgeContext={canvasId:'',slug:'',title:'',kind:INIT_KIND,version:0,theme:INIT_THEME,viewMode:'inspector',sessionBusy:false,sessionState:'idle',readOnly:false};`
+    +`var bridgeState=null,bridgeStateJson='null',ctxListeners=[],stateListeners=[],reqSeq=0,pending=Object.create(null);`
+    +`function copyContext(){var c={canvasId:bridgeContext.canvasId,slug:bridgeContext.slug,title:bridgeContext.title,kind:bridgeContext.kind,version:bridgeContext.version,theme:bridgeContext.theme,viewMode:bridgeContext.viewMode,sessionBusy:bridgeContext.sessionBusy,sessionState:bridgeContext.sessionState,readOnly:bridgeContext.readOnly};if(typeof bridgeContext.lastReplyExcerpt==='string')c.lastReplyExcerpt=bridgeContext.lastReplyExcerpt;return c;}`
+    +`function notifyContext(){var snap=ctxListeners.slice();for(var i=0;i<snap.length;i++){try{snap[i](copyContext());}catch(err){emitErr(err&&err.message?err.message:String(err));}}}`
+    +`function notifyState(){var snap=stateListeners.slice();for(var i=0;i<snap.length;i++){try{snap[i](bridgeState===null?null:cloneJson(bridgeState));}catch(err){emitErr(err&&err.message?err.message:String(err));}}}`
+    +`function setLocalState(next){var clean=next===null?null:cloneJson(next);var nextJson=clean===null?'null':JSON.stringify(clean);if(nextJson===bridgeStateJson)return;bridgeState=clean;bridgeStateJson=nextJson;notifyState();}`
+    +`function sendWithAck(msg,extra){if(!canPost())return Promise.resolve({ok:false,status:'rejected',reason:'宿主桥接不可用'});var id='av_'+(++reqSeq)+'_'+Date.now().toString(36);msg.requestId=id;return new Promise(function(resolve){var entry={resolve:resolve,isStateSet:!!(extra&&extra.isStateSet),nextState:extra?extra.nextState:undefined,timer:0};entry.timer=setTimeout(function(){if(!pending[id])return;delete pending[id];resolve({ok:false,status:'rejected',reason:'宿主响应超时'});},ACK_TIMEOUT_MS);pending[id]=entry;post(msg);});}`
+    +`function applyTheme(t){var dark=t==='dark';document.documentElement.classList.toggle('dark',dark);document.documentElement.setAttribute('data-avaloon-theme',dark?'dark':'light');document.documentElement.style.colorScheme=dark?'dark':'light';}`
+    +`var avaloonApi=Object.freeze({`
+    +`sendPrompt:function(text,opts){if(typeof text!=='string'||!text.trim())return Promise.resolve({ok:false,status:'rejected',reason:'提示词不能为空'});if(utf8Bytes(text)>PROMPT_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'提示词超过 16 KiB 上限'});var msg={type:'avaloon_prompt',text:text,userActivated:isUserActivated()};if(opts&&(opts.mode==='queue'||opts.mode==='interrupt'))msg.mode=opts.mode;return sendWithAck(msg);},`
+    +`fillDraft:function(text){if(typeof text!=='string'||!text.trim())return {ok:false,reason:'草稿内容不能为空'};if(utf8Bytes(text)>PROMPT_MAX)return {ok:false,reason:'草稿内容超过 16 KiB 上限'};if(bridgeContext.readOnly)return {ok:false,reason:'当前会话为只读模式'};if(!canPost())return {ok:false,reason:'宿主桥接不可用'};post({type:'avaloon_fill_draft',text:text});return {ok:true};},`
+    +`emitAction:function(action,payload,opts){if(typeof action!=='string'||!action.trim())return Promise.resolve({ok:false,status:'rejected',reason:'动作名称不能为空'});var act=action.trim(),actBytes=utf8Bytes(act);if(actBytes>PROMPT_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'动作载荷超过 16 KiB 上限'});var msg={type:'avaloon_action',action:act,userActivated:isUserActivated()};if(arguments.length>=2&&payload!==undefined){var pj;try{pj=JSON.stringify(payload);}catch(_){return Promise.resolve({ok:false,status:'rejected',reason:'动作载荷不可序列化'});}if(pj===undefined)return Promise.resolve({ok:false,status:'rejected',reason:'动作载荷不可序列化'});if(actBytes+utf8Bytes(pj)>PROMPT_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'动作载荷超过 16 KiB 上限'});msg.payload=JSON.parse(pj);}if(opts&&(opts.mode==='queue'||opts.mode==='interrupt'))msg.mode=opts.mode;return sendWithAck(msg);},`
+    +`getContext:function(){return copyContext();},`
+    +`onContextChange:function(cb){if(typeof cb!=='function')return function(){};if(ctxListeners.indexOf(cb)<0)ctxListeners.push(cb);return function(){var idx=ctxListeners.indexOf(cb);if(idx>=0)ctxListeners.splice(idx,1);};},`
+    +`toast:function(message,tone){if(typeof message!=='string'||!message.trim())return;var text=truncUtf8(message.trim(),MSG_MAX);if(!text)return;var msg={type:'avaloon_toast',message:text};if(tone==='default'||tone==='success'||tone==='warning'||tone==='danger')msg.tone=tone;post(msg);},`
+    +`copyText:function(text){if(typeof text!=='string'||!text.length)return Promise.resolve({ok:false,status:'rejected',reason:'复制内容不能为空'});if(utf8Bytes(text)>PROMPT_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'复制内容超过 16 KiB 上限'});return sendWithAck({type:'avaloon_copy',text:text});},`
+    +`getState:function(){return bridgeState===null?null:cloneJson(bridgeState);},`
+    +`setState:function(next,opts){var replace=!!(opts&&opts.replace===true);var payloadState=null,previewState=null;if(next!==null){if(!isPlainObj(next))return Promise.resolve({ok:false,status:'rejected',reason:'画布状态必须为 JSON 对象或 null'});var sj;try{sj=JSON.stringify(next);}catch(_){return Promise.resolve({ok:false,status:'rejected',reason:'画布状态不可序列化'});}if(typeof sj!=='string')return Promise.resolve({ok:false,status:'rejected',reason:'画布状态不可序列化'});if(utf8Bytes(sj)>STATE_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'画布状态超过 64 KiB 上限'});payloadState=JSON.parse(sj);if(!isPlainObj(payloadState))return Promise.resolve({ok:false,status:'rejected',reason:'画布状态必须为 JSON 对象或 null'});previewState=(replace||!isPlainObj(bridgeState))?cloneJson(payloadState):Object.assign(cloneJson(bridgeState),payloadState);if(utf8Bytes(JSON.stringify(previewState))>STATE_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'合并后画布状态超过 64 KiB 上限'});}var msg={type:'avaloon_state_set',state:payloadState};if(replace)msg.replace=true;return sendWithAck(msg,{isStateSet:true,nextState:previewState});},`
+    +`onStateChange:function(cb){if(typeof cb!=='function')return function(){};if(stateListeners.indexOf(cb)<0)stateListeners.push(cb);return function(){var idx=stateListeners.indexOf(cb);if(idx>=0)stateListeners.splice(idx,1);};}`
+    +`});`
+    +`try{Object.defineProperty(window,'avaloon',{value:avaloonApi,writable:false,configurable:false,enumerable:true});}catch(_){try{window.avaloon=avaloonApi;}catch(_){}}`
+    +`window.addEventListener('message',function(e){var d=e&&e.data;if(typeof d==='string'){try{d=JSON.parse(d);}catch(_){return;}}if(!d||typeof d!=='object')return;if(d.type==='avaloon_theme'&&(d.theme==='dark'||d.theme==='light')){applyTheme(d.theme);if(bridgeContext.theme!==d.theme){bridgeContext.theme=d.theme;notifyContext();}return;}if(d.type==='avaloon_context'&&isPlainObj(d.context)){var c=d.context;var nextCtx={canvasId:typeof c.canvasId==='string'?c.canvasId:bridgeContext.canvasId,slug:typeof c.slug==='string'?c.slug:bridgeContext.slug,title:typeof c.title==='string'?c.title:bridgeContext.title,kind:typeof c.kind==='string'?c.kind:bridgeContext.kind,version:typeof c.version==='number'&&isFinite(c.version)?c.version:bridgeContext.version,theme:(c.theme==='dark'||c.theme==='light')?c.theme:bridgeContext.theme,viewMode:(c.viewMode==='stage'||c.viewMode==='inspector'||c.viewMode==='standalone')?c.viewMode:bridgeContext.viewMode,sessionBusy:!!c.sessionBusy,sessionState:typeof c.sessionState==='string'?c.sessionState:bridgeContext.sessionState,readOnly:!!c.readOnly};if(typeof c.lastReplyExcerpt==='string')nextCtx.lastReplyExcerpt=c.lastReplyExcerpt;var changed=JSON.stringify(nextCtx)!==JSON.stringify(bridgeContext);bridgeContext=nextCtx;if(changed)notifyContext();return;}if(d.type==='avaloon_state_sync'){if(d.state===null||isPlainObj(d.state))setLocalState(d.state);return;}if(d.type==='avaloon_bridge_ack'&&typeof d.requestId==='string'){var entry=pending[d.requestId];if(!entry)return;delete pending[d.requestId];clearTimeout(entry.timer);var ack={ok:!!d.ok,status:typeof d.status==='string'?d.status:(d.ok?'sent':'rejected')};if(typeof d.reason==='string'&&d.reason)ack.reason=d.reason;var hasState=d.state===null||isPlainObj(d.state);if(hasState)ack.state=cloneJson(d.state);if(entry.isStateSet&&ack.ok){setLocalState(hasState?ack.state:entry.nextState);}entry.resolve(ack);}});`
+    +`function onReady(){post({type:'ready'});watchResize();}`
     +`if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',onReady);else onReady();`
     +`window.addEventListener('load',reportHeight);})();</script>`;
 }
@@ -1226,6 +1504,109 @@ export function findUtf16Matches(content:string,query:string):Utf16Range[]{
   const native=getNativeCanvasEngine();
   if(native)return native.findUtf16Matches(content,query);
   return findUtf16MatchesFallback(content,query);
+}
+
+export function createCanvasStageEngine():CanvasStageEngineHandle|null{
+  const Ctor=getNativeCanvasStageEngine();
+  return Ctor?new Ctor():null;
+}
+
+export function mergeCanvasUiState(
+  current:Record<string,unknown>|null|undefined,
+  patch:Record<string,unknown>|null,
+  replace=false
+):MergedCanvasUiState{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.mergeCanvasUiState==='function'){
+    return native.mergeCanvasUiState(current??null,patch,replace);
+  }
+  if(patch===null)return {ok:true,state:null};
+  if(!isPlainJsonObject(patch))return {ok:false,error:'画布状态必须为 JSON 对象或 null',state:null};
+  const next=replace || !isPlainJsonObject(current)?{...patch}:{...current,...patch};
+  try{
+    if(utf8ByteLength(JSON.stringify(next))>CANVAS_UI_STATE_MAX_BYTES){
+      return {ok:false,error:'画布状态超过 64 KiB 上限',state:null};
+    }
+  }catch{
+    return {ok:false,error:'画布状态不可序列化',state:null};
+  }
+  return {ok:true,state:next};
+}
+
+export function formatBridgePromptText(slug:string,version:number,text:string):string{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.formatBridgePromptText==='function'){
+    return native.formatBridgePromptText(slug,version,text);
+  }
+  const label=slug.trim() || 'canvas';
+  const ver=Math.max(1,Math.trunc(version || 1));
+  const body=text.trim();
+  return body?`[画布 ${label} v${ver}]\n${body}`:`[画布 ${label} v${ver}]`;
+}
+
+export function formatBridgeActionText(
+  slug:string,
+  version:number,
+  action:string,
+  payload?:unknown
+):string{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.formatBridgeActionText==='function'){
+    return native.formatBridgeActionText(slug,version,action,payload);
+  }
+  const label=slug.trim() || 'canvas';
+  const ver=Math.max(1,Math.trunc(version || 1));
+  const header=`[画布交互 ${label} v${ver} · ${action.trim()}]`;
+  if(payload===undefined || payload===null)return header;
+  if(typeof payload==='string'){
+    const body=payload.trim();
+    return body?`${header}\n${body}`:header;
+  }
+  try{
+    return `${header}\n\`\`\`json\n${JSON.stringify(payload,null,2)}\n\`\`\``;
+  }catch{
+    return header;
+  }
+}
+
+export function formatBridgeThemeMessage(theme:CanvasTheme):string{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.formatBridgeThemeMessage==='function'){
+    return native.formatBridgeThemeMessage(theme);
+  }
+  return JSON.stringify({type:'avaloon_theme',theme});
+}
+
+export function formatBridgeContextMessage(context:CanvasBridgeContext):string{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.formatBridgeContextMessage==='function'){
+    return native.formatBridgeContextMessage(context);
+  }
+  return JSON.stringify({type:'avaloon_context',context});
+}
+
+export function formatBridgeStateSyncMessage(state:Record<string,unknown>|null|undefined):string{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.formatBridgeStateSyncMessage==='function'){
+    return native.formatBridgeStateSyncMessage(state??null);
+  }
+  return JSON.stringify({type:'avaloon_state_sync',state:isPlainJsonObject(state)?state:null});
+}
+
+export function formatBridgeAckMessage(requestId:string,ack:CanvasBridgeAck):string{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.formatBridgeAckMessage==='function'){
+    return native.formatBridgeAckMessage(requestId,ack);
+  }
+  return JSON.stringify({type:'avaloon_bridge_ack',requestId,...ack});
+}
+
+export function deriveCanvasStageStatus(input:CanvasStageStatusInput):CanvasStageStatusModel{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.deriveStageStatus==='function'){
+    return native.deriveStageStatus(input);
+  }
+  return {kind:'hidden',tone:'muted',label:'',canStop:false,dismissible:false};
 }
 
 export function computeLineDiffHunks(base:string,proposed:string):CanvasDiffHunk[]{

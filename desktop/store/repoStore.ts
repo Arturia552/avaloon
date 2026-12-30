@@ -26,7 +26,7 @@ import {
 } from './repo/drafts';
 import {createNavigationController} from './repo/navigation';
 import {
-  createSnapshotSyncController,isDisconnectError,isDisconnectErrorMessage,
+  createSnapshotSyncController,isDisconnectError,isDisconnectErrorMessage,isLightweightSnapshot,
   optimisticConflictPattern,sameWork,
   type RepoFederationBindings,type WorkItem
 } from './repo/snapshotSync';
@@ -35,7 +35,7 @@ import {createStreamController,type LiveStreamEntry,type StreamController} from 
 export * from './repoTypes';
 export * from './repoSelectors';
 export * from './boardAttachments';
-export type {CanvasSaveInput,CanvasStore} from './canvasStore';
+export type {CanvasSaveInput,CanvasStore,CanvasUiStateSetOptions} from './canvasStore';
 export {applyRepoSnapshotResponse} from './repoSnapshot';
 export {MAX_CODE_REFS,type AddCodeRefResult};
 export {resolveMessagePreviewScope,messagePreviewCacheKey,type MessagePreviewScope,type MediaPlaybackOptions,type MediaPlaybackResult};
@@ -563,6 +563,25 @@ export function createRepoStore(options:{
     deliveryError,
     disconnected,
     networkOffline,
+    readOnly,
+    isSnapshotReady:(root:string)=>{
+      const s=untracked(snapshots)[root];
+      return !!s && !isLightweightSnapshot(s);
+    },
+    getSessionCanvases:(root:string,rid:string)=>{
+      if(!root || !rid)return [];
+      const raw=untracked(snapshots)[root]?.canvases;
+      if(!raw?.length)return [];
+      return raw.filter(item=>item.requirement===rid);
+    },
+    getAutoPresentBlockers:()=>{
+      const latestDiscussion=untracked(savedMessages).findLast(m=>!!m.discussion)?.discussion;
+      return {
+        hasPendingQuestion:!!untracked(activeQuestion),
+        hasPendingDiscussion:latestDiscussion?.status==='awaitingAnswer' || latestDiscussion?.status==='awaitingConfirmation',
+        hasPendingPlan:untracked(selectedRequirement)?.state==='ready'
+      };
+    },
     getConnectionGen:()=>connectionGen,
     isStaleMobileDisconnect,
     getRestoreRepos:()=>snapshotSync.restoreRepos,
@@ -790,12 +809,34 @@ export function createRepoStore(options:{
     requirement,
     snapshot,
     disconnected:isDisconnected,
+    readOnly,
     patchStoredSnapshot:snapshotSync.patchStoredSnapshot,
     refresh:snapshotSync.refresh,
     notify
   });
   const sessionCanvases=canvas.snapshotCanvases;
   const hasSessionCanvases=computed(()=>sessionCanvases().length>0);
+  const hasLoadedSnapshot=computed(()=>{
+    const s=snapshot();
+    return !!s && !isLightweightSnapshot(s);
+  });
+  const activeSessionCanvasIdsKey=computed(()=>{
+    const list=sessionCanvases();
+    if(!list.length)return '';
+    const ids:string[]=[];
+    for(const item of list){
+      if(!item.archived && item.id)ids.push(item.id);
+    }
+    return ids.join('\0');
+  });
+  effect(()=>{
+    if(closed)return;
+    const root=activeRepo();
+    const rid=requirement();
+    const loaded=hasLoadedSnapshot();
+    const idsKey=activeSessionCanvasIdsKey();
+    nav.syncStageSession(root,rid,root && rid && loaded?(idsKey?idsKey.split('\0'):[]):null);
+  });
 
   function dispose(){
     if(closed)return;
@@ -803,6 +844,7 @@ export function createRepoStore(options:{
     optionsLifetime.abort();
     predictConfig.dispose();
     canvas.dispose();
+    nav.dispose();
     stream.dispose();
     snapshotSync.dispose();
     draftsController.dispose();
@@ -851,6 +893,9 @@ export function createRepoStore(options:{
     openWideDiff:nav.openWideDiff,closeWideDiff:nav.closeWideDiff,
     setCanDock:nav.setCanDock,
     openInspector:nav.openInspector,closeInspector:nav.closeInspector,stepBackInspector:nav.stepBackInspector,toggleTasksInspector:nav.toggleTasksInspector,openBoardInspector:nav.openBoardInspector,openCanvasInspector:nav.openCanvasInspector,toggleSourceInspector:nav.toggleSourceInspector,
+    mainView:nav.mainView,stageCanvasId:nav.stageCanvasId,canvasStageEngine:nav.canvasStageEngine,isCanvasStageDismissed:nav.isCanvasStageDismissed,
+    enterCanvasStage:nav.enterCanvasStage,exitCanvasStage:nav.exitCanvasStage,toggleCanvasStage:nav.toggleCanvasStage,setStageCanvasId:nav.setStageCanvasId,
+    syncStageCanvases:nav.syncStageCanvases,evaluateCanvasAutoPresent:nav.evaluateCanvasAutoPresent,evaluateCanvasBridgeMessage:nav.evaluateCanvasBridgeMessage,deriveCanvasStageStatus:nav.deriveCanvasStageStatus,
     removeRepo:snapshotSync.removeRepo,toggleRepoExpanded:snapshotSync.toggleRepoExpanded,selectRequirement:nav.selectRequirement,startNewRequirement:nav.startNewRequirement,refresh:snapshotSync.refresh,refreshWorkspace:snapshotSync.refreshWorkspace,
     sendCoordinator:coordinatorActions.sendCoordinator,sendDiscussion:coordinatorActions.sendDiscussion,promoteQueuedMessage:coordinatorActions.promoteQueuedMessage,recallQueuedMessage:coordinatorActions.recallQueuedMessage,deleteQueuedMessage:coordinatorActions.deleteQueuedMessage,confirmDiscussion:coordinatorActions.confirmDiscussion,planDiscussion:coordinatorActions.planDiscussion,submitFindings:coordinatorActions.submitFindings,wakeTask:coordinatorActions.wakeTask,
     rollbackDirectTask:directOps.rollbackDirectTask,promoteDirectTasks:directOps.promoteDirectTasks,directRollbackConflict:directOps.directRollbackConflict,clearDirectRollbackConflict:directOps.clearDirectRollbackConflict,directPromoteError:directOps.directPromoteError,clearDirectPromoteError:directOps.clearDirectPromoteError,

@@ -1,6 +1,20 @@
-import {batch,computed,signal,type Signal} from 'nsh';
+import {batch,cleanup,computed,signal,untracked,type Signal} from 'nsh';
+import {
+  createCanvasStageEngine,
+  deriveCanvasStageStatus as deriveCanvasStageStatusShared,
+  type BridgeDispatchPlan,
+  type BridgeMessageEvalInput,
+  type CanvasAutoPresentCanvas,
+  type CanvasAutoPresentDecision,
+  type CanvasAutoPresentInput,
+  type CanvasStageEngineHandle,
+  type CanvasStageStatusInput,
+  type CanvasStageStatusModel,
+  type CanvasStageViewState,
+  type CanvasSummary
+} from '../../../shared/canvas';
 import {formatAccessError,type RequestFn} from '../../../shared/request';
-import type {DeliveryError,DiffSide,RepoInspectorItem,RepoSnapshot} from '../repoTypes';
+import type {DeliveryError,DiffSide,MainViewMode,RepoInspectorItem,RepoSnapshot} from '../repoTypes';
 import {isDisconnectError} from './snapshotSync';
 
 export type NavigationDeps={
@@ -19,6 +33,10 @@ export type NavigationDeps={
   deliveryError:Signal<DeliveryError|null>;
   disconnected:Signal<boolean>;
   networkOffline:()=>boolean;
+  readOnly?:()=>boolean;
+  isSnapshotReady?:(root:string)=>boolean;
+  getSessionCanvases?:(root:string,rid:string)=>readonly CanvasSummary[];
+  getAutoPresentBlockers?:()=>{hasPendingQuestion:boolean;hasPendingDiscussion:boolean;hasPendingPlan:boolean};
   getConnectionGen:()=>number;
   isStaleMobileDisconnect:(gen:number,error:unknown,message:string)=>boolean;
   getRestoreRepos:()=>Promise<void>;
@@ -31,6 +49,29 @@ export type NavigationDeps={
   clearScopedMessagePreviews:()=>void;
   bumpNewRequirementSeq:()=>void;
 };
+
+function sameInspectorItem(a:RepoInspectorItem,b:RepoInspectorItem):boolean{
+  return a.kind===b.kind
+    && a.task===b.task
+    && a.file===b.file
+    && a.line===b.line
+    && (a.side??'new')===(b.side??'new')
+    && a.postId===b.postId
+    && a.canvasId===b.canvasId;
+}
+
+function toActiveCanvasIds(canvases:readonly (CanvasSummary|string)[]):string[]{
+  const out:string[]=[];
+  for(const item of canvases){
+    if(typeof item==='string'){
+      const id=item.trim();
+      if(id)out.push(id);
+    }else if(item && !item.archived && item.id){
+      out.push(item.id);
+    }
+  }
+  return out;
+}
 
 export function createNavigationController(deps:NavigationDeps){
   const {
@@ -50,10 +91,269 @@ export function createNavigationController(deps:NavigationDeps){
   const diffExpanded=signal(false);
   const diffFilePickerOpen=signal(false);
 
+  let stageEngine:CanvasStageEngineHandle|null=createCanvasStageEngine();
+  let syncedStageSessionKey='';
+  const mainViewState=signal<MainViewMode>('chat');
+  const stageCanvasIdState=signal<string|null>(null);
+  const mainView=computed(()=>mainViewState());
+  const stageCanvasId=computed(()=>stageCanvasIdState());
+
+  function ensureStageEngine():CanvasStageEngineHandle|null{
+    if(isClosed())return null;
+    if(!stageEngine)stageEngine=createCanvasStageEngine();
+    return stageEngine;
+  }
+
+  function dispose(){
+    if(stageEngine){
+      stageEngine.dispose();
+      stageEngine=null;
+    }
+    syncedStageSessionKey='';
+  }
+  cleanup(dispose);
+
+  function currentStageViewState():CanvasStageViewState{
+    return {
+      mainView:untracked(mainViewState),
+      stageCanvasId:untracked(stageCanvasIdState),
+      shouldCloseCanvasInspector:untracked(mainViewState)==='canvas',
+      changed:false
+    };
+  }
+
+  function activeCanvasIdsFor(root:string,rid:string):string[]|null{
+    if(!root || !rid)return null;
+    const ready=deps.isSnapshotReady?deps.isSnapshotReady(root):!!untracked(snapshots)[root];
+    if(!ready)return null;
+    const list=deps.getSessionCanvases
+      ? deps.getSessionCanvases(root,rid)
+      : (untracked(snapshots)[root]?.canvases??[]).filter(item=>item.requirement===rid);
+    return toActiveCanvasIds(list);
+  }
+
+  function applyStageTransition(state:CanvasStageViewState):CanvasStageViewState{
+    const nextId=state.stageCanvasId??null;
+    batch(()=>{
+      mainViewState.set(state.mainView);
+      stageCanvasIdState.set(nextId);
+      if(state.shouldCloseCanvasInspector){
+        const stack=untracked(inspectorStack);
+        const filtered=stack.filter(item=>item.kind!=='canvas');
+        if(filtered.length!==stack.length){
+          inspectorAnimatedSeq.update(n=>n+1);
+          inspectorStack.set(filtered);
+          if(filtered.at(-1)?.kind!=='diff'){
+            diffExpanded.set(false);
+            diffFilePickerOpen.set(false);
+          }
+        }
+      }
+      if(state.mainView==='canvas' && untracked(diffExpanded)){
+        diffExpanded.set(false);
+        diffFilePickerOpen.set(false);
+      }
+    });
+    return {
+      mainView:state.mainView,
+      stageCanvasId:nextId,
+      shouldCloseCanvasInspector:state.shouldCloseCanvasInspector,
+      changed:state.changed
+    };
+  }
+
+  function syncStageSession(
+    root:string,
+    rid:string,
+    canvases:readonly (CanvasSummary|string)[]|null
+  ):CanvasStageViewState{
+    const nextKey=root && rid?`${root}\0${rid}`:'';
+    const engine=ensureStageEngine();
+    if(!engine){
+      syncedStageSessionKey=nextKey;
+      if(!nextKey){
+        batch(()=>{
+          mainViewState.set('chat');
+          stageCanvasIdState.set(null);
+        });
+      }
+      return currentStageViewState();
+    }
+    const ids=canvases===null?null:toActiveCanvasIds(canvases);
+    if(nextKey!==syncedStageSessionKey){
+      syncedStageSessionKey=nextKey;
+      return applyStageTransition(engine.activateSession(root,rid,ids));
+    }
+    if(!nextKey){
+      return currentStageViewState();
+    }
+    if(ids!==null){
+      return applyStageTransition(engine.syncCanvases(ids));
+    }
+    return currentStageViewState();
+  }
+
+  function ensureActiveSessionSynced(){
+    const root=untracked(activeRepo),rid=untracked(requirement);
+    const key=root && rid?`${root}\0${rid}`:'';
+    if(key===syncedStageSessionKey)return;
+    syncStageSession(root,rid,activeCanvasIdsFor(root,rid));
+  }
+
+  function enterCanvasStage(canvasId?:string):CanvasStageViewState{
+    if(!untracked(requirement))return currentStageViewState();
+    const engine=ensureStageEngine();
+    if(!engine)return currentStageViewState();
+    ensureActiveSessionSynced();
+    return applyStageTransition(engine.enterStage(canvasId??null));
+  }
+
+  function exitCanvasStage(opts?:boolean|{manual?:boolean}):CanvasStageViewState{
+    const engine=ensureStageEngine();
+    if(!engine)return currentStageViewState();
+    ensureActiveSessionSynced();
+    const manual=typeof opts==='boolean'?opts:(opts?.manual??true);
+    return applyStageTransition(engine.exitStage(manual));
+  }
+
+  function toggleCanvasStage(canvasId?:string):CanvasStageViewState{
+    if(!untracked(requirement))return currentStageViewState();
+    const engine=ensureStageEngine();
+    if(!engine)return currentStageViewState();
+    ensureActiveSessionSynced();
+    return applyStageTransition(engine.toggleStage(canvasId??null));
+  }
+
+  function setStageCanvasId(canvasId:string):CanvasStageViewState{
+    const trimmed=canvasId.trim();
+    if(!untracked(requirement) || !trimmed)return currentStageViewState();
+    const engine=ensureStageEngine();
+    if(!engine)return currentStageViewState();
+    ensureActiveSessionSynced();
+    return applyStageTransition(engine.setStageCanvas(trimmed));
+  }
+
+  function syncStageCanvases(canvases:readonly (CanvasSummary|string)[]):CanvasStageViewState{
+    const engine=ensureStageEngine();
+    if(!engine)return currentStageViewState();
+    ensureActiveSessionSynced();
+    return applyStageTransition(engine.syncCanvases(toActiveCanvasIds(canvases)));
+  }
+
+  function evaluateCanvasAutoPresent(input:Partial<CanvasAutoPresentInput>={}):CanvasAutoPresentDecision{
+    const engine=ensureStageEngine();
+    const curMain=untracked(mainViewState);
+    const curStageId=untracked(stageCanvasIdState);
+    if(!engine){
+      return {
+        action:'none',
+        canvasId:null,
+        mainView:curMain,
+        stageCanvasId:curStageId,
+        shouldCloseCanvasInspector:curMain==='canvas'
+      };
+    }
+    ensureActiveSessionSynced();
+    const activeRoot=untracked(activeRepo);
+    const activeRid=untracked(requirement);
+    const root=input.root??activeRoot;
+    const rid=input.requirement??activeRid;
+    const curInspector=untracked(activeInspector);
+    const blockers=deps.getAutoPresentBlockers?.()??{
+      hasPendingQuestion:false,
+      hasPendingDiscussion:false,
+      hasPendingPlan:false
+    };
+    const snapshotReady=input.snapshotReady??(deps.isSnapshotReady?deps.isSnapshotReady(root):!!untracked(snapshots)[root]);
+    let canvases:CanvasAutoPresentCanvas[];
+    if(input.canvases!==undefined){
+      canvases=input.canvases;
+    }else{
+      const list=deps.getSessionCanvases
+        ? deps.getSessionCanvases(root,rid)
+        : (untracked(snapshots)[root]?.canvases??[]).filter(item=>item.requirement===rid);
+      canvases=list.map(item=>({
+        id:item.id,
+        kind:item.kind,
+        currentVersion:item.currentVersion,
+        archived:item.archived,
+        createdByKind:item.createdByKind,
+        updatedAt:item.updatedAt
+      }));
+    }
+    const decision=engine.evaluateAutoPresent({
+      root,
+      requirement:rid,
+      snapshotReady,
+      isMobile:input.isMobile??mobile,
+      hasPendingQuestion:input.hasPendingQuestion??blockers.hasPendingQuestion,
+      hasPendingDiscussion:input.hasPendingDiscussion??blockers.hasPendingDiscussion,
+      hasPendingPlan:input.hasPendingPlan??blockers.hasPendingPlan,
+      inspectorOpen:input.inspectorOpen??!!curInspector,
+      inspectorIsCanvas:input.inspectorIsCanvas??(curInspector?.kind==='canvas'),
+      inspectorCanvasId:input.inspectorCanvasId!==undefined
+        ? input.inspectorCanvasId
+        : (curInspector?.kind==='canvas'?(curInspector.canvasId??null):null),
+      canvases
+    });
+    const nextStageId=decision.stageCanvasId??null;
+    const isActiveSession=root===activeRoot && rid===activeRid;
+    if(
+      isActiveSession
+      && (
+        decision.action==='enterStage'
+        || decision.shouldCloseCanvasInspector
+        || decision.mainView!==curMain
+        || nextStageId!==curStageId
+      )
+    ){
+      applyStageTransition({
+        mainView:decision.mainView,
+        stageCanvasId:nextStageId,
+        shouldCloseCanvasInspector:decision.shouldCloseCanvasInspector,
+        changed:decision.mainView!==curMain || nextStageId!==curStageId
+      });
+    }
+    if(isActiveSession && decision.action==='openInspector' && decision.canvasId){
+      openCanvasInspector(decision.canvasId);
+    }
+    return {
+      ...decision,
+      canvasId:decision.canvasId??null,
+      stageCanvasId:nextStageId
+    };
+  }
+
+  function evaluateCanvasBridgeMessage(input:BridgeMessageEvalInput):BridgeDispatchPlan{
+    const engine=ensureStageEngine();
+    if(!engine)return {action:'ignore'};
+    return engine.evaluateBridgeMessage({
+      ...input,
+      root:input.root??untracked(activeRepo),
+      requirement:input.requirement??untracked(requirement),
+      readOnly:input.readOnly??(deps.readOnly?untracked(deps.readOnly):false),
+      offline:input.offline??(untracked(networkOffline) || untracked(disconnected))
+    });
+  }
+
+  function deriveCanvasStageStatus(input:CanvasStageStatusInput):CanvasStageStatusModel{
+    const engine=ensureStageEngine();
+    return engine?engine.deriveStageStatus(input):deriveCanvasStageStatusShared(input);
+  }
+
+  function isCanvasStageDismissed():boolean{
+    const engine=ensureStageEngine();
+    if(!engine)return false;
+    ensureActiveSessionSynced();
+    return engine.isCanvasStageDismissed();
+  }
+
   function resetInspectorForRepoSwitch(){
     diffExpanded.set(false);
     diffFilePickerOpen.set(false);
     inspectorStack.set([]);
+    const root=untracked(activeRepo),rid=untracked(requirement);
+    syncStageSession(root,rid,activeCanvasIdsFor(root,rid));
   }
 
   async function selectRequirement(root:string,rid:string,tokens?:string[]){
@@ -78,6 +378,7 @@ export function createNavigationController(deps:NavigationDeps){
       diffExpanded.set(false);
       diffFilePickerOpen.set(false);
       inspectorStack.set([]);
+      syncStageSession(root,rid,activeCanvasIdsFor(root,rid));
       setStatus('');
       deliveryError.set(null);
       deps.onActivate?.();
@@ -116,6 +417,7 @@ export function createNavigationController(deps:NavigationDeps){
         batch(()=>{
           requirement.set('');
           closeInspector();
+          syncStageSession(root,'',null);
           deliveryError.set(null);
         });
       }
@@ -146,19 +448,32 @@ export function createNavigationController(deps:NavigationDeps){
   function openInspector(item:RepoInspectorItem,options?:{push?:boolean;replace?:boolean}){
     if(!requirement() && item.kind!=='source')return;
     batch(()=>{
+      if(item.kind==='canvas'){
+        const engine=ensureStageEngine();
+        if(engine){
+          ensureActiveSessionSynced();
+          applyStageTransition(engine.onOpenCanvasInspector(item.canvasId??null));
+        }else{
+          mainViewState.set('chat');
+        }
+      }
       diffFilePickerOpen.set(false);
-      inspectorAnimatedSeq.update(n=>n+1);
-      inspectorStack.update(stack=>{
-        if(options?.push && stack.length){
-          const top=stack.at(-1)!;
-          if(top.kind===item.kind && top.task===item.task && top.file===item.file && top.line===item.line && (top.side??'new')===(item.side??'new') && top.postId===item.postId && top.canvasId===item.canvasId)return stack;
-          return [...stack,item];
-        }
-        if(options?.replace && stack.length){
-          return [...stack.slice(0,-1),item];
-        }
-        return [item];
-      });
+      const prevStack=untracked(inspectorStack);
+      const unchanged=!options?.push && !options?.replace && prevStack.length===1 && sameInspectorItem(prevStack[0],item);
+      if(!unchanged){
+        inspectorAnimatedSeq.update(n=>n+1);
+        inspectorStack.update(stack=>{
+          if(options?.push && stack.length){
+            const top=stack.at(-1)!;
+            if(sameInspectorItem(top,item))return stack;
+            return [...stack,item];
+          }
+          if(options?.replace && stack.length){
+            return [...stack.slice(0,-1),item];
+          }
+          return [item];
+        });
+      }
       if(item.kind!=='diff')diffExpanded.set(false);
     });
     if(item.kind==='diff'){
@@ -190,13 +505,22 @@ export function createNavigationController(deps:NavigationDeps){
 
   function openWideDiff(file?:string,task?:string,location?:{line?:number;side?:DiffSide}){
     if(!requirement())return;
-    diffExpanded.set(true);
-    openInspector({
-      kind:'diff',
-      file,
-      task,
-      ...(location?.line!==undefined?{line:location.line}:{}),
-      ...(location?.side!==undefined?{side:location.side}:{})
+    batch(()=>{
+      const engine=ensureStageEngine();
+      if(engine){
+        ensureActiveSessionSynced();
+        applyStageTransition(engine.onOpenWideDiff());
+      }else{
+        mainViewState.set('chat');
+      }
+      diffExpanded.set(true);
+      openInspector({
+        kind:'diff',
+        file,
+        task,
+        ...(location?.line!==undefined?{line:location.line}:{}),
+        ...(location?.side!==undefined?{side:location.side}:{})
+      });
     });
   }
 
@@ -286,6 +610,20 @@ export function createNavigationController(deps:NavigationDeps){
     toggleTasksInspector,
     openBoardInspector,
     openCanvasInspector,
-    toggleSourceInspector
+    toggleSourceInspector,
+    mainView,
+    stageCanvasId,
+    canvasStageEngine:ensureStageEngine,
+    isCanvasStageDismissed,
+    syncStageSession,
+    enterCanvasStage,
+    exitCanvasStage,
+    toggleCanvasStage,
+    setStageCanvasId,
+    syncStageCanvases,
+    evaluateCanvasAutoPresent,
+    evaluateCanvasBridgeMessage,
+    deriveCanvasStageStatus,
+    dispose
   };
 }

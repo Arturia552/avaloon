@@ -1,9 +1,10 @@
 //! HTML and CDN-backed Mermaid WebView sandbox document builders.
 
 use crate::types::{
-    CANVAS_APP_SANDBOX_CSP, CANVAS_SANDBOX_CSP, CanvasTheme, ParsedTag, WrappedHtmlSandbox,
-    WrappedMermaidSandbox, decode_html_entities, find_raw_close_tag, json_for_script_tag,
-    parse_markup_tag, push_warning,
+    CANVAS_APP_SANDBOX_CSP, CANVAS_BRIDGE_GESTURE_WINDOW_MS, CANVAS_BRIDGE_PROMPT_MAX_BYTES,
+    CANVAS_POST_MESSAGE_MAX_BYTES, CANVAS_SANDBOX_CSP, CANVAS_UI_STATE_MAX_BYTES, CanvasTheme,
+    ParsedTag, WrappedHtmlSandbox, WrappedMermaidSandbox, decode_html_entities,
+    find_raw_close_tag, json_for_script_tag, parse_markup_tag, push_warning,
 };
 use serde_json::json;
 
@@ -14,8 +15,37 @@ const MERMAID_CDN_ESM_URL: &str =
 /// while loading Mermaid, React, or Vue runtime modules.
 pub(crate) const SANDBOX_CDN_TIMEOUT_MS: u32 = 12_000;
 
+/// Timeout in milliseconds before an unacknowledged `window.avaloon` request settles as rejected.
+const SANDBOX_BRIDGE_ACK_TIMEOUT_MS: u32 = 15_000;
+
+/// Interactive sandbox kinds that receive the `window.avaloon` bidirectional bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BridgeSandboxKind {
+    Html,
+    React,
+    Vue,
+}
+
+impl BridgeSandboxKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::React => "react",
+            Self::Vue => "vue",
+        }
+    }
+
+    const fn is_app_mode(self) -> bool {
+        matches!(self, Self::React | Self::Vue)
+    }
+}
+
 /// Inline JS helper classifying weak-network/offline CDN module load errors.
 pub(crate) const SANDBOX_IS_CDN_ERROR_JS: &str = r#"function isCdnLoadError(err){const m=String(err&&err.message?err.message:err||'');return /failed to fetch|dynamically imported module|importing a module script failed|error loading|networkerror|load failed|failed to resolve module|timeout|err_internet|err_connection|err_name_not_resolved/i.test(m);}"#;
+
+const SANDBOX_BRIDGE_HELPERS_JS: &str = r#"var te=typeof TextEncoder==='function'?new TextEncoder():null;function canPost(){return !!(window.nsh&&typeof window.nsh.postMessage==='function');}function post(o){try{if(canPost())window.nsh.postMessage(JSON.stringify(o));}catch(_){}}function trunc(s){s=String(s==null?'':s);return s.length>1800?s.slice(0,1800):s;}function utf8Bytes(s){if(te)return te.encode(s).length;var n=0;for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);if(c<128)n+=1;else if(c<2048)n+=2;else if(c>=0xd800&&c<=0xdbff&&i+1<s.length){var nx=s.charCodeAt(i+1);if(nx>=0xdc00&&nx<=0xdfff){i++;n+=4;}else n+=3;}else n+=3;}return n;}function truncUtf8(s,maxB){s=String(s==null?'':s);if(utf8Bytes(s)<=maxB)return s;var out='',used=0;for(var i=0;i<s.length;i++){var c=s.charCodeAt(i),ch=s.charAt(i),step=1;if(c>=0xd800&&c<=0xdbff&&i+1<s.length){var nx=s.charCodeAt(i+1);if(nx>=0xdc00&&nx<=0xdfff){ch+=s.charAt(++i);step=4;}else step=3;}else if(c>=2048)step=3;else if(c>=128)step=2;if(used+step>maxB)break;out+=ch;used+=step;}return out;}function isPlainObj(v){return !!v&&typeof v==='object'&&!Array.isArray(v)&&Object.prototype.toString.call(v)==='[object Object]';}function cloneJson(v){if(v===null||v===undefined)return null;return JSON.parse(JSON.stringify(v));}"#;
+
+const SANDBOX_BRIDGE_RUNTIME_JS: &str = r#"function reportHeight(){var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0&&h!==lastH){lastH=h;post({type:'resize',height:h});}}function watchResize(){reportHeight();if(typeof ResizeObserver==='function'&&document.body){try{new ResizeObserver(function(){if(resizeTimer)clearTimeout(resizeTimer);resizeTimer=setTimeout(reportHeight,80);}).observe(document.body);}catch(_){}}}window.addEventListener('error',function(e){emitErr(e&&(e.message||(e.error&&e.error.message))||'Script error',e&&e.lineno,e&&e.colno);});window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;emitErr(r&&r.message?r.message:String(r||'Unhandled promise rejection'));});var origErr=console&&console.error?console.error.bind(console):null;if(console){console.error=function(){try{var parts=[];for(var i=0;i<arguments.length;i++)parts.push(typeof arguments[i]==='string'?arguments[i]:String(arguments[i]));emitErr(parts.join(' '));}catch(_){}if(origErr)origErr.apply(console,arguments);};}document.addEventListener('click',function(e){var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(!el)return;var href=el.getAttribute('href');if(!href||href.charAt(0)==='#')return;e.preventDefault();post({type:'link_click',href:trunc(href)});},true);var lastGestureAt=0;function markGesture(e){if(e&&e.isTrusted===true)lastGestureAt=Date.now();}var gestureEvents=['pointerdown','click','keydown','submit'];for(var gi=0;gi<gestureEvents.length;gi++){window.addEventListener(gestureEvents[gi],markGesture,true);}function isUserActivated(){var dt=Date.now()-lastGestureAt;var recent=lastGestureAt>0&&dt>=0&&dt<=GESTURE_MS;var ua=false;try{ua=!!(navigator&&navigator.userActivation&&navigator.userActivation.isActive);}catch(_){}return recent||ua;}var bridgeContext={canvasId:'',slug:'',title:'',kind:INIT_KIND,version:0,theme:INIT_THEME,viewMode:'inspector',sessionBusy:false,sessionState:'idle',readOnly:false};var bridgeState=null,bridgeStateJson='null',ctxListeners=[],stateListeners=[],reqSeq=0,pending=Object.create(null);function copyContext(){var c={canvasId:bridgeContext.canvasId,slug:bridgeContext.slug,title:bridgeContext.title,kind:bridgeContext.kind,version:bridgeContext.version,theme:bridgeContext.theme,viewMode:bridgeContext.viewMode,sessionBusy:bridgeContext.sessionBusy,sessionState:bridgeContext.sessionState,readOnly:bridgeContext.readOnly};if(typeof bridgeContext.lastReplyExcerpt==='string')c.lastReplyExcerpt=bridgeContext.lastReplyExcerpt;return c;}function notifyContext(){var snap=ctxListeners.slice();for(var i=0;i<snap.length;i++){try{snap[i](copyContext());}catch(err){emitErr(err&&err.message?err.message:String(err));}}}function notifyState(){var snap=stateListeners.slice();for(var i=0;i<snap.length;i++){try{snap[i](bridgeState===null?null:cloneJson(bridgeState));}catch(err){emitErr(err&&err.message?err.message:String(err));}}}function setLocalState(next){var clean=next===null?null:cloneJson(next);var nextJson=clean===null?'null':JSON.stringify(clean);if(nextJson===bridgeStateJson)return;bridgeState=clean;bridgeStateJson=nextJson;notifyState();}function sendWithAck(msg,extra){if(!canPost())return Promise.resolve({ok:false,status:'rejected',reason:'宿主桥接不可用'});var id='av_'+(++reqSeq)+'_'+Date.now().toString(36);msg.requestId=id;return new Promise(function(resolve){var entry={resolve:resolve,isStateSet:!!(extra&&extra.isStateSet),nextState:extra?extra.nextState:undefined,timer:0};entry.timer=setTimeout(function(){if(!pending[id])return;delete pending[id];resolve({ok:false,status:'rejected',reason:'宿主响应超时'});},ACK_TIMEOUT_MS);pending[id]=entry;post(msg);});}function applyTheme(t){var dark=t==='dark';document.documentElement.classList.toggle('dark',dark);document.documentElement.setAttribute('data-avaloon-theme',dark?'dark':'light');document.documentElement.style.colorScheme=dark?'dark':'light';}var avaloonApi=Object.freeze({sendPrompt:function(text,opts){if(typeof text!=='string'||!text.trim())return Promise.resolve({ok:false,status:'rejected',reason:'提示词不能为空'});if(utf8Bytes(text)>PROMPT_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'提示词超过 16 KiB 上限'});var msg={type:'avaloon_prompt',text:text,userActivated:isUserActivated()};if(opts&&(opts.mode==='queue'||opts.mode==='interrupt'))msg.mode=opts.mode;return sendWithAck(msg);},fillDraft:function(text){if(typeof text!=='string'||!text.trim())return {ok:false,reason:'草稿内容不能为空'};if(utf8Bytes(text)>PROMPT_MAX)return {ok:false,reason:'草稿内容超过 16 KiB 上限'};if(bridgeContext.readOnly)return {ok:false,reason:'当前会话为只读模式'};if(!canPost())return {ok:false,reason:'宿主桥接不可用'};post({type:'avaloon_fill_draft',text:text});return {ok:true};},emitAction:function(action,payload,opts){if(typeof action!=='string'||!action.trim())return Promise.resolve({ok:false,status:'rejected',reason:'动作名称不能为空'});var act=action.trim(),actBytes=utf8Bytes(act);if(actBytes>PROMPT_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'动作载荷超过 16 KiB 上限'});var msg={type:'avaloon_action',action:act,userActivated:isUserActivated()};if(arguments.length>=2&&payload!==undefined){var pj;try{pj=JSON.stringify(payload);}catch(_){return Promise.resolve({ok:false,status:'rejected',reason:'动作载荷不可序列化'});}if(pj===undefined)return Promise.resolve({ok:false,status:'rejected',reason:'动作载荷不可序列化'});if(actBytes+utf8Bytes(pj)>PROMPT_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'动作载荷超过 16 KiB 上限'});msg.payload=JSON.parse(pj);}if(opts&&(opts.mode==='queue'||opts.mode==='interrupt'))msg.mode=opts.mode;return sendWithAck(msg);},getContext:function(){return copyContext();},onContextChange:function(cb){if(typeof cb!=='function')return function(){};if(ctxListeners.indexOf(cb)<0)ctxListeners.push(cb);return function(){var idx=ctxListeners.indexOf(cb);if(idx>=0)ctxListeners.splice(idx,1);};},toast:function(message,tone){if(typeof message!=='string'||!message.trim())return;var text=truncUtf8(message.trim(),MSG_MAX);if(!text)return;var msg={type:'avaloon_toast',message:text};if(tone==='default'||tone==='success'||tone==='warning'||tone==='danger')msg.tone=tone;post(msg);},copyText:function(text){if(typeof text!=='string'||!text.length)return Promise.resolve({ok:false,status:'rejected',reason:'复制内容不能为空'});if(utf8Bytes(text)>PROMPT_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'复制内容超过 16 KiB 上限'});return sendWithAck({type:'avaloon_copy',text:text});},getState:function(){return bridgeState===null?null:cloneJson(bridgeState);},setState:function(next,opts){var replace=!!(opts&&opts.replace===true);var payloadState=null,previewState=null;if(next!==null){if(!isPlainObj(next))return Promise.resolve({ok:false,status:'rejected',reason:'画布状态必须为 JSON 对象或 null'});var sj;try{sj=JSON.stringify(next);}catch(_){return Promise.resolve({ok:false,status:'rejected',reason:'画布状态不可序列化'});}if(typeof sj!=='string')return Promise.resolve({ok:false,status:'rejected',reason:'画布状态不可序列化'});if(utf8Bytes(sj)>STATE_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'画布状态超过 64 KiB 上限'});payloadState=JSON.parse(sj);if(!isPlainObj(payloadState))return Promise.resolve({ok:false,status:'rejected',reason:'画布状态必须为 JSON 对象或 null'});previewState=(replace||!isPlainObj(bridgeState))?cloneJson(payloadState):Object.assign(cloneJson(bridgeState),payloadState);if(utf8Bytes(JSON.stringify(previewState))>STATE_MAX)return Promise.resolve({ok:false,status:'rejected',reason:'合并后画布状态超过 64 KiB 上限'});}var msg={type:'avaloon_state_set',state:payloadState};if(replace)msg.replace=true;return sendWithAck(msg,{isStateSet:true,nextState:previewState});},onStateChange:function(cb){if(typeof cb!=='function')return function(){};if(stateListeners.indexOf(cb)<0)stateListeners.push(cb);return function(){var idx=stateListeners.indexOf(cb);if(idx>=0)stateListeners.splice(idx,1);};}});try{Object.defineProperty(window,'avaloon',{value:avaloonApi,writable:false,configurable:false,enumerable:true});}catch(_){try{window.avaloon=avaloonApi;}catch(_){}}window.addEventListener('message',function(e){var d=e&&e.data;if(typeof d==='string'){try{d=JSON.parse(d);}catch(_){return;}}if(!d||typeof d!=='object')return;if(d.type==='avaloon_theme'&&(d.theme==='dark'||d.theme==='light')){applyTheme(d.theme);if(bridgeContext.theme!==d.theme){bridgeContext.theme=d.theme;notifyContext();}return;}if(d.type==='avaloon_context'&&isPlainObj(d.context)){var c=d.context;var nextCtx={canvasId:typeof c.canvasId==='string'?c.canvasId:bridgeContext.canvasId,slug:typeof c.slug==='string'?c.slug:bridgeContext.slug,title:typeof c.title==='string'?c.title:bridgeContext.title,kind:typeof c.kind==='string'?c.kind:bridgeContext.kind,version:typeof c.version==='number'&&isFinite(c.version)?c.version:bridgeContext.version,theme:(c.theme==='dark'||c.theme==='light')?c.theme:bridgeContext.theme,viewMode:(c.viewMode==='stage'||c.viewMode==='inspector'||c.viewMode==='standalone')?c.viewMode:bridgeContext.viewMode,sessionBusy:!!c.sessionBusy,sessionState:typeof c.sessionState==='string'?c.sessionState:bridgeContext.sessionState,readOnly:!!c.readOnly};if(typeof c.lastReplyExcerpt==='string')nextCtx.lastReplyExcerpt=c.lastReplyExcerpt;var changed=JSON.stringify(nextCtx)!==JSON.stringify(bridgeContext);bridgeContext=nextCtx;if(changed)notifyContext();return;}if(d.type==='avaloon_state_sync'){if(d.state===null||isPlainObj(d.state))setLocalState(d.state);return;}if(d.type==='avaloon_bridge_ack'&&typeof d.requestId==='string'){var entry=pending[d.requestId];if(!entry)return;delete pending[d.requestId];clearTimeout(entry.timer);var ack={ok:!!d.ok,status:typeof d.status==='string'?d.status:(d.ok?'sent':'rejected')};if(typeof d.reason==='string'&&d.reason)ack.reason=d.reason;var hasState=d.state===null||isPlainObj(d.state);if(hasState)ack.state=cloneJson(d.state);if(entry.isStateSet&&ack.ok){setLocalState(hasState?ack.state:entry.nextState);}entry.resolve(ack);}});"#;
 
 /// Returns an inline `<script>` injected at the start of `<head>` (right after CSP) that isolates
 /// sandbox storage to a single-page in-memory `Map` for `localStorage`/`sessionStorage` and
@@ -24,7 +54,13 @@ pub(crate) fn sandbox_storage_isolation_script() -> &'static str {
     r#"<script>(function(){function def(t,k,d){try{Object.defineProperty(t,k,d);}catch(_){}}function lockWin(k,d){def(window,k,d);if(typeof Window!=='undefined'&&Window.prototype&&Object.prototype.hasOwnProperty.call(Window.prototype,k))def(Window.prototype,k,d);}function memStorage(){var m=new Map();var s={get length(){return m.size;},key:function(i){i=Number(i);if(!isFinite(i)||i<0)return null;var ks=Array.from(m.keys());var idx=Math.trunc(i);return idx<ks.length?ks[idx]:null;},getItem:function(k){k=String(k);return m.has(k)?m.get(k):null;},setItem:function(k,v){m.set(String(k),String(v));},removeItem:function(k){m.delete(String(k));},clear:function(){m.clear();}};if(typeof Proxy!=='function')return s;return new Proxy(s,{get:function(t,p,r){if(p in t)return Reflect.get(t,p,r);if(typeof p==='string')return m.has(p)?m.get(p):undefined;return undefined;},set:function(t,p,v){if(typeof p==='string'&&!(p in t)){m.set(p,String(v));return true;}return false;},deleteProperty:function(t,p){if(typeof p==='string'&&!(p in t)){m.delete(p);return true;}return false;},has:function(t,p){return (p in t)||(typeof p==='string'&&m.has(p));},ownKeys:function(){return Array.from(m.keys());},getOwnPropertyDescriptor:function(t,p){if(typeof p==='string'&&m.has(p))return{enumerable:true,configurable:true,value:m.get(p),writable:true};return Reflect.getOwnPropertyDescriptor(t,p);}});}var ls=memStorage(),ss=memStorage();lockWin('localStorage',{get:function(){return ls;},configurable:false,enumerable:true});lockWin('sessionStorage',{get:function(){return ss;},configurable:false,enumerable:true});lockWin('indexedDB',{get:function(){return undefined;},configurable:false,enumerable:true});lockWin('caches',{get:function(){return undefined;},configurable:false,enumerable:true});var noCookie={get:function(){return '';},set:function(){},configurable:false,enumerable:true};def(document,'cookie',noCookie);if(typeof Document!=='undefined'&&Document.prototype)def(Document.prototype,'cookie',noCookie);})();</script>"#
 }
 
-pub(crate) fn sandbox_monitor_bridge_script(app_mode: bool) -> String {
+pub(crate) fn sandbox_monitor_bridge_script(
+    kind: BridgeSandboxKind,
+    theme: CanvasTheme,
+) -> String {
+    let app_mode = kind.is_app_mode();
+    let init_kind = kind.as_str();
+    let init_theme = theme.as_str();
     let show_err_fn = if app_mode {
         "var pendingErr=null;function showErr(msg){var t=trunc(msg);var el=document.getElementById('avaloon-error');if(el){el.textContent=t;el.style.display='block';pendingErr=null;}else{pendingErr=t;}}"
     } else {
@@ -36,13 +72,11 @@ pub(crate) fn sandbox_monitor_bridge_script(app_mode: bool) -> String {
         "var now=Date.now();if(sent>=20)return;if(sent>=5&&now-lastErr<100)return;sent++;lastErr=now;var p={type:'runtime_error',message:trunc(msg)};"
     };
     let tail = if app_mode {
-        "function applyTheme(t){var dark=t==='dark';document.documentElement.classList.toggle('dark',dark);document.documentElement.setAttribute('data-avaloon-theme',dark?'dark':'light');document.documentElement.style.colorScheme=dark?'dark':'light';}\
-window.__avaloonPost=post;\
+        "window.__avaloonPost=post;\
 window.__avaloonEmitErr=emitErr;\
 window.__avaloonReportHeight=reportHeight;\
 window.__avaloonWatchResize=watchResize;\
-document.addEventListener('DOMContentLoaded',function(){if(pendingErr)showErr(pendingErr);});\
-window.addEventListener('message',function(e){var d=e&&e.data;if(typeof d==='string'){try{d=JSON.parse(d);}catch(_){return;}}if(d&&d.type==='avaloon_theme'&&(d.theme==='dark'||d.theme==='light'))applyTheme(d.theme);});"
+document.addEventListener('DOMContentLoaded',function(){if(pendingErr)showErr(pendingErr);});"
     } else {
         "function onReady(){post({type:'ready'});watchResize();}\
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',onReady);else onReady();\
@@ -52,17 +86,12 @@ window.addEventListener('load',reportHeight);"
     format!(
         "<script>(function(){{\
 var sent=0,lastErr=0,lastH=-1,resizeTimer=0;\
-function post(o){{try{{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}}catch(_){{}}}}\
-function trunc(s){{s=String(s==null?'':s);return s.length>1800?s.slice(0,1800):s;}}\
+var PROMPT_MAX={CANVAS_BRIDGE_PROMPT_MAX_BYTES},STATE_MAX={CANVAS_UI_STATE_MAX_BYTES},MSG_MAX={CANVAS_POST_MESSAGE_MAX_BYTES},GESTURE_MS={CANVAS_BRIDGE_GESTURE_WINDOW_MS},ACK_TIMEOUT_MS={SANDBOX_BRIDGE_ACK_TIMEOUT_MS};\
+var INIT_KIND='{init_kind}',INIT_THEME='{init_theme}';\
+{SANDBOX_BRIDGE_HELPERS_JS}\
 {show_err_fn}\
 function emitErr(msg,line,col){{{emit_err_body}if(typeof line==='number'&&isFinite(line)&&line>0)p.line=Math.trunc(line);if(typeof col==='number'&&isFinite(col)&&col>0)p.col=Math.trunc(col);post(p);}}\
-function reportHeight(){{var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0&&h!==lastH){{lastH=h;post({{type:'resize',height:h}});}}}}\
-function watchResize(){{reportHeight();if(typeof ResizeObserver==='function'&&document.body){{try{{new ResizeObserver(function(){{if(resizeTimer)clearTimeout(resizeTimer);resizeTimer=setTimeout(reportHeight,80);}}).observe(document.body);}}catch(_){{}}}}}}\
-window.addEventListener('error',function(e){{emitErr(e&&(e.message||(e.error&&e.error.message))||'Script error',e&&e.lineno,e&&e.colno);}});\
-window.addEventListener('unhandledrejection',function(e){{var r=e&&e.reason;emitErr(r&&r.message?r.message:String(r||'Unhandled promise rejection'));}});\
-var origErr=console&&console.error?console.error.bind(console):null;\
-if(console){{console.error=function(){{try{{var parts=[];for(var i=0;i<arguments.length;i++)parts.push(typeof arguments[i]==='string'?arguments[i]:String(arguments[i]));emitErr(parts.join(' '));}}catch(_){{}}if(origErr)origErr.apply(console,arguments);}};}}\
-document.addEventListener('click',function(e){{var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(!el)return;var href=el.getAttribute('href');if(!href||href.charAt(0)==='#')return;e.preventDefault();post({{type:'link_click',href:trunc(href)}});}},true);\
+{SANDBOX_BRIDGE_RUNTIME_JS}\
 {tail}\
 }})();</script>"
     )
@@ -74,7 +103,7 @@ fn html_sandbox_preamble(theme: CanvasTheme) -> String {
         CanvasTheme::Dark => ("dark", "#141514", "#ecebe6", "#9a9e9a", "#2c302e"),
     };
     let isolation = sandbox_storage_isolation_script();
-    let bridge = sandbox_monitor_bridge_script(false);
+    let bridge = sandbox_monitor_bridge_script(BridgeSandboxKind::Html, theme);
     format!(
         "<meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\

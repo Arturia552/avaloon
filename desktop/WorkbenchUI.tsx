@@ -4,10 +4,10 @@ import {
   type TextViewCodeAction,type TextViewCodeActionEvent,type TextViewCodeBlock,
   type TextViewDocument,type TextViewImage,type TextViewImageContext,type TextViewLinkPressEvent,type TextViewRef
 } from 'nsh/base';
-import {canvasKindLabel,prepareChartSpec,type CanvasKind,type CanvasSummary} from '../shared/canvas';
+import {canvasKindLabel,prepareChartSpec,supportsViewportSwitch,type CanvasKind,type CanvasSummary} from '../shared/canvas';
 import {matchRanges} from './components/matchRanges';
 import {
-  Action,AndroidCodeBlock,AppPopover,Collapsible,CompactIconButton,Glyph,Spinner,StatusHint,TextView,
+  Action,AndroidCodeBlock,AppPopover,Collapsible,CompactIconButton,Glyph,IconButton,Spinner,StatusHint,TextView,
   captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,usesAndroidPlainCodeBlock,
   type SymbolName,type TextViewStyles
 } from '../shared/ui';
@@ -150,7 +150,11 @@ export async function promoteCodeBlockToCanvas(
   });
   if(saved){
     hapticSelection();
-    repo.openCanvasInspector(saved.id);
+    if(supportsViewportSwitch(saved.kind) || repo.mobile || repo.mainView()==='canvas'){
+      repo.enterCanvasStage(saved.id);
+    }else{
+      repo.openCanvasInspector(saved.id);
+    }
     pushToast(`已在画布中打开「${saved.title}」`,'success');
   }
 }
@@ -166,14 +170,19 @@ function renderCodeBlockActionContent(action:TextViewCodeAction):JSX.Element|nul
 export function MessageCanvasCards(p:{
   canvases:CanvasSummary[];
   activeCanvasId?:string;
+  activeStageCanvasId?:string;
   mobile?:boolean;
-  onOpenCanvas:(canvasId:string)=>void;
+  onOpenCanvas?:(canvasId:string)=>void;
+  onOpenCanvasStage?:(canvasId:string)=>void;
 }){
   return <If when={p.canvases.length>0}>
     <View testID="message-canvas-cards" class="self-stretch gap-1.5 pt-1" style={{minWidth:0}}>
       <Each of={p.canvases} key={c=>c.id}>
         {item=>{
-          const active=()=>!!p.activeCanvasId && p.activeCanvasId===item().id;
+          const stageActive=()=>!!p.activeStageCanvasId && p.activeStageCanvasId===item().id;
+          const inspectorActive=()=>!!p.activeCanvasId && p.activeCanvasId===item().id;
+          const active=()=>stageActive() || inspectorActive();
+          const hasStage=()=>!!p.onOpenCanvasStage;
           return <View testID={'message-canvas-card-'+item().slug}
             class={p.mobile
               ? 'flex-row items-center gap-2 px-3 py-2'
@@ -204,12 +213,21 @@ export function MessageCanvasCards(p:{
                 </If>
               </View>
             </View>
-            <View class="shrink-0">
+            <View class="shrink-0 flex-row items-center gap-1">
               <Action size="sm" compact
-                variant={active()?'tonal':'secondary'}
-                leadingIcon="panelRight"
-                label={active()?'查看中':'打开画布'}
-                onPress={()=>{hapticSelection();p.onOpenCanvas(item().id);}}/>
+                variant={(hasStage()?stageActive():inspectorActive())?'tonal':'secondary'}
+                leadingIcon={hasStage()?'expand':'panelRight'}
+                label={(hasStage()?stageActive():inspectorActive())?'查看中':'打开画布'}
+                onPress={()=>{
+                  hapticSelection();
+                  if(p.onOpenCanvasStage)p.onOpenCanvasStage(item().id);
+                  else p.onOpenCanvas?.(item().id);
+                }}/>
+              <If when={!p.mobile && !!p.onOpenCanvasStage && !!p.onOpenCanvas}>
+                <IconButton size="sm" compact icon="panelRight" label="在右侧检查器打开"
+                  selected={inspectorActive()}
+                  onPress={()=>{hapticSelection();p.onOpenCanvas!(item().id);}}/>
+              </If>
             </View>
           </View>;
         }}
@@ -937,7 +955,9 @@ function SendingSpinner(p:{active:boolean;rowKey?:string}){
 
 type MessageSearch={bind:(ref:TextViewRef)=>void;ranges:()=>ReturnType<typeof matchRanges>|undefined};
 
-export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;avatarLabel?:string;badge?:string;body:string;streaming?:boolean;finishing?:boolean;outgoing?:boolean;skills?:ChatSkill[];task?:boolean;wide?:boolean;mobile?:boolean;time?:string;duration?:string;sending?:boolean;meta?:string;attachments?:(onLongPress?:()=>void)=>ReturnType<typeof View>|null;footerEnd?:()=>JSX.Element|null;onReuse?:()=>void;reuseDisabled?:boolean;hoverActions?:boolean;enter?:boolean;onEntered?:()=>void;initialSkill?:string;expandedSkill?:string;onSkillChange?:(name:string)=>void;repo?:RepoStore;repoRoot?:string;onPreview?:OpenPreviewFn;onAfterNavigate?:()=>void;canvases?:CanvasSummary[];activeCanvasId?:string;onOpenCanvas?:(canvasId:string)=>void;onPreviewCodeBlock?:(code:TextViewCodeBlock)=>void}){
+export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;avatarLabel?:string;badge?:string;body:string;streaming?:boolean;finishing?:boolean;outgoing?:boolean;skills?:ChatSkill[];task?:boolean;wide?:boolean;mobile?:boolean;time?:string;duration?:string;sending?:boolean;meta?:string;attachments?:(onLongPress?:()=>void)=>ReturnType<typeof View>|null;footerEnd?:()=>JSX.Element|null;onReuse?:()=>void;reuseDisabled?:boolean;hoverActions?:boolean;enter?:boolean;onEntered?:()=>void;initialSkill?:string;expandedSkill?:string;onSkillChange?:(name:string)=>void;repo?:RepoStore;repoRoot?:string;onPreview?:OpenPreviewFn;onAfterNavigate?:()=>void;canvases?:CanvasSummary[];activeCanvasId?:string;onOpenCanvas?:(canvasId:string)=>void;onOpenCanvasStage?:(canvasId:string)=>void;onPreviewCodeBlock?:(code:TextViewCodeBlock)=>void}){
+  const openCanvasStage=()=>p.onOpenCanvasStage??(p.repo?(canvasId:string)=>{p.repo!.enterCanvasStage(canvasId);}:undefined);
+  const activeStageCanvasId=()=>p.repo?.mainView()==='canvas'?(p.repo.stageCanvasId()??''):'';
   const localExpandedSkill=linkedSignal(()=>{
     void p.rowKey;
     return untracked(()=>p.initialSkill??'');
@@ -1256,8 +1276,8 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
       </View>
       <ReportBody body={p.body} streaming={p.streaming} finishing={p.finishing} search={search} repo={p.repo} repoRoot={p.repoRoot} onPreview={p.onPreview} onAfterNavigate={p.onAfterNavigate} onPreviewCodeBlock={p.streaming?undefined:p.onPreviewCodeBlock}/>
       {p.attachments?.()}
-      <If when={!!p.canvases?.length && !!p.onOpenCanvas}>
-        <MessageCanvasCards canvases={p.canvases!} activeCanvasId={p.activeCanvasId} mobile={p.mobile} onOpenCanvas={p.onOpenCanvas!}/>
+      <If when={!!p.canvases?.length && (!!p.onOpenCanvas || !!openCanvasStage())}>
+        <MessageCanvasCards canvases={p.canvases!} activeCanvasId={p.activeCanvasId} activeStageCanvasId={activeStageCanvasId()} mobile={p.mobile} onOpenCanvas={p.onOpenCanvas} onOpenCanvasStage={openCanvasStage()}/>
       </If>
       <If when={!p.streaming || !!p.footerEnd}>
         <View testID={tid('message-incoming-footer')} class="self-stretch flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
@@ -1347,9 +1367,9 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
           </If>
         </View>
       </View>
-      <If when={!!p.canvases?.length && !!p.onOpenCanvas}>
+      <If when={!!p.canvases?.length && (!!p.onOpenCanvas || !!openCanvasStage())}>
         <View style={{width:'100%',maxWidth:p.mobile?'100%':'76%',minWidth:0}}>
-          <MessageCanvasCards canvases={p.canvases!} activeCanvasId={p.activeCanvasId} mobile={p.mobile} onOpenCanvas={p.onOpenCanvas!}/>
+          <MessageCanvasCards canvases={p.canvases!} activeCanvasId={p.activeCanvasId} activeStageCanvasId={activeStageCanvasId()} mobile={p.mobile} onOpenCanvas={p.onOpenCanvas} onOpenCanvasStage={openCanvasStage()}/>
         </View>
       </If>
       <If when={!p.mobile || !!p.meta || !!p.time || !!p.footerEnd}>

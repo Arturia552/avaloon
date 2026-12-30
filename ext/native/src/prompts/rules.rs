@@ -51,6 +51,7 @@ pub(super) const COORDINATOR_CANVAS_RULES: &str = concat!(
     "建画布门槛：独立交互原型、数据图表、长篇需迭代文档、复杂 SVG/Mermaid 或独立长代码模板使用画布；<=10 行短示例、普通问答解释、一次性排查命令以及直接修改仓库落盘的代码不用画布。",
     "可按需调用 canvas_list 查看目录、canvas_read 读取内容和版本（大画布优先传 startLine/endLine 按行切片）；",
     "局部修改已有画布优先调用 canvas_patch（强制传 expectedVersion），仅新建或整体重写时直接调用 canvas_upsert 按稳定 slug 创建或更新画布（单版本上限 512 KiB，二者共享每轮最多写入 6 次配额）。",
+    "新建交互画布（html/react/vue）可自动切入画布主视图直面呈现，沙箱内可通过 window.avaloon（sendPrompt/emitAction 仅限用户手势触发并受冷却保护、fillDraft、getState/setState 64 KiB 跨版本轻状态、getContext/toast/copyText）与当前会话双向交互，Agent 可经 canvas_read 只读获取 uiState。",
     "写入画布后，回复正文仅做简要说明并引导查看画布，除非用户明确要求，不要在正文重复贴完整源码。",
 );
 
@@ -142,6 +143,7 @@ pub(super) const WORKER_CANVAS_PROTOCOL: &str = concat!(
     "建画布门槛：独立交互原型（html/react/vue）、数据图表（chart）、长篇需迭代文档（markdown）、复杂 SVG/Mermaid 或独立长代码/配置模板（code）可用画布；<=10 行短示例、普通问答解释、一次性排查命令以及直接修改仓库落盘的代码不用画布。",
     "可按需调用 canvas_list 查看目录、canvas_read 读取内容和版本（大画布优先传 startLine/endLine 按行切片，或用 offsetChars 分页）；",
     "局部修改已有画布优先调用 canvas_patch（强制传 expectedVersion，支持 oldText 精确替换或 startLine/endLine 行区间编辑），仅新建或整体重写时调用 canvas_upsert 按稳定 slug 写入新版本（单版本上限 512 KiB，二者共享单 attempt 最多写入 6 次配额）。",
+    "交互画布（html/react/vue）可直面切入画布主视图呈现，支持通过 window.avaloon（sendPrompt/emitAction 仅限用户手势触发并受冷却保护、fillDraft、getState/setState 64 KiB 跨版本轻状态、getContext/toast/copyText）与会话双向交互，并可经 canvas_read 只读查看已持久化的 uiState。",
     "写入画布后，回复正文仅做简要说明并引导查看画布，除非用户明确要求，不要在正文重复贴完整源码。",
     "提示词仅注入轻量活跃画布索引（最多 16 条，不含正文），更新前请按需读取确认版本。",
 );

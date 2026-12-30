@@ -3,9 +3,11 @@ import {
   type JSX,type WebViewRef
 } from 'nsh';
 import {
-  CANVAS_SANDBOX_HOST,CANVAS_SANDBOX_ORIGIN,SANDBOX_CDN_TIMEOUT_MS,canvasKindLabel,parseSandboxPostMessage,sanitizeSvg,
-  supportsViewportSwitch,wrapHtmlSandbox,wrapMermaidSandbox,wrapReactSandbox,wrapVueSandbox,
-  type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
+  CANVAS_SANDBOX_HOST,CANVAS_SANDBOX_ORIGIN,SANDBOX_CDN_TIMEOUT_MS,canvasKindLabel,
+  formatBridgeAckMessage,formatBridgeContextMessage,formatBridgeStateSyncMessage,formatBridgeThemeMessage,
+  parseSandboxPostMessage,sanitizeSvg,supportsViewportSwitch,
+  wrapHtmlSandbox,wrapMermaidSandbox,wrapReactSandbox,wrapVueSandbox,
+  type BridgeDispatchPlan,type CanvasBridgeAck,type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
 } from '../../../shared/canvas';
 import {bytesToBase64} from '../../../shared/chat';
 import {
@@ -15,6 +17,11 @@ import {
 
 export type SandboxWebCanvasViewProps=SandboxCanvasProps & {
   bottomInset?:number;
+  contextJson?:string|null;
+  stateSyncJson?:string|null;
+  onEvaluateBridgeMessage?:(raw:string)=>BridgeDispatchPlan;
+  onBridgeDispatch?:(plan:BridgeDispatchPlan,reply:(ackJson:string)=>void)=>Promise<void>|void;
+  onRawBridgeMessage?:(raw:string,reply:(ackJson:string)=>void)=>void;
   onExportSvg?:(svg:string)=>void;
   onViewportChange?:(viewport:CanvasViewportMode)=>void;
   onReload?:()=>void;
@@ -99,6 +106,9 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   let lastReportedSvgKey='';
   let lastReportedCompileErrKey='';
   let lastDocTheme:CanvasTheme|null=null;
+  let webViewReady=false;
+  let lastSentContextJson='';
+  let lastSentStateSyncJson='';
 
   function clearLoadWatchdog(){
     if(loadTimeoutTimer!==null){
@@ -115,6 +125,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   const zoom=signal(1);
 
   const isAppKind=computed(()=>p.kind==='react' || p.kind==='vue');
+  const isBridgeKind=computed(()=>p.kind==='html' || p.kind==='react' || p.kind==='vue');
   const isCdnKind=computed(()=>p.kind==='react' || p.kind==='vue' || p.kind==='mermaid');
   const canSwitchViewport=computed(()=>supportsViewportSwitch(p.kind));
   const isMobileViewport=computed(()=>canSwitchViewport() && viewport()==='mobile');
@@ -123,6 +134,23 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     : `${p.kind}\0${p.canvasId}\0${p.version}\0${p.theme}\0${p.content}`
   );
   const effectiveReload=computed(()=>(p.reloadKey??0)+internalReload());
+
+  const resolvedContextJson=computed<string|null>(()=>{
+    if(!isBridgeKind())return null;
+    if(p.contextJson!==undefined)return p.contextJson || null;
+    if(!p.bridgeContext)return null;
+    const ctx=p.viewSurface && p.bridgeContext.viewMode!==p.viewSurface
+      ? {...p.bridgeContext,viewMode:p.viewSurface}
+      : p.bridgeContext;
+    return formatBridgeContextMessage(ctx);
+  });
+
+  const resolvedStateSyncJson=computed<string|null>(()=>{
+    if(!isBridgeKind())return null;
+    if(p.stateSyncJson!==undefined)return p.stateSyncJson || null;
+    if(p.uiState===undefined)return null;
+    return formatBridgeStateSyncMessage(p.uiState);
+  });
 
   const localMermaidCache=signal<{key:string;svg:string}|null>(null);
   const bypassCacheKey=signal<string|null>(null);
@@ -152,12 +180,19 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
 
   effect(()=>{
     void renderSignature();
+    void effectiveReload();
+    webViewReady=false;
+    lastSentContextJson='';
+    lastSentStateSyncJson='';
     svgImageFailed.set(false);
     naturalSvgSize.set(null);
   });
 
   function resetForReload(bumpInternal:boolean){
     clearLoadWatchdog();
+    webViewReady=false;
+    lastSentContextJson='';
+    lastSentStateSyncJson='';
     if(p.kind==='mermaid'){
       bypassCacheKey.set(untracked(renderSignature));
       svgImageFailed.set(false);
@@ -253,10 +288,29 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     }
   });
 
+  function postRawToWebView(json:string){
+    if(disposed || !webViewRef || !json || untracked(loadTimedOut))return;
+    try{webViewRef.postMessage(json);}catch{}
+  }
+
+  function pushBridgeFrames(force=false){
+    if(disposed || !webViewRef || !untracked(isBridgeKind) || untracked(loadTimedOut))return;
+    const ctx=untracked(resolvedContextJson);
+    if(ctx && (force || ctx!==lastSentContextJson)){
+      postRawToWebView(ctx);
+      lastSentContextJson=ctx;
+    }
+    const st=untracked(resolvedStateSyncJson);
+    if(st && (force || st!==lastSentStateSyncJson)){
+      postRawToWebView(st);
+      lastSentStateSyncJson=st;
+    }
+  }
+
   function syncAppTheme(theme:CanvasTheme){
     if(disposed || !webViewRef || !untracked(isAppKind) || untracked(loadTimedOut))return;
     try{
-      webViewRef.postMessage(JSON.stringify({type:'avaloon_theme',theme}));
+      webViewRef.postMessage(formatBridgeThemeMessage(theme));
       lastDocTheme=theme;
     }catch{}
   }
@@ -265,6 +319,20 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     const nextTheme=p.theme;
     if(!isAppKind() || !webViewRef || nextTheme===lastDocTheme)return;
     syncAppTheme(nextTheme);
+  });
+
+  effect(()=>{
+    const ctx=resolvedContextJson();
+    if(!webViewReady || !ctx || ctx===lastSentContextJson)return;
+    postRawToWebView(ctx);
+    lastSentContextJson=ctx;
+  });
+
+  effect(()=>{
+    const st=resolvedStateSyncJson();
+    if(!webViewReady || !st || st===lastSentStateSyncJson)return;
+    postRawToWebView(st);
+    lastSentStateSyncJson=st;
   });
 
   function setViewport(next:CanvasViewportMode){
@@ -296,58 +364,213 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     }
   }
 
-  function handleMessage(e:{data:string}){
-    if(disposed)return;
-    const msg=parseSandboxPostMessage(e.data);
-    if(!msg)return;
-    switch(msg.type){
-      case 'ready':
-        clearLoadWatchdog();
-        batch(()=>{
-          loadTimedOut.set(false);
-          loading.set(false);
-        });
-        if(untracked(isAppKind))syncAppTheme(untracked(()=>p.theme));
-        return;
+  function createReplyForCurrentDocument():(ackJson:string)=>void{
+    const expectedSig=untracked(renderSignature);
+    const expectedReload=untracked(effectiveReload);
+    return (ackJson:string)=>{
+      if(disposed || untracked(renderSignature)!==expectedSig || untracked(effectiveReload)!==expectedReload)return;
+      postRawToWebView(ackJson);
+    };
+  }
+
+  async function dispatchAckedCallback(
+    requestId:string,
+    reply:(ackJson:string)=>void,
+    run:()=>Promise<CanvasBridgeAck>|CanvasBridgeAck
+  ){
+    try{
+      const ack=await run();
+      reply(formatBridgeAckMessage(requestId,ack));
+    }catch(e){
+      const reason=e instanceof Error && e.message?e.message:'宿主处理失败';
+      reply(formatBridgeAckMessage(requestId,{ok:false,status:'rejected',reason}));
+    }
+  }
+
+  function handleReady(){
+    clearLoadWatchdog();
+    batch(()=>{
+      loadTimedOut.set(false);
+      loading.set(false);
+    });
+    webViewReady=true;
+    if(untracked(isAppKind))syncAppTheme(untracked(()=>p.theme));
+    pushBridgeFrames(true);
+  }
+
+  function handleRuntimeError(message:string,line?:number,col?:number){
+    clearLoadWatchdog();
+    loading.set(false);
+    const loc=line!==undefined?(col!==undefined?` (L${line}:${col})`:` (L${line})`):'';
+    runtimeError.set(message+loc);
+    p.onRuntimeError?.(message,line,col);
+  }
+
+  function handleLinkClick(href:string){
+    if(p.onLinkClick)p.onLinkClick(href);
+    else pushToast('沙箱内已拦截外链跳转：'+href,'muted');
+  }
+
+  function handleMermaidSvg(svg:string){
+    if(p.kind!=='mermaid')return;
+    clearLoadWatchdog();
+    batch(()=>{
+      loadTimedOut.set(false);
+      loading.set(false);
+    });
+    const sanitized=sanitizeSvg(svg).svg.trim();
+    if(!sanitized){
+      const err='Mermaid 渲染生成的 SVG 经净化后为空';
+      runtimeError.set(err);
+      p.onRuntimeError?.(err);
+      return;
+    }
+    const sig=untracked(renderSignature);
+    if(untracked(bypassCacheKey)===sig)bypassCacheKey.set(null);
+    localMermaidCache.set({key:sig,svg:sanitized});
+    const reportKey=sig+'\0'+sanitized.length;
+    if(lastReportedSvgKey!==reportKey){
+      lastReportedSvgKey=reportKey;
+      p.onMermaidSvg?.(sanitized);
+    }
+  }
+
+  function handleBridgePlan(plan:BridgeDispatchPlan){
+    switch(plan.action){
+      case 'ignore':
       case 'resize':
         return;
-      case 'runtime_error':{
-        clearLoadWatchdog();
-        loading.set(false);
-        const loc=msg.line!==undefined?(msg.col!==undefined?` (L${msg.line}:${msg.col})`:` (L${msg.line})`):'';
-        runtimeError.set(msg.message+loc);
-        p.onRuntimeError?.(msg.message,msg.line,msg.col);
+      case 'ready':
+        handleReady();
         return;
-      }
-      case 'link_click':
-        if(p.onLinkClick)p.onLinkClick(msg.href);
-        else pushToast('沙箱内已拦截外链跳转：'+msg.href,'muted');
+      case 'runtimeError':
+        handleRuntimeError(plan.text??'沙箱运行错误',plan.line??undefined,plan.col??undefined);
         return;
-      case 'mermaid_svg':{
-        if(p.kind!=='mermaid')return;
-        clearLoadWatchdog();
-        batch(()=>{
-          loadTimedOut.set(false);
-          loading.set(false);
-        });
-        const sanitized=sanitizeSvg(msg.svg).svg.trim();
-        if(!sanitized){
-          const err='Mermaid 渲染生成的 SVG 经净化后为空';
-          runtimeError.set(err);
-          p.onRuntimeError?.(err);
+      case 'linkClick':
+        if(plan.href)handleLinkClick(plan.href);
+        return;
+      case 'mermaidSvg':
+        if(plan.svg)handleMermaidSvg(plan.svg);
+        return;
+      case 'reject':
+        if(plan.ackJson)postRawToWebView(plan.ackJson);
+        return;
+      case 'toast':
+        if(!plan.text)return;
+        if(p.onBridgeDispatch){
+          void p.onBridgeDispatch(plan,createReplyForCurrentDocument());
           return;
         }
-        const sig=untracked(renderSignature);
-        if(untracked(bypassCacheKey)===sig)bypassCacheKey.set(null);
-        localMermaidCache.set({key:sig,svg:sanitized});
-        const reportKey=sig+'\0'+sanitized.length;
-        if(lastReportedSvgKey!==reportKey){
-          lastReportedSvgKey=reportKey;
-          p.onMermaidSvg?.(sanitized);
+        if(p.onBridgeToast)p.onBridgeToast(plan.text,plan.tone??undefined);
+        else pushToast(plan.text,plan.tone??'default');
+        return;
+      case 'fillDraft':
+        if(!plan.text)return;
+        if(p.onBridgeDispatch){
+          void p.onBridgeDispatch(plan,createReplyForCurrentDocument());
+          return;
+        }
+        p.onBridgeFillDraft?.(plan.text);
+        return;
+      case 'copyText':{
+        if(!plan.requestId || !plan.text)return;
+        const reply=createReplyForCurrentDocument();
+        if(p.onBridgeDispatch){
+          void p.onBridgeDispatch(plan,reply);
+          return;
+        }
+        const text=plan.text;
+        if(p.onBridgeCopy){
+          void dispatchAckedCallback(plan.requestId,reply,()=>p.onBridgeCopy!(text));
+        }else{
+          void dispatchAckedCallback(plan.requestId,reply,async()=>{
+            await Clipboard.writeText(text);
+            return {ok:true,status:'copied'};
+          });
+        }
+        return;
+      }
+      case 'persistState':{
+        if(!plan.requestId)return;
+        const reply=createReplyForCurrentDocument();
+        if(p.onBridgeDispatch){
+          void p.onBridgeDispatch(plan,reply);
+          return;
+        }
+        if(!p.onBridgeStateSet){
+          reply(formatBridgeAckMessage(plan.requestId,{ok:false,status:'rejected',reason:'当前视图不支持保存画布状态'}));
+          return;
+        }
+        const state=(plan.state??null) as Record<string,unknown>|null;
+        const replace=plan.replace??undefined;
+        void dispatchAckedCallback(plan.requestId,reply,()=>p.onBridgeStateSet!({
+          state,
+          ...(replace!==undefined?{replace}:{})
+        }));
+        return;
+      }
+      case 'sendPrompt':{
+        if(!plan.requestId || !plan.text)return;
+        const reply=createReplyForCurrentDocument();
+        if(p.onBridgeDispatch){
+          void p.onBridgeDispatch(plan,reply);
+          return;
+        }
+        const text=plan.text;
+        const mode=plan.mode??undefined;
+        if(plan.bridgeAction && p.onBridgeAction){
+          const action=plan.bridgeAction;
+          void dispatchAckedCallback(plan.requestId,reply,()=>p.onBridgeAction!({
+            action,
+            payload:text,
+            ...(mode?{mode}:{}),
+            userActivated:true
+          }));
+        }else if(p.onBridgePrompt){
+          void dispatchAckedCallback(plan.requestId,reply,()=>p.onBridgePrompt!({
+            text,
+            ...(mode?{mode}:{}),
+            userActivated:true
+          }));
+        }else{
+          reply(formatBridgeAckMessage(plan.requestId,{ok:false,status:'rejected',reason:'当前视图不支持向对话发送消息'}));
         }
         return;
       }
     }
+  }
+
+  function handleMessage(e:{data:string}){
+    if(disposed)return;
+    if(p.onEvaluateBridgeMessage || p.stageEngine){
+      const plan=p.onEvaluateBridgeMessage
+        ? p.onEvaluateBridgeMessage(e.data)
+        : p.stageEngine!.evaluateBridgeMessage({
+          raw:e.data,
+          canvasId:p.canvasId,
+          slug:p.slug,
+          kind:p.kind,
+          version:p.version,
+          readOnly:p.bridgeContext?.readOnly??false,
+          offline:false,
+          allowPromptDispatch:Boolean(p.onBridgeDispatch || p.onBridgePrompt || p.onBridgeAction),
+          allowFillDraft:Boolean(p.onBridgeDispatch || p.onBridgeFillDraft),
+          allowStatePersist:Boolean(p.onBridgeDispatch || p.onBridgeStateSet)
+        });
+      handleBridgePlan(plan);
+      return;
+    }
+    const msg=parseSandboxPostMessage(e.data);
+    if(msg){
+      switch(msg.type){
+        case 'ready':handleReady();return;
+        case 'resize':return;
+        case 'runtime_error':handleRuntimeError(msg.message,msg.line,msg.col);return;
+        case 'link_click':handleLinkClick(msg.href);return;
+        case 'mermaid_svg':handleMermaidSvg(msg.svg);return;
+      }
+    }
+    p.onRawBridgeMessage?.(e.data,createReplyForCurrentDocument());
   }
 
   function handleWebViewError(e:{message:string;code?:string}){
@@ -451,6 +674,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
         if(!disposed){
           if(!untracked(isCdnKind))loading.set(false);
           if(untracked(isAppKind))syncAppTheme(untracked(()=>p.theme));
+          pushBridgeFrames(false);
         }
       }}
       onError={handleWebViewError}/>;

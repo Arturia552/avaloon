@@ -17,6 +17,7 @@ import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalCl
 import {
   registerNativeEngines,
   type NativeCanvasEngine,
+  type NativeCanvasStageEngineConstructor,
   type NativePetDesktopSensor,
   type NativePetSimulationEngineConstructor
 } from '../shared/nativeEngines';
@@ -34,9 +35,13 @@ const petNative=workbenchNative as typeof workbenchNative & {
   PetSimulationEngine?:NativePetSimulationEngineConstructor;
   PetDesktopSensor?:NativePetDesktopSensor;
 };
-const CanvasEngine=(workbenchNative as unknown as {CanvasEngine?:NativeCanvasEngine}).CanvasEngine;
+const canvasNative=workbenchNative as unknown as {
+  CanvasEngine?:NativeCanvasEngine;
+  CanvasStageEngine?:NativeCanvasStageEngineConstructor;
+};
 registerNativeEngines({
-  CanvasEngine,
+  CanvasEngine:canvasNative.CanvasEngine,
+  CanvasStageEngine:canvasNative.CanvasStageEngine,
   DiffIndex,
   FederationSnapshotStore,
   SkillCatalog,

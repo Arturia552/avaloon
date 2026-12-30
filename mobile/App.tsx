@@ -4,6 +4,7 @@ import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalCl
 import {
   registerNativeEngines,
   type NativeCanvasEngine,
+  type NativeCanvasStageEngineConstructor,
   type NativePetSimulationEngineConstructor
 } from '../shared/nativeEngines';
 import {Action,captionClass,headingClass,restoreAppFontScale,space} from '../shared/ui';
@@ -13,9 +14,13 @@ import {createTextShares} from './TextShares';
 const petMobileNative=mobileNative as typeof mobileNative & {
   PetSimulationEngine?:NativePetSimulationEngineConstructor;
 };
-const CanvasEngine=(mobileNative as unknown as {CanvasEngine?:NativeCanvasEngine}).CanvasEngine;
+const canvasMobileNative=mobileNative as unknown as {
+  CanvasEngine?:NativeCanvasEngine;
+  CanvasStageEngine?:NativeCanvasStageEngineConstructor;
+};
 registerNativeEngines({
-  CanvasEngine,
+  CanvasEngine:canvasMobileNative.CanvasEngine,
+  CanvasStageEngine:canvasMobileNative.CanvasStageEngine,
   DiffIndex,
   FederationSnapshotStore,
   SkillCatalog,

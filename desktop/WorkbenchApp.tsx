@@ -1,6 +1,7 @@
 import {batch,cleanup,computed,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type JSX,type ViewRef} from 'nsh';
 import {Menu as DesktopMenu,isAvailable as desktopAvailable} from 'nsh/desktop';
 import {authAccountFingerprint,isAuthLoginActive,type AuthLoginMethod,type AuthProviderId,type AuthStatusSnapshot,type ProviderAuthStatus} from '../shared/auth';
+import {supportsViewportSwitch} from '../shared/canvas';
 import type {NotificationLink,RemotePeerSummary} from '../shared/remote-protocol';
 import type {RequestFn} from '../shared/request';
 import {
@@ -461,7 +462,13 @@ export function WorkbenchApp(p:{
       onJumpToCanvas:({root,canvasId,requirement})=>{
         const cur=activeStore();
         const openTarget=()=>{
-          cur.openCanvasInspector(canvasId);
+          const target=canvasId?cur.canvases().find(item=>item.id===canvasId):undefined;
+          const interactive=!!target && supportsViewportSwitch(target.kind);
+          if(cur.mainView()==='canvas' || mobile || interactive){
+            cur.enterCanvasStage(canvasId);
+          }else{
+            cur.openCanvasInspector(canvasId);
+          }
         };
         const needSwitch=(root && cur.activeRepo()!==root && cur.repos().includes(root))
           || (requirement && cur.requirement()!==requirement);
@@ -1183,6 +1190,22 @@ export function WorkbenchApp(p:{
       disabled:()=>mobile || (!terminalOpen() && !canTerminal()),
       run:toggleTerminal
     },
+    toggleCanvasStage:{
+      label:()=>activeStore().mainView()==='canvas'?'切回对话视图':'切换画布主视图',
+      shortcut:'mod+shift+a',
+      disabled:()=>{
+        const cur=activeStore();
+        return !cur.requirement() || (!cur.hasSessionCanvases() && cur.mainView()!=='canvas');
+      },
+      run:()=>{
+        if(anyModalOpen())return;
+        const cur=activeStore();
+        if(!cur.requirement())return;
+        if(!cur.hasSessionCanvases() && cur.mainView()!=='canvas')return;
+        if(mobile && terminalOpen())terminalOpen.set(false);
+        cur.toggleCanvasStage();
+      }
+    },
     openRuntime:{
       label:()=>multiTab()?'设置…':'运行环境',
       shortcut:'mod+,',
@@ -1209,6 +1232,7 @@ export function WorkbenchApp(p:{
       else if(drawer())drawer.set(false);
       else if(terminalOpen())terminalOpen.set(false);
       else if(visibleInspector() && cur.stepBackInspector())return true;
+      else if(mobile && cur.mainView()==='canvas'){cur.exitCanvasStage(true);return true;}
       else if(cur.messageSearch().length)cur.messageSearch.set([]);
       else return false;
       return true;
@@ -1298,6 +1322,7 @@ export function WorkbenchApp(p:{
           {label:commands.openSearch.label,shortcut:composing?undefined:commands.openSearch.shortcut,onSelect:commands.openSearch.run},
           {label:commands.toggleRail.label(),shortcut:composing?undefined:commands.toggleRail.shortcut,onSelect:commands.toggleRail.run},
           {label:commands.toggleTerminal.label(),shortcut:composing?undefined:commands.toggleTerminal.shortcut,disabled:commands.toggleTerminal.disabled(),onSelect:commands.toggleTerminal.run},
+          {label:commands.toggleCanvasStage.label(),shortcut:composing?undefined:commands.toggleCanvasStage.shortcut,disabled:commands.toggleCanvasStage.disabled(),onSelect:commands.toggleCanvasStage.run},
           {type:'separator'},
           {role:'toggleFullScreen'}
         ]
@@ -1346,6 +1371,7 @@ export function WorkbenchApp(p:{
       [commands.openSearch.shortcut]:commands.openSearch.run,
       [commands.newRequirement.shortcut]:commands.newRequirement.run,
       [commands.toggleRail.shortcut]:commands.toggleRail.run,
+      [commands.toggleCanvasStage.shortcut]:commands.toggleCanvasStage.run,
       [commands.openRuntime.shortcut]:commands.openRuntime.run
     },{when:'always'});
     const stopTerminal=mobile
@@ -1543,16 +1569,30 @@ export function WorkbenchApp(p:{
         run:()=>{cur.toggleSourceInspector();}
       });
     }
-    if(rid && (cur.hasSessionCanvases() || cur.activeInspector()?.kind==='canvas')){
-      const inCanvas=cur.activeInspector()?.kind==='canvas';
+    if(rid && (cur.hasSessionCanvases() || cur.mainView()==='canvas' || cur.activeInspector()?.kind==='canvas')){
+      const inStage=cur.mainView()==='canvas';
       list.push({
-        id:'toggle-canvas',
-        label:inCanvas?'收起画布':'打开画布',
-        description:'查看当前会话的文档、代码、SVG、图表、Mermaid 与 HTML 画布产物',
-        icon:'panelRight',
-        keywords:['canvas','artifact','preview','mermaid','chart','画布','预览','产物'],
-        run:()=>{if(inCanvas)cur.closeInspector();else cur.openCanvasInspector();}
+        id:'toggle-canvas-stage',
+        label:inStage?'切回对话视图':'切换画布主视图',
+        description:inStage
+          ? '退出画布主视图，回到协调员对话时间线'
+          : '在主区直面交互当前会话的画布产物（宽屏支持与右侧检查器并排）',
+        icon:inStage?'chat':'expand',
+        shortcut:commands.toggleCanvasStage.shortcut,
+        keywords:['canvas','stage','artifact','chat','view','画布','主视图','交互','对话','切换'],
+        run:commands.toggleCanvasStage.run
       });
+      if(!inStage){
+        const inCanvas=cur.activeInspector()?.kind==='canvas';
+        list.push({
+          id:'toggle-canvas',
+          label:inCanvas?'收起侧栏画布':'在侧栏打开画布',
+          description:'在右侧检查器查看当前会话的文档、代码、SVG、图表、Mermaid 与 HTML 画布产物',
+          icon:'panelRight',
+          keywords:['canvas','artifact','preview','inspector','mermaid','chart','画布','侧栏','检查器','预览'],
+          run:()=>{if(inCanvas)cur.closeInspector();else cur.openCanvasInspector();}
+        });
+      }
     }
     if(rid){
       const inBoard=cur.activeInspector()?.kind==='board';

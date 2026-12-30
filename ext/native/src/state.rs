@@ -624,6 +624,7 @@ const CANVAS_SCHEMA_133_SQL: &str = r#"CREATE TABLE IF NOT EXISTS session_canvas
     source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    ui_state TEXT,
     UNIQUE(requirement,slug)
  ) STRICT;
  CREATE INDEX IF NOT EXISTS session_canvases_session ON session_canvases(requirement,archived,pinned DESC,updated_at DESC);
@@ -734,6 +735,7 @@ CREATE TABLE session_canvases_new(
     source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    ui_state TEXT,
     UNIQUE(requirement,slug)
 ) STRICT;
 INSERT INTO session_canvases_new(
@@ -1359,6 +1361,9 @@ impl State {
             tx.execute_batch(
                 "ALTER TABLE messages ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0",
             )?;
+        }
+        if !tx.column_exists(None, "session_canvases", "ui_state")? {
+            tx.execute_batch("ALTER TABLE session_canvases ADD COLUMN ui_state TEXT")?;
         }
         tx.execute_batch(
             "DROP TABLE IF EXISTS design_assets; DROP TABLE IF EXISTS design_projects; DROP TABLE IF EXISTS retrospectives;",

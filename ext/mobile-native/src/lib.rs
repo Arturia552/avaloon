@@ -611,6 +611,7 @@ fn native(registry: &mut Registry) {
     registry.class::<snapshot_engine::FederationSnapshotStore>();
     registry.class::<terminal_engine::TerminalClientEngine>();
     registry.class::<pet_engine::PetSimulationEngine>();
+    registry.class::<canvas_engine::CanvasStageEngine>();
 }
 
 #[cfg(test)]

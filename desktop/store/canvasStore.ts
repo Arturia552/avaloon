@@ -1,8 +1,10 @@
 import {batch,cleanup,computed,signal,untracked} from 'nsh';
 import {
   CANVAS_ROUTES,
+  mergeCanvasUiState,
   type CanvasActionKind,
   type CanvasActionResponse,
+  type CanvasBridgeAck,
   type CanvasCacheSvgResponse,
   type CanvasDetail,
   type CanvasExportRepoRequest,
@@ -15,6 +17,8 @@ import {
   type CanvasPatchRequest,
   type CanvasPatchResponse,
   type CanvasSaveRequest,
+  type CanvasStateRequest,
+  type CanvasStateResponse,
   type CanvasSummary,
   type CanvasTheme
 } from '../../shared/canvas';
@@ -22,6 +26,7 @@ import {errorCode,formatAccessError,isAbortError,type RequestFn} from '../../sha
 import type {RepoSnapshot,StoreNotifyFn} from './repoTypes';
 
 const MAX_CANVAS_DETAIL_CACHE=32;
+const UI_STATE_DEBOUNCE_MS=120;
 const EMPTY_CANVASES:CanvasSummary[]=[];
 
 export type CanvasSaveInput=Omit<CanvasSaveRequest,'root'|'requirement'>;
@@ -29,6 +34,7 @@ export type CanvasPatchInput=Omit<CanvasPatchRequest,'root'|'requirement'>;
 export type CanvasInlineEditInput=Omit<CanvasInlineEditRequest,'root'|'requirement'>;
 export type CanvasInlineEditCancelInput=Omit<CanvasInlineEditCancelRequest,'root'|'requirement'>;
 export type CanvasExportRepoInput=Omit<CanvasExportRepoRequest,'root'|'requirement'>;
+export type CanvasUiStateSetOptions={replace?:boolean;debounceMs?:number};
 
 export type CanvasExportRepoResult=
   | {status:'exported';response:CanvasExportRepoResponse}
@@ -43,6 +49,7 @@ export type CanvasStoreDeps={
   requirement:()=>string;
   snapshot:()=>RepoSnapshot|null;
   disconnected:()=>boolean;
+  readOnly?:()=>boolean;
   patchStoredSnapshot:(root:string,patch:(snap:RepoSnapshot)=>RepoSnapshot)=>void;
   refresh:(root?:string)=>Promise<void>;
   notify?:StoreNotifyFn;
@@ -95,8 +102,19 @@ function toDetail(patched:CanvasPatchResponse):CanvasDetail{
     version:patched.version,
     content:patched.content,
     ...(patched.renderedSvg!==undefined?{renderedSvg:patched.renderedSvg}:{}),
+    ...(patched.uiState!==undefined?{uiState:patched.uiState}:{}),
     versions:patched.versions
   };
+}
+
+function normalizeUiState(value:unknown):Record<string,unknown>|null{
+  return value && typeof value==='object' && !Array.isArray(value)
+    ? value as Record<string,unknown>
+    : null;
+}
+
+function canvasScopeKey(root:string,requirement:string,canvasId:string):string{
+  return `${root}\0${requirement}\0${canvasId}`;
 }
 
 function isInlineEditCancelledError(err:unknown):boolean{
@@ -119,9 +137,34 @@ type ActiveInlineEdit={
   requestId:string;
 };
 
+type PendingUiStateBatch={
+  state:Record<string,unknown>|null;
+  replace:boolean;
+  rollbackState:Record<string,unknown>|null;
+  resolvers:Array<(ack:CanvasBridgeAck)=>void>;
+};
+
+type CanvasUiStateWriter={
+  root:string;
+  requirement:string;
+  canvasId:string;
+  timer:ReturnType<typeof setTimeout>|null;
+  inFlight:boolean;
+  ctrl:AbortController|null;
+  active:PendingUiStateBatch|null;
+  pending:PendingUiStateBatch|null;
+};
+
+function resolveUiStateBatch(pendingBatch:PendingUiStateBatch|null,ack:CanvasBridgeAck){
+  if(!pendingBatch)return;
+  for(const resolve of pendingBatch.resolvers)resolve(ack);
+  pendingBatch.resolvers.length=0;
+}
+
 export function createCanvasStore(deps:CanvasStoreDeps){
   const detailCache=signal<Record<string,CanvasDetail>>({});
   const detailOrder:string[]=[];
+  const uiStates=signal<Record<string,Record<string,unknown>|null>>({});
   const archivedLists=signal<Record<string,CanvasSummary[]>>({});
   const loadingKeys=signal<Record<string,boolean>>({});
   const detailErrors=signal<Record<string,string>>({});
@@ -134,6 +177,7 @@ export function createCanvasStore(deps:CanvasStoreDeps){
 
   const inFlight=new Map<string,Promise<CanvasDetail|null>>();
   const inlineEditControllers=new Map<string,ActiveInlineEdit>();
+  const stateWriters=new Map<string,CanvasUiStateWriter>();
   const controllers=new Set<AbortController>();
   let inlineEditSeq=0;
   let disposed=false;
@@ -176,6 +220,248 @@ export function createCanvasStore(deps:CanvasStoreDeps){
       }
     }
     if(changed)detailCache.set(next);
+  }
+
+  function setUiStateSignal(key:string,nextState:Record<string,unknown>|null){
+    const cur=untracked(uiStates);
+    const prev=cur[key]??null;
+    if(prev===nextState)return;
+    if(prev && nextState){
+      try{if(JSON.stringify(prev)===JSON.stringify(nextState))return;}catch{}
+    }
+    uiStates.set({...cur,[key]:nextState});
+  }
+
+  function syncUiStateFromDetail(root:string,rid:string,detail:CanvasDetail){
+    const key=canvasScopeKey(root,rid,detail.id);
+    const writer=stateWriters.get(key);
+    if(writer && (writer.inFlight || writer.pending))return;
+    setUiStateSignal(key,normalizeUiState(detail.uiState));
+  }
+
+  function cancelUiStateWriter(key:string,reason:string){
+    const writer=stateWriters.get(key);
+    if(!writer)return;
+    stateWriters.delete(key);
+    if(writer.timer!==null){
+      clearTimeout(writer.timer);
+      writer.timer=null;
+    }
+    if(writer.ctrl){
+      writer.ctrl.abort();
+      writer.ctrl=null;
+    }
+    const ack:CanvasBridgeAck={ok:false,status:'rejected',reason};
+    resolveUiStateBatch(writer.active,ack);
+    writer.active=null;
+    resolveUiStateBatch(writer.pending,ack);
+    writer.pending=null;
+  }
+
+  function removeUiState(root:string,rid:string,canvasId:string){
+    const key=canvasScopeKey(root,rid,canvasId);
+    cancelUiStateWriter(key,'画布已删除');
+    const cur=untracked(uiStates);
+    if(!(key in cur))return;
+    const next={...cur};
+    delete next[key];
+    uiStates.set(next);
+  }
+
+  function getUiState(canvasId:string):Record<string,unknown>|null{
+    const root=deps.activeRepo(),rid=deps.requirement();
+    if(!root || !rid || !canvasId)return null;
+    return uiStates()[canvasScopeKey(root,rid,canvasId)]??null;
+  }
+
+  async function flushUiStateWriter(key:string):Promise<void>{
+    const writer=stateWriters.get(key);
+    if(!writer || writer.inFlight)return;
+    const pendingBatch=writer.pending;
+    if(!pendingBatch){
+      if(writer.timer===null)stateWriters.delete(key);
+      return;
+    }
+    writer.pending=null;
+    if(disposed || deps.isClosed()){
+      stateWriters.delete(key);
+      resolveUiStateBatch(pendingBatch,{ok:false,status:'rejected',reason:'当前画布不可用'});
+      return;
+    }
+    if(deps.readOnly?.()){
+      if(stateWriters.get(key)===writer && !writer.pending){
+        setUiStateSignal(key,pendingBatch.rollbackState);
+        stateWriters.delete(key);
+      }
+      resolveUiStateBatch(pendingBatch,{ok:false,status:'rejected',reason:'当前会话为只读模式，无法保存画布状态'});
+      return;
+    }
+    if(deps.disconnected()){
+      if(stateWriters.get(key)===writer && !writer.pending){
+        setUiStateSignal(key,pendingBatch.rollbackState);
+        stateWriters.delete(key);
+      }
+      resolveUiStateBatch(pendingBatch,{ok:false,status:'rejected',reason:'当前处于离线状态，无法保存画布状态'});
+      return;
+    }
+
+    const ctrl=trackController();
+    writer.inFlight=true;
+    writer.ctrl=ctrl;
+    writer.active=pendingBatch;
+    try{
+      const payload:CanvasStateRequest={
+        root:writer.root,
+        requirement:writer.requirement,
+        canvasId:writer.canvasId,
+        state:pendingBatch.state,
+        ...(pendingBatch.replace?{replace:true}:{})
+      };
+      const res=await deps.request<CanvasStateResponse>(
+        CANVAS_ROUTES.state,
+        payload,
+        {signal:ctrl.signal}
+      );
+      if(disposed || deps.isClosed() || stateWriters.get(key)!==writer){
+        resolveUiStateBatch(pendingBatch,{ok:false,status:'rejected',reason:'画布状态提交已取消'});
+        return;
+      }
+      const confirmed=normalizeUiState(res?.uiState);
+      if(writer.pending){
+        writer.pending.rollbackState=confirmed;
+      }else{
+        setUiStateSignal(key,confirmed);
+      }
+      resolveUiStateBatch(pendingBatch,{ok:true,status:'saved',state:confirmed});
+    }catch(e){
+      const reason=isAbortError(e)?'画布状态提交已取消':formatAccessError(e,'保存画布状态失败');
+      if(!disposed && stateWriters.get(key)===writer){
+        if(writer.pending){
+          writer.pending.rollbackState=pendingBatch.rollbackState;
+        }else{
+          setUiStateSignal(key,pendingBatch.rollbackState);
+        }
+      }
+      resolveUiStateBatch(pendingBatch,{ok:false,status:'rejected',reason});
+    }finally{
+      releaseController(ctrl);
+      if(writer.ctrl===ctrl)writer.ctrl=null;
+      writer.active=null;
+      writer.inFlight=false;
+      if(stateWriters.get(key)===writer){
+        if(writer.pending){
+          if(writer.timer===null)void flushUiStateWriter(key);
+        }else if(writer.timer===null){
+          stateWriters.delete(key);
+        }
+      }
+    }
+  }
+
+  function setUiState(
+    canvasId:string,
+    state:Record<string,unknown>|null,
+    opts?:CanvasUiStateSetOptions
+  ):Promise<CanvasBridgeAck>{
+    const root=deps.activeRepo(),rid=deps.requirement();
+    if(disposed || deps.isClosed() || !root || !rid || !canvasId){
+      return Promise.resolve({ok:false,status:'rejected',reason:'当前画布不可用'});
+    }
+    if(deps.readOnly?.()){
+      return Promise.resolve({ok:false,status:'rejected',reason:'当前会话为只读模式，无法保存画布状态'});
+    }
+    if(deps.disconnected()){
+      return Promise.resolve({ok:false,status:'rejected',reason:'当前处于离线状态，无法保存画布状态'});
+    }
+
+    const key=canvasScopeKey(root,rid,canvasId);
+    const current=untracked(uiStates)[key]??null;
+    const replace=!!opts?.replace;
+    const merged=mergeCanvasUiState(current,state,replace);
+    if(!merged.ok){
+      return Promise.resolve({ok:false,status:'rejected',reason:merged.error || '画布状态校验失败'});
+    }
+    const nextOptimistic=normalizeUiState(merged.state);
+
+    let writer=stateWriters.get(key);
+    if(!writer){
+      writer={
+        root,
+        requirement:rid,
+        canvasId,
+        timer:null,
+        inFlight:false,
+        ctrl:null,
+        active:null,
+        pending:null
+      };
+      stateWriters.set(key,writer);
+    }
+
+    if(!writer.pending){
+      let batchState:Record<string,unknown>|null=null;
+      let batchReplace=replace;
+      if(state===null){
+        batchState=null;
+        batchReplace=true;
+      }else if(replace){
+        batchState=nextOptimistic;
+        batchReplace=true;
+      }else{
+        const cloned=mergeCanvasUiState(null,state,true);
+        if(!cloned.ok){
+          return Promise.resolve({ok:false,status:'rejected',reason:cloned.error || '画布状态校验失败'});
+        }
+        batchState=normalizeUiState(cloned.state);
+      }
+      writer.pending={
+        state:batchState,
+        replace:batchReplace,
+        rollbackState:current,
+        resolvers:[]
+      };
+    }else if(state===null){
+      writer.pending.state=null;
+      writer.pending.replace=true;
+    }else if(replace){
+      writer.pending.state=nextOptimistic;
+      writer.pending.replace=true;
+    }else if(writer.pending.state===null && writer.pending.replace){
+      const rebased=mergeCanvasUiState(null,state,true);
+      if(!rebased.ok){
+        return Promise.resolve({ok:false,status:'rejected',reason:rebased.error || '画布状态校验失败'});
+      }
+      writer.pending.state=normalizeUiState(rebased.state);
+    }else{
+      const coalesced=mergeCanvasUiState(writer.pending.state,state,false);
+      if(!coalesced.ok){
+        return Promise.resolve({ok:false,status:'rejected',reason:coalesced.error || '画布状态校验失败'});
+      }
+      writer.pending.state=normalizeUiState(coalesced.state);
+    }
+
+    setUiStateSignal(key,nextOptimistic);
+
+    const promise=new Promise<CanvasBridgeAck>(resolve=>{
+      writer!.pending!.resolvers.push(resolve);
+    });
+
+    const delay=opts?.debounceMs!==undefined?Math.max(0,opts.debounceMs):UI_STATE_DEBOUNCE_MS;
+    if(writer.timer!==null){
+      clearTimeout(writer.timer);
+      writer.timer=null;
+    }
+    if(delay===0){
+      if(!writer.inFlight)void flushUiStateWriter(key);
+    }else{
+      writer.timer=setTimeout(()=>{
+        if(stateWriters.get(key)!==writer)return;
+        writer.timer=null;
+        if(!writer.inFlight)void flushUiStateWriter(key);
+      },delay);
+    }
+
+    return promise;
   }
 
   function patchCanvasSummaryInSnapshot(root:string,summary:CanvasSummary|null,removedId?:string){
@@ -304,6 +590,7 @@ export function createCanvasStore(deps:CanvasStoreDeps){
         batch(()=>{
           putDetail(resolvedKey,detail);
           if(resolvedKey!==key)putDetail(key,detail);
+          syncUiStateFromDetail(root,rid,detail);
           const nextErrs={...untracked(detailErrors)};
           delete nextErrs[key];
           delete nextErrs[resolvedKey];
@@ -348,6 +635,7 @@ export function createCanvasStore(deps:CanvasStoreDeps){
         putDetail(detailCacheKey(root,rid,detail.id,detail.version,undefined),detail);
         putDetail(detailCacheKey(root,rid,detail.id,detail.version,'light'),detail);
         putDetail(detailCacheKey(root,rid,detail.id,detail.version,'dark'),detail);
+        syncUiStateFromDetail(root,rid,detail);
         patchCanvasSummaryInSnapshot(root,summary);
         const scope=sessionScopeKey(root,rid);
         const archived=untracked(archivedLists)[scope];
@@ -391,6 +679,7 @@ export function createCanvasStore(deps:CanvasStoreDeps){
         putDetail(detailCacheKey(root,rid,detail.id,detail.version,undefined),detail);
         putDetail(detailCacheKey(root,rid,detail.id,detail.version,'light'),detail);
         putDetail(detailCacheKey(root,rid,detail.id,detail.version,'dark'),detail);
+        syncUiStateFromDetail(root,rid,detail);
         patchCanvasSummaryInSnapshot(root,summary);
         const scope=sessionScopeKey(root,rid);
         const archived=untracked(archivedLists)[scope];
@@ -537,6 +826,9 @@ export function createCanvasStore(deps:CanvasStoreDeps){
         if(action==='delete' || action==='restore_version'){
           removeCanvasFromCache(root,rid,canvasId);
         }
+        if(action==='delete'){
+          removeUiState(root,rid,canvasId);
+        }
         patchCanvasSummaryInSnapshot(root,action==='delete'?null:updated,canvasId);
         const scope=sessionScopeKey(root,rid);
         const archived=untracked(archivedLists)[scope];
@@ -636,6 +928,7 @@ export function createCanvasStore(deps:CanvasStoreDeps){
   function clear(){
     const activeInlineEdits=[...inlineEditControllers.values()];
     inlineEditControllers.clear();
+    for(const key of [...stateWriters.keys()])cancelUiStateWriter(key,'画布缓存已清理');
     for(const ctrl of controllers)ctrl.abort();
     controllers.clear();
     if(!deps.disconnected()){
@@ -652,6 +945,7 @@ export function createCanvasStore(deps:CanvasStoreDeps){
     detailOrder.length=0;
     batch(()=>{
       detailCache.set({});
+      uiStates.set({});
       archivedLists.set({});
       loadingKeys.set({});
       detailErrors.set({});
@@ -676,6 +970,9 @@ export function createCanvasStore(deps:CanvasStoreDeps){
     isDetailLoading,
     detailError,
     loadDetail,
+    uiStates,
+    getUiState,
+    setUiState,
     save,
     patch,
     inlineEdit,

@@ -5,7 +5,8 @@ import {
 import {isAvailable as desktopAvailable,Window} from 'nsh/desktop';
 import {
   canvasKindLabel,isWebSandboxKind,supportsViewportSwitch,
-  type CanvasKind,type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
+  type BridgeDispatchPlan,type CanvasBridgeContext,type CanvasKind,type CanvasStageEngineHandle,
+  type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
 } from '../../../shared/canvas';
 import {
   Action,AppScroll,AppTab,AppTabs,TitleBar,Toolbar,
@@ -27,6 +28,11 @@ export type CanvasStandaloneWindowProps={
   version:number;
   content:string;
   renderedSvg?:string|null;
+  uiState?:Record<string,unknown>|null;
+  bridgeContext?:CanvasBridgeContext|null;
+  contextJson?:string|null;
+  stateSyncJson?:string|null;
+  stageEngine?:CanvasStageEngineHandle|null;
   theme?:CanvasTheme;
   onClose:()=>void;
   onRuntimeError?:(message:string,line?:number,col?:number)=>void;
@@ -34,6 +40,15 @@ export type CanvasStandaloneWindowProps={
   onMermaidSvg?:(svg:string)=>void;
   onExportSvg?:(svg:string)=>void;
   onQuoteToChat?:()=>void;
+  onEvaluateBridgeMessage?:(raw:string)=>BridgeDispatchPlan;
+  onBridgeDispatch?:(plan:BridgeDispatchPlan,reply:(ackJson:string)=>void)=>Promise<void>|void;
+  onRawBridgeMessage?:(raw:string,reply:(ackJson:string)=>void)=>void;
+  onBridgePrompt?:SandboxCanvasProps['onBridgePrompt'];
+  onBridgeFillDraft?:SandboxCanvasProps['onBridgeFillDraft'];
+  onBridgeAction?:SandboxCanvasProps['onBridgeAction'];
+  onBridgeToast?:SandboxCanvasProps['onBridgeToast'];
+  onBridgeCopy?:SandboxCanvasProps['onBridgeCopy'];
+  onBridgeStateSet?:SandboxCanvasProps['onBridgeStateSet'];
   renderBody?:()=>JSX.Element;
 };
 
@@ -48,6 +63,11 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
   const isSandboxKind=computed(()=>isWebSandboxKind(p.kind));
   const hasViewportSwitch=computed(()=>supportsViewportSwitch(p.kind));
   const windowTitle=computed(()=>`${p.title} (v${p.version}) - Avaloon 画布`);
+  const standaloneBridgeContext=computed<CanvasBridgeContext|null>(()=>{
+    if(!p.bridgeContext)return null;
+    if(p.bridgeContext.viewMode==='standalone')return p.bridgeContext;
+    return {...p.bridgeContext,viewMode:'standalone'};
+  });
 
   return <If when={p.open}>
     <Window
@@ -121,6 +141,12 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
                   version={p.version}
                   content={p.content}
                   renderedSvg={p.renderedSvg}
+                  uiState={p.uiState}
+                  viewSurface="standalone"
+                  bridgeContext={standaloneBridgeContext()}
+                  contextJson={p.contextJson}
+                  stateSyncJson={p.stateSyncJson}
+                  stageEngine={p.stageEngine}
                   theme={resolvedTheme()}
                   viewport={viewport()}
                   reloadKey={reloadKey()}
@@ -129,7 +155,16 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
                   onRuntimeError={p.onRuntimeError}
                   onLinkClick={p.onLinkClick}
                   onMermaidSvg={p.onMermaidSvg}
-                  onExportSvg={p.onExportSvg}/>
+                  onExportSvg={p.onExportSvg}
+                  onEvaluateBridgeMessage={p.onEvaluateBridgeMessage}
+                  onBridgeDispatch={p.onBridgeDispatch}
+                  onRawBridgeMessage={p.onRawBridgeMessage}
+                  onBridgePrompt={p.onBridgePrompt}
+                  onBridgeFillDraft={p.onBridgeFillDraft}
+                  onBridgeAction={p.onBridgeAction}
+                  onBridgeToast={p.onBridgeToast}
+                  onBridgeCopy={p.onBridgeCopy}
+                  onBridgeStateSet={p.onBridgeStateSet}/>
               </If>
             }>
               {render=>render()()}

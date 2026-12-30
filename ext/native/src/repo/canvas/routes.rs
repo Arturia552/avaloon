@@ -7,7 +7,8 @@ use super::{
     },
     store::{
         apply_canvas_action, cache_rendered_svg, export_canvas_detail_to_repo, get_canvas,
-        list_canvases, normalize_export_relative_path, patch_canvas, upsert_canvas,
+        get_canvas_ui_state, list_canvases, normalize_export_relative_path, patch_canvas,
+        set_canvas_ui_state, upsert_canvas,
     },
     types::{
         CanvasAction, CanvasAuthorKind, CanvasKind, CanvasPatchEdit, CanvasTheme,
@@ -23,6 +24,7 @@ pub(crate) const LIST_ROUTE: &str = "/canvas/list";
 pub(crate) const GET_ROUTE: &str = "/canvas/get";
 pub(crate) const SAVE_ROUTE: &str = "/canvas/save";
 pub(crate) const PATCH_ROUTE: &str = "/canvas/patch";
+pub(crate) const STATE_ROUTE: &str = "/canvas/state";
 pub(crate) const ACTION_ROUTE: &str = "/canvas/action";
 pub(crate) const CACHE_SVG_ROUTE: &str = "/canvas/cache-svg";
 pub(crate) const EXPORT_REPO_ROUTE: &str = "/canvas/export-repo";
@@ -34,6 +36,7 @@ pub(crate) fn is_route(path: &str) -> bool {
             | GET_ROUTE
             | SAVE_ROUTE
             | PATCH_ROUTE
+            | STATE_ROUTE
             | ACTION_ROUTE
             | CACHE_SVG_ROUTE
             | EXPORT_REPO_ROUTE
@@ -155,6 +158,18 @@ pub(crate) fn handle_route(st: &Arc<State>, route: &str, body: &Value) -> Result
             };
             let patched = st.write(root, |db| patch_canvas(db, root, requirement, &input))?;
             Ok(serde_json::to_value(patched)?)
+        }
+        STATE_ROUTE => {
+            let canvas_id = required_nonempty(body, "canvasId")?;
+            let replace = optional_bool(body, "replace")?.unwrap_or(false);
+            let result = match body.get("state") {
+                None => st
+                    .read_snapshot(|db| get_canvas_ui_state(db, root, requirement, canvas_id))?,
+                Some(patch) => st.write_silent(|db| {
+                    set_canvas_ui_state(db, root, requirement, canvas_id, patch, replace)
+                })?,
+            };
+            Ok(serde_json::to_value(result)?)
         }
         ACTION_ROUTE => {
             let canvas_id = required_nonempty(body, "canvasId")?;

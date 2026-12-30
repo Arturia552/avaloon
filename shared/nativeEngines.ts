@@ -506,6 +506,161 @@ export interface NativeSnapshotEngine{
 }
 
 export type NativeCanvasTheme='light'|'dark';
+export type NativeCanvasKind='markdown'|'code'|'svg'|'chart'|'mermaid'|'html'|'react'|'vue';
+export type NativeCanvasAuthorKind='coordinator'|'native'|'worker'|'user';
+export type NativeCanvasMainView='chat'|'canvas';
+export type NativeCanvasViewSurface='stage'|'inspector'|'standalone';
+export type NativeCanvasBridgePromptMode='queue'|'interrupt';
+export type NativeCanvasBridgeToastTone='default'|'success'|'warning'|'danger';
+export type NativeCanvasBridgeAckStatus='sent'|'queued'|'saved'|'copied'|'rejected';
+export type NativeCanvasAutoPresentAction='none'|'enterStage'|'openInspector';
+export type NativeBridgeDispatchAction=
+  |'ignore'
+  |'ready'
+  |'resize'
+  |'runtimeError'
+  |'linkClick'
+  |'mermaidSvg'
+  |'sendPrompt'
+  |'fillDraft'
+  |'toast'
+  |'copyText'
+  |'persistState'
+  |'reject';
+export type NativeCanvasStageStatusKind=
+  |'hidden'
+  |'running'
+  |'reply'
+  |'error'
+  |'question'
+  |'discussion'
+  |'candidate';
+export type NativeCanvasStageStatusTone='muted'|'default'|'primary'|'success'|'warning'|'danger';
+
+export type NativeMergedCanvasUiState={
+  ok:boolean;
+  error?:string|null;
+  state:Record<string,unknown>|null;
+};
+
+export type NativeCanvasBridgeContext={
+  canvasId:string;
+  slug:string;
+  title:string;
+  kind:NativeCanvasKind;
+  version:number;
+  theme:NativeCanvasTheme;
+  viewMode:NativeCanvasViewSurface;
+  sessionBusy:boolean;
+  sessionState:string;
+  readOnly:boolean;
+  lastReplyExcerpt?:string|null;
+};
+
+export type NativeCanvasStageViewState={
+  mainView:NativeCanvasMainView;
+  stageCanvasId?:string|null;
+  shouldCloseCanvasInspector:boolean;
+  changed:boolean;
+};
+
+export type NativeCanvasAutoPresentCanvas={
+  id:string;
+  kind:NativeCanvasKind;
+  currentVersion:number;
+  archived?:boolean;
+  createdByKind?:NativeCanvasAuthorKind;
+  updatedAt?:number;
+};
+
+export type NativeCanvasAutoPresentInput={
+  root:string;
+  requirement:string;
+  snapshotReady?:boolean;
+  isMobile?:boolean;
+  hasPendingQuestion?:boolean;
+  hasPendingDiscussion?:boolean;
+  hasPendingPlan?:boolean;
+  inspectorOpen?:boolean;
+  inspectorIsCanvas?:boolean;
+  inspectorCanvasId?:string|null;
+  canvases?:NativeCanvasAutoPresentCanvas[];
+};
+
+export type NativeCanvasAutoPresentDecision={
+  action:NativeCanvasAutoPresentAction;
+  canvasId?:string|null;
+  mainView:NativeCanvasMainView;
+  stageCanvasId?:string|null;
+  shouldCloseCanvasInspector:boolean;
+};
+
+export type NativeBridgeMessageEvalInput={
+  raw:string;
+  root?:string;
+  requirement?:string;
+  canvasId:string;
+  slug:string;
+  kind:NativeCanvasKind;
+  version?:number;
+  nowMs?:number|null;
+  readOnly?:boolean;
+  offline?:boolean;
+  allowPromptDispatch?:boolean|null;
+  allowFillDraft?:boolean|null;
+  allowStatePersist?:boolean|null;
+};
+
+export type NativeBridgeDispatchPlan={
+  action:NativeBridgeDispatchAction;
+  requestId?:string|null;
+  ackJson?:string|null;
+  reason?:string|null;
+  text?:string|null;
+  mode?:NativeCanvasBridgePromptMode|null;
+  tone?:NativeCanvasBridgeToastTone|null;
+  state?:Record<string,unknown>|null;
+  replace?:boolean|null;
+  height?:number|null;
+  line?:number|null;
+  col?:number|null;
+  href?:string|null;
+  svg?:string|null;
+  bridgeAction?:string|null;
+};
+
+export type NativeCanvasStageStatusInput={
+  sessionState?:string;
+  executionState?:string|null;
+  sessionBusy?:boolean;
+  streaming?:boolean;
+  stopping?:boolean;
+  canStop?:boolean;
+  activeTaskCount?:number;
+  liveExcerpt?:string|null;
+  errorMessage?:string|null;
+  hasQuestion?:boolean;
+  questionPrompt?:string|null;
+  discussionStatus?:string|null;
+  discussionSummary?:string|null;
+  hasPendingPlan?:boolean;
+  hasCandidate?:boolean;
+  candidateSummary?:string|null;
+  lastReplyId?:number|null;
+  lastReplyExcerpt?:string|null;
+  dismissedReplyId?:number|null;
+  dismissedError?:boolean;
+};
+
+export type NativeCanvasStageStatusModel={
+  kind:NativeCanvasStageStatusKind;
+  tone:NativeCanvasStageStatusTone;
+  label:string;
+  excerpt?:string|null;
+  canStop:boolean;
+  dismissible:boolean;
+  actionLabel?:string|null;
+};
 
 export type NativeSanitizedSvg={
   svg:string;
@@ -597,7 +752,44 @@ export interface NativeCanvasEngine{
     decisions:NativeInlineDiffDecision[],
     maxPreviewLines?:number|null
   ):NativeComposedInlineDiffReview;
+  mergeCanvasUiState?(
+    current:unknown,
+    patch:unknown,
+    replace?:boolean|null
+  ):NativeMergedCanvasUiState;
+  parseSandboxPostMessage?(raw:string):unknown|null;
+  formatBridgePromptText?(slug:string,version:number,text:string):string;
+  formatBridgeActionText?(slug:string,version:number,action:string,payload?:unknown):string;
+  formatBridgeThemeMessage?(theme:NativeCanvasTheme):string;
+  formatBridgeContextMessage?(context:NativeCanvasBridgeContext):string;
+  formatBridgeStateSyncMessage?(state:unknown):string;
+  formatBridgeAckMessage?(requestId:string,ack:unknown):string;
+  deriveStageStatus?(input:NativeCanvasStageStatusInput):NativeCanvasStageStatusModel;
 }
+
+export interface NativeCanvasStageEngine{
+  readonly mainView:NativeCanvasMainView;
+  readonly stageCanvasId:string|null;
+  activateSession(
+    root:string,
+    requirement:string,
+    activeCanvasIds?:string[]|null
+  ):NativeCanvasStageViewState;
+  syncCanvases(activeCanvasIds:string[]):NativeCanvasStageViewState;
+  enterStage(canvasId?:string|null):NativeCanvasStageViewState;
+  exitStage(manual?:boolean|null):NativeCanvasStageViewState;
+  toggleStage(canvasId?:string|null):NativeCanvasStageViewState;
+  setStageCanvas(canvasId:string):NativeCanvasStageViewState;
+  onOpenCanvasInspector(canvasId?:string|null):NativeCanvasStageViewState;
+  onOpenWideDiff():NativeCanvasStageViewState;
+  isCanvasStageDismissed():boolean;
+  evaluateAutoPresent(input:NativeCanvasAutoPresentInput):NativeCanvasAutoPresentDecision;
+  evaluateBridgeMessage(input:NativeBridgeMessageEvalInput):NativeBridgeDispatchPlan;
+  deriveStageStatus(input:NativeCanvasStageStatusInput):NativeCanvasStageStatusModel;
+  dispose():void;
+}
+
+export type NativeCanvasStageEngineConstructor=new()=>NativeCanvasStageEngine;
 
 export interface NativeFederationSnapshotStore{
   readonly machineCount:number;
@@ -659,6 +851,7 @@ export type NativeEngines={
   PetSimulationEngine?:NativePetSimulationEngineConstructor|null;
   PetDesktopSensor?:NativePetDesktopSensor|null;
   CanvasEngine?:NativeCanvasEngine|null;
+  CanvasStageEngine?:NativeCanvasStageEngineConstructor|null;
 };
 
 let registered:{
@@ -672,6 +865,7 @@ let registered:{
   PetSimulationEngine:NativePetSimulationEngineConstructor|null;
   PetDesktopSensor:NativePetDesktopSensor|null;
   CanvasEngine:NativeCanvasEngine|null;
+  CanvasStageEngine:NativeCanvasStageEngineConstructor|null;
 }={
   DiffIndex:null,
   SkillCatalog:null,
@@ -682,7 +876,8 @@ let registered:{
   TerminalKeyEncoder:null,
   PetSimulationEngine:null,
   PetDesktopSensor:null,
-  CanvasEngine:null
+  CanvasEngine:null,
+  CanvasStageEngine:null
 };
 
 function isTextEngine(value:NativeTextEngine|null|undefined):value is NativeTextEngine{
@@ -741,7 +936,8 @@ export function registerNativeEngines(engines:NativeEngines|null):void{
       TerminalKeyEncoder:null,
       PetSimulationEngine:null,
       PetDesktopSensor:null,
-      CanvasEngine:null
+      CanvasEngine:null,
+      CanvasStageEngine:null
     };
     return;
   }
@@ -755,7 +951,8 @@ export function registerNativeEngines(engines:NativeEngines|null):void{
     TerminalKeyEncoder:isTerminalKeyEncoder(engines.TerminalKeyEncoder)?engines.TerminalKeyEncoder:null,
     PetSimulationEngine:typeof engines.PetSimulationEngine==='function'?engines.PetSimulationEngine:null,
     PetDesktopSensor:isPetDesktopSensor(engines.PetDesktopSensor)?engines.PetDesktopSensor:null,
-    CanvasEngine:isCanvasEngine(engines.CanvasEngine)?engines.CanvasEngine:null
+    CanvasEngine:isCanvasEngine(engines.CanvasEngine)?engines.CanvasEngine:null,
+    CanvasStageEngine:typeof engines.CanvasStageEngine==='function'?engines.CanvasStageEngine:null
   };
 }
 
@@ -797,4 +994,8 @@ export function getNativePetDesktopSensor():NativePetDesktopSensor|null{
 
 export function getNativeCanvasEngine():NativeCanvasEngine|null{
   return registered.CanvasEngine;
+}
+
+export function getNativeCanvasStageEngine():NativeCanvasStageEngineConstructor|null{
+  return registered.CanvasStageEngine;
 }
