@@ -274,6 +274,14 @@ export function createCanvasStore(deps:CanvasStoreDeps){
     return uiStates()[canvasScopeKey(root,rid,canvasId)]??null;
   }
 
+  function settleUiState(key:string,writer:CanvasUiStateWriter,state:Record<string,unknown>|null){
+    if(writer.pending){
+      writer.pending.rollbackState=state;
+    }else{
+      setUiStateSignal(key,state);
+    }
+  }
+
   async function flushUiStateWriter(key:string):Promise<void>{
     const writer=stateWriters.get(key);
     if(!writer || writer.inFlight)return;
@@ -327,20 +335,12 @@ export function createCanvasStore(deps:CanvasStoreDeps){
         return;
       }
       const confirmed=normalizeUiState(res?.uiState);
-      if(writer.pending){
-        writer.pending.rollbackState=confirmed;
-      }else{
-        setUiStateSignal(key,confirmed);
-      }
+      settleUiState(key,writer,confirmed);
       resolveUiStateBatch(pendingBatch,{ok:true,status:'saved',state:confirmed});
     }catch(e){
       const reason=isAbortError(e)?'画布状态提交已取消':formatAccessError(e,'保存画布状态失败');
       if(!disposed && stateWriters.get(key)===writer){
-        if(writer.pending){
-          writer.pending.rollbackState=pendingBatch.rollbackState;
-        }else{
-          setUiStateSignal(key,pendingBatch.rollbackState);
-        }
+        settleUiState(key,writer,pendingBatch.rollbackState);
       }
       resolveUiStateBatch(pendingBatch,{ok:false,status:'rejected',reason});
     }finally{
