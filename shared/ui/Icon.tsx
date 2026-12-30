@@ -1,5 +1,6 @@
-import {Animated,Canvas,cleanup,computed,createAnimatedValue,effect,lifecycle,Path2D,platform,reduceMotion,type AnimatedNode,type AnimatedValue,type CanvasRenderingContext2D,type CompositeAnimation} from 'nsh';
+import {Animated,Canvas,cleanup,computed,createAnimatedValue,effect,Path2D,platform,reduceMotion,type AnimatedNode,type AnimatedValue,type CanvasRenderingContext2D,type CompositeAnimation} from 'nsh';
 import {iconDefs,type IconDef,type SymbolName} from './icons.generated';
+import {isMotionLifecycleActive} from './Primitives';
 import {color,toneColor,type IconTone} from './tokens';
 import type {Provider} from '../agents';
 
@@ -116,7 +117,7 @@ export function Glyph(p:GlyphProps){
   if(canAnimateGlyph(p)){
     const current=computed<SymbolName|undefined>(()=>{
       if(!p.hovered && !(p.name==='check' && p.tone==='success'))return undefined;
-      if(reduceMotion() || lifecycle()!=='active')return undefined;
+      if(reduceMotion() || !isMotionLifecycleActive())return undefined;
       return p.name;
     });
     activeName=current;

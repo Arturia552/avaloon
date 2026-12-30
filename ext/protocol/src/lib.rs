@@ -2275,9 +2275,11 @@ macro_rules! define_nsh_snapshot_engine {
             pub badge: String,
             /// Semantic UI tone.
             pub tone: String,
-            /// Concise single-line error or board/watchdog summary, when available.
+            /// Concise single-line error, question, or board/watchdog summary, when available.
             #[prop(skip_none)]
             pub detail: Option<String>,
+            /// Trigger or latest session activity timestamp in Unix milliseconds (`0` when unavailable).
+            pub updated_at: i64,
         }
 
         impl From<snapshot_engine::CrossPcAttentionItem> for CrossPcAttentionItem {
@@ -2294,6 +2296,7 @@ macro_rules! define_nsh_snapshot_engine {
                     badge: item.badge,
                     tone: item.tone,
                     detail: item.detail,
+                    updated_at: item.updated_at,
                 }
             }
         }

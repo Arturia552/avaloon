@@ -1,11 +1,11 @@
-import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type GestureResponderEvent,type JSX,type PressEvent} from 'nsh';
+import {Animated,batch,cleanup,colorScheme,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type GestureResponderEvent,type JSX,type PressEvent,type ViewStyle} from 'nsh';
 import {Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,Button,Tab} from 'nsh/base';
 import {
   Action,AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,AppTabs,Glyph,IconButton,MotionScope,Spinner,StatusDot,
-  captionClass,chatLayout,chatType,color,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
+  captionClass,chatLayout,chatType,color,discussionBadgeSurface,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,mobileGlassBottomOffset,
   mobileGlassBottomPadBottom,mobileGlassBottomPadTop,mobileGlassCardSurface,mobileGlassEdgeMask,mobileGlassIslandSurface,
-  mobileGlassTopFadeTail,mobileGlassTopOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,space,spring,tabular,textScale,typeClass,typeScale,type SemanticTone,type StatusDotProps
+  mobileGlassTopFadeTail,mobileGlassTopOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,space,spring,tabular,textScale,tooltip,typeClass,typeScale,withAlpha,type SemanticTone,type StatusDotProps
 } from '../../shared/ui';
 import {matchRanges} from './matchRanges';
 import {
@@ -599,12 +599,234 @@ function sameRequirementList(a:readonly Requirement[]|undefined,b:readonly Requi
   return true;
 }
 
+type AttentionSeverityTone='danger'|'warning'|'success';
+type RepoAttentionSummary={count:number;tone:AttentionSeverityTone};
+
+const EMPTY_ATTENTION_ITEMS:CrossPcAttentionItem[]=[];
+const EMPTY_ATTENTION_MAP:ReadonlyMap<string,CrossPcAttentionItem>=new Map();
+const EMPTY_MACHINE_ATTENTION_MAP:ReadonlyMap<string,ReadonlyMap<string,CrossPcAttentionItem>>=new Map();
+const attentionSeverityRank:Record<AttentionSeverityTone,number>={danger:3,warning:2,success:1};
+
+function attentionSeverityTone(tone:SemanticTone):AttentionSeverityTone{
+  if(tone==='danger')return 'danger';
+  if(tone==='warning')return 'warning';
+  return 'success';
+}
+
+function attentionTimestamp(item:CrossPcAttentionItem):number{
+  const ts=item.updatedAt;
+  return typeof ts==='number' && Number.isFinite(ts)?ts:0;
+}
+
+function attentionTooltipText(item:CrossPcAttentionItem):string{
+  const detail=item.detail?.trim();
+  return detail?`${item.badge} · ${detail}`:item.badge;
+}
+
+function attentionToneTextClass(tone:AttentionSeverityTone):string{
+  if(tone==='danger')return 'text-destructive';
+  if(tone==='warning')return 'text-warning';
+  return 'text-success';
+}
+
+function desktopSessionDotActivity(
+  item:Pick<Requirement,'state'>,
+  attention?:CrossPcAttentionItem
+):StatusDotProps['activity']{
+  if(attention?.tone==='warning')return 'waiting';
+  return isRequirementPulsing(item.state)?'running':'static';
+}
+
+function summarizeRepoAttention(
+  root:string,
+  reqs:readonly Requirement[],
+  attentionByKey:ReadonlyMap<string,CrossPcAttentionItem>|undefined
+):RepoAttentionSummary|undefined{
+  if(!attentionByKey?.size || !reqs.length)return undefined;
+  const prefix=root+'\0';
+  let count=0;
+  let tone:AttentionSeverityTone='success';
+  let bestRank=0;
+  for(const req of reqs){
+    const att=attentionByKey.get(prefix+req.id);
+    if(!att)continue;
+    count++;
+    const nextTone=attentionSeverityTone(att.tone);
+    const rank=attentionSeverityRank[nextTone];
+    if(rank>bestRank){
+      bestRank=rank;
+      tone=nextTone;
+    }
+  }
+  return count>0?{count,tone}:undefined;
+}
+
+function rootAttentionSortKey(
+  root:string,
+  rawReqs:readonly Requirement[]|undefined,
+  attentionByKey:ReadonlyMap<string,CrossPcAttentionItem>|undefined
+):string{
+  if(!attentionByKey)return 'mobile';
+  if(!rawReqs?.length || !attentionByKey.size)return '';
+  const prefix=root+'\0';
+  let sig='';
+  for(let i=0;i<rawReqs.length;i++){
+    const id=rawReqs[i].id;
+    const att=attentionByKey.get(prefix+id);
+    if(att)sig+=`${id}\x1f${attentionTimestamp(att)}\0`;
+  }
+  return sig;
+}
+
+function estimateAttentionPillClearance(badge:string):number{
+  let units=0;
+  for(const ch of badge){
+    units+=ch.charCodeAt(0)>127?11.2:6.5;
+  }
+  const pillWidth=Math.min(124,Math.ceil(units)+18);
+  return Math.round((pillWidth+4)*textScale());
+}
+
+function floatingAttentionPillColors(tone:AttentionSeverityTone){
+  const dark=colorScheme()==='dark';
+  if(tone==='danger'){
+    return {
+      bg:withAlpha(color.tintDanger,0.98),
+      hoverBg:withAlpha(color.tintDanger,1),
+      activeBg:withAlpha(color.tintDanger,1),
+      border:color.tintDangerBorder,
+      strongBorder:withAlpha(color.error,dark?0.44:0.36),
+      dark
+    };
+  }
+  if(tone==='warning'){
+    return {
+      bg:withAlpha(color.tintWarning,0.98),
+      hoverBg:withAlpha(color.tintWarningHover,1),
+      activeBg:withAlpha(color.tintWarningActive,1),
+      border:color.tintWarningBorder,
+      strongBorder:color.tintWarningBorderStrong,
+      dark
+    };
+  }
+  return {
+    bg:withAlpha(color.tintSuccess,0.98),
+    hoverBg:withAlpha(color.tintSuccessHover,1),
+    activeBg:withAlpha(color.tintSuccessActive,1),
+    border:color.tintSuccessBorder,
+    strongBorder:color.tintSuccessBorderStrong,
+    dark
+  };
+}
+
+function floatingAttentionPillSurface(tone:AttentionSeverityTone):ViewStyle{
+  const c=floatingAttentionPillColors(tone);
+  return {
+    backgroundColor:c.bg,
+    borderWidth:1,
+    borderColor:c.border,
+    boxShadow:[
+      {x:0,y:1,blur:0,inset:true,color:withAlpha(color.surfaceHighlight,c.dark?0.06:0.70)},
+      {x:0,y:2,blur:6,color:withAlpha(color.shadowSoft,c.dark?0.32:0.09)},
+      {x:0,y:1,blur:2,color:withAlpha(color.shadowElevatedTight,c.dark?0.22:0.05)}
+    ]
+  };
+}
+
+function floatingAttentionPillHoverSurface(tone:AttentionSeverityTone):ViewStyle{
+  const c=floatingAttentionPillColors(tone);
+  return {
+    backgroundColor:c.hoverBg,
+    borderColor:c.strongBorder,
+    boxShadow:[
+      {x:0,y:1,blur:0,inset:true,color:withAlpha(color.surfaceHighlight,c.dark?0.08:0.78)},
+      {x:0,y:3,blur:8,color:withAlpha(color.shadowSoft,c.dark?0.40:0.13)},
+      {x:0,y:1,blur:2,color:withAlpha(color.shadowElevatedTight,c.dark?0.26:0.07)}
+    ]
+  };
+}
+
+function floatingAttentionPillActiveSurface(tone:AttentionSeverityTone):ViewStyle{
+  const c=floatingAttentionPillColors(tone);
+  return {
+    backgroundColor:c.activeBg,
+    borderColor:c.strongBorder,
+    boxShadow:[
+      {x:0,y:1,blur:0,inset:true,color:withAlpha(color.surfaceHighlight,c.dark?0.04:0.55)},
+      {x:0,y:1,blur:2,color:withAlpha(color.shadowElevatedTight,c.dark?0.20:0.05)}
+    ],
+    ...pressScale(true)
+  };
+}
+
+function DesktopSessionAttentionPill(p:{
+  rid:string;
+  item:CrossPcAttentionItem;
+  rowHeight:number;
+  hasSnippet:boolean;
+  onPress:()=>void;
+}){
+  const tone=()=>attentionSeverityTone(p.item.tone);
+  const tip=()=>attentionTooltipText(p.item);
+  return <View
+    style={{
+      position:'absolute',
+      right:6,
+      top:0,
+      bottom:p.hasSnippet?undefined:0,
+      height:p.hasSnippet?Math.round(p.rowHeight*textScale()):undefined,
+      justifyContent:'center',
+      pointerEvents:'box-none',
+      zIndex:2
+    }}>
+    <Button
+      testID={'sidebar-attention-pill-'+p.rid}
+      accessibilityLabel={`${p.item.title} · ${tip()}`}
+      tooltip={tooltip(tip())}
+      hitSlop={{top:4,bottom:4,left:2,right:2}}
+      onPress={p.onPress}
+      class={'flex-row items-center justify-center rounded-full px-2 '+focusRingClass}
+      hoverStyle={floatingAttentionPillHoverSurface(tone())}
+      activeStyle={floatingAttentionPillActiveSurface(tone())}
+      style={{
+        ...floatingAttentionPillSurface(tone()),
+        minHeight:22,
+        maxWidth:Math.round(124*textScale()),
+        ...pressTransition(true)
+      }}>
+      <Text class={attentionToneTextClass(tone())}
+        style={{...typeScale.micro,fontWeight:600,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+        {p.item.badge}
+      </Text>
+    </Button>
+  </View>;
+}
+
+function CollapsedRepoAttentionBadge(p:{root:string;summary:RepoAttentionSummary}){
+  return <View
+    testID={'sidebar-repo-attention-'+p.root}
+    class="shrink-0 flex-row items-center gap-1 rounded-full"
+    style={{
+      ...discussionBadgeSurface(p.summary.tone),
+      minHeight:20,
+      paddingHorizontal:6
+    }}>
+    <View accessible={false} class="shrink-0">
+      <StatusDot tone={p.summary.tone} activity={p.summary.tone==='warning'?'waiting':'static'}/>
+    </View>
+    <Text class={`${typeClass.micro} font-semibold ${attentionToneTextClass(p.summary.tone)}`} style={{...tabular,numberOfLines:1}}>
+      {String(p.summary.count)}
+    </Text>
+  </View>;
+}
+
 function sameInboxItem(x:CrossPcAttentionItem,y:CrossPcAttentionItem):boolean{
   return x===y || (
     x.key===y.key && x.pcId===y.pcId && x.pcName===y.pcName && x.isLocal===y.isLocal
     && x.root===y.root && x.repoName===y.repoName && x.requirementId===y.requirementId
     && x.title===y.title && x.badge===y.badge && x.tone===y.tone
     && (x.detail??undefined)===(y.detail??undefined)
+    && (x.updatedAt??0)===(y.updatedAt??0)
   );
 }
 
@@ -617,13 +839,32 @@ function sameInboxList(a:readonly CrossPcAttentionItem[]|undefined,b:readonly Cr
   return true;
 }
 
-function sortRequirementsForSidebar(raw:readonly Requirement[]|undefined):Requirement[]{
+function sortRequirementsForSidebar(
+  raw:readonly Requirement[]|undefined,
+  root?:string,
+  attentionByKey?:ReadonlyMap<string,CrossPcAttentionItem>
+):Requirement[]{
   if(!raw?.length)return EMPTY_REQUIREMENTS;
-  const order=(state:string)=>{
+  if(!attentionByKey){
+    const order=(state:string)=>{
+      const g=requirementGroup(state);
+      return g==='待你决定'?0:g==='进行中'?1:g==='排队'?2:3;
+    };
+    return raw.slice().reverse().sort((a,b)=>order(a.state)-order(b.state));
+  }
+  const keyPrefix=(root??'')+'\0';
+  const nonAttentionOrder=(state:string)=>{
     const g=requirementGroup(state);
-    return g==='待你决定'?0:g==='进行中'?1:g==='排队'?2:3;
+    return g==='进行中'?1:g==='排队'?2:3;
   };
-  return raw.slice().reverse().sort((a,b)=>order(a.state)-order(b.state));
+  return raw.slice().reverse().sort((a,b)=>{
+    const attA=attentionByKey.get(keyPrefix+a.id);
+    const attB=attentionByKey.get(keyPrefix+b.id);
+    if(attA && attB)return attentionTimestamp(attB)-attentionTimestamp(attA);
+    if(attA)return -1;
+    if(attB)return 1;
+    return nonAttentionOrder(a.state)-nonAttentionOrder(b.state);
+  });
 }
 
 function countActiveRequirements(reqs:readonly Requirement[]):number{
@@ -647,6 +888,7 @@ type StoreRepoEntry={root:string;displayName:string;branch:string;reqs:Requireme
 type CachedRootSummary={
   rawReqs:readonly Requirement[]|undefined;
   branch:string;
+  attentionSig:string;
   reqs:Requirement[];
   running:number;
   entry?:StoreRepoEntry;
@@ -1056,11 +1298,56 @@ export function RepoSidebar(p:{
     </View>;
   }
 
+  const allDesktopAttention=computed<CrossPcAttentionItem[]>((previous:CrossPcAttentionItem[]|undefined)=>{
+    if(isMobile)return previous===EMPTY_ATTENTION_ITEMS?previous:EMPTY_ATTENTION_ITEMS;
+    let next:CrossPcAttentionItem[];
+    if(ps){
+      next=ps.attentionInbox();
+    }else{
+      const store=r();
+      const roots=store.repos();
+      store.snapshots();
+      const nativeStore=typeof store.snapshotStore==='function'?store.snapshotStore():null;
+      next=nativeStore && roots.length
+        ? (nativeStore.attentionInbox([{pcId:'local',pcName:'本机',isLocal:true,roots}]) as CrossPcAttentionItem[])
+        : EMPTY_ATTENTION_ITEMS;
+    }
+    if(!next.length)return previous===EMPTY_ATTENTION_ITEMS?previous:EMPTY_ATTENTION_ITEMS;
+    if(previous && sameInboxList(previous,next))return previous;
+    return next;
+  });
+
+  const attentionByMachine=computed<ReadonlyMap<string,ReadonlyMap<string,CrossPcAttentionItem>>>(()=>{
+    const items=allDesktopAttention();
+    if(!items.length)return EMPTY_MACHINE_ATTENTION_MAP;
+    const byMachine=new Map<string,Map<string,CrossPcAttentionItem>>();
+    for(const item of items){
+      let byKey=byMachine.get(item.pcId);
+      if(!byKey){
+        byKey=new Map();
+        byMachine.set(item.pcId,byKey);
+      }
+      const key=item.root+'\0'+item.requirementId;
+      if(!byKey.has(key))byKey.set(key,item);
+    }
+    return byMachine;
+  });
+
   const collapsedRepoDot=computed<SemanticTone|undefined>(()=>{
     if(phone() || !p.railCollapsed())return undefined;
-    const snaps=r().snapshots();
     let best:SemanticTone|undefined;
     let bestRank=0;
+    if(!isMobile){
+      for(const item of allDesktopAttention()){
+        const rank=collapsedToneRank[item.tone]??0;
+        if(rank===5)return 'danger';
+        if(rank>bestRank){
+          best=item.tone;
+          bestRank=rank;
+        }
+      }
+    }
+    const snaps=r().snapshots();
     for(const key in snaps){
       const tone=cachedRequirementsTone(snaps[key].requirements);
       if(!tone)continue;
@@ -1297,7 +1584,10 @@ export function RepoSidebar(p:{
     return true;
   }
 
-  function readStoreSummary(store:RepoStore):CachedStoreSummary{
+  function readStoreSummary(
+    store:RepoStore,
+    attentionByKey?:ReadonlyMap<string,CrossPcAttentionItem>
+  ):CachedStoreSummary{
     const roots=store.repos();
     const snaps=store.snapshots();
     const prev=storeCache.get(store);
@@ -1324,13 +1614,14 @@ export function RepoSidebar(p:{
       const snap=snaps[root];
       const rawReqs=snap?.requirements;
       const branch=snap?.repo?.branch??'';
+      const attentionSig=rootAttentionSortKey(root,rawReqs,attentionByKey);
       const prevRoot=prev?.byRoot.get(root);
-      if(prevRoot && prevRoot.rawReqs===rawReqs && prevRoot.branch===branch){
+      if(prevRoot && prevRoot.rawReqs===rawReqs && prevRoot.branch===branch && prevRoot.attentionSig===attentionSig){
         nextByRoot?.set(root,prevRoot);
         running+=prevRoot.running;
         continue;
       }
-      if(prevRoot && sameRequirementList(prevRoot.rawReqs,rawReqs)){
+      if(prevRoot && prevRoot.attentionSig===attentionSig && sameRequirementList(prevRoot.rawReqs,rawReqs)){
         prevRoot.rawReqs=rawReqs;
         if(prevRoot.branch===branch){
           nextByRoot?.set(root,prevRoot);
@@ -1342,9 +1633,9 @@ export function RepoSidebar(p:{
         continue;
       }
       anyRootChanged=true;
-      const reqs=sortRequirementsForSidebar(rawReqs);
+      const reqs=sortRequirementsForSidebar(rawReqs,root,attentionByKey);
       const rootRunning=countActiveRequirements(reqs);
-      ensureNextByRoot(i).set(root,{rawReqs,branch,reqs,running:rootRunning});
+      ensureNextByRoot(i).set(root,{rawReqs,branch,attentionSig,reqs,running:rootRunning});
       running+=rootRunning;
     }
 
@@ -1379,8 +1670,9 @@ export function RepoSidebar(p:{
     if(!federated() || !ps)return previous?.length===0?previous:[];
     const q=query();
     const hitsMap=q?searchHitsByMachine():undefined;
+    const machineAttention=attentionByMachine();
     const list:MachineEntry[]=[];
-    const localSummary=readStoreSummary(ps.localRepo);
+    const localSummary=readStoreSummary(ps.localRepo,machineAttention.get('local')??EMPTY_ATTENTION_MAP);
     const localRepos=q?filterRepoEntries(localSummary.allRepos,q,hitsMap?.get('local')):localSummary.allRepos;
     if(!q || localRepos.length>0){
       list.push({
@@ -1397,7 +1689,7 @@ export function RepoSidebar(p:{
     }
     for(const peer of ps.peers()){
       const pStore=ps.getStore(peer.pcId);
-      const pSummary=readStoreSummary(pStore);
+      const pSummary=readStoreSummary(pStore,machineAttention.get(peer.pcId)??EMPTY_ATTENTION_MAP);
       const peerRepos=q?filterRepoEntries(pSummary.allRepos,q,hitsMap?.get(peer.pcId)):pSummary.allRepos;
       if(q && !peerRepos.length && !peer.name.toLowerCase().includes(q))continue;
       list.push({
@@ -1428,30 +1720,35 @@ export function RepoSidebar(p:{
     return list;
   });
 
-  const stableInbox=computed<CrossPcAttentionItem[]>((previous:CrossPcAttentionItem[]|undefined)=>{
-    if(isMobile || !ps || p.railCollapsed() || !!query())return previous?.length===0?previous:[];
-    const next=ps.attentionInbox();
-    if(previous && sameInboxList(previous,next))return previous;
-    return next;
-  });
-
-  const inboxTone=computed<'danger'|'warning'|'success'>(()=>{
-    const items=stableInbox();
-    if(items.some(item=>item.tone==='danger'))return 'danger';
-    if(items.some(item=>item.tone==='warning'))return 'warning';
-    return 'success';
-  });
-
   const activeMachine=computed(()=>{
     if(!federated() || !ps)return undefined;
     const list=machineEntries();
     return list.find(m=>m.id===ps.selectedMachine())??list[0];
   });
 
+  const activeMachineId=computed(()=>federated() && ps ? (activeMachine()?.id ?? ps.selectedMachine() ?? 'local') : 'local');
+
+  const crossPcInbox=computed<CrossPcAttentionItem[]>((previous:CrossPcAttentionItem[]|undefined)=>{
+    if(isMobile || !ps || !federated() || p.railCollapsed() || !!query())return previous===EMPTY_ATTENTION_ITEMS?previous:EMPTY_ATTENTION_ITEMS;
+    const currentId=activeMachineId();
+    const next=allDesktopAttention().filter(item=>item.pcId!==currentId);
+    if(!next.length)return previous===EMPTY_ATTENTION_ITEMS?previous:EMPTY_ATTENTION_ITEMS;
+    if(previous && sameInboxList(previous,next))return previous;
+    return next;
+  });
+
+  const inboxTone=computed<'danger'|'warning'|'success'>(()=>{
+    const items=crossPcInbox();
+    if(items.some(item=>item.tone==='danger'))return 'danger';
+    if(items.some(item=>item.tone==='warning'))return 'warning';
+    return 'success';
+  });
+
   const visibleRepos=computed<StoreRepoEntry[]>((previous:StoreRepoEntry[]|undefined)=>{
     if(federated())return previous?.length===0?previous:[];
     const q=query();
-    const summary=readStoreSummary(r());
+    const attention=!isMobile?(attentionByMachine().get('local')??EMPTY_ATTENTION_MAP):undefined;
+    const summary=readStoreSummary(r(),attention);
     const next=q?filterRepoEntries(summary.allRepos,q,searchHitsByMachine().get('local')):summary.allRepos;
     return previous && sameStoreRepoEntries(previous,next)?previous:next;
   });
@@ -1790,10 +2087,10 @@ export function RepoSidebar(p:{
           style={{minHeight:0}}>
           <View class={phone()?'px-3 gap-1':p.compact()?'px-2 pt-1 pb-12 gap-1':'px-3 pt-1 pb-4 gap-1'}
             style={phone()?{paddingTop:phoneTopOverlayHeight()+space.sm,paddingBottom:phoneBottomOverlayHeight()+space.md}:undefined}>
-            <If when={!isMobile && !query() && stableInbox().length>0 ? ps : undefined}>
+            <If when={!isMobile && federated() && !query() && crossPcInbox().length>0 ? ps : undefined}>
               {psAcc=>{
                 const peerStore=psAcc();
-                const inboxTitle=()=>federated()?'跨机待办':'待处理';
+                const inboxTitle='跨机待办';
                 return <View testID="cross-pc-inbox" class={`mb-1 rounded-[10px] bg-card ${layoutSpace.rowPad} border border-border`}>
                   <Accordion multiple value={peerStore.inboxExpanded()?INBOX_ACCORDION_OPEN:INBOX_ACCORDION_CLOSED}
                     onChange={e=>{
@@ -1802,15 +2099,15 @@ export function RepoSidebar(p:{
                     }}>
                     <AccordionItem value={INBOX_ACCORDION_ID}>
                       <AccordionHeader>
-                        <AccordionTrigger accessibilityLabel={inboxTitle()}
+                        <AccordionTrigger accessibilityLabel={inboxTitle}
                           class={'w-full flex-row items-center justify-between gap-2 py-1 rounded-md '+focusRingClass}>
                           <View class="flex-row items-center gap-2">
                             <StatusDot tone={inboxTone()}/>
-                            <Text class={`${typeClass.caption} font-semibold text-foreground`}>{inboxTitle()}</Text>
+                            <Text class={`${typeClass.caption} font-semibold text-foreground`}>{inboxTitle}</Text>
                           </View>
                           <View class="shrink-0 flex-row items-center gap-2">
                             <View class="px-2 rounded-full bg-muted/85">
-                              <Text class={`${typeClass.micro} font-semibold text-foreground`}>{String(stableInbox().length)}</Text>
+                              <Text class={`${typeClass.micro} font-semibold text-foreground`}>{String(crossPcInbox().length)}</Text>
                             </View>
                             <View style={chevronStyle(peerStore.inboxExpanded())}>
                               <Glyph name="chevronRight" size={12} tone="muted"/>
@@ -1818,11 +2115,11 @@ export function RepoSidebar(p:{
                           </View>
                         </AccordionTrigger>
                       </AccordionHeader>
-                      <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel={inboxTitle()}>
+                      <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel={inboxTitle}>
                         <View class="pt-2 gap-1">
-                          <Each of={stableInbox()} key={item=>item.key}>
+                          <Each of={crossPcInbox()} key={item=>item.key}>
                             {item=>{
-                              const location=()=>federated()?item().pcName+' / '+item().repoName:item().repoName;
+                              const location=()=>item().pcName+' / '+item().repoName;
                               const a11yLabel=()=>{
                                 const cur=item();
                                 const base=`${cur.title} - ${location()} - ${cur.badge}`;
@@ -1927,16 +2224,25 @@ export function RepoSidebar(p:{
                             const branch=()=>repoEntry().branch;
                             const isCurRepo=()=>isActiveMachine() && store().activeRepo()===root;
                             const canCreate=()=>machine().online;
+                            const repoAttention=computed(()=>summarizeRepoAttention(root,repoEntry().reqs,attentionByMachine().get(machineId)));
+                            const showCollapsedAttention=()=>!repoOpen() && !query() && !!repoAttention();
+                            const repoA11yLabel=()=>{
+                              const att=showCollapsedAttention()?repoAttention():undefined;
+                              return att?`${repoEntry().displayName}，${att.count} 项待办`:repoEntry().displayName;
+                            };
                             const repoLabelContent=()=><>
                               <View class="shrink-0"><Glyph name="folder" size={14} tone={isCurRepo()?'default':'muted'}/></View>
                               <Text class="flex-1 text-foreground"
                                 style={{...typeScale.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isCurRepo()?600:500}}>
                                 {repoEntry().displayName}
                               </Text>
-                              <If when={!!branch()}>
+                              <If when={!!branch() && !showCollapsedAttention()}>
                                 <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={{maxWidth:84,numberOfLines:1,textOverflow:'ellipsis'}}>
                                   {branch()}
                                 </Text>
+                              </If>
+                              <If when={showCollapsedAttention()?repoAttention():undefined}>
+                                {att=><CollapsedRepoAttentionBadge root={root} summary={att()}/>}
                               </If>
                             </>;
                             const repoMenuContent=()=><>
@@ -1978,7 +2284,7 @@ export function RepoSidebar(p:{
                               <AccordionItem value={root}>
                                 <AppContextMenu minWidth={176} trigger={
                                   <AccordionHeader class="flex-row items-center gap-1">
-                                    <AccordionTrigger accessibilityLabel={repoEntry().displayName}
+                                    <AccordionTrigger accessibilityLabel={repoA11yLabel()}
                                       class={'flex-1 flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent '+focusRingClass}
                                       classList={{'bg-accent':isCurRepo() && !store().requirement()}}
                                       style={{minWidth:0,minHeight:32,...pressTransition()}}>
@@ -1998,42 +2304,65 @@ export function RepoSidebar(p:{
                                   {renderRepoSessionItems(()=>repoEntry().reqs,'pl-3 pt-1',()=>sessionEstimatedHeight('federated'),item=>{
                                     const rid=()=>item().id;
                                     const title=()=>item().goal?.trim()||'未命名会话';
-                                    const tone=()=>reqStatusTone(item().state);
-                                    const pulse=()=>isRequirementPulsing(item().state);
+                                    const rowKey=()=>root+'\0'+rid();
+                                    const attention=()=>attentionByMachine().get(machineId)?.get(rowKey());
+                                    const dotTone=()=>attention()?.tone??reqStatusTone(item().state);
+                                    const dotActivity=()=>desktopSessionDotActivity(item(),attention());
                                     const selected=()=>isActiveMachine() && store().activeRepo()===root && store().requirement()===rid();
                                     const inline=()=>requirementInlineStatus(item());
                                     const handedOff=()=>isRequirementHandedOff(item());
                                     const canPatch=()=>!!item().candidate || readPatchableReqs(store(),root).has(rid());
-                                    const hit=()=>machineHits()?.get(root+'\0'+rid());
-                                    const row=()=><Button testID={'fed-req-'+machineId+'-'+rid()}
-                                      accessibilityLabel={title()}
-                                      selected={selected()}
-                                      onPress={sessionPress(()=>{
-                                        const cur=item();
-                                        hapticSelection();
-                                        p.onCloseDrawer();
-                                        const terms=platform.desktop && searchTokens().length?searchTokens():undefined;
-                                        void peerStore.selectMachineRequirement(machineId,root,cur.id,terms);
-                                      })}
-                                      class={'flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent selected:bg-accent '+focusRingClass}
-                                      activeStyle={pressScale()}
-                                      style={{minWidth:0,minHeight:34,...pressTransition()}}>
-                                      <View class="flex-1 gap-1" style={{minWidth:0}}>
-                                        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-                                          <View class="shrink-0"><StatusDot tone={tone()} pulse={pulse()}/></View>
-                                          <Text class="flex-1 text-foreground"
-                                            style={{...typeScale.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',fontWeight:selected()?600:500}}>
-                                            {title()}
-                                          </Text>
-                                          <If when={inline()}>
-                                            {st=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{st()}</Text>}
+                                    const hit=()=>machineHits()?.get(rowKey());
+                                    const pillClearance=()=>{
+                                      const att=attention();
+                                      return att?estimateAttentionPillClearance(att.badge):0;
+                                    };
+                                    const a11yLabel=()=>{
+                                      const att=attention();
+                                      return att?`${title()} · ${attentionTooltipText(att)}`:title();
+                                    };
+                                    const openFedReq=sessionPress(()=>{
+                                      const cur=item();
+                                      hapticSelection();
+                                      p.onCloseDrawer();
+                                      const terms=platform.desktop && searchTokens().length?searchTokens():undefined;
+                                      void peerStore.selectMachineRequirement(machineId,root,cur.id,terms);
+                                    });
+                                    const row=()=><View class="relative" style={{minWidth:0}}>
+                                      <Button testID={'fed-req-'+machineId+'-'+rid()}
+                                        accessibilityLabel={a11yLabel()}
+                                        selected={selected()}
+                                        onPress={openFedReq}
+                                        class={'w-full flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent selected:bg-accent '+focusRingClass}
+                                        activeStyle={pressScale()}
+                                        style={{minWidth:0,minHeight:34,...pressTransition()}}>
+                                        <View class="flex-1 gap-1" style={{minWidth:0}}>
+                                          <View class="flex-row items-center gap-2" style={{minWidth:0,paddingRight:pillClearance()}}>
+                                            <View testID={'sidebar-req-dot-'+rid()+'-'+dotTone()} class="shrink-0">
+                                              <StatusDot tone={dotTone()} activity={dotActivity()}/>
+                                            </View>
+                                            <Text class="flex-1 text-foreground"
+                                              style={{...typeScale.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',fontWeight:selected()?600:500}}>
+                                              {title()}
+                                            </Text>
+                                            <If when={!attention() && inline()}>
+                                              {st=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{st()}</Text>}
+                                            </If>
+                                          </View>
+                                          <If when={hit()}>
+                                            {h=><SidebarSearchSnippet hit={h()} tokens={searchTokens()} indent/>}
                                           </If>
                                         </View>
-                                        <If when={hit()}>
-                                          {h=><SidebarSearchSnippet hit={h()} tokens={searchTokens()} indent/>}
-                                        </If>
-                                      </View>
-                                    </Button>;
+                                      </Button>
+                                      <If when={attention()}>
+                                        {att=><DesktopSessionAttentionPill
+                                          rid={rid()}
+                                          item={att()}
+                                          rowHeight={34}
+                                          hasSnippet={!!hit()}
+                                          onPress={openFedReq}/>}
+                                      </If>
+                                    </View>;
                                     return <AppContextMenu minWidth={196} trigger={row()}>
                                       <AppMenuItem size="sm" icon="chat" label="打开会话"
                                         onSelect={()=>{const cur=item();p.onCloseDrawer();void peerStore.selectMachineRequirement(machineId,root,cur.id);}}/>
@@ -2246,6 +2575,12 @@ export function RepoSidebar(p:{
                     const isCurrent=()=>r().activeRepo()===root;
                     const expanded=()=>!!query() || !!r().expandedRepos()[root];
                     const rowHeight=isMobile?44:36;
+                    const repoAttention=computed(()=>isMobile?undefined:summarizeRepoAttention(root,repo().reqs,attentionByMachine().get('local')));
+                    const showCollapsedAttention=()=>!isMobile && !expanded() && !query() && !!repoAttention();
+                    const repoA11yLabel=()=>{
+                      const att=showCollapsedAttention()?repoAttention():undefined;
+                      return att?`${name()}，${att.count} 项待办`:name();
+                    };
                     const repoMenuContent=()=><>
                       <AppMenuItem size="sm" icon="plus" label="新建会话" onSelect={()=>openNewReq(root)}/>
                       <If when={!isMobile}>
@@ -2264,6 +2599,9 @@ export function RepoSidebar(p:{
                       </Text>
                       <If when={repoTransientStatus(root)}>
                         {status=><Text class={`shrink-0 ${captionClass}`} style={{numberOfLines:1}}>{status()}</Text>}
+                      </If>
+                      <If when={showCollapsedAttention()?repoAttention():undefined}>
+                        {att=><CollapsedRepoAttentionBadge root={root} summary={att()}/>}
                       </If>
                     </>;
                     return <If when={repo().reqs.length>0} else={
@@ -2286,7 +2624,7 @@ export function RepoSidebar(p:{
                       <AccordionItem value={root}>
                         <AppContextMenu minWidth={172} trigger={
                           <AccordionHeader class="flex-row items-center gap-1">
-                            <AccordionTrigger accessibilityLabel={name()}
+                            <AccordionTrigger accessibilityLabel={repoA11yLabel()}
                               class={sidebarListRowClass('repo-trigger',{mobile:isMobile,compact:false})}
                               classList={{'bg-accent':sidebarRepoTriggerSelectedBg(isMobile,isCurrent(),r().requirement())}}
                               style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
@@ -2304,39 +2642,60 @@ export function RepoSidebar(p:{
                             const rid=()=>item().id;
                             const reqTitle=()=>item().goal?.trim()||'未命名会话';
                             const fullStatus=()=>requirementStatus(root,item());
-                            const a11yLabel=()=>fullStatus()?reqTitle()+' · '+fullStatus():reqTitle();
                             const rowKey=()=>root+'\0'+rid();
+                            const attention=()=>isMobile?undefined:attentionByMachine().get('local')?.get(rowKey());
+                            const a11yLabel=()=>{
+                              const att=attention();
+                              if(att)return reqTitle()+' · '+attentionTooltipText(att);
+                              return fullStatus()?reqTitle()+' · '+fullStatus():reqTitle();
+                            };
                             const reqFocused=()=>focusedReqId()===rowKey();
                             const reqTrailingStatus=()=>requirementBusyStatus(root,item()) || (reqFocused()?fullStatus():requirementInlineStatus(item()));
                             const isSel=()=>r().activeRepo()===root && r().requirement()===rid();
-                            const tone=()=>reqStatusTone(item().state);
+                            const dotTone=()=>attention()?.tone??reqStatusTone(item().state);
+                            const dotActivity=()=>desktopSessionDotActivity(item(),attention());
+                            const pillClearance=()=>{
+                              const att=attention();
+                              return att?estimateAttentionPillClearance(att.badge):0;
+                            };
                             const hit=()=>localSearchHits()?.get(rowKey());
-                            const row=()=><View
+                            const openLocalReq=sessionPress(()=>openRepoReq(root,rid()));
+                            const row=()=><View class={isMobile?undefined:'relative'} style={isMobile?undefined:{minWidth:0}}
                               onFocusIn={()=>focusedReqId.set(rowKey())}
                               onFocusOut={()=>{const k=rowKey();if(focusedReqId()===k)focusedReqId.set(null);}}>
-                              {isMobile?mobileSessionRow(()=>root,item,reqTrailingStatus,hit):<Button accessibilityLabel={a11yLabel()} selected={isSel()}
-                                onPress={sessionPress(()=>openRepoReq(root,rid()))}
-                                class={sidebarListRowClass('session',{mobile:isMobile,compact:false})}
-                                activeStyle={pressScale()}
-                                style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
-                                <View class="flex-1 gap-1" style={{minWidth:0}}>
-                                  <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
-                                    <View testID={'sidebar-req-dot-'+rid()+'-'+tone()} class="shrink-0">
-                                      <StatusDot tone={tone()} pulse={isRequirementPulsing(item().state)}/>
+                              {isMobile?mobileSessionRow(()=>root,item,reqTrailingStatus,hit):<>
+                                <Button accessibilityLabel={a11yLabel()} selected={isSel()}
+                                  onPress={openLocalReq}
+                                  class={sidebarListRowClass('session',{mobile:false,compact:false})}
+                                  activeStyle={pressScale()}
+                                  style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
+                                  <View class="flex-1 gap-1" style={{minWidth:0}}>
+                                    <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,paddingRight:pillClearance()}}>
+                                      <View testID={'sidebar-req-dot-'+rid()+'-'+dotTone()} class="shrink-0">
+                                        <StatusDot tone={dotTone()} activity={dotActivity()}/>
+                                      </View>
+                                      <Text class="flex-1 text-foreground"
+                                        style={{...typeScale.label,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isSel()?600:500}}>
+                                        {reqTitle()}
+                                      </Text>
+                                      <If when={!attention() && reqTrailingStatus()}>
+                                        {status=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{status()}</Text>}
+                                      </If>
                                     </View>
-                                    <Text class="flex-1 text-foreground"
-                                      style={{...typeScale.label,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isSel()?600:500}}>
-                                      {reqTitle()}
-                                    </Text>
-                                    <If when={reqTrailingStatus()}>
-                                      {status=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{status()}</Text>}
+                                    <If when={hit()}>
+                                      {h=><SidebarSearchSnippet hit={h()} tokens={searchTokens()} indent/>}
                                     </If>
                                   </View>
-                                  <If when={hit()}>
-                                    {h=><SidebarSearchSnippet hit={h()} tokens={searchTokens()} indent/>}
-                                  </If>
-                                </View>
-                              </Button>}
+                                </Button>
+                                <If when={attention()}>
+                                  {att=><DesktopSessionAttentionPill
+                                    rid={rid()}
+                                    item={att()}
+                                    rowHeight={rowHeight}
+                                    hasSnippet={!!hit()}
+                                    onPress={openLocalReq}/>}
+                                </If>
+                              </>}
                             </View>;
                             return <If when={!r().readOnly()} else={row()}>
                               <AppContextMenu minWidth={platform.desktop?112:172} trigger={row()}>

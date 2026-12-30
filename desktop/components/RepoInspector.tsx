@@ -1,6 +1,6 @@
-import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
+import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,linkedSignal,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
 import {
-  Action,AppTab,AppTabs,isMotionActive,Toolbar,
+  Action,AppTab,AppTabs,isMotionActive,isMotionLifecycleActive,Toolbar,
   chatLayout,chatType,fontScalePercent,hapticSelection,
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,
   mobileGlassEdgeMask,mobileGlassIslandSurface,mobileGlassTopFadeTail,mobileGlassTopOffset,mobileTouchSize,space,spring,typeClass
@@ -114,7 +114,7 @@ export function RepoInspector(p:{
     return ()=>{active=false;anim?.stop();};
   });
 
-  const tickerActive=computed(()=>hasRunning() && lifecycle()==='active' && isMotionActive() && tab()==='tasks');
+  const tickerActive=computed(()=>hasRunning() && isMotionLifecycleActive() && isMotionActive() && tab()==='tasks');
   let lastNow=Date.now();
   const now=linkedSignal(()=>{
     if(tickerActive())lastNow=Date.now();

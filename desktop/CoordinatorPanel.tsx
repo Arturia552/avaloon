@@ -4,12 +4,12 @@ import {sameAnalysisGroups} from './components/coordinatorThinkingModel';
 import {TaskStatusHint,TaskWorkspaceBadge,createImageListPrefetcher,diffTaskId,formatTaskSleepSummary,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
 import {CandidateCard,SkipVerificationBadge} from './components/CandidateCard';
 import {createSessionSettingsState} from './components/SessionSettingsPopover';
-import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef,type Signal} from 'nsh';
+import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef,type Signal} from 'nsh';
 import {activityTitle,hasNonWorktreeWorkspace,isAgentOperation,taskWorkspace,type TaskSpec} from '../shared/tasks';
 import {Button,type TextViewCodeBlock} from 'nsh/base';
 import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skills';
 import {
-  Action,AgentStatus,AgentWelcome,AppInput,AppProgress,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,PillButton,
+  Action,AgentStatus,AgentWelcome,AppInput,AppProgress,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,isMotionLifecycleActive,PillButton,
   StatusDot,StatusHint,Toolbar,type AgentState,
   captionClass,chatType,codeFont,color,easeOutCurve,floatingBottomBackdropSurface,floatingBottomFadeTail,focusRingClass,formatDuration,formatMessageTime,hapticImpact,hapticNotify,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressTransition,
   scaledLineHeight,softShadow,space,spring,tabular,textScale,typeClass,typeScale,type SemanticTone
@@ -729,14 +729,13 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     || req()?.candidateReview?.status==='running'
     || r.enabledSessionTasks().some(t=>t.state==='running')
   );
+  const liveTimerActive=computed(()=>hasLiveTimer() && isMotionLifecycleActive() && isMotionActive());
   const now=linkedSignal(()=>{
-    void hasLiveTimer();
-    void lifecycle();
-    void isMotionActive();
+    void liveTimerActive();
     return Date.now();
   });
   effect(()=>{
-    if(!hasLiveTimer() || lifecycle()!=='active' || !isMotionActive())return;
+    if(!liveTimerActive())return;
     const id=setInterval(()=>now.set(Date.now()),1000);
     return ()=>clearInterval(id);
   });

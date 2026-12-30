@@ -7,6 +7,7 @@ import {
   type NumberInputProps,type ResizablePanelGroupProps,type SelectItem,type SelectProps,
   type TabProps,type TabsProps,type TextViewStyles,type ToastEntry,type TreeEntry,type TreeItem
 } from 'nsh/base';
+import {isAvailable as desktopAvailable,windowState} from 'nsh/desktop';
 import {auroraIntensity,auroraMotion,type AuroraIntensity} from './auroraMotion';
 import {DesktopDialogContext} from './Dialog';
 import {Glyph,type SymbolName} from './Icon';
@@ -28,6 +29,18 @@ const MotionActive=context<()=>boolean>(()=>true);
 /** Returns whether continuous animations in the current MotionScope subtree should run. */
 export function isMotionActive():boolean{
   return MotionActive()();
+}
+
+/** Returns whether the app/window lifecycle allows continuous visual motion. */
+export function isMotionLifecycleActive():boolean{
+  const state=lifecycle();
+  if(!platform.desktop)return state==='active';
+  if(state==='background')return false;
+  if(desktopAvailable){
+    const win=windowState();
+    if(win && (win.minimized || !win.visible))return false;
+  }
+  return true;
 }
 
 /** Props for MotionScope. */
@@ -397,10 +410,11 @@ function createAuroraPhase(
   const frameRate=options?.frameRate;
   const enabled=options?.enabled;
   const phase=createAnimatedValue(initial);
+  const running=computed(()=>(!enabled || enabled()) && !reduceMotion() && isMotionLifecycleActive() && isMotionActive());
   let disposed=false;
   cleanup(()=>{disposed=true;});
   effect(()=>{
-    if((enabled && !enabled()) || reduceMotion() || lifecycle()!=='active' || !isMotionActive())return;
+    if(!running())return;
     const dur=duration();
     let active=true;
     let started=false;
@@ -436,6 +450,7 @@ function StatusLight(p:{tone:SemanticTone;waiting:boolean;intensity:AuroraIntens
   const breath=phase.interpolate({inputRange:[0,0.42,1],outputRange:[0,1,0],easing:'easeInOut'});
   const ripple=phase.interpolate({inputRange:[0,0.22,0.86,1],outputRange:[0,1,0,0],easing:'easeInOut'});
   const target=computed(()=>p.intensity==='strong'?1:0);
+  const motionActive=computed(()=>!reduceMotion() && isMotionLifecycleActive() && isMotionActive());
   let previous=untracked(target);
   const emphasis=createAnimatedValue(previous);
   let animating=false;
@@ -445,7 +460,7 @@ function StatusLight(p:{tone:SemanticTone;waiting:boolean;intensity:AuroraIntens
     const toValue=target();
     const changed=toValue!==previous;
     previous=toValue;
-    if(reduceMotion() || lifecycle()!=='active' || !isMotionActive() || !changed){
+    if(!motionActive() || !changed){
       if(!changed && !animating)return;
       animating=false;
       let active=true;

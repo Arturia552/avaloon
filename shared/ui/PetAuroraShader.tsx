@@ -3,15 +3,15 @@ import {
   Shader,
   cleanup,
   colorScheme,
+  computed,
   createAnimatedValue,
   effect,
-  lifecycle,
   reduceMotion,
   shadersAvailable,
   signal
 } from 'nsh';
 import type {PetAuraKind} from '../pet';
-import {isMotionActive} from './Primitives';
+import {isMotionActive,isMotionLifecycleActive} from './Primitives';
 import {color,withAlpha} from './tokens';
 
 const AURA_KIND_CODE:Record<PetAuraKind,number>={
@@ -117,6 +117,7 @@ export type PetAuroraShaderProps={
   intensity:()=>number;
   morph:()=>number;
   paused?:()=>boolean;
+  allowBackground?:boolean;
 };
 
 function fallbackAuraColor(kind:PetAuraKind):string{
@@ -156,7 +157,12 @@ export function PetAuroraShader(p:PetAuroraShaderProps){
     const raw=typeof p.size==='function'?p.size():p.size;
     return Number.isFinite(raw) && raw>0?raw:1;
   };
-  const isPaused=()=>Boolean(p.paused?.()) || lifecycle()!=='active' || reduceMotion() || !isMotionActive();
+  const isPaused=computed(()=>
+    Boolean(p.paused?.())
+    || (!p.allowBackground && !isMotionLifecycleActive())
+    || reduceMotion()
+    || !isMotionActive()
+  );
   const useGpuShader=()=>shadersAvailable() && !shaderFailed() && !reduceMotion();
 
   return <If when={useGpuShader()} else={

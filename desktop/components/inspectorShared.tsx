@@ -1,6 +1,6 @@
-import {Animated,batch,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,Image,lifecycle,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
+import {Animated,batch,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,Image,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {hasNonWorktreeWorkspace,shouldShowWorkspaceBadge,taskWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
-import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,motion,spring,statusToneColor,tabular,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
+import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,motion,spring,statusToneColor,tabular,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
 import {auroraMotion} from '../../shared/ui/auroraMotion';
 import {CoordinatorAction} from './CoordinatorAction';
 import {
@@ -198,6 +198,7 @@ function ExecutionTaskMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
   const activity=computed(()=>taskActivity(p.task)??'static');
   const tone=computed(()=>taskTone(p.task.state));
   const finished=()=>tone()==='success' || tone()==='danger';
+  const motionAllowed=computed(()=>!reduceMotion() && isMotionLifecycleActive() && isMotionActive());
   const initialSettle=untracked(finished)?1:0;
   const phase=createAnimatedValue(0);
   const settle=createAnimatedValue(initialSettle);
@@ -210,7 +211,7 @@ function ExecutionTaskMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
   effect(()=>{
     const key=id(),mode=activity();
     const isFinished=finished();
-    const animate=!p.muted && !reduceMotion() && lifecycle()==='active' && isMotionActive();
+    const animate=!p.muted && motionAllowed();
     const finish=animate && activeId===key && isFinished;
     activeId=animate && mode!=='static'?key:undefined;
     if(!finish){
@@ -314,6 +315,7 @@ function TaskStatusMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
   const state=computed(()=>p.task.state);
   const flowing=()=>state()==='running' || state()==='waiting';
   const done=()=>isTaskComplete(state());
+  const motionAllowed=computed(()=>!reduceMotion() && isMotionLifecycleActive() && isMotionActive());
   const width=()=>flowing()?24:done()?22:16;
   const scale=platform.desktop?1:1.125;
   let previousId=untracked(id),previousState=untracked(state);
@@ -329,7 +331,7 @@ function TaskStatusMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
     const finish=id()===previousId && isDone && !isTaskComplete(previousState);
     previousId=id();
     previousState=current;
-    const animate=(finish || flowing()) && !p.muted && !reduceMotion() && lifecycle()==='active' && isMotionActive();
+    const animate=(finish || flowing()) && !p.muted && motionAllowed();
     const targetPhase=isDone && !animate?1:0;
     if(!animate && !phaseAnimating && targetPhase===lastPhase)return;
     let active=true;
@@ -362,7 +364,7 @@ function TaskStatusMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
   const back=travel.sub(24),undoBack=back.mul(-1);
   const tip=phase.mul(18);
   return <View style={{flexShrink:0,opacity:flowing() && !p.current?0.76:1,
-    ...(flowing() && !p.muted && !reduceMotion() && lifecycle()==='active' && isMotionActive()
+    ...(flowing() && !p.muted && motionAllowed()
       ?{transitionProperty:'opacity',transitionDuration:motion.base,transitionTimingFunction:easeOutCurve}:{})}}>
     <Canvas accessible={false} style={{width:width()*scale,height:(done()?22:14)*scale,pointerEvents:'none'}} draw={cx=>{
       cx.scale(scale,scale);

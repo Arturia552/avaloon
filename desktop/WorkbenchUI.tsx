@@ -1,4 +1,4 @@
-import {Animated,cleanup,Clipboard,computed,createAnimatedValue,createMotion,effect,fontScale,Image,lifecycle,linkedSignal,motions,openUrl,platform,reduceMotion,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
+import {Animated,cleanup,Clipboard,computed,createAnimatedValue,createMotion,effect,fontScale,Image,linkedSignal,motions,openUrl,platform,reduceMotion,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
 import {
   Button,
   type TextViewCodeAction,type TextViewCodeActionEvent,type TextViewCodeBlock,
@@ -8,7 +8,7 @@ import {canvasKindLabel,prepareChartSpec,type CanvasKind,type CanvasSummary} fro
 import {matchRanges} from './components/matchRanges';
 import {
   Action,AndroidCodeBlock,AppPopover,Collapsible,CompactIconButton,Glyph,Spinner,StatusHint,TextView,
-  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,isMotionActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,usesAndroidPlainCodeBlock,
+  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,usesAndroidPlainCodeBlock,
   type SymbolName,type TextViewStyles
 } from '../shared/ui';
 import {prepareOutgoingSkills,splitLeadingSkills,type ChatSkill} from '../shared/skills';
@@ -764,10 +764,11 @@ function collectMarkdownGallery(
 
 function StreamingCaret(p:{small?:boolean}){
   const opacity=createAnimatedValue(0.88);
+  const blinking=computed(()=>!reduceMotion() && isMotionLifecycleActive() && isMotionActive());
   let disposed=false;
   cleanup(()=>{disposed=true;});
   effect(()=>{
-    if(reduceMotion() || lifecycle()!=='active' || !isMotionActive()){
+    if(!blinking()){
       let active=true;
       queueMicrotask(()=>{if(active && !disposed)opacity.set(0.85);});
       return ()=>{active=false;};

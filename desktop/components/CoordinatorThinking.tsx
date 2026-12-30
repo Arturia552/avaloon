@@ -1,7 +1,7 @@
-import {Animated,cleanup,computed,createAnimatedValue,effect,lifecycle,linkedSignal,List,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type Signal} from 'nsh';
+import {Animated,cleanup,computed,createAnimatedValue,effect,linkedSignal,List,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type Signal} from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  AgentStatus,captionClass,chatType,codeFont,focusRingClass,Glyph,hapticImpact,isMotionActive,mobileTouchSize,
+  AgentStatus,captionClass,chatType,codeFont,focusRingClass,Glyph,hapticImpact,isMotionActive,isMotionLifecycleActive,mobileTouchSize,
   pressScale,pressTransition,scaledLineHeight,space,springLayout,tabular,typeScale
 } from '../../shared/ui';
 import type {AnalysisStep} from '../store/repoTypes';
@@ -10,7 +10,7 @@ import {groupAnalysisSteps,type AnalysisDetail,type AnalysisGroup} from './coord
 const mobile=!platform.desktop;
 const toggleClass='flex-row items-center gap-2 rounded-md bg-transparent '+(mobile?'active:bg-muted/60 ':'hover:bg-muted/50 active:bg-accent/60 ')+focusRingClass;
 const singleLine={minWidth:0,numberOfLines:1,textOverflow:'ellipsis'} as const;
-const canAnimate=()=>!reduceMotion() && lifecycle()==='active' && isMotionActive();
+const canAnimate=()=>!reduceMotion() && isMotionLifecycleActive() && isMotionActive();
 const markerSize=13;
 const connectorGap=Math.ceil(markerSize/2);
 const connector={position:'absolute',left:(markerSize-1)/2,width:1,pointerEvents:'none'} as const;
@@ -27,12 +27,13 @@ function rowHitSlop(){
 function LiveSummary(p:{id:string;text:string}){
   type SummaryTransition={outgoing:string;seq:number};
   let last=untracked(()=>p.text);
+  const animated=computed(canAnimate);
   const transition=computed<SummaryTransition>((prev:SummaryTransition|undefined)=>{
     const current=prev??{outgoing:'',seq:0};
     const next=p.text;
     const previous=last;
     last=next;
-    if(!canAnimate() || previous===next)return {outgoing:'',seq:current.seq};
+    if(!animated() || previous===next)return {outgoing:'',seq:current.seq};
     return {outgoing:previous,seq:current.seq+1};
   });
   const outgoing=linkedSignal(()=>transition().outgoing);

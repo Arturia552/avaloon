@@ -153,8 +153,10 @@ pub struct CrossPcAttentionItem {
     pub badge: String,
     /// Semantic UI tone (`"danger"`, `"warning"`, `"success"`).
     pub tone: String,
-    /// Concise single-line error or board/watchdog summary, when available.
+    /// Concise single-line error, question, or board/watchdog summary, when available.
     pub detail: Option<String>,
+    /// Trigger or latest session activity timestamp in Unix milliseconds (`0` when unavailable).
+    pub updated_at: i64,
 }
 
 /// Ranked cross-PC session search hit returned by [`FederationSnapshotStore::search_sessions`].
@@ -303,6 +305,7 @@ struct StoredAttentionEntry {
     badge: &'static str,
     tone: &'static str,
     detail: Option<String>,
+    updated_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -1188,6 +1191,7 @@ impl FederationSnapshotStore {
                             badge: item.badge.to_owned(),
                             tone: item.tone.to_owned(),
                             detail: item.detail.clone(),
+                            updated_at: item.updated_at,
                         },
                     ));
                 }
@@ -1385,6 +1389,14 @@ struct BoardAttention {
     badge: &'static str,
     tone: &'static str,
     detail: Option<String>,
+    updated_at: Option<i64>,
+}
+
+struct SessionAttentionSlices<'a> {
+    tasks: &'a [(usize, &'a Value)],
+    posts: &'a [&'a Value],
+    timeline: &'a [&'a Value],
+    messages: &'a [&'a Value],
 }
 
 fn is_terminal_attention_state(state: &str) -> bool {
@@ -1477,6 +1489,204 @@ fn json_safe_integer(value: &Value) -> Option<i64> {
     ((-MAX_JS_SAFE_INTEGER)..=MAX_JS_SAFE_INTEGER)
         .contains(&id)
         .then_some(id)
+}
+
+fn json_timestamp_ms(value: Option<&Value>) -> Option<i64> {
+    let ts = value.and_then(json_safe_integer)?;
+    (ts > 0).then_some(ts)
+}
+
+fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn task_latest_timestamp_ms(task: &Value) -> Option<i64> {
+    let view = task.get("view")?;
+    max_opt(
+        json_timestamp_ms(view.get("endedAt")),
+        json_timestamp_ms(view.get("startedAt")),
+    )
+}
+
+fn max_timestamp_in_messages(messages: &[&Value]) -> Option<i64> {
+    messages
+        .iter()
+        .filter_map(|msg| json_timestamp_ms(msg.get("createdAt")))
+        .max()
+}
+
+fn max_timestamp_in_posts(posts: &[&Value]) -> Option<i64> {
+    posts
+        .iter()
+        .filter_map(|post| json_timestamp_ms(post.get("createdAt")))
+        .max()
+}
+
+fn max_timestamp_in_timeline(timeline: &[&Value]) -> Option<i64> {
+    timeline
+        .iter()
+        .filter_map(|row| json_timestamp_ms(row.get("at")))
+        .max()
+}
+
+fn max_timestamp_in_tasks(tasks: &[(usize, &Value)]) -> Option<i64> {
+    tasks
+        .iter()
+        .filter_map(|&(_, task)| task_latest_timestamp_ms(task))
+        .max()
+}
+
+fn session_fallback_timestamp_ms(slices: &SessionAttentionSlices<'_>) -> i64 {
+    [
+        max_timestamp_in_messages(slices.messages),
+        max_timestamp_in_posts(slices.posts),
+        max_timestamp_in_timeline(slices.timeline),
+        max_timestamp_in_tasks(slices.tasks),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(0)
+}
+
+fn extract_question_detail(req: &Value) -> Option<String> {
+    req.get("question")
+        .and_then(|q| q.get("prompt"))
+        .and_then(Value::as_str)
+        .and_then(|prompt| single_line_excerpt(prompt, ATTENTION_DETAIL_MAX_CHARS))
+}
+
+fn extract_error_attention_timestamp(slices: &SessionAttentionSlices<'_>) -> Option<i64> {
+    let error_timeline_ts = slices
+        .timeline
+        .iter()
+        .filter(|row| {
+            row.get("event")
+                .and_then(|ev| ev.get("kind"))
+                .and_then(Value::as_str)
+                == Some("error")
+        })
+        .filter_map(|row| json_timestamp_ms(row.get("at")))
+        .max();
+    let failed_task_ts = slices
+        .tasks
+        .iter()
+        .filter(|&&(_, task)| {
+            is_js_truthy(task.get("enabled"))
+                && matches!(
+                    task.get("state").and_then(Value::as_str),
+                    Some("failed" | "resume_failed")
+                )
+        })
+        .filter_map(|&(_, task)| task_latest_timestamp_ms(task))
+        .max();
+    max_opt(error_timeline_ts, failed_task_ts)
+}
+
+fn extract_artifact_ready_timestamp(
+    req: &Value,
+    slices: &SessionAttentionSlices<'_>,
+) -> Option<i64> {
+    let review_ts = req.get("candidateReview").and_then(|cr| {
+        json_timestamp_ms(cr.get("finishedAt")).or_else(|| json_timestamp_ms(cr.get("startedAt")))
+    });
+    review_ts.or_else(|| {
+        max_opt(
+            max_timestamp_in_timeline(slices.timeline),
+            max_timestamp_in_tasks(slices.tasks),
+        )
+    })
+}
+
+fn extract_question_or_plan_timestamp(slices: &SessionAttentionSlices<'_>) -> Option<i64> {
+    max_opt(
+        max_timestamp_in_messages(slices.messages),
+        max_timestamp_in_timeline(slices.timeline),
+    )
+}
+
+fn is_sleeping_for_user_task(task: &Value) -> bool {
+    is_js_truthy(task.get("enabled"))
+        && task.get("state").and_then(Value::as_str) == Some("sleeping")
+        && task
+            .get("view")
+            .and_then(|v| v.get("sleep"))
+            .and_then(|s| s.get("waitFor"))
+            .and_then(Value::as_array)
+            .is_some_and(|wait_for| {
+                wait_for
+                    .iter()
+                    .any(|key| key.as_str().is_some_and(|s| s.eq_ignore_ascii_case("user")))
+            })
+}
+
+fn extract_sleeping_attention_timestamp(
+    sleeping_tasks: &[&Value],
+    slices: &SessionAttentionSlices<'_>,
+) -> Option<i64> {
+    let mut task_ts: Option<i64> = None;
+    let mut sleep_task_ids: HashSet<&str> = HashSet::new();
+    let mut since_post_ids: HashSet<i64> = HashSet::new();
+
+    for &task in sleeping_tasks {
+        task_ts = max_opt(task_ts, task_latest_timestamp_ms(task));
+        if let Some(id) = task
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            sleep_task_ids.insert(id);
+        }
+        if let Some(since_id) = task
+            .get("view")
+            .and_then(|v| v.get("sleep"))
+            .and_then(|s| s.get("sincePostId"))
+            .and_then(json_safe_integer)
+            .filter(|&id| id > 0)
+        {
+            since_post_ids.insert(since_id);
+        }
+    }
+
+    if !sleep_task_ids.is_empty() {
+        for &row in slices.timeline {
+            if row
+                .get("task")
+                .and_then(Value::as_str)
+                .is_some_and(|tid| sleep_task_ids.contains(tid))
+            {
+                task_ts = max_opt(task_ts, json_timestamp_ms(row.get("at")));
+            }
+        }
+    }
+
+    let mut sleep_post_ts: Option<i64> = None;
+    if !sleep_task_ids.is_empty() || !since_post_ids.is_empty() {
+        for &post in slices.posts {
+            let matches_task = post
+                .get("authorTaskId")
+                .and_then(Value::as_str)
+                .is_some_and(|tid| sleep_task_ids.contains(tid));
+            let matches_since = post
+                .get("id")
+                .and_then(json_safe_integer)
+                .is_some_and(|pid| since_post_ids.contains(&pid));
+            if matches_task || matches_since {
+                sleep_post_ts = max_opt(sleep_post_ts, json_timestamp_ms(post.get("createdAt")));
+            }
+        }
+    }
+
+    max_opt(task_ts, sleep_post_ts).or_else(|| {
+        max_opt(
+            max_timestamp_in_timeline(slices.timeline),
+            max_timestamp_in_posts(slices.posts),
+        )
+    })
 }
 
 fn starts_with_ascii_ci<'a>(s: &'a str, needle: &str) -> Option<&'a str> {
@@ -1575,11 +1785,13 @@ fn compute_watchdog_attention(req: &Value, req_posts: &[&Value]) -> Option<Board
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or(DEFAULT_WATCHDOG_PAUSE_MESSAGE);
+    let updated_at = watchdog_post.and_then(|post| json_timestamp_ms(post.get("createdAt")));
     Some(BoardAttention {
         rank: 0,
         badge: "Watchdog 暂停",
         tone: "danger",
         detail: single_line_excerpt(message, ATTENTION_DETAIL_MAX_CHARS),
+        updated_at,
     })
 }
 
@@ -1631,24 +1843,21 @@ fn task_title(task: &Value) -> String {
 
 fn compute_board_attention(
     req: &Value,
-    req_id: &str,
-    req_tasks: &[(usize, &Value)],
-    req_posts: &[&Value],
-    messages: &[Value],
+    slices: &SessionAttentionSlices<'_>,
 ) -> Option<BoardAttention> {
     let state = req.get("state").and_then(Value::as_str).unwrap_or("");
     if is_requirement_handed_off(req) || is_terminal_attention_state(state) {
         return None;
     }
-    if let Some(wd) = compute_watchdog_attention(req, req_posts) {
+    if let Some(wd) = compute_watchdog_attention(req, slices.posts) {
         return Some(wd);
     }
 
-    if !req_posts.is_empty() {
+    if !slices.posts.is_empty() {
         let mut superseded = HashSet::new();
         let mut coordinator_replied_ids = HashSet::new();
         let mut last_user_post_id = 0i64;
-        for &post in req_posts {
+        for &post in slices.posts {
             if let Some(sup) = post.get("supersedes").and_then(json_i64_id) {
                 superseded.insert(sup);
             }
@@ -1673,7 +1882,8 @@ fn compute_board_attention(
             }
         }
 
-        let mention_candidates: Vec<(i64, &Value)> = req_posts
+        let mention_candidates: Vec<(i64, &Value)> = slices
+            .posts
             .iter()
             .filter_map(|&post| {
                 if post.get("authorKind").and_then(Value::as_str) == Some("user") {
@@ -1701,10 +1911,8 @@ fn compute_board_attention(
         if !mention_candidates.is_empty() {
             let mut last_user_message_at = 0i64;
             let mut quoted_post_ids = HashSet::new();
-            for msg in messages {
-                if msg.get("requirement").and_then(Value::as_str) != Some(req_id)
-                    || msg.get("role").and_then(Value::as_str) != Some("user")
-                {
+            for &msg in slices.messages {
+                if msg.get("role").and_then(Value::as_str) != Some("user") {
                     continue;
                 }
                 if let Some(created_at) = msg.get("createdAt").and_then(json_safe_integer)
@@ -1736,30 +1944,24 @@ fn compute_board_attention(
                     .get("body")
                     .and_then(Value::as_str)
                     .and_then(|body| single_line_excerpt(body, ATTENTION_DETAIL_MAX_CHARS));
+                let updated_at = json_timestamp_ms(latest_mention.get("createdAt"));
                 return Some(BoardAttention {
                     rank: 1,
                     badge: "公告板 @你",
                     tone: "warning",
                     detail,
+                    updated_at,
                 });
             }
         }
     }
 
-    if let Some(&(_, sleeping)) = req_tasks.iter().find(|(_, task)| {
-        is_js_truthy(task.get("enabled"))
-            && task.get("state").and_then(Value::as_str) == Some("sleeping")
-            && task
-                .get("view")
-                .and_then(|v| v.get("sleep"))
-                .and_then(|s| s.get("waitFor"))
-                .and_then(Value::as_array)
-                .is_some_and(|wait_for| {
-                    wait_for
-                        .iter()
-                        .any(|key| key.as_str().is_some_and(|s| s.eq_ignore_ascii_case("user")))
-                })
-    }) {
+    let sleeping_tasks: Vec<&Value> = slices
+        .tasks
+        .iter()
+        .filter_map(|&(_, task)| is_sleeping_for_user_task(task).then_some(task))
+        .collect();
+    if let Some(&sleeping) = sleeping_tasks.first() {
         let reason = sleeping
             .get("view")
             .and_then(|v| v.get("sleep"))
@@ -1773,11 +1975,13 @@ fn compute_board_attention(
                 single_line_excerpt(&title, ATTENTION_DETAIL_MAX_CHARS)
             }
         };
+        let updated_at = extract_sleeping_attention_timestamp(&sleeping_tasks, slices);
         return Some(BoardAttention {
             rank: 1,
             badge: "等待你回应",
             tone: "warning",
             detail,
+            updated_at,
         });
     }
 
@@ -1786,9 +1990,8 @@ fn compute_board_attention(
 
 fn extract_attention_error_summary(
     req: &Value,
-    req_id: &str,
     req_tasks: &[(usize, &Value)],
-    timeline: &[Value],
+    req_timeline: &[&Value],
 ) -> Option<String> {
     if let Some(err) = req
         .get("error")
@@ -1850,10 +2053,7 @@ fn extract_attention_error_summary(
         }
     }
 
-    for row in timeline.iter().rev() {
-        if row.get("requirement").and_then(Value::as_str) != Some(req_id) {
-            continue;
-        }
+    for &row in req_timeline.iter().rev() {
         let Some(event) = row.get("event") else {
             continue;
         };
@@ -1911,38 +2111,69 @@ fn compute_repo_attention(snap: &Value) -> Vec<StoredAttentionEntry> {
             posts_by_req.entry(rid).or_default().push(post);
         }
     }
+    let mut timeline_by_req: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for row in timeline {
+        if let Some(rid) = row.get("requirement").and_then(Value::as_str) {
+            timeline_by_req.entry(rid).or_default().push(row);
+        }
+    }
+    let mut messages_by_req: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for msg in messages {
+        if let Some(rid) = msg.get("requirement").and_then(Value::as_str) {
+            messages_by_req.entry(rid).or_default().push(msg);
+        }
+    }
 
     let mut out = Vec::new();
     for req in reqs {
         let req_id = req.get("id").and_then(Value::as_str).unwrap_or("");
-        let req_tasks = tasks_by_req.get(req_id).map_or(&[][..], Vec::as_slice);
-        let req_posts = posts_by_req.get(req_id).map_or(&[][..], Vec::as_slice);
+        let slices = SessionAttentionSlices {
+            tasks: tasks_by_req.get(req_id).map_or(&[][..], Vec::as_slice),
+            posts: posts_by_req.get(req_id).map_or(&[][..], Vec::as_slice),
+            timeline: timeline_by_req.get(req_id).map_or(&[][..], Vec::as_slice),
+            messages: messages_by_req.get(req_id).map_or(&[][..], Vec::as_slice),
+        };
         let base = classify_attention(req);
 
         let chosen = match base {
             Some((0, badge, tone)) => {
-                let detail = extract_attention_error_summary(req, req_id, req_tasks, timeline);
-                Some((0u8, badge, tone, detail))
+                let detail = extract_attention_error_summary(req, slices.tasks, slices.timeline);
+                let primary_ts = extract_error_attention_timestamp(&slices);
+                Some((0u8, badge, tone, detail, primary_ts))
             }
             Some((1, badge, tone)) => {
-                if let Some(wd) = compute_watchdog_attention(req, req_posts) {
-                    Some((wd.rank, wd.badge, wd.tone, wd.detail))
+                if let Some(wd) = compute_watchdog_attention(req, slices.posts) {
+                    Some((wd.rank, wd.badge, wd.tone, wd.detail, wd.updated_at))
                 } else {
-                    Some((1u8, badge, tone, None))
+                    let detail = extract_question_detail(req);
+                    let primary_ts = extract_question_or_plan_timestamp(&slices);
+                    Some((1u8, badge, tone, detail, primary_ts))
                 }
             }
             other => {
-                if let Some(board) =
-                    compute_board_attention(req, req_id, req_tasks, req_posts, messages)
-                {
-                    Some((board.rank, board.badge, board.tone, board.detail))
+                if let Some(board) = compute_board_attention(req, &slices) {
+                    Some((
+                        board.rank,
+                        board.badge,
+                        board.tone,
+                        board.detail,
+                        board.updated_at,
+                    ))
                 } else {
-                    other.map(|(rank, badge, tone)| (rank, badge, tone, None))
+                    other.map(|(rank, badge, tone)| {
+                        let primary_ts = match rank {
+                            2 => extract_question_or_plan_timestamp(&slices),
+                            3 => extract_artifact_ready_timestamp(req, &slices),
+                            _ => None,
+                        };
+                        (rank, badge, tone, None, primary_ts)
+                    })
                 }
             }
         };
 
-        if let Some((rank, badge, tone, detail)) = chosen {
+        if let Some((rank, badge, tone, detail, primary_ts)) = chosen {
+            let updated_at = primary_ts.unwrap_or_else(|| session_fallback_timestamp_ms(&slices));
             let title = req
                 .get("goal")
                 .and_then(Value::as_str)
@@ -1956,6 +2187,7 @@ fn compute_repo_attention(snap: &Value) -> Vec<StoredAttentionEntry> {
                 badge,
                 tone,
                 detail,
+                updated_at,
             });
         }
     }

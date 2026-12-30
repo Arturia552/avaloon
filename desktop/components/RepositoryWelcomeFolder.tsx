@@ -1,6 +1,6 @@
-import {Animated,Canvas,cleanup,computed,createAnimatedValue,effect,lifecycle,linkedSignal,Path2D,reduceMotion,signal,untracked,type AnimatedNode,type CompositeAnimation} from 'nsh';
+import {Animated,Canvas,cleanup,computed,createAnimatedValue,effect,linkedSignal,Path2D,reduceMotion,signal,untracked,type AnimatedNode,type CompositeAnimation} from 'nsh';
 import {Button} from 'nsh/base';
-import {codeFontFamily,color,focusRingClass,isMotionActive,spring,withAlpha} from '../../shared/ui';
+import {codeFontFamily,color,focusRingClass,isMotionActive,isMotionLifecycleActive,spring,withAlpha} from '../../shared/ui';
 
 const back=new Path2D('M-73 46 L-84 -32 Q-85 -43 -74 -44 L-40 -47 Q-35 -48 -30 -43 L-21 -35 L57 -42 Q67 -43 68 -33 L72 34 L62 47 L-60 58 Q-71 59 -73 46Z');
 const spine=new Path2D('M-84 -32 L-73 46 L-66 1 Q-65 -9 -54 -10 L-70 -12 Q-79 -13 -84 -32Z');
@@ -39,7 +39,7 @@ function orbit(time:AnimatedNode,alpha:AnimatedNode){
 }
 
 export function RepositoryWelcomeFolder(p:{mobile:boolean;addFeedback:()=>number}){
-  const visible=computed(()=>lifecycle()==='active' && isMotionActive());
+  const visible=computed(()=>isMotionLifecycleActive() && isMotionActive());
   const idle=createAnimatedValue(0);
   const flight=createAnimatedValue(0);
   const gather=createAnimatedValue(1);

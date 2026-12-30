@@ -248,7 +248,7 @@ components:
 
 ### 光学极光减法与停靠面收敛
 
-- **画布/输入区零背景着色器与局部猫灵光晕隔离**：`shared/ui/Prism.tsx` 彻底移除 `emptyAuraWgsl` / `composerPrismWgsl` 着色器及全部历史极光兼容导出（`PrismaticAuraBackdrop`、`createAuraPointer`、`PRISM_SHADER_RENDER_SCALE`、`createShaderFallback`、`auraFallbackStyle`、`composerFallbackBorderStyle`），仅保留 `PrismComposerShell` 与 `EvidenceScanBeam`；`shared/theme.json` 与 `shared/ui/tokens.ts` 同步清理零引用光晕与光学玻璃表面导出。新需求与空仓欢迎页保持干净暖纸画布。唯一保留的 WGSL 着色器严格限定在共生猫灵 `128x128` 精灵底层的局部光晕组件 `shared/ui/PetAuroraShader.tsx`（`renderScale: 0.75`，同时受 `shadersAvailable()`、`!reduceMotion()`、`lifecycle() === 'active'` 与 `isMotionActive()` 门控，不可用或减少动态时自动降级为克制 2D Canvas 环晕）。
+- **画布/输入区零背景着色器与局部猫灵光晕隔离**：`shared/ui/Prism.tsx` 彻底移除 `emptyAuraWgsl` / `composerPrismWgsl` 着色器及全部历史极光兼容导出（`PrismaticAuraBackdrop`、`createAuraPointer`、`PRISM_SHADER_RENDER_SCALE`、`createShaderFallback`、`auraFallbackStyle`、`composerFallbackBorderStyle`），仅保留 `PrismComposerShell` 与 `EvidenceScanBeam`；`shared/theme.json` 与 `shared/ui/tokens.ts` 同步清理零引用光晕与光学玻璃表面导出。新需求与空仓欢迎页保持干净暖纸画布。唯一保留的 WGSL 着色器严格限定在共生猫灵 `128x128` 精灵底层的局部光晕组件 `shared/ui/PetAuroraShader.tsx`（`renderScale: 0.75`，同时受 `shadersAvailable()`、`!reduceMotion()`、`isMotionLifecycleActive()`（或桌面悬浮窗 `allowBackground`）与 `isMotionActive()` 门控，不可用或减少动态时自动降级为克制 2D Canvas 环晕）。
 - **输入栏克制承托（`PrismComposerShell`）**：无论居中的新需求输入栏还是底部悬浮输入栏（`floatingComposerSurface`），空闲态均保留 1px `input`（浅 `#8c8e86` / 深 `#676d69`）细边与外层 `softShadow()`（悬浮态为 `0 3px 14px` 轻投影）；聚焦激活时（移动端仅软键盘弹起时）内层切为透明边，由外层 `PrismComposerShell` 切为 1px 低饱和黛青描边（`primary` 浅 28% / 深 34%）与 `0 4px 16px` 柔影；拖拽附件时切为 1px `ring` 聚焦描边（浅 48% / 深 58%），过渡时长 180ms `easeOutCurve`（受 `reduceMotion()` 门控）。
 - **停靠检查器、实色桌面顶栏与跨平台渐隐回退**：停靠检查器使用干净 `bg-background border-l border-border`，宽屏审查为 `bg-card border border-border rounded-[14px]`，窄桌面抽屉为 `bg-card`（`maxWidth: 480`）。桌面会话顶栏采用实色 `bg-background border-b border-border/60`（高 `52pt`，`chatLayout.toolbar`）与侧栏顶栏齐平，不使用悬浮顶栏模糊遮罩。底部悬浮输入栏渐隐底衬（`floatingBottomBackdropSurface`）以及移动端悬浮顶栏/抽屉边缘遮罩（`mobileHeaderBackdropSurface` / `mobileGlassEdgeMask`）按 `supportsBackdropMask()` 分流：仅在原生支持干净遮罩模糊的 iOS 与 macOS 上启用 `backdropFilter: blur(8px | 10px)` 配 Alpha `maskImage` 羽化；在 **Windows 桌面、Linux 与 Android** 上不启用 `backdropFilter` 或 `maskImage`，统一采用多段 `canvas` / `rail` 纯画布透明度渐变无缝融入背景。
 
@@ -401,7 +401,7 @@ Avaloon 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora
 
 - **全链路速度连续，零硬切**：所有空间位移、形变、显隐和状态切换均基于物理弹簧模型（`createMotion` / `Animated.spring` / `LayoutAnimation` 物理弹簧），在高频连点、快速取消或手势打断时继承当前速度平滑折返，绝不重置归零或生硬跳变。
 - **每个交互都跟手**：桌面端与移动端统一采用 60 / 120fps UI 线程驱动（`AnimatedValue`、`AnimatedNode`、`PanResponder`、`scrollValue`），避免 JS 逐帧修改布局属性。
-- **全端统一光学减法**：主界面背景与输入栏全面弃用高耗能 WGSL 流光着色器，桌面端与 iOS / Android 共享克制单色循环指示器与物理弹簧手感；光学扫光仅保留单次语义定位与里程碑确认（`EvidenceScanBeam`），唯一局部 WGSL 着色器隔离在共生猫灵 `128x128` 精灵底层（`PetAuroraShader`，`renderScale: 0.75` 且受前台与减少动态门控），绝不干扰连续阅读。
+- **全端统一光学减法**：主界面背景与输入栏全面弃用高耗能 WGSL 流光着色器，桌面端与 iOS / Android 共享克制单色循环指示器与物理弹簧手感；光学扫光仅保留单次语义定位与里程碑确认（`EvidenceScanBeam`），唯一局部 WGSL 着色器隔离在共生猫灵 `128x128` 精灵底层（`PetAuroraShader`，`renderScale: 0.75` 且受 `isMotionLifecycleActive()` / `allowBackground`、`MotionScope` 与减少动态门控），绝不干扰连续阅读。
 
 ### 2. 四档弹簧动力学矩阵
 
@@ -432,7 +432,7 @@ Avaloon 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora
 | 协调员编织与步骤标记 | `AgentStatus`（2600ms）/ `CoordinatorThinking` `ThinkingMark` | `AgentStatus` 在 `thinking` / `dispatch` / `parallel` / `merge` 态以黛青 `primary` 绘制椭圆编织与分支节点（`waiting` 待回答问题为琥珀、`complete` 为松绿、`error` 为红褐）；步骤行 `ThinkingMark` 在实时运行步使用 `lead` 黛青，历史完成步为静默中性灰，异常步为红褐。 |
 | 任务状态丝带与对勾 | `inspectorShared` `TaskStatusMark` / `ExecutionTaskMark`，1800ms（等待 4400ms，30fps） | 运行/等待采用双层柔化丝带或圆角线框形变；完成态直接绘制单色松绿圆底描边与实心对勾，移除青紫渐变描边与星芒闪光。 |
 
-`StatusDot` 固定占位 7pt；显式 `activity` 优先，未指定时 `pulse` 为真等价于 `running`，否则为静止实心点。默认使用 `intensity="subtle"` 以保持列表安静，当前焦点可用 `intensity="strong"` 通过 `spring.fluid` 平滑增强呼吸幅度。所有循环仅在前台（`lifecycle() === 'active'`）、所在 `MotionScope` 活跃且系统未开启 `reduceMotion()` 时运行，其余情况立即停帧于四分之一周期或静态图形，且光晕仅作视觉外扩，绝不改变行高与命中区域。
+`StatusDot` 固定占位 7pt；显式 `activity` 优先，未指定时 `pulse` 为真等价于 `running`，否则为静止实心点。默认使用 `intensity="subtle"` 以保持列表安静，当前焦点可用 `intensity="strong"` 通过 `spring.fluid` 平滑增强呼吸幅度。所有循环仅在 `isMotionLifecycleActive()`（移动端仅前台 `lifecycle() === 'active'`；桌面端在窗口可见且未最小化时允许失焦 `lifecycle() === 'inactive'` 持续运行，最小化、不可见或切入 `background` 时停帧）、所在 `MotionScope` 活跃（桌面主窗由 `trayCtrl.visible() && !mainMinimized()` 门控且与同级悬浮桌宠隔离）且系统未开启 `reduceMotion()` 时运行，其余情况立即停帧于四分之一周期或静态图形，且光晕仅作视觉外扩，绝不改变行高与命中区域。
 
 ### 3. 核心场景微互动规格
 
@@ -494,7 +494,7 @@ Avaloon 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora
 
 1. **全链路 UI 线程执行**：所有高频动画必须运行在 NSH 原生动画图（`AnimatedValue` / `AnimatedNode` / `createMotion` / `LayoutAnimation`），禁止用 `setInterval` 或信号高频驱动 `width` / `height` / `top` / `left`。
 2. **强制中断与清理**：任何在 `effect` 中启动的动画必须返回清理函数调用 `.stop()`，确保快速切换会话、开关抽屉或卸载组件时不残留动画、不回跳。
-3. **后台与作用域强制停帧**：所有持续循环动画（`StatusDot` 呼吸/涟漪、`AppProgress` / `TopProgressBar` 扫光、`Spinner`、`AgentStatus` 编织、`TaskStatusMark` / `ExecutionTaskMark` 丝带）必须同时监听 `lifecycle() === 'active'`、`isMotionActive()`（`MotionScope`）与 `reduceMotion()`，切入后台、驻留托盘或被抽屉覆盖时零帧消耗。
+3. **后台、最小化与作用域强制停帧**：所有持续循环动画（`StatusDot` 呼吸/涟漪、`AppProgress` / `TopProgressBar` 扫光、`Spinner`、流式光标 `StreamingCaret`、`AgentStatus` / `AgentWelcome` 编织与欢迎动效、`TaskStatusMark` / `ExecutionTaskMark` 丝带、`RepositoryWelcomeFolder` 欢迎动效、窗内猫灵物理/精灵/极光光晕）与运行中 1 秒耗时读秒必须同时监听 `isMotionLifecycleActive()`、`isMotionActive()`（`MotionScope`）与 `reduceMotion()`（读秒不受 `reduceMotion()` 暂停）：桌面端未最小化且仍在桌面可见的失焦窗口（`lifecycle() === 'inactive'`）继续流畅播放与读秒；一旦最小化、驻留托盘、切入后台（`background`）或被抽屉覆盖，立即零帧消耗并暂停读秒（桌面主窗通过顶层 `MotionScope` 停帧且不影响同级 `PetFloatingWindow`；Toast 自动消失倒计时与后台额度/预测轮询维持失焦暂停）。
 4. **减少动态效果（`reduceMotion()`）降级矩阵**：
    - 关闭所有弹簧位移、过冲、缩放（`pressScale`、`MobileStageDepth` 缩放、`translate`、`scale`）、水平微震及列表/工具提示的 `transition` 过渡类（`SkillPicker`、`CommandPaletteDialog`、`windowsUpdate`、`Toast`、`SplitGroup`、`RepoComposer`），改为即时落位或极短纯透明度切换。
    - 暂停所有循环呼吸/旋转/丝带流动：`StatusDot` 直接退回 7pt 静态实心点（不挂载光晕/涟漪层）；不定进度 `AppProgress` 退回 35% 静态实条、`TopProgressBar` 退回 100% 宽 80% 透明度静态细条；`EvidenceScanBeam` 降级为目标区域 `800ms` 静态高亮（`bg-hit` 或 `bg-success/15`）；共生猫灵 `PetAuroraShader` 自动切至静态 2D Canvas 环晕、`PetSprite` 关闭步态摆动、粒子脚印与主语言微光徽记浮晃并自动收起/隐藏逗猫物理玩具，同时跳过 `CandidateCard` 与检查器的 180ms 阻尼微晃。
@@ -511,7 +511,7 @@ Avaloon 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora
 - 桌面端在三栏、工具弹窗与复盘视图中使用带 1px `border-border` 细描边的 10px 紧凑白卡（卡内子区块退后为 `bg-sidebar/55`）；移动端与紧凑态在暖纸画布、`surface="canvas"` 全部底部 Sheet 与全屏复盘抽屉上使用 20px 无边框纯白浮卡（`mobileMinimalCardSurface`）与液态玻璃浮岛。
 - 把任务阶段、耗时与结果放在同一行，将长命令、日志和错误详情留给展开视图。
 - 让代码引用携带文件路径和行号，使用户能从审查位置直接返修。
-- 所有空间位移、形变与高频微交互使用四档速度连续弹簧，并同时受 `reduceMotion()`、`MotionScope` 与 `lifecycle()` 门控。
+- 所有空间位移、形变与高频微交互使用四档速度连续弹簧，并同时受 `reduceMotion()`、`MotionScope` 与 `isMotionLifecycleActive()` 门控。
 
 ### Don't
 

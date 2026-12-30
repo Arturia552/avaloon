@@ -24,7 +24,7 @@ import {petFocusModeLabel,type PetFocusMode} from '../shared/pet';
 import type {RemotePeerSummary} from '../shared/remote-protocol';
 import {isTerminalStreamEvent} from '../shared/terminal';
 import {
-  Action,StatusDot,TitleBar,captionClass,easeOutCurve,focusRingClass,headingClass,motion,
+  Action,MotionScope,StatusDot,TitleBar,captionClass,easeOutCurve,focusRingClass,headingClass,motion,
   pressScale,pressTransition,pushToast,restoreAppFontScale,tooltip,typeClass
 } from '../shared/ui';
 import {PetMiniAvatar} from '../shared/ui/PetCanvas';
@@ -126,6 +126,7 @@ function App(){
   }):undefined;
   effect(()=>{untracked(()=>{windowsUpdate?.start();});});
   const windowFocused=signal(true);
+  const mainMinimized=signal(false);
   const petStore=signal<PetStore|null>(null);
   const mainBounds=signal<Bounds|null>(null);
   const floatingDisplayId=signal<string|null>(null);
@@ -176,6 +177,7 @@ function App(){
   function recallMainWindow(target?:{root?:string;requirement?:string}){
     floatingAttention.set(null);
     floatingMiniWhisperOpen.set(false);
+    mainMinimized.set(false);
     if(!untracked(trayCtrl.visible)){
       trayCtrl.reopen();
     }else{
@@ -258,6 +260,7 @@ function App(){
       const lastBounds=readMainBounds();
       if(lastBounds)mainBounds.set(lastBounds);
       window=undefined;
+      mainMinimized.set(false);
       const pet=untracked(petStore);
       if(pet && desktopAvailable && untracked(pet.enabled) && untracked(pet.config).autoEscapeOnTray && untracked(pet.focusMode)!=='hidden' && !untracked(pet.escaped)){
         autoEscapedByTray=true;
@@ -266,6 +269,7 @@ function App(){
       void ensureNotificationPermission(true).catch(()=>{});
     },
     onReopenWindow:()=>{
+      mainMinimized.set(false);
       window?.show();window?.restore();window?.focus();
       floatingAttention.set(null);
       const pet=untracked(petStore);
@@ -398,10 +402,12 @@ function App(){
       window=w;
       const st=w.state();
       if(st)mainBounds.set(st.contentBounds??st.bounds);
+      mainMinimized.set(Boolean(st?.minimized));
       Tray.set(null);
     }} closeOnPress={false} onClosePress={trayCtrl.close}
       onBoundsChange={e=>{mainBounds.set(e.bounds);}}
       onModeChange={e=>{
+        mainMinimized.set(e.minimized);
         const pet=untracked(petStore);
         if(!pet || !desktopAvailable)return;
         if(e.minimized){
@@ -417,48 +423,53 @@ function App(){
       }}
       onFocusChange={e=>{
         windowFocused.set(e.focused);
-        if(e.focused)floatingAttention.set(null);
+        if(e.focused){
+          mainMinimized.set(false);
+          floatingAttention.set(null);
+        }
       }}
       id="main" title="Avaloon" titleBar={{style:'hidden',height:36}} minSize={{width:380,height:420}} defaultSize={{width:1180,height:780}} restoreBounds>
-      <View class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0}}>
-        <TitleBar testID="app-titlebar" class="items-center bg-sidebar" style={{minHeight:36}}>
-          <View class="flex-1 flex-row items-center px-3"
-            classList={{'justify-center':platform.os==='macos','justify-between gap-2':platform.os!=='macos'}}
-            style={{minWidth:0}}>
-            <View testID="app-titlebar-brand" class="flex-row items-center gap-2"
-              style={{
-                flexShrink:0,
-                opacity:windowFocused()?1:0.55,
-                ...(reduceMotion()?{}:{transitionProperty:'opacity',transitionDuration:motion.instant,transitionTimingFunction:easeOutCurve})
-              }}>
-              <Image accessible={false} src={appIcon} style={{width:16,height:16,borderRadius:4}}/>
-              <Text class="text-xs font-semibold text-foreground" style={{lineHeight:16}}>Avaloon</Text>
+      <MotionScope active={()=>trayCtrl.visible() && !mainMinimized()}>
+        <View class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0}}>
+          <TitleBar testID="app-titlebar" class="items-center bg-sidebar" style={{minHeight:36}}>
+            <View class="flex-1 flex-row items-center px-3"
+              classList={{'justify-center':platform.os==='macos','justify-between gap-2':platform.os!=='macos'}}
+              style={{minWidth:0}}>
+              <View testID="app-titlebar-brand" class="flex-row items-center gap-2"
+                style={{
+                  flexShrink:0,
+                  opacity:windowFocused()?1:0.55,
+                  ...(reduceMotion()?{}:{transitionProperty:'opacity',transitionDuration:motion.instant,transitionTimingFunction:easeOutCurve})
+                }}>
+                <Image accessible={false} src={appIcon} style={{width:16,height:16,borderRadius:4}}/>
+                <Text class="text-xs font-semibold text-foreground" style={{lineHeight:16}}>Avaloon</Text>
+              </View>
+              <View class="flex-row items-center gap-1.5" style={{flexShrink:0}}>
+                <If when={petStore()}>
+                  {pet=><PetTitleBarButton pet={pet()} focused={windowFocused()} onToggleEscape={togglePetEscape}/>}
+                </If>
+                <If when={windowsUpdate}>
+                  {update=><WindowsUpdateTitleBarButton update={update()} focused={windowFocused()} onOpenDetails={()=>navigation?.openSettings('runtime')}/>}
+                </If>
+              </View>
             </View>
-            <View class="flex-row items-center gap-1.5" style={{flexShrink:0}}>
-              <If when={petStore()}>
-                {pet=><PetTitleBarButton pet={pet()} focused={windowFocused()} onToggleEscape={togglePetEscape}/>}
-              </If>
-              <If when={windowsUpdate}>
-                {update=><WindowsUpdateTitleBarButton update={update()} focused={windowFocused()} onOpenDetails={()=>navigation?.openSettings('runtime')}/>}
-              </If>
-            </View>
+          </TitleBar>
+          <View class="flex-1" style={{minHeight:0}}>
+            <ErrorBoundary fallback={(err,reset)=><View class="flex-1 items-center justify-center p-6 gap-3 bg-background">
+              <Text class={headingClass}>界面出错</Text>
+              <Text class={captionClass}>数据已自动保存。请重新加载界面。</Text>
+              <Text class={captionClass} style={{maxWidth:520,textAlign:'center'}}>{err instanceof Error && err.message ? err.message : String(err)}</Text>
+              <Action variant="primary" label="重新加载" onPress={reset}/>
+            </View>}>
+              <WorkbenchApp request={request} remoteSettings={()=><RemotePanel/>} layoutStorage={layoutStorage}
+                windowsUpdate={windowsUpdate} onQuit={trayCtrl.quit} onNavigation={nav=>{navigation=nav;}}
+                petSuspended={()=>Boolean(petStore()?.escaped())}
+                onTogglePetEscape={togglePetEscape}
+                onPetReady={s=>{petStore.set(s);}}/>
+            </ErrorBoundary>
           </View>
-        </TitleBar>
-        <View class="flex-1" style={{minHeight:0}}>
-          <ErrorBoundary fallback={(err,reset)=><View class="flex-1 items-center justify-center p-6 gap-3 bg-background">
-            <Text class={headingClass}>界面出错</Text>
-            <Text class={captionClass}>数据已自动保存。请重新加载界面。</Text>
-            <Text class={captionClass} style={{maxWidth:520,textAlign:'center'}}>{err instanceof Error && err.message ? err.message : String(err)}</Text>
-            <Action variant="primary" label="重新加载" onPress={reset}/>
-          </View>}>
-            <WorkbenchApp request={request} remoteSettings={()=><RemotePanel/>} layoutStorage={layoutStorage}
-              windowsUpdate={windowsUpdate} onQuit={trayCtrl.quit} onNavigation={nav=>{navigation=nav;}}
-              petSuspended={()=>Boolean(petStore()?.escaped())}
-              onTogglePetEscape={togglePetEscape}
-              onPetReady={s=>{petStore.set(s);}}/>
-          </ErrorBoundary>
         </View>
-      </View>
+      </MotionScope>
     </Window>
     <If when={petStore()}>
       {pet=><PetFloatingWindow

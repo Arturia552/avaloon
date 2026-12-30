@@ -1,6 +1,6 @@
-import {Animated,Canvas,cleanup,createAnimatedValue,effect,lifecycle,Path2D,reduceMotion,signal,type AnimatedNode,type CanvasRenderingContext2D,type CompositeAnimation} from 'nsh';
+import {Animated,Canvas,cleanup,computed,createAnimatedValue,effect,Path2D,reduceMotion,signal,type AnimatedNode,type CanvasRenderingContext2D,type CompositeAnimation} from 'nsh';
 import {brandPaths,iconDefs} from './icons.generated';
-import {isMotionActive} from './Primitives';
+import {isMotionActive,isMotionLifecycleActive} from './Primitives';
 import {color,statusToneColor,withAlpha,type SemanticTone} from './tokens';
 
 const body=new Path2D(brandPaths.body),tail=new Path2D(brandPaths.tail);
@@ -14,14 +14,15 @@ const marks={
   error:new Path2D('M0 -5V1M0 5V5.2')
 };
 const turn=2*Math.PI;
-const canMove=()=>!reduceMotion() && lifecycle()==='active' && isMotionActive();
+const canMove=()=>!reduceMotion() && isMotionLifecycleActive() && isMotionActive();
 
 function phaseLoop(duration:number,enabled:()=>boolean){
   const phase=createAnimatedValue(0);
+  const activeLoop=computed(()=>enabled() && canMove());
   let disposed=false;
   cleanup(()=>{disposed=true;});
   effect(()=>{
-    if(!enabled() || !canMove())return;
+    if(!activeLoop())return;
     let active=true;
     let started=false;
     let loop:CompositeAnimation|null=null;
@@ -65,13 +66,14 @@ function weave(cx:CanvasRenderingContext2D,phase:AnimatedNode,large:boolean,acce
 
 export function AgentWelcome(p:{size:number}){
   const hovered=signal(false);
+  const movable=computed(canMove);
   const idle=phaseLoop(5200,()=>true);
   const morph=createAnimatedValue(0),wake=createAnimatedValue(1);
   let morphDirty=false;
   let disposed=false;
   cleanup(()=>{disposed=true;});
   effect(()=>{
-    if(!canMove())return;
+    if(!movable())return;
     let active=true;
     let started=false;
     let animation:CompositeAnimation|null=null;
@@ -90,7 +92,7 @@ export function AgentWelcome(p:{size:number}){
   });
   effect(()=>{
     const toValue=hovered()?1:0;
-    if(!canMove()){
+    if(!movable()){
       if(!morphDirty)return;
       let active=true;
       queueMicrotask(()=>{
@@ -197,13 +199,14 @@ export type AgentState='thinking'|'dispatch'|'parallel'|'merge'|keyof typeof mar
 
 export function AgentStatus(p:{state:AgentState;size?:number;active?:boolean;tone?:SemanticTone}){
   const network=()=>p.state==='dispatch'||p.state==='parallel'||p.state==='merge';
+  const movable=computed(()=>canMove() && p.active!==false);
   const phase=phaseLoop(2600,()=>p.active!==false && (p.state==='thinking'||network()));
   const arrival=createAnimatedValue(1);
   let disposed=false;
   cleanup(()=>{disposed=true;});
   effect(()=>{
     const state=p.state;
-    if(!canMove() || p.active===false)return;
+    if(!movable())return;
     let active=true;
     let started=false;
     let animation:CompositeAnimation|null=null;

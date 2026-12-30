@@ -44,6 +44,7 @@ export type CrossPcAttentionItem={
   badge:CrossPcAttentionBadge;
   tone:StoreNoticeTone;
   detail?:string|null;
+  updatedAt?:number;
 };
 
 export type HandoffDialogState={

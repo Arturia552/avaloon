@@ -6,7 +6,6 @@ import {
   computed,
   effect,
   keyboardFrame,
-  lifecycle,
   platform,
   safeArea,
   signal,
@@ -31,6 +30,8 @@ import {
   hapticImpact,
   hapticNotify,
   hapticSelection,
+  isMotionActive,
+  isMotionLifecycleActive,
   popupSurface,
   pressScale,
   pressTransition,
@@ -124,6 +125,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
 
   const isSuspended=computed(()=>Boolean(p.suspended?.()));
   const active=computed(()=>p.store.visible() && !isSuspended());
+  const motionPaused=computed(()=>!active() || !isMotionLifecycleActive() || !isMotionActive());
   const isMobile=!platform.desktop;
   const spriteMetrics=computed(()=>getPetSpriteMetrics({isMobile}));
 
@@ -146,7 +148,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
   });
 
   effect(()=>{
-    if(!active() || lifecycle()!=='active')return;
+    if(motionPaused())return;
     let cancelled=false;
     let rafId:number|undefined;
     let lastTime=performance.now();
@@ -410,7 +412,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
         width={stageWidth}
         height={stageHeight}
         frame={p.store.frame}
-        paused={()=>!active() || lifecycle()!=='active'}/>
+        paused={motionPaused}/>
 
       <View accessible={false}
         style={{
@@ -427,7 +429,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
           accessories={p.store.equippedAccessories}
           languageHint={()=>p.store.impression()?.languageHint??''}
           feedHover={feedHover}
-          paused={()=>!active() || lifecycle()!=='active'}/>
+          paused={motionPaused}/>
       </View>
 
       <View testID="pet-hitbox"

@@ -5,7 +5,6 @@ import {
   colorScheme,
   computed,
   effect,
-  lifecycle,
   pixelRatio,
   platform,
   reduceMotion,
@@ -21,7 +20,7 @@ import {
   PIXEL_CAT_FRAMES,
   type PixelCatAction
 } from './petPixelCat';
-import {isMotionActive} from './Primitives';
+import {isMotionActive,isMotionLifecycleActive} from './Primitives';
 import {color,withAlpha} from './tokens';
 
 const eyesPath=new Path2D(brandPaths.eyes);
@@ -123,7 +122,7 @@ export const PET_SPRITE_ANCHOR_X=DEFAULT_METRICS.anchorX;
 export const PET_SPRITE_ANCHOR_Y=DEFAULT_METRICS.anchorY;
 
 function canAnimate(allowBackground=false):boolean{
-  return !reduceMotion() && (allowBackground || lifecycle()==='active') && isMotionActive();
+  return !reduceMotion() && (allowBackground || isMotionLifecycleActive()) && isMotionActive();
 }
 
 function wispRingColor(workspace:PetWorkspaceKind,isError:boolean):string{
@@ -574,7 +573,8 @@ export function PetSprite(p:PetSpriteProps){
         auraKind={()=>p.frame().auraKind}
         intensity={()=>p.feedHover?.()?Math.max(0.75,p.frame().auraIntensity):p.frame().auraIntensity}
         morph={()=>p.frame().morph}
-        paused={p.paused}/>
+        paused={p.paused}
+        allowBackground={p.allowBackground}/>
     </View>
 
     <Canvas testID="pet-sprite-canvas" accessible={false}
