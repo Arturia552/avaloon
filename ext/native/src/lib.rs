@@ -1,4 +1,4 @@
-//! Native services for Avalonz.
+//! Native services for Avaloon.
 mod apk;
 mod auth;
 pub(crate) mod board_mcp;
@@ -34,7 +34,7 @@ pub use state::{AgentConfig, SessionAgents, SessionRef, State};
 
 use nsh_core::prelude::*;
 
-#[native_module("workbench-native")]
+#[native_module("avaloon-native")]
 fn native(registry: &mut Registry) {
     registry.module::<bridge::Workbench>();
     registry.module::<files::SourceFiles>();

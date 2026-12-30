@@ -47,7 +47,7 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
   const resolvedTheme=computed<CanvasTheme>(()=>p.theme??(colorScheme()==='dark'?'dark':'light'));
   const isSandboxKind=computed(()=>isWebSandboxKind(p.kind));
   const hasViewportSwitch=computed(()=>supportsViewportSwitch(p.kind));
-  const windowTitle=computed(()=>`${p.title} (v${p.version}) - Avalonz 画布`);
+  const windowTitle=computed(()=>`${p.title} (v${p.version}) - Avaloon 画布`);
 
   return <If when={p.open}>
     <Window

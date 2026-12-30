@@ -14,7 +14,7 @@ use tokio::{
     time,
 };
 
-const DISCOVERY_MAGIC: &str = "avalonz-lan-v1";
+const DISCOVERY_MAGIC: &str = "avaloon-lan-v1";
 pub(crate) const DEFAULT_DISCOVERY_PORT: u16 = 41820;
 const BEACON_INTERVAL: Duration = Duration::from_secs(8);
 const PEER_TTL: Duration = Duration::from_secs(45);

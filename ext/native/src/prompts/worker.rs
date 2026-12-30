@@ -1345,7 +1345,7 @@ pub(crate) fn format_review_board_posts(
     selected.sort_by_key(|(pinned, id, _)| (!*pinned, *id));
 
     let mut out = String::from(
-        "当前会话活跃/置顶契约与裁决（仅作只读审查上下文，勿将既定契约取舍误报为缺陷；如需查看更多帖子可调用 workbench_board 的 board_read）：\n",
+        "当前会话活跃/置顶契约与裁决（仅作只读审查上下文，勿将既定契约取舍误报为缺陷；如需查看更多帖子可调用 avaloon_board 的 board_read）：\n",
     );
     for (_, _, line) in selected {
         out.push_str(&line);
@@ -1353,7 +1353,7 @@ pub(crate) fn format_review_board_posts(
     if omitted > 0 {
         let _ = writeln!(
             out,
-            "（另有 {omitted} 条活跃契约/裁决帖子因预算省略，可调用 workbench_board 的 board_read 查看）"
+            "（另有 {omitted} 条活跃契约/裁决帖子因预算省略，可调用 avaloon_board 的 board_read 查看）"
         );
     }
     out
@@ -1364,7 +1364,7 @@ fn format_review_repo_memories(slice: &crate::repo::memory::MemoryContextSlice) 
         return String::new();
     }
     let mut out = String::from(
-        "仓库长期记忆（以下为当前仓库已生效/置顶记忆，仅作只读审查上下文，如需查阅更多记忆可调用 workbench_board 的 memory_read）：\n",
+        "仓库长期记忆（以下为当前仓库已生效/置顶记忆，仅作只读审查上下文，如需查阅更多记忆可调用 avaloon_board 的 memory_read）：\n",
     );
     for item in &slice.items {
         out.push_str(&format_memory_item_line(item));
@@ -1373,7 +1373,7 @@ fn format_review_repo_memories(slice: &crate::repo::memory::MemoryContextSlice) 
     if slice.omitted_count > 0 {
         let _ = writeln!(
             out,
-            "（另有 {} 条生效仓库记忆因预算省略，可调用 workbench_board 的 memory_read 查看）",
+            "（另有 {} 条生效仓库记忆因预算省略，可调用 avaloon_board 的 memory_read 查看）",
             slice.omitted_count
         );
     }

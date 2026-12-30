@@ -419,14 +419,14 @@ jobs:
           nsh package --target windows --out dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $setupPath = 'dist/Avalonz-setup.exe'
+          $setupPath = 'dist/Avaloon-setup.exe'
           if (!(Test-Path -LiteralPath $setupPath -PathType Leaf) -or (Get-Item -LiteralPath $setupPath).Length -le 0) {
             throw "Windows installer missing or empty: $setupPath"
           }
 
           $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $setupPath).Hash.ToLowerInvariant()
           if ($sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
-            throw 'Failed to compute SHA-256 for dist/Avalonz-setup.exe'
+            throw 'Failed to compute SHA-256 for dist/Avaloon-setup.exe'
           }
           $artifactName = "windows-installer-$($env:WINDOWS_VERSION)-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
           "artifact_name=$artifactName" >> $env:GITHUB_OUTPUT
@@ -437,7 +437,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.package.outputs.artifact_name }}
-          path: dist/Avalonz-setup.exe
+          path: dist/Avaloon-setup.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -564,9 +564,9 @@ jobs:
             --out dist/mobile \
             mobile
 
-          test -s dist/mobile/Avalonz.apk
-          "${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/apksigner" verify --verbose dist/mobile/Avalonz.apk
-          badging="$("${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/aapt2" dump badging dist/mobile/Avalonz.apk)"
+          test -s dist/mobile/Avaloon.apk
+          "${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/apksigner" verify --verbose dist/mobile/Avaloon.apk
+          badging="$("${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/aapt2" dump badging dist/mobile/Avaloon.apk)"
 
           APK_BADGING="${badging}" node --input-type=module -e '
             import { parseApkBadging } from "./scripts/release/publish.mjs";
@@ -593,7 +593,7 @@ jobs:
             validateManifest(manifest, "android");
           '
 
-          apk_sha256="$(sha256sum dist/mobile/Avalonz.apk | awk '{print $1}')"
+          apk_sha256="$(sha256sum dist/mobile/Avaloon.apk | awk '{print $1}')"
           echo "apk_sha256=${apk_sha256}" >> "${GITHUB_OUTPUT}"
           echo "artifact_name=android-prebuilt-${ANDROID_VERSION}-${ANDROID_BUILD}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
 
@@ -601,7 +601,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.package.outputs.artifact_name }}
-          path: dist/mobile/Avalonz.apk
+          path: dist/mobile/Avaloon.apk
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -660,8 +660,8 @@ jobs:
           EXPECTED_INSTALLER_SHA256: ${{ needs.build-windows.outputs.installer_sha256 }}
         run: |
           set -euo pipefail
-          test -s dist/Avalonz-setup.exe
-          actual_sha256="$(sha256sum dist/Avalonz-setup.exe | awk '{print $1}')"
+          test -s dist/Avaloon-setup.exe
+          actual_sha256="$(sha256sum dist/Avaloon-setup.exe | awk '{print $1}')"
           if [ "${actual_sha256}" != "${EXPECTED_INSTALLER_SHA256}" ]; then
             echo "::error::Downloaded Windows installer SHA-256 (${actual_sha256}) differs from build-windows (${EXPECTED_INSTALLER_SHA256})."
             exit 1
@@ -691,7 +691,7 @@ jobs:
           sign_json="${RUNNER_TEMP}/windows-sign.json"
           WINDOWS_UPDATE_PRIVATE_KEY_FILE="${key_file}" \
             node scripts/release/windows-signing.mjs sign \
-              --installer dist/Avalonz-setup.exe \
+              --installer dist/Avaloon-setup.exe \
               --version "${WINDOWS_VERSION}" \
               --notes-file "${WINDOWS_NOTES_PATH}" > "${sign_json}"
           rm -f "${key_file}"
@@ -708,7 +708,7 @@ jobs:
           rm -f "${sign_json}"
 
           node scripts/release/windows-signing.mjs verify \
-            --installer dist/Avalonz-setup.exe \
+            --installer dist/Avaloon-setup.exe \
             --version "${WINDOWS_VERSION}" \
             --notes-file "${WINDOWS_NOTES_PATH}" \
             --public-key "${public_key}"
@@ -728,13 +728,13 @@ jobs:
           set -euo pipefail
           cosign version
           cosign sign-blob --yes \
-            --bundle dist/Avalonz-setup.exe.sigstore.json \
-            dist/Avalonz-setup.exe
+            --bundle dist/Avaloon-setup.exe.sigstore.json \
+            dist/Avaloon-setup.exe
           cosign verify-blob \
-            --bundle dist/Avalonz-setup.exe.sigstore.json \
+            --bundle dist/Avaloon-setup.exe.sigstore.json \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
             --certificate-identity "https://github.com/${RELEASE_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
-            dist/Avalonz-setup.exe
+            dist/Avaloon-setup.exe
 
       - name: Publish Windows release and update windows-latest manifest
         shell: bash
@@ -839,7 +839,7 @@ jobs:
           EXPECTED_APK_SHA256: ${{ needs.build-android.outputs.apk_sha256 }}
         run: |
           set -euo pipefail
-          apk="${RUNNER_TEMP}/android-prebuilt/Avalonz.apk"
+          apk="${RUNNER_TEMP}/android-prebuilt/Avaloon.apk"
           test -s "${apk}"
           printf '%s  %s\n' "${EXPECTED_APK_SHA256}" "${apk}" | sha256sum --check --strict
 
@@ -887,8 +887,8 @@ jobs:
             --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
             --key-pass env:ANDROID_KEYSTORE_PASSWORD \
             --v4-signing-enabled false \
-            --out dist/mobile/Avalonz.apk \
-            "${RUNNER_TEMP}/android-prebuilt/Avalonz.apk"
+            --out dist/mobile/Avaloon.apk \
+            "${RUNNER_TEMP}/android-prebuilt/Avaloon.apk"
 
           expected_cert="$(keytool -exportcert -keystore "${keystore_path}" -alias "${ANDROID_KEY_ALIAS}" \
             -storepass:env ANDROID_KEYSTORE_PASSWORD | sha256sum | awk '{print $1}')"
@@ -901,15 +901,15 @@ jobs:
           ANDROID_BUILD: ${{ needs.detect.outputs.android_build }}
         run: |
           set -euo pipefail
-          test -s dist/mobile/Avalonz.apk
-          zipalign -c 4 dist/mobile/Avalonz.apk
-          certs="$(apksigner verify --print-certs dist/mobile/Avalonz.apk)"
+          test -s dist/mobile/Avaloon.apk
+          zipalign -c 4 dist/mobile/Avaloon.apk
+          certs="$(apksigner verify --print-certs dist/mobile/Avaloon.apk)"
           actual_cert="$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' <<< "${certs}")"
           if [ "${actual_cert}" != "${EXPECTED_CERT_SHA256}" ]; then
             echo "::error::Signed APK must have exactly one signer matching the release key."
             exit 1
           fi
-          badging="$(aapt2 dump badging dist/mobile/Avalonz.apk)"
+          badging="$(aapt2 dump badging dist/mobile/Avaloon.apk)"
           APK_BADGING="${badging}" node --input-type=module -e '
             import { parseApkBadging } from "./scripts/release/publish.mjs";
             const { versionCode, versionName } = parseApkBadging(process.env.APK_BADGING);
@@ -935,13 +935,13 @@ jobs:
           set -euo pipefail
           cosign version
           cosign sign-blob --yes \
-            --bundle dist/mobile/Avalonz.apk.sigstore.json \
-            dist/mobile/Avalonz.apk
+            --bundle dist/mobile/Avaloon.apk.sigstore.json \
+            dist/mobile/Avaloon.apk
           cosign verify-blob \
-            --bundle dist/mobile/Avalonz.apk.sigstore.json \
+            --bundle dist/mobile/Avaloon.apk.sigstore.json \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
             --certificate-identity "https://github.com/${RELEASE_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
-            dist/mobile/Avalonz.apk
+            dist/mobile/Avaloon.apk
 
       - name: Publish Android release and update android-latest manifest
         shell: bash

@@ -7,8 +7,8 @@
       "notesDir": "release-notes/windows",
       "tagPrefix": "windows-v",
       "latestTag": "windows-latest",
-      "installer": "Avalonz-setup.exe",
-      "sigstoreBundle": "Avalonz-setup.exe.sigstore.json",
+      "installer": "Avaloon-setup.exe",
+      "sigstoreBundle": "Avaloon-setup.exe.sigstore.json",
       "manifestAsset": "update.json"
     },
     "android": {
@@ -16,8 +16,8 @@
       "notesDir": "release-notes/android",
       "tagPrefix": "android-v",
       "latestTag": "android-latest",
-      "installer": "Avalonz.apk",
-      "sigstoreBundle": "Avalonz.apk.sigstore.json",
+      "installer": "Avaloon.apk",
+      "sigstoreBundle": "Avaloon.apk.sigstore.json",
       "manifestAsset": "update.json"
     }
   }

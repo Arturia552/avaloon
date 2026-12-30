@@ -109,7 +109,7 @@ pub const fn intersect_caps(local: TransportCaps, remote: TransportCaps) -> Tran
     local.intersect(remote)
 }
 
-/// Negotiated `workbench/2` peer-to-peer capabilities (`mp`, `mux`, `pv2`).
+/// Negotiated `avaloon/2` peer-to-peer capabilities (`mp`, `mux`, `pv2`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct PeerCaps {
@@ -122,7 +122,7 @@ pub struct PeerCaps {
 }
 
 impl PeerCaps {
-    /// Returns an empty `workbench/2` peer capability set (default when tokens are absent).
+    /// Returns an empty `avaloon/2` peer capability set (default when tokens are absent).
     #[must_use]
     pub const fn none() -> Self {
         Self {
@@ -132,7 +132,7 @@ impl PeerCaps {
         }
     }
 
-    /// Returns a `workbench/2` capability set with multipath, mux, and peer_v2 enabled.
+    /// Returns a `avaloon/2` capability set with multipath, mux, and peer_v2 enabled.
     #[must_use]
     pub const fn all() -> Self {
         Self {
@@ -185,7 +185,7 @@ impl PeerCaps {
         caps
     }
 
-    /// Serializes enabled `workbench/2` peer capabilities into canonical protocol token names.
+    /// Serializes enabled `avaloon/2` peer capabilities into canonical protocol token names.
     #[must_use]
     pub fn to_cap_names(self) -> Vec<&'static str> {
         let mut names = Vec::with_capacity(3);
@@ -201,20 +201,20 @@ impl PeerCaps {
         names
     }
 
-    /// Returns `true` when no `workbench/2` peer capabilities are enabled.
+    /// Returns `true` when no `avaloon/2` peer capabilities are enabled.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         !self.multipath && !self.mux && !self.peer_v2
     }
 }
 
-/// Computes the negotiated intersection of two `workbench/2` peer capability sets.
+/// Computes the negotiated intersection of two `avaloon/2` peer capability sets.
 #[must_use]
 pub const fn intersect_peer_caps(local: PeerCaps, remote: PeerCaps) -> PeerCaps {
     local.intersect(remote)
 }
 
-/// Merges `workbench/1` transport capabilities and `workbench/2` peer capabilities into one wire `"caps"` array.
+/// Merges `avaloon/1` transport capabilities and `avaloon/2` peer capabilities into one wire `"caps"` array.
 #[must_use]
 pub fn merge_cap_names(transport: TransportCaps, peer: PeerCaps) -> Vec<&'static str> {
     let mut names = Vec::with_capacity(6);
@@ -223,7 +223,7 @@ pub fn merge_cap_names(transport: TransportCaps, peer: PeerCaps) -> Vec<&'static
     names
 }
 
-/// Parses both `workbench/1` [`TransportCaps`] and `workbench/2` [`PeerCaps`] from a JSON message's `"caps"` field.
+/// Parses both `avaloon/1` [`TransportCaps`] and `avaloon/2` [`PeerCaps`] from a JSON message's `"caps"` field.
 #[must_use]
 pub fn parse_combined_caps(msg: &Value) -> (TransportCaps, PeerCaps) {
     let Some(items) = msg.get("caps").and_then(Value::as_array) else {
@@ -232,7 +232,7 @@ pub fn parse_combined_caps(msg: &Value) -> (TransportCaps, PeerCaps) {
     parse_combined_cap_names(items.iter().filter_map(Value::as_str))
 }
 
-/// Parses both `workbench/1` [`TransportCaps`] and `workbench/2` [`PeerCaps`] from capability token strings.
+/// Parses both `avaloon/1` [`TransportCaps`] and `avaloon/2` [`PeerCaps`] from capability token strings.
 #[must_use]
 pub fn parse_combined_cap_names<'a, I>(names: I) -> (TransportCaps, PeerCaps)
 where

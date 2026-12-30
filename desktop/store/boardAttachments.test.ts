@@ -1,6 +1,6 @@
 import {effect,signal} from 'nsh';
 import {expect,test} from 'nsh/test';
-import {FederationSnapshotStore,SnapshotEngine} from 'workbench-native';
+import {FederationSnapshotStore,SnapshotEngine} from 'avaloon-native';
 import {registerNativeEngines} from '../../shared/nativeEngines';
 import type {RequestFn} from '../../shared/request';
 import {

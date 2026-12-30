@@ -1,4 +1,4 @@
-import {SourceFiles,Workbench,type Operation} from 'workbench-native';
+import {SourceFiles,Workbench,type Operation} from 'avaloon-native';
 import {bytesToBase64,canonicalRepoFilePath} from '../shared/chat';
 import {errorCode,RequestRejected,type ImageThumbnailResult,type PastedImageResponse,type RequestFn,type RequestOptions} from '../shared/request';
 import {isChatStreamEvent} from '../shared/stream';

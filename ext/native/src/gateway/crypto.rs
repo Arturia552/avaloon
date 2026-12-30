@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, ensure};
-pub(super) use workbench_protocol::{
+pub(super) use avaloon_protocol::{
     BinaryPayload, ClientChannel, ClientHandshake, HostChannel as Channel, HostOpening as Opening,
     PairLink, PeerCaps, SigningKey, StaticSecret, TransportCaps, decode_lower_hex as decode,
     intersect_caps, merge_cap_names, random_bytes as random, valid_id, validate_redeem_bundle,
     validate_relay_url,
 };
-pub(crate) use workbench_protocol::{
+pub(crate) use avaloon_protocol::{
     DirectEndpointCandidate, MutualGrantPayload, PathSwitchFrame, PeerIntroduction,
 };
 
@@ -18,7 +18,7 @@ fn is_cgnat_ipv4(ip: std::net::Ipv4Addr) -> bool {
 }
 
 pub(crate) fn validate_direct_ws_url(input: &str) -> Result<url::Url> {
-    let url = workbench_protocol::validate_direct_ws_url(input)?;
+    let url = avaloon_protocol::validate_direct_ws_url(input)?;
     if let Some(url::Host::Ipv4(ip)) = url.host() {
         ensure!(!is_cgnat_ipv4(ip), "不支持 100.64.0.0/10 直连地址");
     }
@@ -31,15 +31,15 @@ pub(crate) fn build_direct_client_ws_url(
     conn: &str,
 ) -> Result<String> {
     validate_direct_ws_url(endpoint_url)?;
-    workbench_protocol::build_direct_client_ws_url(endpoint_url, pc, conn)
+    avaloon_protocol::build_direct_client_ws_url(endpoint_url, pc, conn)
 }
 
-/// Signs `intro` in-place using `workbench_protocol::sign_peer_introduction` (Ed25519).
+/// Signs `intro` in-place using `avaloon_protocol::sign_peer_introduction` (Ed25519).
 pub(crate) fn sign_peer_introduction(
     identity: &SigningKey,
     intro: &mut PeerIntroduction,
 ) -> Result<()> {
-    let signed = workbench_protocol::sign_peer_introduction(identity, intro.clone())?;
+    let signed = avaloon_protocol::sign_peer_introduction(identity, intro.clone())?;
     intro.signature = signed.signature;
     Ok(())
 }
@@ -62,7 +62,7 @@ pub(crate) fn verify_peer_introduction(
     for endpoint in &intro.direct_endpoints {
         validate_direct_ws_url(endpoint)?;
     }
-    workbench_protocol::verify_peer_introduction(
+    avaloon_protocol::verify_peer_introduction(
         introducer_pk_hex,
         intro,
         now_secs.max(intro.issued_at),
@@ -88,15 +88,15 @@ pub(crate) enum PairToken {
 impl PairToken {
     pub(crate) fn parse(input: &str) -> Result<Self> {
         let trimmed = input.trim();
-        let normalized = if let Some(rest) = trimmed.strip_prefix("avalonz1:")
+        let normalized = if let Some(rest) = trimmed.strip_prefix("avaloon1:")
             && let Some((host, code)) = rest.split_once('#')
         {
             format!(
-                "avalonz1:{}#{}",
+                "avaloon1:{}#{}",
                 host.trim(),
                 code.trim().to_ascii_uppercase()
             )
-        } else if trimmed.starts_with("avalonz1-lan://")
+        } else if trimmed.starts_with("avaloon1-lan://")
             && let Ok(mut uri) = url::Url::parse(trimmed)
             && uri.path() == "/"
         {
@@ -105,16 +105,16 @@ impl PairToken {
         } else {
             trimmed.to_owned()
         };
-        let parsed = workbench_protocol::parse_pair_token(&normalized)?;
+        let parsed = avaloon_protocol::parse_pair_token(&normalized)?;
         match parsed {
-            workbench_protocol::PairToken::Link(link) => Ok(Self::Link(link)),
-            workbench_protocol::PairToken::ShortCode { host, code } => {
+            avaloon_protocol::PairToken::Link(link) => Ok(Self::Link(link)),
+            avaloon_protocol::PairToken::ShortCode { host, code } => {
                 Ok(Self::RelayShortCode { host, code })
             }
-            workbench_protocol::PairToken::Lan { .. } => {
+            avaloon_protocol::PairToken::Lan { .. } => {
                 let endpoint = parsed.direct_ws_url().context("直连配对地址无效")?;
                 validate_direct_ws_url(&endpoint)?;
-                let workbench_protocol::PairToken::Lan { pc, tk, invite, .. } = parsed else {
+                let avaloon_protocol::PairToken::Lan { pc, tk, invite, .. } = parsed else {
                     unreachable!()
                 };
                 Ok(Self::DirectLan {
@@ -129,9 +129,9 @@ impl PairToken {
 
     pub(crate) fn format(&self) -> Result<String> {
         let proto_token = match self {
-            Self::Link(link) => workbench_protocol::PairToken::Link(link.clone()),
+            Self::Link(link) => avaloon_protocol::PairToken::Link(link.clone()),
             Self::RelayShortCode { host, code } => {
-                workbench_protocol::PairToken::short_code(host, &code.trim().to_ascii_uppercase())?
+                avaloon_protocol::PairToken::short_code(host, &code.trim().to_ascii_uppercase())?
             }
             Self::DirectLan {
                 endpoint,
@@ -140,9 +140,9 @@ impl PairToken {
                 invite,
             } => {
                 validate_direct_ws_url(endpoint)?;
-                workbench_protocol::PairToken::lan_from_endpoint(endpoint, pc, tk, invite)?
+                avaloon_protocol::PairToken::lan_from_endpoint(endpoint, pc, tk, invite)?
             }
         };
-        workbench_protocol::format_pair_token(&proto_token)
+        avaloon_protocol::format_pair_token(&proto_token)
     }
 }

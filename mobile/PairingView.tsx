@@ -1,6 +1,6 @@
 import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,keyboardFrame,lifecycle,linkedSignal,motions,reduceMotion,safeArea,signal,Text,token,untracked,View,windowSize,type CompositeAnimation,type JSX} from 'nsh';
 import {Button} from 'nsh/base';
-import {MobileNative} from 'workbench-mobile-native';
+import {MobileNative} from 'avaloon-mobile-native';
 import type {LanDiscoveredPeer} from '../shared/remote-protocol';
 import {
   Action,AppInput,AppScroll,Collapsible,Spinner,StatusDot,StatusHint,captionClass,codeFont,focusRingClass,hapticImpact,headingClass,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,pairingCodeType,space,spring,tabular,typeClass
@@ -178,7 +178,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
     const lower=trimmed.toLowerCase();
     // Keep raw token text intact while typing or pasting a unified pairing token before completion.
     const typingToken=trimmed.includes(':') || trimmed.includes('#') || trimmed.includes('/')
-      || (lower.length>6 && ('avalonz1:'.startsWith(lower) || 'workbench://pair'.startsWith(lower)));
+      || (lower.length>6 && ('avaloon1:'.startsWith(lower) || 'avaloon://pair'.startsWith(lower)));
     batch(()=>{
       directToken.set('');
       code.set(typingToken?trimmed:raw.replace(/\s+/g,'').toUpperCase().slice(0,6));
@@ -261,7 +261,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
                       <Text class={`${typeClass.label} text-success`} style={{flexShrink:0}}>已识别口令</Text>
                     </If>
                   </View>
-                  <AppInput variant="plain" class={fieldClass} accessibilityLabel="六位短码或配对口令" placeholder="A7K9M2 或 avalonz1:域名#短码"
+                  <AppInput variant="plain" class={fieldClass} accessibilityLabel="六位短码或配对口令" placeholder="A7K9M2 或 avaloon1:域名#短码"
                     readonly={!!p.stage} autoCapitalize="characters" autoCorrect={false}
                     value={code()} onChange={e=>onCodeChange(e.value)}
                     style={{...fieldStyle(),letterSpacing:code().length<=6?2:0,...codeFont,...tabular}}/>

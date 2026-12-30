@@ -9,7 +9,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::fmt;
-use workbench_protocol::{PairLink, RemoteLink, format_remote_link};
+use avaloon_protocol::{PairLink, RemoteLink, format_remote_link};
 
 pub(super) const DEFAULT_TUNNEL_PORT: u16 = 8787;
 
@@ -235,7 +235,7 @@ impl Config {
     pub(super) fn direct_only_ticket(&self, role: &str) -> String {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.identity.to_bytes())
             .expect("HMAC accepts any key length");
-        mac.update(format!("avalonz-direct:{role}:{}", self.pc).as_bytes());
+        mac.update(format!("avaloon-direct:{role}:{}", self.pc).as_bytes());
         hex::encode(mac.finalize().into_bytes())
     }
 

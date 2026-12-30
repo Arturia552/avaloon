@@ -742,8 +742,8 @@ async fn drive_active_link(
 
     let mut last_recv = Instant::now();
     let mut heartbeat = time::interval_at(
-        last_recv + Duration::from_secs(workbench_protocol::HEARTBEAT_SECS),
-        Duration::from_secs(workbench_protocol::HEARTBEAT_SECS),
+        last_recv + Duration::from_secs(avaloon_protocol::HEARTBEAT_SECS),
+        Duration::from_secs(avaloon_protocol::HEARTBEAT_SECS),
     );
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut upgrade_tick =
@@ -1006,7 +1006,7 @@ async fn drive_active_link(
         let inbound_paused = has_offload && pending_inbound.is_backpressured();
         tokio::select! {
             biased;
-            _ = time::sleep_until(last_recv + Duration::from_secs(workbench_protocol::DISCONNECT_SECS)) => {
+            _ = time::sleep_until(last_recv + Duration::from_secs(avaloon_protocol::DISCONNECT_SECS)) => {
                 return ActiveExit::Disconnected;
             }
             Some(upgraded) = upgrade_rx.recv() => {

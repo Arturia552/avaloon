@@ -1,5 +1,5 @@
 import {expect,test} from 'nsh/test';
-import {TerminalClientEngine,TerminalKeyEncoder} from 'workbench-native';
+import {TerminalClientEngine,TerminalKeyEncoder} from 'avaloon-native';
 import {registerNativeEngines} from '../../shared/nativeEngines';
 import {
   encodeBracketedPaste,

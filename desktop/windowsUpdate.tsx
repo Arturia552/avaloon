@@ -102,8 +102,8 @@ export function buildInstallConfirmOptions(release:Release,activeTasks:number,ac
   return {
     title:busy?'仍要更新到 v'+release.version+'？':'更新到 v'+release.version+'？',
     description:busy
-      ? '更新将中断运行中的 '+running.join('、')+'。Avalonz 将退出，静默安装后自动重启。'
-      : 'Avalonz 将退出，静默安装后自动重启。',
+      ? '更新将中断运行中的 '+running.join('、')+'。Avaloon 将退出，静默安装后自动重启。'
+      : 'Avaloon 将退出，静默安装后自动重启。',
     closeOnEscape:true,
     closeOnBackdropPress:true,
     actions:[
@@ -417,7 +417,7 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
       if(disposed)return false;
       batch(()=>{
         messageTone.set('muted');
-        message.set('正在退出 Avalonz');
+        message.set('正在退出 Avaloon');
       });
       options?.quit?.();
       return true;
@@ -590,7 +590,7 @@ export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetail
             <VersionCompare current={u.current??''} next={rel().version}/>
           </View>
           <Text class={captionClass}>
-            {busy()?'Avalonz 将退出，静默安装后自动重启。':'安装包已就绪，确认后将静默安装并自动重启。'}
+            {busy()?'Avaloon 将退出，静默安装后自动重启。':'安装包已就绪，确认后将静默安装并自动重启。'}
           </Text>
         </View>
         <View class="rounded-[10px] bg-sidebar/55 border border-border/70 overflow-hidden">
@@ -659,7 +659,7 @@ export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean})
       <View class={compact()?'gap-3':'flex-row items-center justify-between gap-3'}>
         <View class="gap-1 flex-1" style={{minWidth:0}}>
           <View class="flex-row flex-wrap items-center gap-2">
-            <Text role="header" accessibilityLevel={3} class={headingClass}>Avalonz Windows 版</Text>
+            <Text role="header" accessibilityLevel={3} class={headingClass}>Avaloon Windows 版</Text>
             <View class="px-2 py-1 rounded-md bg-muted/75" style={{flexShrink:0}}>
               <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={tabular}>
                 {u.current?'当前 v'+u.current:'当前版本未知'}
@@ -716,7 +716,7 @@ export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean})
         return {tone:'muted',activity:'static'};
       };
       const statusText=()=>isInstalling()
-        ? (u.message() || 'Avalonz 将退出，静默安装后自动重启。')
+        ? (u.message() || 'Avaloon 将退出，静默安装后自动重启。')
         : isPreparing()
           ? '正在后台下载并校验安装包，完成后即可安装。'
           : readyForRelease()

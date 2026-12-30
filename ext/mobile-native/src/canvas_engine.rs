@@ -1,3 +1,3 @@
-//! Native `CanvasEngine` module backed by `workbench_canvas`.
+//! Native `CanvasEngine` module backed by `avaloon_canvas`.
 
-workbench_canvas::define_nsh_canvas_engine!(crate::registry);
+avaloon_canvas::define_nsh_canvas_engine!(crate::registry);

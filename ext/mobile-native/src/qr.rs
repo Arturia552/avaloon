@@ -3,7 +3,7 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
-use workbench_protocol::{PairLink, parse_pair_link};
+use avaloon_protocol::{PairLink, parse_pair_link};
 
 /// Maximum accepted QR image file size in bytes (8 MiB).
 pub const MAX_QR_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -276,7 +276,7 @@ fn try_decode_plane(
     None
 }
 
-/// Decodes a PNG or JPEG image and validates the embedded `workbench://pair` QR payload.
+/// Decodes a PNG or JPEG image and validates the embedded `avaloon://pair` QR payload.
 ///
 /// Enforces file size (`<= 8 MiB`), magic bytes, and pixel count (`<= 4_000_000`)
 /// before allocating decoded pixel buffers.

@@ -23,7 +23,7 @@ mod platform {
 
     impl PowerHandle {
         fn acquire() -> anyhow::Result<Self> {
-            let mut reason: Vec<u16> = "Avalonz remote gateway\0".encode_utf16().collect();
+            let mut reason: Vec<u16> = "Avaloon remote gateway\0".encode_utf16().collect();
             let context = REASON_CONTEXT {
                 Version: POWER_REQUEST_CONTEXT_VERSION,
                 Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,

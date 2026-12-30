@@ -2,20 +2,20 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
-use workbench_protocol::{
+use avaloon_protocol::{
     BINARY_ABORT_TAG, BINARY_CHUNK_TAG, BINARY_JSON_TAG, BINARY_RPC_REQ_TAG, BINARY_RPC_TAG,
     BinaryPayload, ClientChannel, HostChannel, STREAM_BYTES, TransportCaps, base64_encode,
     decode_text_json, decode_text_json_frame, encode_binary_rpc_response,
 };
 
-pub(super) use workbench_protocol::{
+pub(super) use avaloon_protocol::{
     CHUNK_BYTES, ChunkReceiver as Receiver, FRAME_BYTES as FRAME, OutboundStream,
     encode_binary_json, encode_binary_rpc_request, encode_text_json,
     encrypt_host_binary_json_frames as binary_json_frames,
     encrypt_host_binary_rpc_frames as binary_rpc_frames, encrypt_host_text_frames as text_frames,
     random_hex,
 };
-pub(crate) use workbench_protocol::{
+pub(crate) use avaloon_protocol::{
     PriorityClass, PriorityQueue, classify_json_priority, decode_binary_payload,
 };
 

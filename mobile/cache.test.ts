@@ -3,7 +3,7 @@ import {
   FederationSnapshotStore,
   MobileNative,
   SnapshotEngine
-} from 'workbench-mobile-native';
+} from 'avaloon-mobile-native';
 import {registerNativeEngines} from '../shared/nativeEngines';
 import {OfflineCache} from './offlineCache';
 

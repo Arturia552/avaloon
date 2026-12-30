@@ -485,7 +485,7 @@ fn download_url_to_file(url: &Url, dest: &Path) -> Result<()> {
     let response = match builder
         .build()
         .get(url.as_str())
-        .set("User-Agent", "Avalonz-Workbench")
+        .set("User-Agent", "Avaloon-Desktop")
         .call()
     {
         Ok(resp) => resp,

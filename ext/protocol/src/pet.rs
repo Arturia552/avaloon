@@ -1,5 +1,5 @@
 //! Zero-GC 60fps local physics, Verlet tail kinematics, UI terrain solver, avoidance potential
-//! field, and multi-agent Swarm Wisps simulation for the Avalonz symbiotic pet.
+//! field, and multi-agent Swarm Wisps simulation for the Avaloon symbiotic pet.
 
 use std::f64::consts::TAU;
 

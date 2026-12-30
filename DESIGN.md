@@ -1,5 +1,5 @@
 ---
-name: Avalonz
+name: Avaloon
 description: 暖纸极简工程台 (Warm Paper Minimalist Atelier)，以全端单一暖米白/暖炭黑与低饱和黛青主题、7 档字阶与 4px 间距网格、光学极光减法、iOS 26 液态玻璃及全链路速度连续四档弹簧，为桌面端与移动端的本地与多机 Git 仓库协调员会话、任务跟踪与代码审查提供统一界面。
 colors:
   primary: "#2f6b70"
@@ -129,7 +129,7 @@ components:
     rounded: "{rounded.inspector}"
 ---
 
-# Avalonz 设计规范
+# Avaloon 设计规范
 
 ## Overview
 
@@ -380,7 +380,7 @@ components:
 
 ### 共生猫灵（Symbiotic Pet Stage、叠加窗与交互面板）
 
-Avalonz 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora）」美学，覆盖 Windows 桌面端与移动端，所有渲染与物理层遵循低眩光、防遮挡与隐私优先原则：
+Avaloon 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora）」美学，覆盖 Windows 桌面端与移动端，所有渲染与物理层遵循低眩光、防遮挡与隐私优先原则：
 
 - **程序化四足骨骼、配饰分层、主语言徽记与逗猫物理玩具（`PetCanvas.tsx` / `petCatRig.ts` / `PetAuroraShader.tsx`）**：
   - 猫灵由 `PetSimulationEngine`（60fps Rust 物理仿真 + TS 回退）驱动 13 种姿态、9 种情绪、四足 2-bone IK 步态（位移锁步防滑步）、6 节 Verlet 尾巴、光标注视瞳孔、0..1 极光星核变形与零 Token 逗猫物理玩具（`laser` 极光激光点追扑急停与 `orb` 星核毛线球 2D 重力弹跳、拖拽 220ms 保持窗口防抖与仅用户交互续期，无操作按期超时或进入避让区自动收敛）。
@@ -388,7 +388,7 @@ Avalonz 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora
   - 全舞台非交互层 `PetTrailCanvas` 绘制渐隐墨迹猫爪印、按工作区模式着色的 Swarm Wisps 分身群（`readonly` 海蓝、`direct` 琥珀、`worktree` 极光薄荷、`error` 红褐）、公告板光点脉冲与极光激光点/星核毛线球轨迹；其上由 `PetStageOverlay` 与 `PetFloatingWindow` 为每枚分身挂载 24x24pt 轻量点击命中热区与悬停提示（窗内附实时悬浮信息卡），点击直达检查器定位对应子任务（悬浮态同步唤回主窗）；底层 `PetAuroraShader` 为 `none` / `focus` / `celebrate` / `storm` / `night` / `alert` 六类情绪提供局部微光，并在深夜时段（23:00-05:00）空闲时自动呈现柔和月色呼吸光晕。
 - **零遮挡避让、Windows 多屏破壁不抢焦点架构与原地迷你耳语窗（`PetStageOverlay.tsx` / `PetFloatingWindow.tsx` / `App.tsx`）**：
   - 三档专注姿态（`活跃自由`、`边缘守望`、`一键隐匿`）可从桌面标题栏胶囊、全局快捷键 `Alt+Shift+P` 或设置页即时切换；活跃态自动登记输入框打字区、检查器阅读区、互动抽屉（`pet-sheet`）、模态弹窗与底部终端为避让区（`avoidZones`），全屏应用激活时自动退让隐藏（`fullscreenDuck`）。关闭互动抽屉或从抽屉启动逗猫玩具时立即同步注销 `pet-sheet` 避让区（先关闭再启动玩具），确保移动端底部抽屉与桌面端右侧抽屉不拦截玩具落点；活跃姿态连续专注满 50 分钟时仅由猫灵伸懒腰弹出单条温和护眼气泡（不弹窗、不抢焦点，真实空闲 5 分钟自动重置）。
-  - Windows 破壁主叠加窗正式采用 NSH `<Window id="pet-overlay" kind="overlay" focusable={false} activate={false} capture={!hideInCapture} transparent pointerEvents="box-none" ...>`，严守永不抢焦点约束，本机偏好 `hideInCapture` 默认开启（`Storage` 键 `pet/hide-in-capture`）使录屏与会议共享自动隐身；主副屏统一按当前活跃显示器 `visibleBounds` 换算局部坐标，支持拖拽/步行平滑跨屏穿越、同屏防抖跟随、激光点 `> 1.5px` 光标位移门槛超时收敛、星核毛线球拍飞/拖拽抛掷，以及外部活跃窗与 Avalonz 独立画布窗（标题含 `Avalonz 画布`）顶缘停靠；移动端舞台自动适配 `safeArea` 与 `keyboardFrame`。
+  - Windows 破壁主叠加窗正式采用 NSH `<Window id="pet-overlay" kind="overlay" focusable={false} activate={false} capture={!hideInCapture} transparent pointerEvents="box-none" ...>`，严守永不抢焦点约束，本机偏好 `hideInCapture` 默认开启（`Storage` 键 `pet/hide-in-capture`）使录屏与会议共享自动隐身；主副屏统一按当前活跃显示器 `visibleBounds` 换算局部坐标，支持拖拽/步行平滑跨屏穿越、同屏防抖跟随、激光点 `> 1.5px` 光标位移门槛超时收敛、星核毛线球拍飞/拖拽抛掷，以及外部活跃窗与 Avaloon 独立画布窗（标题含 `Avaloon 画布`）顶缘停靠；移动端舞台自动适配 `safeArea` 与 `keyboardFrame`。
   - 悬浮态原地迷你耳语窗采用按需弹出的独立聚焦轻窗 `<Window id="pet-mini-whisper" kind="overlay" focusable activate closeOnEscape capture={!hideInCapture} ...>`（340x268pt，跟随猫灵与当前显示器可见区定位并继承录屏隐身偏好），支持在悬浮猫灵旁直接进行多轮耳语、一键投喂剪贴板、「回窗填草稿」与 `Esc` 收起，无需唤回主窗；`Alt+Shift+W` 仅在悬浮可见态由 `App.tsx` 动态全局注册控制 `pet-mini-whisper`，未悬浮时由主窗 `WorkbenchApp.tsx` 响应打开右侧互动抽屉，杜绝双触发。
 - **互动面板、设置页与克制程序化声效（`PetInteractionSheet.tsx` / `PetSettings.tsx` / `shared/petAudio.ts`）**：
   - `PetInteractionSheet` 在桌面端为 416pt 右侧 `AppSheet`、移动端为 `surface="canvas"` 高底部抽屉，含顶部 1-24 字符内联改名与三档姿态切换，以及「耳语与投喂」（含「极光激光点」/「星核毛线球」快捷按钮、按会话内存隔离的最多 6 轮 / 12 条多轮耳语气泡流与「清空对话」、逐条「填入输入框草稿」及显式「投喂剪贴板」按钮）、「叼回纸条」（单删、清理已读、全类型直达「跳转源码 / 打开画布 / 查看原帖 / 查看记忆」、非记忆纸条「沉淀为记忆」预填打开 `RepoMemoryDialog` 创建态待人工确认保存、引用到对话）、「猫灵手账」（性格四维、可点选配饰衣橱、含主语言标签与自动演化摘要的领地印象、显式导出 Markdown / Chart 体检画布、含复盘里程碑在内的手账单删）三页签。

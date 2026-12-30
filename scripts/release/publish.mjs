@@ -258,7 +258,7 @@ export function createGitHubClient({
         const sameOrigin = currentOrigin === initialOrigin;
         const headers = sameOrigin
           ? githubApiHeaders(authToken, { Accept: 'application/octet-stream' })
-          : { Accept: 'application/octet-stream', 'User-Agent': 'avalonz-release-scripts' };
+          : { Accept: 'application/octet-stream', 'User-Agent': 'avaloon-release-scripts' };
         response = await fetchImpl(currentUrl, {
           method: 'GET',
           headers,

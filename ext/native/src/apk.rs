@@ -102,13 +102,13 @@ fn workspace() -> Result<PathBuf> {
                 && fs::read(root.join("mobile/nsh.json"))
                     .ok()
                     .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
-                    .is_some_and(|v| v["id"] == "dev.workbench.mobile")
+                    .is_some_and(|v| v["id"] == "dev.avaloon.mobile")
             {
                 return Ok(root.into());
             }
         }
     }
-    bail!("找不到 Avalonz 源码，请从 Avalonz 工作区启动桌面端")
+    bail!("找不到 Avaloon 源码，请从 Avaloon 工作区启动桌面端")
 }
 
 fn run_package(
@@ -201,8 +201,8 @@ fn build(cancel: &Cancellation, progress: impl Fn(&'static str)) -> Result<Artif
     run_package(cmd, cancel, &progress)?;
     ensure!(!cancel.is_cancelled(), "APK 构建已取消");
     progress("正在校验构建产物");
-    let path = dir.path().join("Avalonz.apk");
-    let mut file = File::open(&path).context("构建未生成 Avalonz.apk")?;
+    let path = dir.path().join("Avaloon.apk");
+    let mut file = File::open(&path).context("构建未生成 Avaloon.apk")?;
     let size = file.metadata()?.len();
     ensure!(size > 0 && size <= u64::from(u32::MAX), "APK 大小无效");
     let mut digest = Sha256::new();
@@ -262,7 +262,7 @@ pub(crate) fn request(
 ) -> Result<Value> {
     if route == "/apk/chunk" {
         let bytes = read_chunk(st, device, body, TEXT_CHUNK_BYTES)?;
-        return Ok(json!(workbench_protocol::base64_encode(&bytes)));
+        return Ok(json!(avaloon_protocol::base64_encode(&bytes)));
     }
     let key = (device.id.to_owned(), device.public_key.to_owned());
     let mut builds = st.apk.lock().expect("APK build lock");

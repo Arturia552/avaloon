@@ -619,8 +619,8 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
             "name": "canvas_upsert",
             "description": format!(
                 "Create or update a session canvas by slug (markdown, code, svg, chart, mermaid, html, react, or vue). Enforces {} KiB max content, optimistic expectedVersion lock, SVG sanitization, OXC compile/import validation for react/vue, and max {} writes per attempt/turn.",
-                workbench_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
-                workbench_canvas::CANVAS_MAX_WRITES_PER_TURN
+                avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
+                avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN
             ),
             "inputSchema": {
                 "type": "object",
@@ -677,9 +677,9 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
             "name": "canvas_patch",
             "description": format!(
                 "Apply 1..={} atomic non-overlapping edits (exact oldText replacement or 1-based startLine/endLine range edit/insertion) to an existing session canvas. Prefer canvas_patch over canvas_upsert for targeted edits. Requires expectedVersion >= 1, enforces {} KiB max content, SVG sanitization, OXC compile/import validation for react/vue, and shares the max {} writes per attempt/turn quota with canvas_upsert.",
-                workbench_canvas::CANVAS_MAX_PATCH_EDITS,
-                workbench_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
-                workbench_canvas::CANVAS_MAX_WRITES_PER_TURN
+                avaloon_canvas::CANVAS_MAX_PATCH_EDITS,
+                avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
+                avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN
             ),
             "inputSchema": {
                 "type": "object",
@@ -703,10 +703,10 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                     "edits": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": workbench_canvas::CANVAS_MAX_PATCH_EDITS,
+                        "maxItems": avaloon_canvas::CANVAS_MAX_PATCH_EDITS,
                         "description": format!(
                             "1..={} non-overlapping edits resolved against the base content and applied atomically.",
-                            workbench_canvas::CANVAS_MAX_PATCH_EDITS
+                            avaloon_canvas::CANVAS_MAX_PATCH_EDITS
                         ),
                         "items": {
                             "type": "object",
@@ -1801,7 +1801,7 @@ fn exec_canvas_upsert(
     }
 
     let write_key = record.canvas_write_key(token_hash);
-    let max_writes = workbench_canvas::CANVAS_MAX_WRITES_PER_TURN as u32;
+    let max_writes = avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN as u32;
     let write_count = match st.board_mcp.try_reserve_canvas_write(&write_key, max_writes) {
         Ok(count) => count,
         Err(current) => {
@@ -1873,15 +1873,15 @@ fn exec_canvas_patch(
     if args.expected_version < 1 {
         return Ok(tool_err("canvas_patch 参数无效: expectedVersion 必须 >= 1"));
     }
-    if args.edits.is_empty() || args.edits.len() > workbench_canvas::CANVAS_MAX_PATCH_EDITS {
+    if args.edits.is_empty() || args.edits.len() > avaloon_canvas::CANVAS_MAX_PATCH_EDITS {
         return Ok(tool_err(format!(
             "ERR_CANVAS_PATCH_INVALID: edits 数量必须在 1..={} 之间",
-            workbench_canvas::CANVAS_MAX_PATCH_EDITS
+            avaloon_canvas::CANVAS_MAX_PATCH_EDITS
         )));
     }
 
     let write_key = record.canvas_write_key(token_hash);
-    let max_writes = workbench_canvas::CANVAS_MAX_WRITES_PER_TURN as u32;
+    let max_writes = avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN as u32;
     let write_count = match st.board_mcp.try_reserve_canvas_write(&write_key, max_writes) {
         Ok(count) => count,
         Err(current) => {

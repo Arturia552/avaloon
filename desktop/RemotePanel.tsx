@@ -1,7 +1,7 @@
 import {batch,cleanup,Clipboard,effect,Image,platform,reduceMotion,signal,Text,untracked,View} from 'nsh';
 import {Button} from 'nsh/base';
 import {Application} from 'nsh/desktop';
-import {Workbench,type Operation} from 'workbench-native';
+import {Workbench,type Operation} from 'avaloon-native';
 import {
   parsePairTokenInput,
   type AuthorizedDeviceItem,
@@ -486,7 +486,7 @@ export function RemotePanel(){
         return data().online?'connected':'starting';
       };
       const tunnelOnline=()=>data().enabled && Boolean(data().tunnel?.online??(tunnelState()==='connected' || (hasTunnel() && data().online)));
-      const inviteHasMobileQr=()=>!!data().invite?.url?.startsWith('workbench://');
+      const inviteHasMobileQr=()=>!!data().invite?.url?.startsWith('avaloon://');
       const tunnelError=()=>data().tunnel?.error?.trim() || '';
       const tunnelBinary=():TunnelBinaryStatus=>data().tunnel?.binary??EMPTY_BINARY_STATUS;
       const tunnelInstallError=()=>tunnelBinary().installError?.trim() || '';
@@ -526,7 +526,7 @@ export function RemotePanel(){
         if(inv.pairToken)return inv.pairToken;
         if(data().pairToken)return data().pairToken!;
         const host=savedDomain();
-        if(inv.shortCode && host)return 'avalonz1:'+host+'#'+inv.shortCode;
+        if(inv.shortCode && host)return 'avaloon1:'+host+'#'+inv.shortCode;
         return '';
       };
 
@@ -930,7 +930,7 @@ export function RemotePanel(){
                   <Text class="text-foreground" style={dialogStyles.label}>粘贴其他 PC 的配对口令</Text>
                   <View class="flex-row items-center gap-2">
                     <AppInput autoCorrect={false} class="flex-1" accessibilityLabel="配对口令"
-                      placeholder="avalonz1:pc.example.com#076147 或 workbench://pair?..."
+                      placeholder="avaloon1:pc.example.com#076147 或 avaloon://pair?..."
                       submitBehavior="submit" onSubmit={()=>void connectByToken()}
                       value={pairInput()} onChange={e=>pairInput.set(e.value)}/>
                     <Action variant="primary" centered

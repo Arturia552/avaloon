@@ -3,7 +3,7 @@
 use super::super::*;
 use super::{fork, lifecycle, schedule};
 
-pub(crate) const DIRECT_REF_PREFIX: &str = "refs/avalonz/direct/";
+pub(crate) const DIRECT_REF_PREFIX: &str = "refs/avaloon/direct/";
 
 pub(crate) fn direct_snapshot_ref(attempt: &str, phase: &str) -> String {
     format!("{DIRECT_REF_PREFIX}{attempt}-{phase}")

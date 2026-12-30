@@ -214,7 +214,7 @@ async function createArtifactDir(t, platform, {
   installerContent = 'binary-installer-payload',
   sigstoreContent = '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}',
 } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), `avalonz-dist-${platform}-`));
+  const dir = await mkdtemp(join(tmpdir(), `avaloon-dist-${platform}-`));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const cfg = loadReleaseConfig().platforms[platform];
   await writeFile(join(dir, cfg.installer), installerContent);
@@ -225,24 +225,24 @@ async function createArtifactDir(t, platform, {
 }
 
 test('windows-signing.mjs matches Rust windows-update/v1 digest and drives signing from notes files only', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'avalonz-win-sign-'));
+  const dir = await mkdtemp(join(tmpdir(), 'avaloon-win-sign-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   // Cross-language fixture copied from ext/native/src/windows_update/signature.rs
   const rustFixturePath = join(dir, 'rust-fixture.exe');
-  await writeFile(rustFixturePath, 'Avalonz installer fixture');
+  await writeFile(rustFixturePath, 'Avaloon installer fixture');
   await writeFile(
     `${rustFixturePath}.sig`,
-    '6b7774837f783980242f1fb0793a1f178920715accda444bf82c3f31d34a255c'
-      + '370b7843a0f645c8128f39b410b92539f79b0c0d64aadcd5889a1cc0fb7fa107',
+    '30890549d83e333bddddaddad1007e8e1a529df1bfa265c53302f8b6d8798764'
+      + '76427a58ed7cd01bbfb7e2cc4724cd29ef2f323d5ea61fe22b7f9771d72ea505',
   );
   const verifiedRust = await verifyWindowsUpdate(
     rustFixturePath,
     '1.2.3',
     '更新说明\n第二行',
-    'e83e843efd912a3195ad3255b35fe5d7e57989da084d6c0fa3485335f03a838e',
+    'ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c',
   );
-  assert.equal(verifiedRust.sha256, '2469cf890a7ee11c2ebdf8bb0ccef795d78638d9cf08d5b4b3483111f0c8f34d');
+  assert.equal(verifiedRust.sha256, 'fb420a9dcb795b05333f9ce6c35b93c6faf07036aacb12ad1bc4b27f8556b5a4');
 
   // Programmatic keygen + sign + verify + tamper rejection
   const keyFile = join(dir, 'update.pem');
@@ -251,7 +251,7 @@ test('windows-signing.mjs matches Rust windows-update/v1 digest and drives signi
   const pem = await readFile(keyFile, 'utf8');
   assert.equal(derivePublicKeyHex(pem), pubHex);
 
-  const installerPath = join(dir, 'Avalonz-setup.exe');
+  const installerPath = join(dir, 'Avaloon-setup.exe');
   await writeFile(installerPath, 'setup-binary');
   const notesFile = join(dir, '0.2.41.md');
   await writeFile(notesFile, '更新日志第一行\r\n第二行\r\n', 'utf8');
@@ -300,7 +300,7 @@ test('publishRelease executes full ordered flow for Windows and Android with mak
   const winDir = await createArtifactDir(t, 'windows', { installerContent: 'win-setup-0.2.41' });
   const winNotes = join(winDir, '0.2.41.md');
   await writeFile(winNotes, 'Windows 0.2.41 正式发布\r\n', 'utf8');
-  await signWindowsUpdate(join(winDir, 'Avalonz-setup.exe'), '0.2.41', 'Windows 0.2.41 正式发布', pem);
+  await signWindowsUpdate(join(winDir, 'Avaloon-setup.exe'), '0.2.41', 'Windows 0.2.41 正式发布', pem);
 
   const winOutcome = await publishRelease({
     client,
@@ -323,12 +323,12 @@ test('publishRelease executes full ordered flow for Windows and Android with mak
   assert.equal(winFormal.body, 'Windows 0.2.41 正式发布');
   assert.deepEqual(
     winFormal.assets.map(a => a.name).sort(),
-    ['Avalonz-setup.exe', 'Avalonz-setup.exe.sigstore.json', 'update.json'],
+    ['Avaloon-setup.exe', 'Avaloon-setup.exe.sigstore.json', 'update.json'],
   );
 
   const winLatestManifest = JSON.parse(client.readAssetText('windows-latest', 'update.json'));
   assert.deepEqual(winLatestManifest, winOutcome.manifest);
-  assert.equal(winLatestManifest.url, 'https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/Avalonz-setup.exe');
+  assert.equal(winLatestManifest.url, 'https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/Avaloon-setup.exe');
   assert.equal(winLatestManifest.sha256, createHash('sha256').update('win-setup-0.2.41').digest('hex'));
   assert.match(winLatestManifest.signature, /^[0-9a-f]{128}$/);
 
@@ -350,7 +350,7 @@ test('publishRelease executes full ordered flow for Windows and Android with mak
   });
   assert.equal(andOutcome.published, true);
   assert.equal(andOutcome.build, 61);
-  assert.equal(andOutcome.manifest.url, 'https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk');
+  assert.equal(andOutcome.manifest.url, 'https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk');
 
   const andLatestManifest = JSON.parse(client.readAssetText('android-latest', 'update.json'));
   assert.deepEqual(andLatestManifest, andOutcome.manifest);

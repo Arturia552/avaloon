@@ -1076,7 +1076,7 @@ impl Client {
     }
 
     async fn initialize(&self) -> Result<(), Error> {
-        let params = json!({"clientInfo": {"name": "agent-workbench", "version": env!("CARGO_PKG_VERSION")}});
+        let params = json!({"clientInfo": {"name": "avaloon", "version": env!("CARGO_PKG_VERSION")}});
         let result = self.request("initialize", params, IO_TIMEOUT).await?;
         if !result.is_object() {
             return Err(Error::Protocol("initialize 返回值无效".into()));

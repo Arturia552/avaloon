@@ -1,6 +1,6 @@
-# Avalonz 功能文档
+# Avaloon 功能文档
 
-Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工作台，覆盖用户本人的 1 至 N 台 Windows PC（内置局域网直连网关、本地 Tunnel 入口与托管 `cloudflared`）以及个人原生手机远程工作台（Android / iOS）。产品采用纯个人多设备信任边界（仅限本人自有 PC `owner_pc` 与本人手机 `mobile`；无外部协作者或审查员角色、无仓库白名单/有效期授权、无多人在场状态指示，独立无状态中继 `relay/` 已移除）。所有任务执行、代码仓库修改与数据持久化均在用户自有 PC 本机完成，支持「原生对话」空闲双向切换、三档任务工作区模式（`readonly` / `direct` / `worktree`）、四页签检查器（`任务记录 / 公告板 / 代码改动 / 源码`，移动端提供前三项）、会话公告板与回环 MCP 协作（含休眠唤醒与确定性 Watchdog）、公告板附件与 `CandidateCard` 非阻塞视觉验收闭环、仓库级跨会话持久记忆、跨 PC 统一联邦侧栏、单主所有权会话热接力（Handoff）、三方补丁直投、非阻塞顾问式 AI 代码审查、统一 `"引用到对话"` 代码反馈与桌面源码直接微编辑（`Mod+S`），以及手机端全功能个人远程接续。
+Avaloon 是一款面向个人开发者的多设备 Git 仓库多代理工程工作台，覆盖用户本人的 1 至 N 台 Windows PC（内置局域网直连网关、本地 Tunnel 入口与托管 `cloudflared`）以及个人原生手机远程工作台（Android / iOS）。产品采用纯个人多设备信任边界（仅限本人自有 PC `owner_pc` 与本人手机 `mobile`；无外部协作者或审查员角色、无仓库白名单/有效期授权、无多人在场状态指示，独立无状态中继 `relay/` 已移除）。所有任务执行、代码仓库修改与数据持久化均在用户自有 PC 本机完成，支持「原生对话」空闲双向切换、三档任务工作区模式（`readonly` / `direct` / `worktree`）、四页签检查器（`任务记录 / 公告板 / 代码改动 / 源码`，移动端提供前三项）、会话公告板与回环 MCP 协作（含休眠唤醒与确定性 Watchdog）、公告板附件与 `CandidateCard` 非阻塞视觉验收闭环、仓库级跨会话持久记忆、跨 PC 统一联邦侧栏、单主所有权会话热接力（Handoff）、三方补丁直投、非阻塞顾问式 AI 代码审查、统一 `"引用到对话"` 代码反馈与桌面源码直接微编辑（`Mod+S`），以及手机端全功能个人远程接续。
 
 ---
 
@@ -44,7 +44,7 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 
 - **三档任务工作区模式（`readonly` / `direct` / `worktree`）**：协调员协议（版本 6）为每个子任务指定工作区模式，前端在混合或非默认场景展示对应模式徽标：
   - **`readonly`（只读）**：在当前仓库目录以只读模式（`CodexPolicy::ReadOnly`，沿用本机 CLI 沙箱与审批配置，由职责约束不修改仓库文件）执行，不创建独立 worktree，阶段为「只读分析中 -> 整理摘要」，不产生 Diff 或候选提交。
-  - **`direct`（主工作区）**：直接在当前工作区原地编辑，复用本地未提交改动与构建缓存；执行前后分别捕获 Git 工作区树快照（`refs/avalonz/direct/...` 与 `direct_snapshot` 时间线事件，阶段为「捕获主工作区快照 -> 整理变更快照」），支持在「代码改动」页签查阅 Diff；路径存在冲突的并发 `direct` 任务自动串行调度；改动已直接落盘，不走候选合并流程。
+  - **`direct`（主工作区）**：直接在当前工作区原地编辑，复用本地未提交改动与构建缓存；执行前后分别捕获 Git 工作区树快照（`refs/avaloon/direct/...` 与 `direct_snapshot` 时间线事件，阶段为「捕获主工作区快照 -> 整理变更快照」），支持在「代码改动」页签查阅 Diff；路径存在冲突的并发 `direct` 任务自动串行调度；改动已直接落盘，不走候选合并流程。
   - **`worktree`（隔离工作区，默认）**：在独立 Git worktree 中隔离开发并整理提交，依次展示「等待依赖」「准备工作区」「准备环境」「编写中」「整理提交」等实时阶段，完成后参与候选合成、验证与分支合并。
 - **混合会话收敛规则**：所有启用任务完成后，若包含 `worktree` 产物（或保留的简化检查点），后台自动合成总候选提交进入 `artifact_ready`；若会话全部任务均为 `readonly` 或 `direct`（无 `worktree` 产物），则直接收敛为 `completed`，无需人工合并。
 - **统一四页签检查器（`任务记录 / 公告板 / 代码改动 / 源码`）**：
@@ -55,7 +55,7 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 
 ### 2.4 公告板、Loopback MCP 协作、休眠唤醒与确定性 Watchdog
 
-- **进程内 Loopback Streamable HTTP MCP 服务（`workbench_board`）**：
+- **进程内 Loopback Streamable HTTP MCP 服务（`avaloon_board`）**：
   - 监听本机回环 `http://127.0.0.1:<port>/mcp`（JSON-RPC 2.0 over Streamable HTTP），动态注入 Codex（App Server）与 Antigravity（ACP，配工具白名单）会话；每次执行颁发作用域受限的 Bearer 令牌，按主体区分权限：`Coordinator`（读写/置顶任意帖、发 `decision` 帖、读写/提议仓库记忆、不可休眠）、`Worker`（绑定任务 ID / key / attempt 与三档工作区，可读写/发帖/休眠/读记忆，不可置顶、不可发 `decision`、不可提议记忆）与 `Observer`（如候选审查员，仅可调用不推进游标的 `board_read` 与 `memory_read`）。
   - 暴露 5 个工具（`BOARD_MCP_TOOL_NAMES`）：
     1. **`board_read`**：按读游标增量分页或条件筛选（`afterId`、`advanceCursor`、`kinds`、`authorKey`、`mention`、`replyTo`、`pinnedOnly`、`includeSuperseded`、`limit`）读取当前会话公告板。默认仅返回附件元信息；显式传入 `includeImages: true` 时按需附带受限 MCP `image` 块（单次最多 **4 张**、单张上限 **2 MiB**、累计上限 **4 MiB**，超限通过缩略图降采样回退并在 `structuredContent` 返回 `includedImages` 与 `omittedImages`）。
@@ -115,7 +115,7 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 - **零域名局域网直连与内置公网隧道自动切换**：桌面端开启远程访问后默认支持零域名、零外部依赖的局域网加密直连（Direct WS）- 监听本机加密 WebSocket（`/ws`）、通过局域网 UDP 信标发现附近在线设备，且仅通告标准非回环局域网 IPv4 直连地址（不依赖也不枚举 Tailscale 等第三方虚拟组网地址）；需要跨网接入时，由桌面端内置本地 Tunnel 入口（`http://127.0.0.1:8787`）配合托管 `cloudflared` 提供公网 WSS（无需独立 `relay/` 服务器）。已配对个人设备优先在 800 ms 内探测切入端到端加密局域网直连（`Direct WS`），跨网时无感回退至内置公网隧道（`WSS`）。
 - **三级帧优先级调度**：单连接出站队列按 `P0Control`（心跳、停止/取消、流中断、路径切换）> `P1Interactive`（交互 RPC 与事件）> `P2Bulk`（`git bundle` 与大附件分片，单块 256 KiB 后主动让出调度权）严格调度，消除大体积传输的队头阻塞。
 - **单字符串配对口令与 6 位 SAS 个人设备自动识别**：
-  - 支持扫码、局域网 `avalonz1-lan://...` 一键发现，或粘贴 `avalonz1:<host>#<6位短码>` / `workbench://pair?...` 单字符串口令发起配对。
+  - 支持扫码、局域网 `avaloon1-lan://...` 一键发现，或粘贴 `avaloon1:<host>#<6位短码>` / `avaloon://pair?...` 单字符串口令发起配对。
   - **自动识别个人设备类型（无角色/范围表单）**：配对仅面向本人自有电脑（`owner_pc`）与本人手机（`mobile`）。6 位 SAS 校验握手时，PC 审批卡片自动识别对端为「自有 PC」或「本人手机」并展示简洁设备徽标，核对 6 位数字一致即可一键授权，无协作者角色选择、仓库白名单或授权有效期限表单。
   - **个人多 PC 双向互信网格**：自有 PC（`owner_pc`）授权后一次完成双向 `owner` 互信绑定，可完整访问双方已添加的 `listed_projects`；拥有 3 台及以上个人 PC 时，可通过 Ed25519 签名的节点引荐卡片快速建立多机互信网格。
 
@@ -137,8 +137,8 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 2. **PC 端配置**：打开侧栏「设置 -> 远程访问」，填写 PC 名称即可开启零域名局域网加密直连；若需跨网访问，再按需填写公网域名与 **Tunnel Token**（桌面端会自动启动内置本地 Tunnel 入口 `127.0.0.1:8787` 并托管运行 `cloudflared`）。就绪后点「生成配对邀请」（有效期 5 分钟）。
 3. **手机端配对入口**：
    - 同一局域网下，可在配对页「附近的 PC」直接点「申请配对」；
-   - 跨网时，使用手机扫码（通过自定义 `workbench://` 协议直接拉起 Avalonz）或在应用内点击「从相册识别二维码」解析已保存的二维码截图；
-   - 或展开「使用短码连接」，输入**远端域名**与 PC 显示的六位短码，或直接粘贴 `avalonz1:<域名>#<短码>` / `workbench://pair?...` 单字符串配对口令一键发起配对（手机端无需填写 Tunnel Token）。
+   - 跨网时，使用手机扫码（通过自定义 `avaloon://` 协议直接拉起 Avaloon）或在应用内点击「从相册识别二维码」解析已保存的二维码截图；
+   - 或展开「使用短码连接」，输入**远端域名**与 PC 显示的六位短码，或直接粘贴 `avaloon1:<域名>#<短码>` / `avaloon://pair?...` 单字符串配对口令一键发起配对（手机端无需填写 Tunnel Token）。
 4. **双屏六位校验码自动识别确认**：配对握手时 PC 与手机同时展示六位数字校验码，PC 审批卡自动识别对端为「本人手机」，人工核对六位码一致后在 PC 点击「校验码一致，授权」（若不一致点「拒绝」并重新邀请）。授权后下次打开按需自动重连。
 5. **多 PC 切换与清理**：在手机「设置 -> 远程访问」可查看当前线路状态（`直连 - <host>` 或 `隧道 - <host>`）、切换已配对的不同个人电脑或「配对其他 PC」；在列表点「移除」将清除该手机上对应 PC 的连接记录、草稿与离线缓存；在 PC 端「已授权设备」点「吊销」可即时收回指定手机权限。
 
@@ -213,13 +213,13 @@ nsh package --target ios --out dist/mobile mobile
 
 ---
 
-## 8. Avalonz 共生猫灵（Phase 1 - Phase 3 完整能力）
+## 8. Avaloon 共生猫灵（Phase 1 - Phase 3 完整能力）
 
 共生猫灵是面向 Windows 桌面端与移动端的本地优先只读研发伴灵，以 60fps 原生 Rust 物理、零 Token 逗猫物理玩具与程序化矢量渲染承载多代理状态可视化，并由严格限流降级的轻量受控 AI 意识层提供多轮会话脉搏耳语、领地画像自动演化、全类型只读仓库寻宝与投喂灵感。
 
 ### 8.1 双层引擎、逗猫物理玩具、分身雷达与视觉表现
 
-- **60fps 跨端物理仿真与零 Token 逗猫玩具（`PetSimulationEngine`）**：核心状态机实现于 `ext/protocol/src/{pet,pet_nsh}.rs`，通过 `workbench-native`（桌面端）与 `workbench-mobile-native`（移动端）以原生类注册，并附 `shared/petEngine.ts` TS 回退。支持 13 种姿态（`idle`/`walk`/`run`/`hop`/`fall`/`perch`/`nap`/`stretch`/`bristle`/`celebrate`/`dragged`/`peek`/`orb`）、9 种情绪（`calm`/`curious`/`playful`/`focused`/`sleepy`/`proud`/`alert`/`grumpy`/`affectionate`）、6 节 Verlet 尾巴、18 枚渐隐墨迹猫爪印、12 枚公告板脉冲光点、最多 24 枚 Swarm Wisps 多代理分身，以及复用 `apply_signal`（`toy_start` / `toy_move` / `toy_toss` / `toy_stop`）并在 `FrameSnapshot` 暴露可选 `toy` 快照的零 Token 物理玩具：
+- **60fps 跨端物理仿真与零 Token 逗猫玩具（`PetSimulationEngine`）**：核心状态机实现于 `ext/protocol/src/{pet,pet_nsh}.rs`，通过 `avaloon-native`（桌面端）与 `avaloon-mobile-native`（移动端）以原生类注册，并附 `shared/petEngine.ts` TS 回退。支持 13 种姿态（`idle`/`walk`/`run`/`hop`/`fall`/`perch`/`nap`/`stretch`/`bristle`/`celebrate`/`dragged`/`peek`/`orb`）、9 种情绪（`calm`/`curious`/`playful`/`focused`/`sleepy`/`proud`/`alert`/`grumpy`/`affectionate`）、6 节 Verlet 尾巴、18 枚渐隐墨迹猫爪印、12 枚公告板脉冲光点、最多 24 枚 Swarm Wisps 多代理分身，以及复用 `apply_signal`（`toy_start` / `toy_move` / `toy_toss` / `toy_stop`）并在 `FrameSnapshot` 暴露可选 `toy` 快照的零 Token 物理玩具：
   - **极光激光点（`laser`）**：跟随鼠标或触控移动触发猫灵疾跑追扑、急停与微跃；Windows 悬浮态 60fps 主循环以 32ms 间隔采样 Win32 传感器并在相对光标位移 `> 1.5px`（`LASER_MOVE_THRESHOLD_PX`）时才经 `setPointer` 更新激光点与续期，光标静止后绝不重置 `ttl_ms`，超时期满自动收敛为 `None` 并自然停止高频轮询。
   - **星核毛线球（`orb`）**：具备 2D 重力（`760 px/s^2`）、壁面与控件顶缘弹跳（反弹系数 `0.72`）及地面摩擦阻尼，支持点击拍飞与拖拽抛掷；拖拽触发 `toy_move` 时清零 `vx`/`vy`、延长追拍冷却（`380ms`）并在 `220ms` 拖拽保持窗口内暂停重力积分以消除拖拽下坠抖动，松手 `toy_toss` 时立即恢复正常弹跳。
   - **防无限续期与避让区收敛**：仅用户主动 `toy_start`/`toy_move`/`toy_toss` 续期，猫灵自主拍球不续期 `ttl_ms`，无操作到达默认 18 秒（上限 45 秒）TTL 后自动收敛；玩具进入打字/检查器/弹窗等避让区、开启 `reduceMotion()` 或切换非 `active` 姿态时同步收敛。从互动抽屉启动玩具时会先 `closeInteraction()` 并由 `WorkbenchApp.tsx` 立即同步注销 `pet-sheet` 避让区（且异步测量回调二次校验抽屉开闭态）后再调用 `startToy(...)`，避免移动端 78% 抽屉或桌面端 420px 抽屉拦截落点。
@@ -248,7 +248,7 @@ nsh package --target ios --out dist/mobile mobile
 - **Windows 透明叠加窗、永不抢焦点架构与原地迷你耳语窗（`PetFloatingWindow.tsx` / `desktop/App.tsx` / `pet_desktop_sensor.rs`）**：
   - 主悬浮叠加窗正式使用 NSH `<Window id="pet-overlay" kind="overlay" focusable={false} activate={false} capture={!hideInCapture} ...>`，严守永不抢焦点约束，承载悬浮猫灵、Swarm Wisps 点击定位（同步唤回主窗）、星核毛线球拖拽拍飞、激光点 `> 1.5px` 光标位移门槛跟随与悬浮提醒气泡；本机设备偏好 `hideInCapture`（持久化于 `Storage` 键 `pet/hide-in-capture`，默认 `true`）控制录屏与会议共享自动隐身，可在 `PetSettings` 或悬浮右键菜单随时切换。
   - 新增按需弹出的独立聚焦轻窗 `<Window id="pet-mini-whisper" kind="overlay" focusable activate closeOnEscape capture={!hideInCapture} ...>`（340x268pt，跟随猫灵与当前显示器 `visibleBounds` 自动定位并同步继承 `hideInCapture` 录屏隐身偏好），支持在悬浮猫灵旁原地开展多轮耳语、清空对话、一键投喂剪贴板、点击「回窗填草稿」或打开完整猫灵面板、按 `Esc` 收起，全程不强制唤回主窗口；通过悬浮右键菜单「原地耳语」或悬浮态动态全局绑定的 `Alt+Shift+W` 随时开关。
-  - Win32 `PetDesktopSensor` 采用 `GetDpiForMonitor` 双轴 `(scale_x, scale_y)` 混 DPI 校准、过滤 DWM 隐藏窗（`DWMWA_CLOAKED`）并裁剪最大化溢出边框，同时在内存提供截断 64 字符的前景窗短标题（绝不落盘或外发），用于识别外部活跃窗与 Avalonz 独立画布窗（`isOwnProcess && title` 含 `"Avalonz 画布"`）。
+  - Win32 `PetDesktopSensor` 采用 `GetDpiForMonitor` 双轴 `(scale_x, scale_y)` 混 DPI 校准、过滤 DWM 隐藏窗（`DWMWA_CLOAKED`）并裁剪最大化溢出边框，同时在内存提供截断 64 字符的前景窗短标题（绝不落盘或外发），用于识别外部活跃窗与 Avaloon 独立画布窗（`isOwnProcess && title` 含 `"Avaloon 画布"`）。
   - 坐标转换职责完全收敛在 `PetFloatingWindow.tsx`：主屏与副屏统一按当前活跃显示器 `visibleBounds` 换算全局光标与前景窗局部坐标，支持 Win32 光标锁定拖拽跨屏（240ms 冷却）、边缘步行自动跨屏（320ms 驻留 + 2200ms 冷却）、光标与活跃外部/画布窗同屏持续 1600ms 后的防抖跨屏跟随、外部/独立画布窗顶缘停靠、托盘自动破壁守望与全屏应用自动隐身避让。
 - **跨 PC 会话接力无损合并（`handoff/transfer.rs` & `repo/pet.rs`）**：会话接力包附带可选 `petSnapshot`（兼容旧版无快照接力包），目标 PC 导入时按确定性无损规则合并：`bond`/`stage` 取较大值并补齐对应阶段配饰、`traits` 双端活跃取平滑均值、`accessories`/`quirks` 取去重并集、`name`/`mood`/`equippedAccessories` 按较新 `updated_at` 裁决且保留本机配额计数窗口、`impression` 绑定目标路径取较大熟悉度与较新摘要、`gifts` 按 `fingerprint`/`id` 去重并单调保留 `acked=1`（兼容新可读指纹与旧哈希）、`diary` 按 `id` 去重并重映射目标仓库路径。
 - **安卓端 `/pet/state` 离线只读翻阅（`ext/mobile-native/src/cache.rs` / `mobile/offlineCache.ts` / `mobile/Workspace.tsx`）**：原生离线缓存新增 `EntryKind::Pet`（落盘 `pet/` 子目录，放行 `is_cacheable_op` 自动缓存），按 `["pet", root]` 隔离并同步写全局 `"pet"` 回退键（跨仓未命中时回退读全局并将不匹配仓库的 `impression` 置 `null`、按 `root` 过滤 `gifts`）；移动端离线时可静默加载并完整翻阅猫灵档案、领地印象、纸条与手账，其余 `/pet/*` 写与 AI 路由离线继续返回 `ERR_OFFLINE_UNCACHED`。

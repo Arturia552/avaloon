@@ -35,7 +35,7 @@ pub use types::{
 };
 
 /// Defines the NSH `CanvasEngine` module and supporting `JsObject`/`PropEnum` bridge types
-/// inside a native extension crate (`workbench-native` and `workbench-mobile-native`).
+/// inside a native extension crate (`avaloon-native` and `avaloon-mobile-native`).
 #[macro_export]
 macro_rules! define_nsh_canvas_engine {
     ($registry:path) => {

@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use url::Url;
 
-/// GitHub organization/user owning the official Avalonz release repository.
+/// GitHub organization/user owning the official Avaloon release repository.
 pub const GITHUB_RELEASE_OWNER: &str = "Arturia552";
-/// GitHub repository name hosting official Avalonz releases.
+/// GitHub repository name hosting official Avaloon releases.
 pub const GITHUB_RELEASE_REPO: &str = "avaloon";
 /// Fixed update manifest URL for Windows desktop releases.
 pub const WINDOWS_UPDATE_MANIFEST_URL: &str =
@@ -17,9 +17,9 @@ pub const WINDOWS_UPDATE_MANIFEST_URL: &str =
 pub const ANDROID_UPDATE_MANIFEST_URL: &str =
     "https://github.com/Arturia552/avaloon/releases/download/android-latest/update.json";
 /// Expected Windows installer asset file name.
-pub const WINDOWS_INSTALLER_NAME: &str = "Avalonz-setup.exe";
+pub const WINDOWS_INSTALLER_NAME: &str = "Avaloon-setup.exe";
 /// Expected Android APK asset file name.
-pub const ANDROID_APK_NAME: &str = "Avalonz.apk";
+pub const ANDROID_APK_NAME: &str = "Avaloon.apk";
 /// Maximum HTTP redirect hops allowed when fetching release manifests or installers.
 pub const MAX_RELEASE_REDIRECTS: usize = 5;
 
@@ -34,9 +34,9 @@ const ALLOWED_REDIRECT_CDN_HOSTS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReleasePlatform {
-    /// Windows desktop installer (`Avalonz-setup.exe`).
+    /// Windows desktop installer (`Avaloon-setup.exe`).
     Windows,
-    /// Android APK package (`Avalonz.apk`).
+    /// Android APK package (`Avaloon.apk`).
     Android,
 }
 
@@ -122,7 +122,7 @@ pub fn validate_android_tag(tag: &str, version: &str, build: u32) -> Result<()> 
 
 /// Validates a Windows installer HTTPS download URL against `expected_version` and `expected_tag`.
 ///
-/// Requires `https://github.com/Arturia552/avaloon/releases/download/windows-v<ver>/Avalonz-setup.exe`
+/// Requires `https://github.com/Arturia552/avaloon/releases/download/windows-v<ver>/Avaloon-setup.exe`
 /// with no explicit port, userinfo, query, fragment, path traversal, or encoded separators/dots.
 ///
 /// # Errors
@@ -143,7 +143,7 @@ pub fn validate_windows_installer_url(
 
 /// Validates an Android APK HTTPS download URL and returns `(url, version, build)`.
 ///
-/// Requires `https://github.com/Arturia552/avaloon/releases/download/android-v<ver>%2B<build>/Avalonz.apk`
+/// Requires `https://github.com/Arturia552/avaloon/releases/download/android-v<ver>%2B<build>/Avaloon.apk`
 /// (supporting `%2B`, `%2b`, or literal `+` between version and build) with no explicit port,
 /// userinfo, query, fragment, path traversal, or encoded separators/dots. When any `expected_*`
 /// argument is `Some`, it must match the version, build, or canonical tag extracted from `raw_url`.
@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn validate_android_apk_url_supports_encoded_plus_and_checks_consistency() {
         let encoded =
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk";
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk";
         let (url, version, build) = validate_android_apk_url(
             encoded,
             Some("0.2.59"),
@@ -387,8 +387,8 @@ mod tests {
         assert_eq!(build_none, 61);
 
         for variant in [
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2b61/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59+61/Avalonz.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2b61/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59+61/Avaloon.apk",
         ] {
             let (_, ver, bld) = validate_android_apk_url(
                 variant,
@@ -402,7 +402,7 @@ mod tests {
         }
 
         let max_url = format!(
-            "https://github.com/Arturia552/avaloon/releases/download/android-v1.0.0%2B{MAX_ANDROID_BUILD}/Avalonz.apk"
+            "https://github.com/Arturia552/avaloon/releases/download/android-v1.0.0%2B{MAX_ANDROID_BUILD}/Avaloon.apk"
         );
         assert_eq!(
             validate_android_apk_url(&max_url, None, None, None)
@@ -418,31 +418,31 @@ mod tests {
         assert!(validate_android_apk_url(encoded, None, None, Some("android-v0.2.59%2B61")).is_err());
 
         for bad in [
-            "http://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk",
-            "https://github.com:443/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk",
-            "https://github.com:8443/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk",
-            "https://user@github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk",
-            "https://@github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk?sig=1",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk#frag",
-            "https://github.com/Arturia552/avaloon/releases/download/x/../android-v0.2.59%2B61/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/./android-v0.2.59%2B61/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61%2fAvalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz%2eapk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61%5cAvalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B0/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B061/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B2147483648/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59-rc.1%2B61/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%252B61/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61+2/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59+61%2B2/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-latest/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.59/Avalonz.apk",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz-setup.exe",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/sub/Avalonz.apk",
-            "https://objects.githubusercontent.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk",
+            "http://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk",
+            "https://github.com:443/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk",
+            "https://github.com:8443/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk",
+            "https://user@github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk",
+            "https://@github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk?sig=1",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk#frag",
+            "https://github.com/Arturia552/avaloon/releases/download/x/../android-v0.2.59%2B61/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/./android-v0.2.59%2B61/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61%2fAvaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon%2eapk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61%5cAvaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B0/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B061/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B2147483648/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59-rc.1%2B61/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%252B61/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61+2/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59+61%2B2/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-latest/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.59/Avaloon.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon-setup.exe",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/sub/Avaloon.apk",
+            "https://objects.githubusercontent.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk",
         ] {
             assert!(
                 validate_android_apk_url(bad, None, None, None).is_err(),
@@ -454,8 +454,8 @@ mod tests {
     #[test]
     fn validate_release_redirect_url_enforces_allowlist_https_port_and_safe_path() {
         for allowed in [
-            "https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/Avalonz-setup.exe",
-            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk",
+            "https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/Avaloon-setup.exe",
+            "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk",
             "https://release-assets.githubusercontent.com/github-production-release-asset/123456/asset-id?sp=r&sv=2018-11-09&rsct=application%2Foctet-stream&sig=abc%2Fdef%2B123%3D",
             "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123456/asset-uuid?X-Amz-Signature=deadbeef",
             "https://github-releases.githubusercontent.com/123456/asset-uuid?X-Amz-Signature=deadbeef",
@@ -470,9 +470,9 @@ mod tests {
 
         for rejected in [
             "http://objects.githubusercontent.com/123456/asset-uuid",
-            "http://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/Avalonz-setup.exe",
+            "http://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/Avaloon-setup.exe",
             "https://objects.githubusercontent.com:8443/123456/asset-uuid",
-            "https://github.com:8443/Arturia552/avaloon/releases/download/windows-v0.2.41/Avalonz-setup.exe",
+            "https://github.com:8443/Arturia552/avaloon/releases/download/windows-v0.2.41/Avaloon-setup.exe",
             "https://release-assets.githubusercontent.com:80/123456/asset-uuid",
             "https://user@objects.githubusercontent.com/123456/asset-uuid",
             "https://user:pass@objects.githubusercontent.com/123456/asset-uuid",
@@ -485,8 +485,8 @@ mod tests {
             "https://sub.objects.githubusercontent.com/123456/asset-uuid",
             "https://objects.githubusercontent.com.evil.example/123456/asset-uuid",
             "https://objects.githubusercontent.com./123456/asset-uuid",
-            "https://github.com/other/avaloon/releases/download/windows-v0.2.41/Avalonz-setup.exe",
-            "https://github.com/Arturia552/other/releases/download/windows-v0.2.41/Avalonz-setup.exe",
+            "https://github.com/other/avaloon/releases/download/windows-v0.2.41/Avaloon-setup.exe",
+            "https://github.com/Arturia552/other/releases/download/windows-v0.2.41/Avaloon-setup.exe",
             "https://github.com/Arturia552/avaloon/releases/tag/windows-v0.2.41",
             "https://github.com/Arturia552/avaloon/releases/download/",
             "https://github.com/Arturia552/avaloon/releases/download",
@@ -503,8 +503,8 @@ mod tests {
             "https://objects.githubusercontent.com/a/%2e%2e%5cb",
             "https://objects.githubusercontent.com/a/b%00c",
             "https://objects.githubusercontent.com/a//b",
-            "https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/%2e%2e/Avalonz-setup.exe",
-            "https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/..%2fAvalonz-setup.exe",
+            "https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/%2e%2e/Avaloon-setup.exe",
+            "https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/..%2fAvaloon-setup.exe",
         ] {
             let url = Url::parse(rejected).unwrap();
             assert!(

@@ -257,7 +257,7 @@ pub(super) const COORDINATOR_INCREMENTAL_NOTICE: &str = concat!(
 );
 
 pub(super) const REVIEW_BOARD_CONTEXT_MAX_CHARS: usize = 4_000;
-pub(super) const REVIEW_BOARD_MCP_HOST_RULE: &str = "\n- 只读 MCP 与契约边界：当前已接入只读 workbench_board MCP（仅允许调用 board_read、memory_read、context_search、context_read、canvas_list、canvas_read，禁止任何写入操作），可按需查阅完整会话公告板、仓库长期记忆、会话画布与历史上下文；勿将已置顶或生效的契约、裁决与仓库记忆中明确约定的设计取舍误报为缺陷，但若候选改动违背既定契约或存在真实代码缺陷则应按严重程度如实报告。";
+pub(super) const REVIEW_BOARD_MCP_HOST_RULE: &str = "\n- 只读 MCP 与契约边界：当前已接入只读 avaloon_board MCP（仅允许调用 board_read、memory_read、context_search、context_read、canvas_list、canvas_read，禁止任何写入操作），可按需查阅完整会话公告板、仓库长期记忆、会话画布与历史上下文；勿将已置顶或生效的契约、裁决与仓库记忆中明确约定的设计取舍误报为缺陷，但若候选改动违背既定契约或存在真实代码缺陷则应按严重程度如实报告。";
 
 pub(super) const COORDINATOR_MEMORY_DISTILL_RULES: &str = concat!(
     "交付语义记忆提炼（可选）：当通过 Decision.boardPosts 发布置顶且具有跨会话长期价值的 contract/decision 帖（架构不变量、稳定接口契约、可复用工程约定、真实踩坑及解法）时，",

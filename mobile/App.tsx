@@ -1,6 +1,6 @@
 import {ErrorBoundary,mount,Text,View} from 'nsh';
-import * as mobileNative from 'workbench-mobile-native';
-import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalClientEngine,TerminalKeyEncoder,TextEngine} from 'workbench-mobile-native';
+import * as mobileNative from 'avaloon-mobile-native';
+import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalClientEngine,TerminalKeyEncoder,TextEngine} from 'avaloon-mobile-native';
 import {
   registerNativeEngines,
   type NativeCanvasEngine,

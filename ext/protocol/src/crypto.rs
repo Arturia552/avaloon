@@ -1,4 +1,4 @@
-//! End-to-end encrypted handshake and directional record cipher (`workbench/1`).
+//! End-to-end encrypted handshake and directional record cipher (`avaloon/1`).
 
 use crate::{
     AuthMode, BINARY_FLAG_DEFLATE, BINARY_JSON_TAG, BINARY_RPC_REQ_TAG, BINARY_RPC_TAG,
@@ -1306,7 +1306,7 @@ fn hash_len_prefixed(hasher: &mut Sha256, field: &str) {
 
 fn peer_introduction_digest(introducer_pk: &[u8; 32], intro: &PeerIntroduction) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"workbench/2/peer-introduction\0");
+    hasher.update(b"avaloon/2/peer-introduction\0");
     hasher.update(introducer_pk);
     hash_len_prefixed(&mut hasher, &intro.introducer_pc);
     hash_len_prefixed(&mut hasher, &intro.peer_pc);

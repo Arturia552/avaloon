@@ -1,6 +1,6 @@
 {
-  "id": "dev.workbench.agent",
-  "name": "Avalonz",
+  "id": "dev.avaloon.desktop",
+  "name": "Avaloon",
   "version": "0.0.18",
   "build": 21,
   "theme": "shared/theme.json",
@@ -28,7 +28,7 @@
     "picker": true,
     "webview": {
       "hosts": [
-        "canvas.avalonz.invalid"
+        "canvas.avaloon.invalid"
       ]
     }
   },
@@ -38,7 +38,7 @@
     "quitMode": "explicit"
   },
   "dependencies": {
-    "workbench-native": {
+    "avaloon-native": {
       "path": "ext/native"
     }
   },

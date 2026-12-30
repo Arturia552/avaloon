@@ -21,9 +21,9 @@ pub const CANVAS_MAX_VERSIONS_PER_CANVAS: usize = 32;
 /// Maximum number of canvas write operations per agent turn or worker attempt.
 pub const CANVAS_MAX_WRITES_PER_TURN: usize = 6;
 /// Virtual unroutable origin bound to canvas WebView sandboxes.
-pub const CANVAS_SANDBOX_ORIGIN: &str = "https://canvas.avalonz.invalid/";
+pub const CANVAS_SANDBOX_ORIGIN: &str = "https://canvas.avaloon.invalid/";
 /// Virtual unroutable host allowed in `capabilities.webview.hosts`.
-pub const CANVAS_SANDBOX_HOST: &str = "canvas.avalonz.invalid";
+pub const CANVAS_SANDBOX_HOST: &str = "canvas.avaloon.invalid";
 /// Mandatory strict offline Content-Security-Policy injected into HTML sandbox documents.
 pub const CANVAS_SANDBOX_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
 /// Content-Security-Policy injected into CDN-backed Mermaid, React, and Vue 3 sandbox documents.

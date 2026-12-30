@@ -122,7 +122,7 @@ function QuotaNumberField(p:{
   </View>;
 }
 
-/** Settings card for the Avalonz symbiotic pet mirroring ComposerPredictSettings styling and quota guardrails. */
+/** Settings card for the Avaloon symbiotic pet mirroring ComposerPredictSettings styling and quota guardrails. */
 export function PetSettings(p:PetSettingsProps){
   let closed=false;
   cleanup(()=>{closed=true;});
@@ -337,7 +337,7 @@ export function PetSettings(p:PetSettingsProps){
       <View class="flex-row items-center justify-between gap-3">
         <View class="flex-1 gap-1" style={{minWidth:0}}>
           <Text class={`${minimalCard()?typeClass.heading:`${typeClass.label} font-semibold`} text-foreground`}>
-            开启 Avalonz 共生猫灵
+            开启 Avaloon 共生猫灵
           </Text>
           <Text class={captionClass} style={description()}>
             60fps 原生矢量猫灵与极光分身群，严格只读感知仓库与任务，绝不自动改代码或发送消息

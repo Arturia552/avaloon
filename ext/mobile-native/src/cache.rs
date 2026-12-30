@@ -19,7 +19,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use tokio::sync::Mutex as AsyncMutex;
-use workbench_protocol::{
+use avaloon_protocol::{
     record_digest,
     search::{SearchHit, SearchQuery, SearchRoot, SnapshotRepo, search_snapshot_lookup},
     snapshot::{SnapshotMergeKind, apply_repo_snapshot_response},
@@ -1079,7 +1079,7 @@ impl NativeOfflineCache {
             .map_err(cache_js_err)
     }
 
-    /// Scans cached repository snapshots on disk using `workbench_protocol::search` on the blocking pool.
+    /// Scans cached repository snapshots on disk using `avaloon_protocol::search` on the blocking pool.
     pub async fn search_sessions(
         this: Instance<Self>,
         roots: Vec<CacheSearchRoot>,

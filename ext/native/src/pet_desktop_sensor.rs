@@ -22,7 +22,7 @@ pub struct PetForegroundWindow {
     pub width: f64,
     /// Window height in logical points.
     pub height: f64,
-    /// Whether the foreground window belongs to the current Avalonz process.
+    /// Whether the foreground window belongs to the current Avaloon process.
     pub is_own_process: bool,
     /// Whether the foreground window is currently minimized.
     pub minimized: bool,

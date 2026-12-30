@@ -1,4 +1,4 @@
-//! Shared cross-platform `workbench/1` test vector and protocol unit tests.
+//! Shared cross-platform `avaloon/1` test vector and protocol unit tests.
 
 /// Canonical pairing vector shared across desktop gateway and mobile client tests.
 pub const PC: &str = "pc-1";
@@ -17,17 +17,17 @@ pub const HOST_PK: &str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748
 pub const HOST_EPH: &str = "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22";
 pub const CLIENT_PK: &str = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
 pub const CLIENT_EPH: &str = "ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b";
-pub const COMMIT: &str = "1d1c0798929be74253f0e1a977d888c7fdd5d7ff04ad98dfdefac2322354fd57";
-pub const H: &str = "9bc3872df36e3d661971564c50aed00ae2d805715d3b8c92f8ca7c87c37a47f6";
-pub const T: &str = "6c4ebf1fdbf407790f67f92973cbad37163659387c2ba9631199225263f206eb";
-pub const HOST_SIG: &str = "1323e8d88f54704f58a436039b7b2ca2244f68a3055af862742ce9bed0db77a393950ab51e253673a3ccda41be76e713c7cf666fe5e47e747b57ee9ee89ebe05";
-pub const CLIENT_SIG: &str = "9d0ee741e23a8f5e9aa6df1aad4be8365b022cf6cb6a63056a4d0b2660a97012c90a11111ffa07c5ac9073e2f3b65d322707342b5e285fdebcfb724a8c8a4e0b";
+pub const COMMIT: &str = "f29a8186d3afbcedb929209fb52ae58d4780322bc1feacf86a708b68c6b281a4";
+pub const H: &str = "8a2faaa646f627bf644d3996ad9b7f7df9d409e7d3ac7742ec3131d688a84466";
+pub const T: &str = "f72f6ef913641d0e687adcaa5265e8b909357c070e8ee172be98cd8f31c01ea2";
+pub const HOST_SIG: &str = "ce5a7276fb4a34f2524095f02d16035dc90e4691eb5b75939f03a63bf0b8110fcf53935dfa3680487f229d6880bebc739ce8df14a328487b47c876ff3dc56107";
+pub const CLIENT_SIG: &str = "5cde8654e2e76c2d4a220dbc2a3fe74ff37c6b08459be5e6bc37a9198d0bd5402f8626532486919fe1233fb42288966ee7a61bf4772dedd290c801e91fd53a0e";
 pub const Z: &str = "40e47a3f525bdcac491d418978d7db5af623ac7afe7623c6d78a5d4fce9d0f63";
-pub const C2H: &str = "1a518107e5662a2ee0a4df477088cb7a1e1f32f128f055a4c80fda9cb070770f";
-pub const H2C: &str = "272d951f9c4d35529555a87b8b8a1f791c3625fb1613c95e94c1d8b7de483262";
-pub const SAS: &str = "28a7a7f3";
-pub const CODE: &str = "076147";
-pub const FRAME: &str = "AAAAAAAAAAArgHMXu66lPRbczsWWxwE0UTGQLNs4gS5wYtD6nlZMYMRpQxfRcvw=";
+pub const C2H: &str = "d83849bd437382d894c1d8a73f18320372042e2e77dfd5caf103fa9474523ee3";
+pub const H2C: &str = "caeec0ed7df7539605d1ea6dbe370c90a4ae7e2153d49a71931f1484e9af7f7d";
+pub const SAS: &str = "596812bc";
+pub const CODE: &str = "992764";
+pub const FRAME: &str = "AAAAAAAAAAB0uO0CEWGsfa28ruDvd7jqeVvcACzB7XCo1zhH17IKw/IFoeVdBhA=";
 
 #[cfg(test)]
 mod tests {
@@ -285,7 +285,7 @@ mod tests {
         let repetitive = json!({
             "id": "sync-1",
             "result": {
-                "items": vec!["status:running;branch:main;workspace:avalonz"; 80],
+                "items": vec!["status:running;branch:main;workspace:avaloon"; 80],
             }
         });
         let raw_json = serde_json::to_vec(&repetitive)?;

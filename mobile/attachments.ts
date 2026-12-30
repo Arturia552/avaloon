@@ -1,6 +1,6 @@
 import {Picker} from 'nsh';
 import {AlertDialog} from 'nsh/base';
-import {MobileNative} from 'workbench-mobile-native';
+import {MobileNative} from 'avaloon-mobile-native';
 import {
   ATTACHMENT_MAX_MEDIA_FILE_BYTES,attachedBytes,attachmentQuotaErrorMessage,canonicalRepoFilePath,
   checkAttachmentBatchQuota,formatMobileUploadPath,isImageFilename,isReusableRepoFile,

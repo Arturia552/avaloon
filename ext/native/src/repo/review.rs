@@ -944,7 +944,7 @@ mod tests {
             .context("missing captured review prompt")?;
         assert!(prompt.contains("REVIEW_CONTRACT_ACTIVE"));
         assert!(prompt.contains("REVIEW_MEMORY_ACTIVE"));
-        assert!(prompt.contains("workbench_board"));
+        assert!(prompt.contains("avaloon_board"));
         assert!(prompt.contains("误报为缺陷"));
 
         // Observer Bearer token is revoked immediately via RAII BoardTokenGuard on exit.

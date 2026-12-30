@@ -32,7 +32,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use workbench_protocol::{
+use avaloon_protocol::{
     PairLink, RemoteLink, base64_encode, build_client_ws_url, parse_pair_link, parse_remote_link,
     random_hex, valid_short_code, validate_redeem_bundle, validate_relay_host,
 };
@@ -513,21 +513,21 @@ impl MobileNative {
             .map_err(|e| session::js_err_code("ERR_INVALID_ARGUMENT", e))
     }
 
-    /// Parses and validates a `workbench://pair` or `workbench://open` deep link.
+    /// Parses and validates an `avaloon://pair` or `avaloon://open` deep link.
     pub fn parse_remote_link(input: String) -> Result<Value, JsError> {
         parse_remote_link(&input)
             .map(|link| link.to_json())
             .map_err(|e| session::js_err_code("ERR_INVALID_ARGUMENT", e))
     }
 
-    /// Parses and validates a `workbench://pair` deep link, rejecting notification links.
+    /// Parses and validates an `avaloon://pair` deep link, rejecting notification links.
     pub fn parse_pair_link(input: String) -> Result<PairLinkObj, JsError> {
         parse_pair_link(&input)
             .map(PairLinkObj::from)
             .map_err(|e| session::js_err_code("ERR_INVALID_ARGUMENT", e))
     }
 
-    /// Formats and validates a `PairLink` or `NotificationLink` into a `workbench://` URI.
+    /// Formats and validates a `PairLink` or `NotificationLink` into an `avaloon://` URI.
     pub fn format_remote_link(link: Value) -> Result<String, JsError> {
         RemoteLink::format_json(&link).map_err(|e| session::js_err_code("ERR_INVALID_ARGUMENT", e))
     }
@@ -544,7 +544,7 @@ impl MobileNative {
         pc: String,
         conn: String,
     ) -> Result<String, JsError> {
-        workbench_protocol::build_direct_client_ws_url(&url, &pc, &conn)
+        avaloon_protocol::build_direct_client_ws_url(&url, &pc, &conn)
             .map_err(|e| session::js_err_code("ERR_INVALID_ARGUMENT", e))
     }
 
@@ -580,7 +580,7 @@ impl MobileNative {
             .or_else(|| data_url.strip_prefix("data:image/png;base64,"))
             .ok_or_else(|| anyhow::anyhow!("请选择 PNG 或 JPEG 格式的二维码"))?;
         anyhow::ensure!(encoded.len() <= MAX_QR_BASE64_BYTES, "二维码图片过大");
-        let bytes = workbench_protocol::base64_decode_canonical(encoded)?;
+        let bytes = avaloon_protocol::base64_decode_canonical(encoded)?;
         qr::decode_qr_pair_link_sync(&bytes)
     }
 
@@ -597,7 +597,7 @@ impl MobileNative {
     }
 }
 
-#[native_module("workbench-mobile-native")]
+#[native_module("avaloon-mobile-native")]
 fn native(registry: &mut Registry) {
     registry.module::<MobileNative>();
     registry.module::<canvas_engine::CanvasEngine>();

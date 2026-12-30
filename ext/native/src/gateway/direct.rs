@@ -30,7 +30,7 @@ use tokio_tungstenite::{
     },
 };
 use url::Url;
-use workbench_protocol::AuthMode;
+use avaloon_protocol::AuthMode;
 
 pub(crate) const MAX_DIRECT_PEERS: usize = 32;
 pub(super) const DIRECT_OUTBOUND_QUEUE_LIMIT: usize = 512;
@@ -340,7 +340,7 @@ impl Callback for DirectHandshakeCallback {
 
         *self.accepted.lock().expect("accepted role lock poisoned") = Some(accepted_role);
         response.headers_mut().insert(
-            workbench_protocol::RELAY_BINARY_HEADER,
+            avaloon_protocol::RELAY_BINARY_HEADER,
             "1".parse().expect("static header value"),
         );
         Ok(response)
@@ -483,7 +483,7 @@ async fn serve_direct_stream(
         AcceptedRole::Host => {
             // Host self-probe connection: respond to pings until closed.
             while let Some(Ok(msg)) = time::timeout(
-                Duration::from_secs(workbench_protocol::DISCONNECT_SECS),
+                Duration::from_secs(avaloon_protocol::DISCONNECT_SECS),
                 ws.next(),
             )
             .await
@@ -554,8 +554,8 @@ where
 
     let mut last = Instant::now();
     let mut heartbeat = time::interval_at(
-        last + Duration::from_secs(workbench_protocol::HEARTBEAT_SECS),
-        Duration::from_secs(workbench_protocol::HEARTBEAT_SECS),
+        last + Duration::from_secs(avaloon_protocol::HEARTBEAT_SECS),
+        Duration::from_secs(avaloon_protocol::HEARTBEAT_SECS),
     );
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut force_closed = false;
@@ -599,7 +599,7 @@ where
                 force_closed = true;
                 break;
             }
-            _ = time::sleep_until(last + Duration::from_secs(workbench_protocol::DISCONNECT_SECS)) => {
+            _ = time::sleep_until(last + Duration::from_secs(avaloon_protocol::DISCONNECT_SECS)) => {
                 break;
             }
             _ = notify.notified() => {}

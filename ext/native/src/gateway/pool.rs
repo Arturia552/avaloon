@@ -34,7 +34,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
-use workbench_protocol::{RELAY_BINARY_HEADER, base64_encode, build_client_ws_url};
+use avaloon_protocol::{RELAY_BINARY_HEADER, base64_encode, build_client_ws_url};
 
 mod pairing;
 mod rpc;

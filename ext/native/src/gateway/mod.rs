@@ -392,7 +392,7 @@ fn format_notice_title(root: &str, goal: Option<&str>) -> String {
         (false, Some(goal)) => format!("{repo} / {goal}"),
         (false, None) => repo.to_owned(),
         (true, Some(goal)) => goal.to_owned(),
-        (true, None) => "Avalonz".to_owned(),
+        (true, None) => "Avaloon".to_owned(),
     }
 }
 

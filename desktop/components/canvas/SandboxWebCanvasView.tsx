@@ -231,7 +231,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   function syncAppTheme(theme:CanvasTheme){
     if(disposed || !webViewRef || !untracked(isAppKind))return;
     try{
-      webViewRef.postMessage(JSON.stringify({type:'avalonz_theme',theme}));
+      webViewRef.postMessage(JSON.stringify({type:'avaloon_theme',theme}));
       lastDocTheme=theme;
     }catch{}
   }

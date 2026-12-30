@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tempfile::TempDir;
-use workbench_protocol::{
+use avaloon_protocol::{
     crypto::{ClientChannel, ClientHandshake},
     vector,
 };
@@ -77,7 +77,7 @@ fn test_tunnel_token(account: &str, tunnel: &str, secret: &str) -> String {
         "t": tunnel,
         "s": secret,
     });
-    workbench_protocol::base64_encode(payload.to_string().as_bytes())
+    avaloon_protocol::base64_encode(payload.to_string().as_bytes())
 }
 
 struct Host {
@@ -130,7 +130,7 @@ impl Host {
         let qr = status["invite"]["qr"].as_str().expect("invite qr");
         assert!(qr.starts_with("data:image/png;base64,"));
         let url = status["invite"]["url"].as_str().expect("invite url");
-        let parsed = workbench_protocol::parse_pair_link(url).expect("valid pair link");
+        let parsed = avaloon_protocol::parse_pair_link(url).expect("valid pair link");
         assert_eq!(parsed.url, format!("wss://{}/ws", self.cfg.tunnel_domain));
         assert_eq!(parsed.tk, self.cfg.direct_only_ticket("client"));
         parsed.invite
@@ -257,29 +257,29 @@ fn pair_token_formats_and_signed_peer_introduction_tamper_resistance() -> Result
     use super::crypto::{
         PairToken, PeerIntroduction, sign_peer_introduction, verify_peer_introduction,
     };
-    use workbench_protocol::{PairLink, SigningKey};
+    use avaloon_protocol::{PairLink, SigningKey};
 
     // 1. PairToken round-trip across all 3 formats + /remote/status pairToken exposure.
     let mut link = PairLink::default();
     link.pc = "pc-host".into();
-    link.url = "wss://relay.avalonz.dev/ws".into();
+    link.url = "wss://relay.avaloon.dev/ws".into();
     link.tk = "11".repeat(32);
     link.invite = "22".repeat(16);
     let tok_link = PairToken::Link(link.clone());
     let formatted_link = tok_link.format()?;
-    assert!(formatted_link.starts_with("workbench://pair?"));
+    assert!(formatted_link.starts_with("avaloon://pair?"));
     assert_eq!(PairToken::parse(&formatted_link)?, tok_link);
 
     let tok_short = PairToken::RelayShortCode {
-        host: "relay.avalonz.dev:8443".into(),
+        host: "relay.avaloon.dev:8443".into(),
         code: "AB23CD".into(),
     };
     assert_eq!(
         tok_short.format()?,
-        "avalonz1:relay.avalonz.dev:8443#AB23CD"
+        "avaloon1:relay.avaloon.dev:8443#AB23CD"
     );
     assert_eq!(
-        PairToken::parse("  avalonz1:relay.avalonz.dev:8443#ab23cd ")?,
+        PairToken::parse("  avaloon1:relay.avaloon.dev:8443#ab23cd ")?,
         tok_short
     );
 
@@ -290,7 +290,7 @@ fn pair_token_formats_and_signed_peer_introduction_tamper_resistance() -> Result
         invite: "bb".repeat(16),
     };
     let formatted_lan = tok_lan.format()?;
-    assert!(formatted_lan.starts_with("avalonz1-lan://192.168.1.50:49152?"));
+    assert!(formatted_lan.starts_with("avaloon1-lan://192.168.1.50:49152?"));
     assert_eq!(PairToken::parse(&formatted_lan)?, tok_lan);
 
     // Verify /remote/status pairToken in Relay shortCode mode and LAN-only mode.
@@ -299,7 +299,7 @@ fn pair_token_formats_and_signed_peer_introduction_tamper_resistance() -> Result
     let st_relay = relay_host.status();
     let relay_pt = st_relay["pairToken"].as_str().expect("relay pairToken");
     assert!(
-        relay_pt.starts_with("avalonz1:relay.example#"),
+        relay_pt.starts_with("avaloon1:relay.example#"),
         "got {relay_pt}"
     );
     assert_eq!(st_relay["invite"]["pairToken"], json!(relay_pt));
@@ -314,7 +314,7 @@ fn pair_token_formats_and_signed_peer_introduction_tamper_resistance() -> Result
     let st_lan = lan_host.status();
     let lan_pt = st_lan["pairToken"].as_str().expect("lan pairToken");
     assert!(
-        lan_pt.starts_with("avalonz1-lan://127.0.0.1:45555?"),
+        lan_pt.starts_with("avaloon1-lan://127.0.0.1:45555?"),
         "got {lan_pt}"
     );
 

@@ -1,3 +1,3 @@
-//! Native `TerminalClientEngine` class and `TerminalKeyEncoder` module backed by `workbench_protocol`.
+//! Native `TerminalClientEngine` class and `TerminalKeyEncoder` module backed by `avaloon_protocol`.
 
-workbench_protocol::define_nsh_terminal_engine!(crate::registry);
+avaloon_protocol::define_nsh_terminal_engine!(crate::registry);

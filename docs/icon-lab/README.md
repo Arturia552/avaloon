@@ -1,11 +1,11 @@
-# Avalonz 图标与动效
+# Avaloon 图标与动效
 
 直接用浏览器打开 [index.html](index.html)。选择状态可以单独重播，播放流程从待机走到完成。异常是独立分支。功能图标支持中文名称、英文标识搜索，点击切换选中状态。
 
 ## 图形
 
 - [49 个功能图标](../../assets/icons/)采用 24 x 24 坐标、圆端和圆角连接。闭合轮廓承载浅色填充，活动部件独立描边。SVG 使用 currentColor。
-- [黑猫](../../assets/brand/avalonz.svg)和[智能核心](../../assets/brand/core.svg)可以独立打开。品牌保留黑猫和终端尾巴。Codex 和 Antigravity 沿用原标识。
+- [黑猫](../../assets/brand/avaloon.svg)和[智能核心](../../assets/brand/core.svg)可以独立打开。品牌保留黑猫和终端尾巴。Codex 和 Antigravity 沿用原标识。
 - 浅色和深色界面使用 shared/theme.json 的前景、主色、成功、等待和错误色。主按钮保留高对比前景，提示和异常图标保留各自的语义色。
 
 | 显示尺寸 | 桌面描边宽度，按 24 单位画布计算 |

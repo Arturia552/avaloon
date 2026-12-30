@@ -310,7 +310,7 @@ mod tests {
                     "policy={policy:?} method={expected_method}"
                 );
                 assert_eq!(
-                    request.thread["config"]["mcp_servers"]["workbench_board"], expected_entry,
+                    request.thread["config"]["mcp_servers"]["avaloon_board"], expected_entry,
                     "policy={policy:?} method={expected_method}"
                 );
             }
@@ -339,11 +339,11 @@ mod tests {
             );
             assert_eq!(request.thread["config"]["mcp_servers"], json!({}));
             request.disable_inherited_mcp(
-                &json!({"config":{"mcp_servers":{"workbench_board":{},"docs":{}}}}),
+                &json!({"config":{"mcp_servers":{"avaloon_board":{},"docs":{}}}}),
             )?;
             assert_eq!(
                 request.thread["config"]["mcp_servers"],
-                json!({"workbench_board":{"enabled":false},"docs":{"enabled":false}})
+                json!({"avaloon_board":{"enabled":false},"docs":{"enabled":false}})
             );
         }
         Ok(())

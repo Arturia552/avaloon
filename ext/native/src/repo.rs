@@ -81,8 +81,8 @@ use worktrees::{delete_worktree_rows, is_managed_worktree_dir, query_spaces, rem
 pub(crate) use worktrees::{repository_directory, worktree_dir};
 
 pub(crate) const MAX_CONCURRENCY: usize = 6;
-/// Remote JSON payload budget leaving headroom below [`workbench_protocol::STREAM_BYTES`] for RPC framing.
-const REMOTE_PAYLOAD_BYTES: usize = workbench_protocol::STREAM_BYTES - 256 * 1024;
+/// Remote JSON payload budget leaving headroom below [`avaloon_protocol::STREAM_BYTES`] for RPC framing.
+const REMOTE_PAYLOAD_BYTES: usize = avaloon_protocol::STREAM_BYTES - 256 * 1024;
 const REMOTE_DIFF_TRUNCATED_SUFFIX: &str = "\n\n[diff 超过远程传输上限，已截断]";
 const COMPACT_TIMELINE_FILTER: &str = "coalesce(json_extract(e.event,'$.kind'),'') NOT IN ('usage','acp','thread','codex_fork','turn_status','coordinator_call','coordinator_analysis')";
 const DESKTOP_TIMELINE_ROWS: usize = 2048;

@@ -1,6 +1,6 @@
-# Avalonz GitHub Releases 正式发布、迁移与恢复指南
+# Avaloon GitHub Releases 正式发布、迁移与恢复指南
 
-Avalonz 的 Windows 与 Android 正式版本统一通过 GitHub Actions（`.github/workflows/release.yml`）与 `scripts/release/` 无第三方依赖 Node.js 脚本完成版本检测、预构建、人工审批、正式签名、Cosign 无密钥签名与发布。安装包、历史版本归档、签名凭据和客户端固定更新清单全部托管在公开仓库 `Arturia552/avaloon` 的 GitHub Releases 中。
+Avaloon 的 Windows 与 Android 正式版本统一通过 GitHub Actions（`.github/workflows/release.yml`）与 `scripts/release/` 无第三方依赖 Node.js 脚本完成版本检测、预构建、人工审批、正式签名、Cosign 无密钥签名与发布。安装包、历史版本归档、签名凭据和客户端固定更新清单全部托管在公开仓库 `Arturia552/avaloon` 的 GitHub Releases 中。
 
 ## 核心文件与脚本职责
 
@@ -26,13 +26,13 @@ Avalonz 的 Windows 与 Android 正式版本统一通过 GitHub Actions（`.gith
 ```text
 GitHub Releases
   windows-v0.2.41/
-    Avalonz-setup.exe
-    Avalonz-setup.exe.sigstore.json
+    Avaloon-setup.exe
+    Avaloon-setup.exe.sigstore.json
     update.json
 
   android-v0.2.59+61/
-    Avalonz.apk
-    Avalonz.apk.sigstore.json
+    Avaloon.apk
+    Avaloon.apk.sigstore.json
     update.json
 ```
 
@@ -62,8 +62,8 @@ Windows 清单示例（正式归档与 `windows-latest` 内容一致，不含 `b
   "version": "0.2.41",
   "tag": "windows-v0.2.41",
   "commit": "0123456789abcdef0123456789abcdef01234567",
-  "installer": "Avalonz-setup.exe",
-  "url": "https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/Avalonz-setup.exe",
+  "installer": "Avaloon-setup.exe",
+  "url": "https://github.com/Arturia552/avaloon/releases/download/windows-v0.2.41/Avaloon-setup.exe",
   "notes": "修复已知问题，优化操作体验",
   "sha256": "<64位小写十六进制SHA-256>",
   "signature": "<128位小写十六进制Ed25519签名>"
@@ -79,14 +79,14 @@ Android 清单示例（`url` 中的正式标签经 URL 编码，`+` 编码为 `%
   "build": 61,
   "tag": "android-v0.2.59+61",
   "commit": "0123456789abcdef0123456789abcdef01234567",
-  "installer": "Avalonz.apk",
-  "url": "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk",
+  "installer": "Avaloon.apk",
+  "url": "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk",
   "notes": "修复已知问题，优化操作体验"
 }
 ```
 
 - 公共字段：`platform`、`version`（三段正式版本号）、`tag`、`commit`（40 位小写十六进制提交 SHA）、`installer`、`url`（指向正式版本归档附件的 HTTPS 地址）、`notes`（与对应更新说明文件内容一致）。
-- Windows 额外字段：`sha256`、`signature`（对 `workbench/1\nwindows-update/v1\n<version>\n<sha256>\n<notes>` 的 SHA-256 摘要所做的 Ed25519 签名）。
+- Windows 额外字段：`sha256`、`signature`（对 `avaloon/1\nwindows-update/v1\n<version>\n<sha256>\n<notes>` 的 SHA-256 摘要所做的 Ed25519 签名）。
 - Android 额外字段：`build`（正整数，与正式标签 `+<build>` 和 APK 的 `versionCode` 严格一致）。
 
 ## 2. GitHub Environments、分支保护与凭据配置
@@ -124,7 +124,7 @@ Android 仅在 `build-android` 中编译一次。预构建的 arm64-v8a APK 使�
 | `WINDOWS_UPDATE_PRIVATE_KEY` | `release-windows` Environment Secret | 必填 | Windows 更新 Ed25519 PKCS#8 PEM 私钥原文（支持多行 PEM 或转义 `\n`） |
 | `WINDOWS_UPDATE_PUBLIC_KEY` | Repository Variable | 可选 | 64 位小写十六进制 Ed25519 公钥。审批前 `build-windows` 与审批后 `publish-windows` 均通过 `vars.WINDOWS_UPDATE_PUBLIC_KEY` 读取，因此必须配置为仓库级 Variable；未设置时打包使用源码 `ext/native/src/windows_update.rs` 内置公钥，签名阶段自动由私钥推导并验签；若配置，必须与私钥推导公钥完全一致 |
 | `ANDROID_KEYSTORE_BASE64` | `release-android` Environment Secret | 必填 | Android 正式签名 JKS/PKCS12 keystore 文件的 Base64 编码内容（工作流解码前会自动剔除换行与空白） |
-| `ANDROID_KEY_ALIAS` | `release-android` Environment Secret | 必填 | Android 正式签名密钥别名（例如 `avalonz`） |
+| `ANDROID_KEY_ALIAS` | `release-android` Environment Secret | 必填 | Android 正式签名密钥别名（例如 `avaloon`；若复用旧 Android keystore，Secret `ANDROID_KEY_ALIAS` 必须与原 keystore 中的别名保持一致） |
 | `ANDROID_KEYSTORE_PASSWORD` | `release-android` Environment Secret | 必填 | Android keystore 与私钥使用同一密码，`apksigner` 从环境变量读取 |
 | `GITHUB_TOKEN` | GitHub Actions 自动提供 | 自动 | 仅用于当前仓库 Release 读写与拉取标签，无需额外配置 PAT 或任何第三方存储凭据 |
 
@@ -132,12 +132,12 @@ Android 仅在 `build-android` 中编译一次。预构建的 arm64-v8a APK 使�
 
 ```powershell
 # PowerShell（输出单行 Base64，直接复制到 release-android 的 ANDROID_KEYSTORE_BASE64 Secret）
-[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\to\avalonz-android-release.jks"))
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\to\avaloon-android-release.jks"))
 ```
 
 ```bash
 # Linux / macOS / Git Bash
-base64 /path/to/avalonz-android-release.jks | tr -d '\n'
+base64 /path/to/avaloon-android-release.jks | tr -d '\n'
 ```
 
 ### 2.4 工作流固定工具链版本
@@ -200,23 +200,23 @@ base64 /path/to/avalonz-android-release.jks | tr -d '\n'
 
 ### 4.1 核实线上 Android 实际 `versionCode` 与 `androidBaselineBuild`
 
-`scripts/release/config.json` 当前设置 `"androidBaselineBuild": 60`（与当前 `mobile/nsh.json` 的 `"build": 60` 一致）。首次在 GitHub 发布 Android 版本前，必须核实此前线上最后一次对外发布的正式 `Avalonz.apk` 的实际 `versionCode` 和签名证书：
+`scripts/release/config.json` 当前设置 `"androidBaselineBuild": 60`（与当前 `mobile/nsh.json` 的 `"build": 60` 一致）。首次在 GitHub 发布 Android 版本前，必须核实此前线上最后一次对外发布的正式 `Avaloon.apk` 的实际 `versionCode` 和签名证书：
 
 ```powershell
-aapt2 dump badging <旧版线上Avalonz.apk>
-apksigner verify --print-certs <旧版线上Avalonz.apk>
+aapt2 dump badging <旧版线上Avaloon.apk>
+apksigner verify --print-certs <旧版线上Avaloon.apk>
 ```
 
 - 检查 `aapt2` 输出首行 `package:` 中的 `versionCode='<N>'`：
   - 若实际线上最大 `versionCode` 大于 `60`，必须先将 `scripts/release/config.json` 中的 `androidBaselineBuild` 更新为该实际值并提交到 `main`，确保首版自动计算出的 `build`（`max(历史正式标签最大 build, androidBaselineBuild) + 1`）严格大于用户设备已安装版本。
-- 检查 `apksigner verify --print-certs` 输出的证书指纹，确认与写入 `release-android` 的 `ANDROID_KEYSTORE_BASE64` 属于同一正式签名证书，以保证老用户覆盖安装不报错。
+- 检查 `apksigner verify --print-certs` 输出的证书指纹，确认与写入 `release-android` 的 `ANDROID_KEYSTORE_BASE64` 属于同一正式签名证书，以保证老用户覆盖安装不报错；复用旧 Android keystore 时，请确保 Secret `ANDROID_KEY_ALIAS` 与原 keystore 中的密钥别名一致。
 
 ### 4.2 核对 Windows 更新公钥一致性
 
 使用本地 Windows 私钥推导公钥，核对输出与 `ext/native/src/windows_update.rs` 中的默认内置公钥（或已设置的 Repository Variable `WINDOWS_UPDATE_PUBLIC_KEY`）一致：
 
 ```powershell
-node scripts/release/windows-signing.mjs pubkey "$env:USERPROFILE/avalonz-windows-update.pem"
+node scripts/release/windows-signing.mjs pubkey "$env:USERPROFILE/avaloon-windows-update.pem"
 ```
 
 ### 4.3 首次 GitHub 正式发布验收
@@ -330,37 +330,37 @@ node scripts/release/publish.mjs rebuild-manifest --platform <windows|android> [
 
 从目标正式 Release（如 `windows-v0.2.41` 或 `android-v0.2.59+61`）下载安装包与同名 `.sigstore.json` 凭据文件后，安装 Cosign v3（工作流固定版本 `v3.1.5`）并执行以下命令，可公开验证安装包确实由 `Arturia552/avaloon` 仓库 `main` 分支的 `.github/workflows/release.yml` 构建并签发：
 
-验证 Windows 安装包 `Avalonz-setup.exe`：
+验证 Windows 安装包 `Avaloon-setup.exe`：
 
 ```bash
 cosign verify-blob \
-  --bundle Avalonz-setup.exe.sigstore.json \
+  --bundle Avaloon-setup.exe.sigstore.json \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   --certificate-identity "https://github.com/Arturia552/avaloon/.github/workflows/release.yml@refs/heads/main" \
-  Avalonz-setup.exe
+  Avaloon-setup.exe
 ```
 
-验证 Android 安装包 `Avalonz.apk`：
+验证 Android 安装包 `Avaloon.apk`：
 
 ```bash
 cosign verify-blob \
-  --bundle Avalonz.apk.sigstore.json \
+  --bundle Avaloon.apk.sigstore.json \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   --certificate-identity "https://github.com/Arturia552/avaloon/.github/workflows/release.yml@refs/heads/main" \
-  Avalonz.apk
+  Avaloon.apk
 ```
 
 说明：
 
 - 在 PowerShell 中执行时，可将上述命令合并为单行或把行尾 `\` 替换为反引号 `` ` ``。
 - Windows 另保留客户端内置公钥的 Ed25519 + SHA-256 应用内更新验签（本次方案不含商业 Windows Authenticode 代码签名证书，安装时系统仍可能提示未知发布者）。
-- Android 另保留原有正式 keystore 签名，可同时运行 `apksigner verify --verbose Avalonz.apk` 核对 APK 签名。
+- Android 另保留原有正式 keystore 签名，可同时运行 `apksigner verify --verbose Avaloon.apk` 核对 APK 签名。
 
 ### 6.2 本地打包与安装包校验命令
 
 本地打包仅用于开发验证，正式对外发布统一通过 GitHub Actions 执行。
 
-**Windows 本地打包**（需要 NSH 0.11.0、Rust、Windows C++ 构建工具；生成 `Avalonz-setup.exe` 还需安装 Inno Setup 6 并将 `ISCC.exe` 加入 `PATH`）：
+**Windows 本地打包**（需要 NSH 0.11.0、Rust、Windows C++ 构建工具；生成 `Avaloon-setup.exe` 还需安装 Inno Setup 6 并将 `ISCC.exe` 加入 `PATH`）：
 
 ```powershell
 # 可选：自定义内置更新公钥（留空则使用源码默认公钥）
@@ -379,11 +379,11 @@ nsh package --target android --abi arm64-v8a --format apk --out dist/mobile mobi
 
 # 本地使用正式 keystore 签名验证（严禁提交 keystore 或密码）
 $env:NSH_KEYSTORE_PASSWORD = "<keystore密码>"
-nsh package --target android --abi arm64-v8a --format apk --keystore "C:\path\to\avalonz-android-release.jks" --key-alias "avalonz" --out dist/mobile mobile
+nsh package --target android --abi arm64-v8a --format apk --keystore "C:\path\to\avaloon-android-release.jks" --key-alias "avaloon" --out dist/mobile mobile
 
 # 校验 APK 签名与 versionName / versionCode
-apksigner verify --verbose dist/mobile/Avalonz.apk
-aapt2 dump badging dist/mobile/Avalonz.apk
+apksigner verify --verbose dist/mobile/Avaloon.apk
+aapt2 dump badging dist/mobile/Avaloon.apk
 ```
 
 ### 6.3 Windows 更新密钥生成、公钥派生与本地签验命令
@@ -392,17 +392,17 @@ aapt2 dump badging dist/mobile/Avalonz.apk
 
 ```powershell
 # 生成新的 Ed25519 私钥并输出 64 位小写十六进制公钥（目标文件已存在时拒绝覆盖）
-node scripts/release/windows-signing.mjs keygen "$env:USERPROFILE/avalonz-windows-update.pem"
+node scripts/release/windows-signing.mjs keygen "$env:USERPROFILE/avaloon-windows-update.pem"
 
 # 从已有私钥文件推导公钥（不传路径时读取 WINDOWS_UPDATE_PRIVATE_KEY 或 WINDOWS_UPDATE_PRIVATE_KEY_FILE）
-node scripts/release/windows-signing.mjs pubkey "$env:USERPROFILE/avalonz-windows-update.pem"
+node scripts/release/windows-signing.mjs pubkey "$env:USERPROFILE/avaloon-windows-update.pem"
 
 # 本地对安装包生成 .sig 签名（需配置 WINDOWS_UPDATE_PRIVATE_KEY 或 WINDOWS_UPDATE_PRIVATE_KEY_FILE）
-$env:WINDOWS_UPDATE_PRIVATE_KEY_FILE = "$env:USERPROFILE/avalonz-windows-update.pem"
-node scripts/release/windows-signing.mjs sign --installer dist/Avalonz-setup.exe --version 0.2.41 --notes-file release-notes/windows/0.2.41.md
+$env:WINDOWS_UPDATE_PRIVATE_KEY_FILE = "$env:USERPROFILE/avaloon-windows-update.pem"
+node scripts/release/windows-signing.mjs sign --installer dist/Avaloon-setup.exe --version 0.2.41 --notes-file release-notes/windows/0.2.41.md
 
 # 本地校验安装包签名（不传 --public-key 时回退读取 WINDOWS_UPDATE_PUBLIC_KEY）
-node scripts/release/windows-signing.mjs verify --installer dist/Avalonz-setup.exe --version 0.2.41 --notes-file release-notes/windows/0.2.41.md --public-key "<64位小写十六进制公钥>"
+node scripts/release/windows-signing.mjs verify --installer dist/Avaloon-setup.exe --version 0.2.41 --notes-file release-notes/windows/0.2.41.md --public-key "<64位小写十六进制公钥>"
 ```
 
 ### 6.4 发布脚本单元测试

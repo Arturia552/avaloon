@@ -74,11 +74,11 @@ fn diff_and_delete_handle_readonly_and_direct_snapshots() -> Result<()> {
     let other_snap = project::snapshot_working_tree(&repo)?;
     git(
         &repo,
-        &["update-ref", "refs/avalonz/direct/other-att-before", &other_snap],
+        &["update-ref", "refs/avaloon/direct/other-att-before", &other_snap],
     )?;
     git(
         &repo,
-        &["update-ref", "refs/avalonz/direct/other-att-after", &other_snap],
+        &["update-ref", "refs/avaloon/direct/other-att-after", &other_snap],
     )?;
 
     st.write(&root, |db| {
@@ -203,8 +203,8 @@ fn diff_and_delete_handle_readonly_and_direct_snapshots() -> Result<()> {
     assert!(!done_patch.contains("after_unrelated.txt"));
     assert!(!done_patch.contains("dirty.txt"));
 
-    let before_ref = format!("refs/avalonz/direct/{attempt}-before");
-    let after_ref = format!("refs/avalonz/direct/{attempt}-after");
+    let before_ref = format!("refs/avaloon/direct/{attempt}-before");
+    let after_ref = format!("refs/avaloon/direct/{attempt}-after");
     assert!(git(&repo, &["rev-parse", "--verify", &before_ref]).is_ok());
     assert!(git(&repo, &["rev-parse", "--verify", &after_ref]).is_ok());
 
@@ -216,8 +216,8 @@ fn diff_and_delete_handle_readonly_and_direct_snapshots() -> Result<()> {
     )?;
     assert!(git(&repo, &["rev-parse", "--verify", &before_ref]).is_err());
     assert!(git(&repo, &["rev-parse", "--verify", &after_ref]).is_err());
-    assert!(git(&repo, &["rev-parse", "--verify", "refs/avalonz/direct/other-att-before"]).is_ok());
-    assert!(git(&repo, &["rev-parse", "--verify", "refs/avalonz/direct/other-att-after"]).is_ok());
+    assert!(git(&repo, &["rev-parse", "--verify", "refs/avaloon/direct/other-att-before"]).is_ok());
+    assert!(git(&repo, &["rev-parse", "--verify", "refs/avaloon/direct/other-att-after"]).is_ok());
     Ok(())
 }
 

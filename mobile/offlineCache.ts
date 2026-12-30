@@ -1,4 +1,4 @@
-import {NativeOfflineCache} from 'workbench-mobile-native';
+import {NativeOfflineCache} from 'avaloon-mobile-native';
 import type {RepoSnapshotResponse,SessionSearchHit,SessionSearchQuery} from '../desktop/store/repoStore';
 import {isAgentOptions} from '../shared/agents';
 import {codedError} from '../shared/request';

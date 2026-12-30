@@ -18,7 +18,7 @@ pub(crate) fn repo_storage(dir: &Path, cancel: &Cancellation) -> Result<PathBuf>
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         cancel,
     )?;
-    let storage = Path::new(&common).join("avalonz-validation");
+    let storage = Path::new(&common).join("avaloon-validation");
     fs::create_dir_all(&storage)?;
     Ok(storage)
 }

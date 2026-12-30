@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::path::{Component, Path};
-use workbench_protocol::diff::{self as protocol_diff, DiffFileStat, DiffStats};
+use avaloon_protocol::diff::{self as protocol_diff, DiffFileStat, DiffStats};
 
 pub(crate) fn validate_file_path(file: &str) -> Result<&str> {
     ensure!(!file.trim().is_empty(), "文件路径不能为空");

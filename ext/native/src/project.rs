@@ -84,7 +84,7 @@ fn git_process(root: &Path, args: &[&str]) -> Command {
         "-c",
         "commit.gpgsign=false",
         "-c",
-        "user.name=Avalonz",
+        "user.name=Avaloon",
         "-c",
         "user.email=workbench@localhost",
     ])
@@ -193,7 +193,7 @@ pub(crate) fn git_bytes(root: &Path, args: &[&str], input: Option<&[u8]>) -> Res
     git_bytes_with_index(root, args, input, None)
 }
 
-/// Runs a Git command preserving configured `user.name`/`user.email`, falling back to Avalonz
+/// Runs a Git command preserving configured `user.name`/`user.email`, falling back to Avaloon
 /// defaults only when unset, with optional UTF-8 stdin payload and `GIT_INDEX_FILE` override.
 pub(crate) fn git_user_bytes_with_index(
     root: &Path,
@@ -204,7 +204,7 @@ pub(crate) fn git_user_bytes_with_index(
     let mut cmd = base_git_command(root);
     cmd.args(["-c", "core.quotepath=false", "-c", "commit.gpgsign=false"]);
     if !git_config_nonempty(root, "user.name") {
-        cmd.args(["-c", "user.name=Avalonz"]);
+        cmd.args(["-c", "user.name=Avaloon"]);
     }
     if !git_config_nonempty(root, "user.email") {
         cmd.args(["-c", "user.email=workbench@localhost"]);
@@ -216,7 +216,7 @@ pub(crate) fn git_user_bytes_with_index(
     run_git_command(cmd, input)
 }
 
-/// Runs a Git command preserving configured `user.name`/`user.email`, falling back to Avalonz
+/// Runs a Git command preserving configured `user.name`/`user.email`, falling back to Avaloon
 /// defaults only when unset, with optional UTF-8 stdin payload (e.g. `git commit -F -`).
 pub(crate) fn git_user_bytes(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
     git_user_bytes_with_index(root, args, input, None)

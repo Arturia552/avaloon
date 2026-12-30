@@ -270,8 +270,8 @@ async fn board_mcp_injected_across_start_resume_fork_while_reusing_app_server_po
         const forkedId = '57aa4bf8-c7c5-453d-8017-8b504ba87113';
         saved ??= { seq: 0, threads: new Map() };
         if (method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork') {
-            const board = params.config?.mcp_servers?.workbench_board;
-            assert.ok(board, `missing workbench_board in ${method}`);
+            const board = params.config?.mcp_servers?.avaloon_board;
+            assert.ok(board, `missing avaloon_board in ${method}`);
             assert.equal(board.enabled, true);
             assert.equal(board.required, true);
             assert.ok(board.url.endsWith('/mcp'));
@@ -416,7 +416,7 @@ async fn board_mcp_injected_across_start_resume_fork_while_reusing_app_server_po
         "{r_fork}"
     );
 
-    // ReadOnly policy also injects workbench_board and reuses its own pooled app-server across tokens.
+    // ReadOnly policy also injects avaloon_board and reuses its own pooled app-server across tokens.
     let ro_policy = CodexPolicy::ReadOnly;
     let ro_ep1 = BoardMcpEndpoint::new("http://127.0.0.1:40001/mcp", "tok-ro-1");
     let ro_ep2 = BoardMcpEndpoint::new("http://127.0.0.1:40001/mcp", "tok-ro-2");
@@ -538,7 +538,7 @@ async fn native_loop_interrupt_continues_in_place_on_same_thread_with_partial_re
                     params: {
                         threadId,
                         turnId,
-                        item: { id: 'mcp-1', type: 'mcpToolCall', server: 'workbench_board', tool: 'board_read', status: 'inProgress' },
+                        item: { id: 'mcp-1', type: 'mcpToolCall', server: 'avaloon_board', tool: 'board_read', status: 'inProgress' },
                     },
                 });
                 return;

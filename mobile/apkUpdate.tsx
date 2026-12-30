@@ -1,6 +1,6 @@
 import {appInfo,batch,cleanup,computed,effect,openUrl,signal,Storage,Text,View} from 'nsh';
 import type {TextViewCodeBlock} from 'nsh/base';
-import {MobileNative,TextEngine,type ApkRelease} from 'workbench-mobile-native';
+import {MobileNative,TextEngine,type ApkRelease} from 'avaloon-mobile-native';
 import {
   APP_SHEET_DETENTS,Action,AndroidCodeBlock,AppProgress,AppScroll,AppSheet,AppSheetHeader,StatusDot,StatusHint,TextView,
   captionClass,chatType,codeFont,color,createRetainedValue,hapticNotify,hapticSelection,headingClass,
@@ -445,7 +445,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
     surface="canvas"
     open={Boolean(promptRelease())}
     detents={APP_SHEET_DETENTS.compact}
-    accessibilityLabel={retainedPrompt.value()?'发现新版 Avalonz '+retainedPrompt.value()!.version:'发现新版'}
+    accessibilityLabel={retainedPrompt.value()?'发现新版 Avaloon '+retainedPrompt.value()!.version:'发现新版'}
     onOpenChange={e=>{if(!e.open)void dismiss();}}
     onClose={retainedPrompt.clear}
     footerClass="w-full"
@@ -483,7 +483,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
       const dot=()=>statusDot()??{tone:'success' as SemanticTone,activity:'static' as const};
       return <View testID="apk-update-prompt" style={{flex:1,flexDirection:'column',minHeight:0}}>
         <AppSheetHeader
-          title={'发现新版 Avalonz '+rel().version}
+          title={'发现新版 Avaloon '+rel().version}
           titleLeading={<StatusDot tone={dot().tone} activity={dot().activity} intensity="strong"/>}
           closeLabel="关闭此版本提示"
           onClose={()=>void dismiss()}/>

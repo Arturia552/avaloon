@@ -225,7 +225,7 @@ fn app_sandbox_head(theme: CanvasTheme, import_map_json: &str, extra_css: &str) 
     let bridge = sandbox_monitor_bridge_script(true);
 
     format!(
-        "<!doctype html><html lang=\"zh-CN\"{dark_class} data-avalonz-theme=\"{theme_attr}\"><head>\
+        "<!doctype html><html lang=\"zh-CN\"{dark_class} data-avaloon-theme=\"{theme_attr}\"><head>\
 <meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{CANVAS_APP_SANDBOX_CSP}\">\
@@ -233,11 +233,11 @@ fn app_sandbox_head(theme: CanvasTheme, import_map_json: &str, extra_css: &str) 
 <script src=\"{TAILWIND_BROWSER_CDN_URL}\"></script>\
 <style type=\"text/tailwindcss\">@custom-variant dark (&:where(.dark, .dark *));</style>\
 <style>\
-:root{{--avalonz-bg:#f6f5f1;--avalonz-fg:#1e201f;--avalonz-err-bg:#fdf2f1;--avalonz-err-fg:#a83b32;--avalonz-err-border:#f2c9c4;color-scheme:light;}}\
-html.dark{{--avalonz-bg:#141514;--avalonz-fg:#ecebe6;--avalonz-err-bg:#2d1c1b;--avalonz-err-fg:#e28479;--avalonz-err-border:#59302c;color-scheme:dark;}}\
-:where(html,body){{margin:0;padding:0;min-height:100%;background:var(--avalonz-bg);color:var(--avalonz-fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;}}\
+:root{{--avaloon-bg:#f6f5f1;--avaloon-fg:#1e201f;--avaloon-err-bg:#fdf2f1;--avaloon-err-fg:#a83b32;--avaloon-err-border:#f2c9c4;color-scheme:light;}}\
+html.dark{{--avaloon-bg:#141514;--avaloon-fg:#ecebe6;--avaloon-err-bg:#2d1c1b;--avaloon-err-fg:#e28479;--avaloon-err-border:#59302c;color-scheme:dark;}}\
+:where(html,body){{margin:0;padding:0;min-height:100%;background:var(--avaloon-bg);color:var(--avaloon-fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;}}\
 :where(*,*::before,*::after){{box-sizing:inherit;}}\
-#avalonz-error{{display:none;margin:16px;padding:12px 14px;border-radius:10px;border:1px solid var(--avalonz-err-border);background:var(--avalonz-err-bg);color:var(--avalonz-err-fg);font-size:13px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}}\
+#avaloon-error{{display:none;margin:16px;padding:12px 14px;border-radius:10px;border:1px solid var(--avaloon-err-border);background:var(--avaloon-err-bg);color:var(--avaloon-err-fg);font-size:13px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}}\
 </style>\
 {extra_style}\
 {bridge}</head>"
@@ -254,7 +254,7 @@ fn compile_error_html(framework: AppFramework, theme: CanvasTheme, error: &str) 
     let escaped_err = escape_html_text(error);
     let err_json = json_for_script_tag(error);
     format!(
-        "<!doctype html><html lang=\"zh-CN\" data-avalonz-theme=\"{theme}\"><head>\
+        "<!doctype html><html lang=\"zh-CN\" data-avaloon-theme=\"{theme}\"><head>\
 <meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{CANVAS_APP_SANDBOX_CSP}\">\
@@ -270,17 +270,17 @@ fn assemble_react_html(theme: CanvasTheme, compiled_js: &str, imports: &[String]
     let head = app_sandbox_head(theme, &import_map_json, "");
     let code_json = json_for_script_tag(compiled_js);
     format!(
-        "{head}<body><div id=\"root\"></div><pre id=\"avalonz-error\"></pre>\
+        "{head}<body><div id=\"root\"></div><pre id=\"avaloon-error\"></pre>\
 <script type=\"module\">\
 import React from 'react';\
 import {{ createRoot }} from 'react-dom/client';\
 const userCode={code_json};\
-class AvalonzErrorBoundary extends React.Component {{\
+class AvaloonErrorBoundary extends React.Component {{\
 constructor(props){{super(props);this.state={{error:null}};}}\
 static getDerivedStateFromError(error){{return {{error}};}}\
-componentDidCatch(error){{window.__avalonzEmitErr(error&&error.message?error.message:String(error||'React 渲染异常'));}}\
+componentDidCatch(error){{window.__avaloonEmitErr(error&&error.message?error.message:String(error||'React 渲染异常'));}}\
 render(){{\
-if(this.state.error){{return React.createElement('div',{{style:{{padding:'16px',color:'var(--avalonz-err-fg)',background:'var(--avalonz-err-bg)',border:'1px solid var(--avalonz-err-border)',borderRadius:'10px',margin:'16px',fontSize:'13px',whiteSpace:'pre-wrap'}}}},String(this.state.error&&this.state.error.message?this.state.error.message:this.state.error));}}\
+if(this.state.error){{return React.createElement('div',{{style:{{padding:'16px',color:'var(--avaloon-err-fg)',background:'var(--avaloon-err-bg)',border:'1px solid var(--avaloon-err-border)',borderRadius:'10px',margin:'16px',fontSize:'13px',whiteSpace:'pre-wrap'}}}},String(this.state.error&&this.state.error.message?this.state.error.message:this.state.error));}}\
 return this.props.children;\
 }}\
 }}\
@@ -292,15 +292,15 @@ const mod=await import(blobUrl);\
 URL.revokeObjectURL(blobUrl);\
 blobUrl=null;\
 const Comp=mod.default||mod.App||Object.values(mod).find(v=>typeof v==='function'||(v&&typeof v==='object'&&v.$$typeof));\
-if(!Comp){{window.__avalonzEmitErr('React 画布缺少可渲染组件导出，请使用 export default function App()');return;}}\
+if(!Comp){{window.__avaloonEmitErr('React 画布缺少可渲染组件导出，请使用 export default function App()');return;}}\
 const host=document.getElementById('root');\
 const root=createRoot(host);\
-root.render(React.createElement(AvalonzErrorBoundary,null,React.createElement(Comp)));\
-window.__avalonzPost({{type:'ready'}});\
-window.__avalonzWatchResize();\
+root.render(React.createElement(AvaloonErrorBoundary,null,React.createElement(Comp)));\
+window.__avaloonPost({{type:'ready'}});\
+window.__avaloonWatchResize();\
 }}catch(err){{\
 if(blobUrl)URL.revokeObjectURL(blobUrl);\
-window.__avalonzEmitErr(err&&err.message?err.message:String(err));\
+window.__avaloonEmitErr(err&&err.message?err.message:String(err));\
 }}\
 }}\
 mount();\
@@ -325,7 +325,7 @@ fn assemble_vue_html(
     };
     let async_flag = if is_async_setup { "true" } else { "false" };
     format!(
-        "{head}<body><div id=\"app\"></div><pre id=\"avalonz-error\"></pre>\
+        "{head}<body><div id=\"app\"></div><pre id=\"avaloon-error\"></pre>\
 <script type=\"module\">\
 import {{ createApp, defineComponent, h, Suspense }} from 'vue';\
 const userCode={code_json};\
@@ -339,20 +339,20 @@ const mod=await import(blobUrl);\
 URL.revokeObjectURL(blobUrl);\
 blobUrl=null;\
 const rawComp=mod.default||mod.App||Object.values(mod).find(v=>v&&(typeof v==='object'||typeof v==='function'));\
-if(!rawComp&&!sfcTemplate){{window.__avalonzEmitErr('Vue 3 画布缺少 <template> 或默认导出组件');return;}}\
+if(!rawComp&&!sfcTemplate){{window.__avaloonEmitErr('Vue 3 画布缺少 <template> 或默认导出组件');return;}}\
 const base=typeof rawComp==='function'?{{setup:rawComp}}:Object.assign({{}},rawComp||{{}});\
 if(sfcTemplate&&!base.template)base.template=sfcTemplate;\
 const inner=defineComponent(base);\
 const rootComp=isAsyncSetup?defineComponent({{render(){{return h(Suspense,null,{{default:()=>h(inner),fallback:()=>h('div',{{style:'padding:16px;opacity:0.7;font-size:13px'}},'加载组件中...')}});}}}}):inner;\
 const app=createApp(rootComp);\
-app.config.errorHandler=(err,_inst,info)=>{{const detail=err&&err.message?err.message:String(err||'Vue 渲染异常');window.__avalonzEmitErr(info?detail+' ('+info+')':detail);}};\
-app.config.warnHandler=(msg,_inst,trace)=>{{if(/template compilation|failed to resolve/i.test(String(msg))){{window.__avalonzEmitErr(String(msg)+(trace?'\\n'+trace:''));}}}};\
+app.config.errorHandler=(err,_inst,info)=>{{const detail=err&&err.message?err.message:String(err||'Vue 渲染异常');window.__avaloonEmitErr(info?detail+' ('+info+')':detail);}};\
+app.config.warnHandler=(msg,_inst,trace)=>{{if(/template compilation|failed to resolve/i.test(String(msg))){{window.__avaloonEmitErr(String(msg)+(trace?'\\n'+trace:''));}}}};\
 app.mount('#app');\
-window.__avalonzPost({{type:'ready'}});\
-window.__avalonzWatchResize();\
+window.__avaloonPost({{type:'ready'}});\
+window.__avaloonWatchResize();\
 }}catch(err){{\
 if(blobUrl)URL.revokeObjectURL(blobUrl);\
-window.__avalonzEmitErr(err&&err.message?err.message:String(err));\
+window.__avaloonEmitErr(err&&err.message?err.message:String(err));\
 }}\
 }}\
 mount();\
@@ -1072,12 +1072,12 @@ mod oxc_impl {
         let body_js = Codegen::new().build(&program).code;
 
         let model_import = if uses_define_model {
-            "import { ref as __avalonzRef } from 'vue';\n"
+            "import { ref as __avaloonRef } from 'vue';\n"
         } else {
             ""
         };
         let define_model_shim = if uses_define_model {
-            "const defineModel = (a, b) => { const opts = typeof a === 'string' ? b : a; return __avalonzRef(opts && typeof opts === 'object' && 'default' in opts ? (typeof opts.default === 'function' ? opts.default() : opts.default) : undefined); };\n"
+            "const defineModel = (a, b) => { const opts = typeof a === 'string' ? b : a; return __avaloonRef(opts && typeof opts === 'object' && 'default' in opts ? (typeof opts.default === 'function' ? opts.default() : opts.default) : undefined); };\n"
         } else {
             ""
         };

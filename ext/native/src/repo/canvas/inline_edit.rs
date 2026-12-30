@@ -1,7 +1,7 @@
 //! Ephemeral AI inline rewrite backend (`POST /canvas/inline-edit` and `/canvas/inline-edit/cancel`).
 //!
 //! Uses the session `lead` model (preserving its configured reasoning effort) with a strict flat
-//! nullable JSON Schema, dry-runs atomic patches via `workbench_canvas`, validates 512 KiB / SVG
+//! nullable JSON Schema, dry-runs atomic patches via `avaloon_canvas`, validates 512 KiB / SVG
 //! sanitization / OXC React & Vue constraints, and computes minimal line-level diff hunks without
 //! writing any canvas version or chat message to SQLite.
 
@@ -23,7 +23,7 @@ use std::{
     sync::{Arc, LazyLock},
     time::Duration,
 };
-use workbench_canvas::{
+use avaloon_canvas::{
     CANVAS_MAX_CONTENT_BYTES, CANVAS_MAX_PATCH_EDITS, CANVAS_MAX_READ_CHARS,
     apply_canvas_patch_edits, compute_line_diff_hunks, count_canvas_lines, sanitize_svg,
     slice_canvas_lines, validate_react_canvas, validate_vue_canvas,
@@ -43,7 +43,7 @@ const MAX_HEADER_SLICE_CHARS: usize = 4_000;
 const MAX_WINDOW_SLICE_CHARS: usize = 48_000;
 
 const INLINE_EDIT_SYSTEM_PROMPT: &str = "\
-你是 Avalonz 画布代码就地改写引擎，负责按用户指令对画布选定代码区域产出最小、精准、可编译的原子补丁。\n\
+你是 Avaloon 画布代码就地改写引擎，负责按用户指令对画布选定代码区域产出最小、精准、可编译的原子补丁。\n\
 严格遵守以下规则：\n\
 1. 仅输出符合 JSON Schema 的 JSON 对象，严禁输出 Markdown 代码围栏或额外解释。\n\
 2. edits 为 0..=32 条原子补丁，所有补丁均基于修改前原文同时解析，严禁重叠；若无需修改可返回空数组 []。\n\

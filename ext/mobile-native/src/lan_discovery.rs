@@ -7,10 +7,10 @@ use std::{
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
-use workbench_protocol::{decode_lower_hex, valid_id};
+use avaloon_protocol::{decode_lower_hex, valid_id};
 
 const PORT: u16 = 41820;
-const MAGIC: &str = "avalonz-lan-v1";
+const MAGIC: &str = "avaloon-lan-v1";
 const MAX_PEERS: usize = 64;
 const TTL: Duration = Duration::from_secs(45);
 

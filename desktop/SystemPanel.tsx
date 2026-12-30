@@ -777,7 +777,7 @@ function SystemDetails(p:SystemProps){
           <If when={showAppVersion()}>
             <View class="flex-row items-center justify-between gap-3 pt-3 border-t border-border/50">
               <Text class={captionClass} style={description}>应用版本</Text>
-              <Text class={valueMediumClass} style={tabular}>{appVersion()?'Avalonz v'+appVersion():'未知'}</Text>
+              <Text class={valueMediumClass} style={tabular}>{appVersion()?'Avaloon v'+appVersion():'未知'}</Text>
             </View>
           </If>
           <View class="flex-row items-center justify-between gap-3 pt-3 border-t border-border/50">

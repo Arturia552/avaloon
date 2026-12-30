@@ -347,7 +347,7 @@ export function githubApiHeaders(token, extra = {}) {
   return {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'avalonz-release-scripts',
+    'User-Agent': 'avaloon-release-scripts',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...extra,
   };

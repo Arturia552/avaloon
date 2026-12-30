@@ -12,8 +12,8 @@ import {
 import type {PetStore} from './store/petStore';
 import {createWindowsUpdate,WindowsUpdateTitleBarButton} from './windowsUpdate';
 import {RemotePanel,remoteRequest} from './RemotePanel';
-import * as workbenchNative from 'workbench-native';
-import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalClientEngine,TerminalKeyEncoder,TextEngine,Workbench} from 'workbench-native';
+import * as workbenchNative from 'avaloon-native';
+import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalClientEngine,TerminalKeyEncoder,TextEngine,Workbench} from 'avaloon-native';
 import {
   registerNativeEngines,
   type NativeCanvasEngine,
@@ -82,7 +82,7 @@ function PetTitleBarButton(p:{pet:PetStore;focused:boolean;onToggleEscape:()=>vo
     });
     void DesktopMenu.popup([
       {label:'打开耳语与猫灵手账',onSelect:()=>p.pet.openInteraction('whisper')},
-      {label:untracked(p.pet.escaped)?'跳回 Avalonz 窗内':'破壁跃出到桌面悬浮',onSelect:p.onToggleEscape},
+      {label:untracked(p.pet.escaped)?'跳回 Avaloon 窗内':'破壁跃出到桌面悬浮',onSelect:p.onToggleEscape},
       {type:'separator'},
       modeItem('active'),
       modeItem('edge'),
@@ -276,7 +276,7 @@ function App(){
       if(missedTrayNotice && !guidedDeniedNotice){
         guidedDeniedNotice=true;
         missedTrayNotice=false;
-        pushToast('系统通知权限未开启，后台托盘提醒未能送达，请在系统设置中允许 Avalonz 发送通知。','warning');
+        pushToast('系统通知权限未开启，后台托盘提醒未能送达，请在系统设置中允许 Avaloon 发送通知。','warning');
       }
     },
     onWindowProgress:progress=>{window?.set({progress});}
@@ -290,7 +290,7 @@ function App(){
       const pet=untracked(petStore);
       if(topic==='attention' && !window?.state()?.focused){
         if(window)window.requestAttention();
-        else void notifyTrayAttention('workbench-attention','Avalonz','会话有新结果待查看。');
+        else void notifyTrayAttention('avaloon-attention','Avaloon','会话有新结果待查看。');
         showFloatingAttention({
           title:'会话有新进展',
           body:'后台任务已完成或等待你的确认，点此唤回工作台。',
@@ -302,7 +302,7 @@ function App(){
         const pcId=topic.startsWith('peer:')?topic.slice(5,topic.lastIndexOf(':')):'';
         const label=pcId?(trayCtrl.peerNames.get(pcId)||pcId):'其他 PC';
         if(window)window.requestAttention();
-        else void notifyTrayAttention('workbench-peer-attention','Avalonz - 跨机待办',label+' 有会话待确认或审查。');
+        else void notifyTrayAttention('avaloon-peer-attention','Avaloon - 跨机待办',label+' 有会话待确认或审查。');
         showFloatingAttention({
           title:'跨机待办提醒',
           body:label+' 有会话待确认或审查。',
@@ -419,7 +419,7 @@ function App(){
         windowFocused.set(e.focused);
         if(e.focused)floatingAttention.set(null);
       }}
-      id="main" title="Avalonz" titleBar={{style:'hidden',height:36}} minSize={{width:380,height:420}} defaultSize={{width:1180,height:780}} restoreBounds>
+      id="main" title="Avaloon" titleBar={{style:'hidden',height:36}} minSize={{width:380,height:420}} defaultSize={{width:1180,height:780}} restoreBounds>
       <View class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0}}>
         <TitleBar testID="app-titlebar" class="items-center bg-sidebar" style={{minHeight:36}}>
           <View class="flex-1 flex-row items-center px-3"
@@ -432,7 +432,7 @@ function App(){
                 ...(reduceMotion()?{}:{transitionProperty:'opacity',transitionDuration:motion.instant,transitionTimingFunction:easeOutCurve})
               }}>
               <Image accessible={false} src={appIcon} style={{width:16,height:16,borderRadius:4}}/>
-              <Text class="text-xs font-semibold text-foreground" style={{lineHeight:16}}>Avalonz</Text>
+              <Text class="text-xs font-semibold text-foreground" style={{lineHeight:16}}>Avaloon</Text>
             </View>
             <View class="flex-row items-center gap-1.5" style={{flexShrink:0}}>
               <If when={petStore()}>

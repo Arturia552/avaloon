@@ -9,7 +9,7 @@ use crate::state::{id as new_uuid, now};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{collections::HashMap, str::FromStr};
-use workbench_canvas::{
+use avaloon_canvas::{
     CANVAS_CONTENT_ENCODING_PLAIN, CANVAS_MAX_ACTIVE_PER_SESSION, CANVAS_MAX_CONTENT_BYTES,
     CANVAS_MAX_VERSIONS_PER_CANVAS, apply_canvas_patch_edits, canvas_render_cache_key,
     compress_canvas_content, compute_line_diff_hunks, count_canvas_lines,

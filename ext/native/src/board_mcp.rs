@@ -8,7 +8,7 @@ mod tools;
 mod tests;
 
 /// Canonical MCP server name injected into Codex and Antigravity ACP sessions.
-pub(crate) const BOARD_MCP_SERVER_NAME: &str = "workbench_board";
+pub(crate) const BOARD_MCP_SERVER_NAME: &str = "avaloon_board";
 
 #[allow(unused_imports)]
 pub(crate) use http::BoardPrincipal;

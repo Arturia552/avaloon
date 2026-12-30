@@ -1,6 +1,6 @@
 import type {DiffHunk,DiffLineRange} from 'nsh/base';
 import {expect,test} from 'nsh/test';
-import {DiffIndex,TextEngine} from 'workbench-native';
+import {DiffIndex,TextEngine} from 'avaloon-native';
 import {registerNativeEngines} from '../../shared/nativeEngines';
 import {
   filterSkills,

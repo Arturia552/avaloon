@@ -36,7 +36,7 @@ const CATEGORY_SUMMARY_LABELS:Record<OperationCategory,string>={
   command:'命令'
 };
 
-const KNOWN_MULTI_SEGMENT_MCP_SERVERS=['workbench_board'] as const;
+const KNOWN_MULTI_SEGMENT_MCP_SERVERS=['avaloon_board'] as const;
 
 const KNOWN_FILE_EXTENSIONS=new Set([
   'ts','tsx','js','jsx','mjs','cjs','rs','json','md','toml','yaml','yml','css','scss','less','html','htm',
@@ -254,7 +254,7 @@ export function simplifyToolName(rawTool:string):string{
   if(doubleMcp){
     const server=doubleMcp[1];
     const tool=doubleMcp[2];
-    if(server.toLowerCase()==='workbench_board' || tool.toLowerCase().startsWith(server.toLowerCase()+'_')){
+    if(server.toLowerCase()==='avaloon_board' || tool.toLowerCase().startsWith(server.toLowerCase()+'_')){
       return tool;
     }
     return server+':'+tool;
@@ -284,7 +284,7 @@ export function simplifyToolName(rawTool:string):string{
   if(dotted){
     const [,server,tool]=dotted;
     if(!KNOWN_FILE_EXTENSIONS.has(tool.toLowerCase())){
-      if(server.toLowerCase()==='workbench_board')return tool;
+      if(server.toLowerCase()==='avaloon_board')return tool;
       return server+':'+tool;
     }
   }
@@ -376,7 +376,7 @@ function classifyAndFormatOperation(cmd:TaskCommand):{
     };
   }
 
-  // 5. Bare tool invocation (e.g. "workbench_board.board_read", "mcp_workbench_board_board_read", "grep_search")
+  // 5. Bare tool invocation (e.g. "avaloon_board.board_read", "mcp_avaloon_board_board_read", "grep_search")
   const bareToolMatch=collapsed.match(/^(\S+)(?:\s+([\s\S]+))?$/);
   if(bareToolMatch){
     const token=bareToolMatch[1];

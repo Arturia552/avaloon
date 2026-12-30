@@ -1775,7 +1775,7 @@ export function RepoSidebar(p:{
               </View>
             </>}>
               <>
-                <Text class={`flex-1 ${typeClass.title} text-foreground`} style={{minWidth:0,numberOfLines:1}}>Avalonz</Text>
+                <Text class={`flex-1 ${typeClass.title} text-foreground`} style={{minWidth:0,numberOfLines:1}}>Avaloon</Text>
                 <AddRepoButton/>
                 <IconButton touch icon="search" label="搜索仓库或会话" selected={searchOpen()} onPress={()=>searchOpen.set(true)}/>
                 <IconButton touch icon="close" label="关闭导航" onPress={p.onCloseDrawer}/>
@@ -2416,7 +2416,7 @@ export function RepoSidebar(p:{
                 }}>
                 <View class="flex-row items-center rounded-full overflow-hidden px-4"
                   style={{minHeight:mobileIslandSize(),flexShrink:1,minWidth:0,...mobileGlassIslandSurface()}}>
-                  <Text class={`${typeClass.title} text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>Avalonz</Text>
+                  <Text class={`${typeClass.title} text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>Avaloon</Text>
                 </View>
                 <View class="shrink-0 flex-row items-center rounded-full overflow-hidden"
                   style={{minHeight:mobileIslandSize(),...mobileGlassIslandSurface()}}>

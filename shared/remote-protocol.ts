@@ -133,13 +133,13 @@ export type ParsedPairTokenInput =
 export function parsePairTokenInput(input: string): ParsedPairTokenInput | null {
   const raw = input.trim();
   if (!raw) return null;
-  if (/^workbench:\/\/pair\?/i.test(raw)) {
+  if (/^avaloon:\/\/pair\?/i.test(raw)) {
     return { kind: 'pair-link', raw };
   }
-  if (/^avalonz1-lan:\/\//i.test(raw)) {
+  if (/^avaloon1-lan:\/\//i.test(raw)) {
     return { kind: 'lan-link', raw };
   }
-  const match = /^avalonz1:([^#\s]+)#([A-Za-z0-9]{6})$/.exec(raw);
+  const match = /^avaloon1:([^#\s]+)#([A-Za-z0-9]{6})$/.exec(raw);
   if (match) {
     return { kind: 'relay-short', host: match[1], code: match[2].toUpperCase(), raw };
   }

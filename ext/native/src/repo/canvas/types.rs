@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
-pub(crate) use workbench_canvas::{
+pub(crate) use avaloon_canvas::{
     CanvasAuthorKind, CanvasDiffHunk, CanvasKind, CanvasPatchEdit, CanvasTheme,
 };
 

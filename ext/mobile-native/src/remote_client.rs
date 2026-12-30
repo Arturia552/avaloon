@@ -42,7 +42,7 @@ use tokio_tungstenite::{
         protocol::WebSocketConfig,
     },
 };
-use workbench_protocol::{
+use avaloon_protocol::{
     CHUNK_BYTES, DISCONNECT_SECS, FRAME_BYTES, OutboundScheduler, PAIR_TTL_SECONDS, PriorityClass,
     WireFrame, base64_encode, build_client_ws_url, build_direct_client_ws_url, decode_lower_hex,
     encode_binary_rpc_request, random_hex,
@@ -67,7 +67,7 @@ static SHARED_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 static SHARED_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_name("workbench-mobile-io")
+        .thread_name("avaloon-mobile-io")
         .enable_all()
         .build()
         .expect("mobile shared tokio runtime")
@@ -552,7 +552,7 @@ fn persist_binary_media_preview(cache_dir: &Path, payload: &[u8]) -> Result<Valu
     if raw_bytes.is_empty() || raw_bytes.len() > crate::MAX_MEDIA_ATTACHMENT_BYTES {
         return Err(js_err_code("ERR_INVALID_ARGUMENT", "媒体附件大小无效"));
     }
-    let full_hex = workbench_protocol::sha256_hex(raw_bytes);
+    let full_hex = avaloon_protocol::sha256_hex(raw_bytes);
     let key = &full_hex[..32];
     fs::create_dir_all(cache_dir)
         .map_err(|e| js_err_code("ERR_STORAGE_UNAVAILABLE", format!("创建媒体缓存目录失败: {e}")))?;

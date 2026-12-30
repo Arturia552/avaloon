@@ -1,5 +1,5 @@
 import {effect,lifecycle,Picker,WebView,type JSX,type WebViewProps,type WebViewRef} from 'nsh';
-import {MobileNative} from 'workbench-mobile-native';
+import {MobileNative} from 'avaloon-mobile-native';
 import type {PairLink} from '../shared/remote-protocol';
 import {errorCode} from '../shared/request';
 
@@ -10,7 +10,7 @@ export type ParsedPairingToken=
 export function parsePairingToken(input:string):ParsedPairingToken|null{
   const trimmed=input.trim();
   if(!trimmed)return null;
-  const compact=/^avalonz1:([^#\s]+)#([A-Za-z0-9]+)$/i.exec(trimmed);
+  const compact=/^avaloon1:([^#\s]+)#([A-Za-z0-9]+)$/i.exec(trimmed);
   if(compact){
     const code=compact[2].toUpperCase();
     if(!MobileNative.isValidShortCode(code))return null;
@@ -21,8 +21,8 @@ export function parsePairingToken(input:string):ParsedPairingToken|null{
       return null;
     }
   }
-  if(/^workbench:\/\/pair(?:\?|$)/i.test(trimmed)){
-    const normalized='workbench://pair'+trimmed.slice('workbench://pair'.length);
+  if(/^avaloon:\/\/pair(?:\?|$)/i.test(trimmed)){
+    const normalized='avaloon://pair'+trimmed.slice('avaloon://pair'.length);
     try{
       const link=MobileNative.parsePairLink(normalized);
       let host='';
@@ -158,7 +158,7 @@ const scannerPage=`<!doctype html>
     for(const item of codes) {
       const value=item && typeof item.rawValue==='string'?item.rawValue.trim():'';
       if(!value) continue;
-      if(/^workbench:\\/\\/pair(?:\\?|$)/i.test(value)) return value;
+      if(/^avaloon:\\/\\/pair(?:\\?|$)/i.test(value)) return value;
       if(!first) first=value;
     }
     return first;

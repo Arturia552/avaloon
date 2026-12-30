@@ -1,6 +1,6 @@
 //! Macro generating the `nsh_core` native class bindings for [`crate::pet::PetSimulationEngine`].
 //!
-//! Invoked by both `workbench-native` (Windows desktop) and `workbench-mobile-native` (Android)
+//! Invoked by both `avaloon-native` (Windows desktop) and `avaloon-mobile-native` (Android)
 //! so both platforms share one zero-GC pure-Rust 60fps simulation engine.
 
 /// Generates the `PetSimulationEngine` NSH native class and its `JsObject`/`PropEnum` DTOs.
@@ -644,7 +644,7 @@ macro_rules! define_nsh_pet_engine {
             }
         }
 
-        /// Stateful 60fps local pet physics and swarm engine backed by `workbench_protocol::pet`.
+        /// Stateful 60fps local pet physics and swarm engine backed by `avaloon_protocol::pet`.
         #[class]
         pub struct PetSimulationEngine {
             engine: pet_sim::PetSimulationEngine,

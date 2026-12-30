@@ -1,6 +1,6 @@
 import {batch,effect,Notifications,signal,Storage,untracked,type NotificationPermission} from 'nsh';
 import {AppSettings} from 'nsh/mobile';
-import {MobileNative} from 'workbench-mobile-native';
+import {MobileNative} from 'avaloon-mobile-native';
 import type {RemoteNotice} from '../shared/remote-protocol';
 import {formatAccessError,isAccessDeniedError} from '../shared/request';
 
@@ -191,7 +191,7 @@ export function createNotificationController(options:NotificationControllerOptio
     if(closed || !enabled())return false;
     try{
       const id=sessionNoticeId(notice);
-      const title=notice.title.trim() || 'Avalonz';
+      const title=notice.title.trim() || 'Avaloon';
       return Boolean(await api.show({id,title,body:notice.body}));
     }catch(err){
       if(isAccessDeniedError(err)){

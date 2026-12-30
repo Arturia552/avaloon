@@ -12,7 +12,7 @@ const MERMAID_CDN_ESM_URL: &str =
 
 pub(crate) fn sandbox_monitor_bridge_script(app_mode: bool) -> String {
     let show_err_fn = if app_mode {
-        "function showErr(msg){var el=document.getElementById('avalonz-error');if(el){el.textContent=trunc(msg);el.style.display='block';}}"
+        "function showErr(msg){var el=document.getElementById('avaloon-error');if(el){el.textContent=trunc(msg);el.style.display='block';}}"
     } else {
         ""
     };
@@ -22,12 +22,12 @@ pub(crate) fn sandbox_monitor_bridge_script(app_mode: bool) -> String {
         "var now=Date.now();if(sent>=20)return;if(sent>=5&&now-lastErr<100)return;sent++;lastErr=now;var p={type:'runtime_error',message:trunc(msg)};"
     };
     let tail = if app_mode {
-        "function applyTheme(t){var dark=t==='dark';document.documentElement.classList.toggle('dark',dark);document.documentElement.setAttribute('data-avalonz-theme',dark?'dark':'light');document.documentElement.style.colorScheme=dark?'dark':'light';}\
-window.__avalonzPost=post;\
-window.__avalonzEmitErr=emitErr;\
-window.__avalonzReportHeight=reportHeight;\
-window.__avalonzWatchResize=watchResize;\
-window.addEventListener('message',function(e){var d=e&&e.data;if(typeof d==='string'){try{d=JSON.parse(d);}catch(_){return;}}if(d&&d.type==='avalonz_theme'&&(d.theme==='dark'||d.theme==='light'))applyTheme(d.theme);});"
+        "function applyTheme(t){var dark=t==='dark';document.documentElement.classList.toggle('dark',dark);document.documentElement.setAttribute('data-avaloon-theme',dark?'dark':'light');document.documentElement.style.colorScheme=dark?'dark':'light';}\
+window.__avaloonPost=post;\
+window.__avaloonEmitErr=emitErr;\
+window.__avaloonReportHeight=reportHeight;\
+window.__avaloonWatchResize=watchResize;\
+window.addEventListener('message',function(e){var d=e&&e.data;if(typeof d==='string'){try{d=JSON.parse(d);}catch(_){return;}}if(d&&d.type==='avaloon_theme'&&(d.theme==='dark'||d.theme==='light'))applyTheme(d.theme);});"
     } else {
         "function onReady(){post({type:'ready'});watchResize();}\
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',onReady);else onReady();\
@@ -110,7 +110,7 @@ fn assemble_wrapped_html(
     } else {
         let theme_attr = theme.as_str();
         format!(
-            "<!doctype html><html lang=\"zh-CN\" data-avalonz-theme=\"{theme_attr}\"><head>{preamble}</head><body>{cleaned}</body></html>"
+            "<!doctype html><html lang=\"zh-CN\" data-avaloon-theme=\"{theme_attr}\"><head>{preamble}</head><body>{cleaned}</body></html>"
         )
     }
 }
@@ -273,7 +273,7 @@ const mod=await import(cdnUrl);\
 const lib=mod&&mod.default?mod.default:mod;\
 if(!lib||typeof lib.render!=='function'){{fail('Mermaid 运行时加载失败');return;}}\
 lib.initialize(config);\
-const result=await lib.render('avalonz-mermaid-diagram',source);\
+const result=await lib.render('avaloon-mermaid-diagram',source);\
 const svg=typeof result==='string'?result:(result&&typeof result.svg==='string'?result.svg:'');\
 if(!svg){{fail('Mermaid 未生成有效 SVG');return;}}\
 const host=document.getElementById('diagram');\

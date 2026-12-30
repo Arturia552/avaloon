@@ -95,7 +95,7 @@ const DRAG_CROSS_COOLDOWN_MS=240;
 const AUTO_CROSS_COOLDOWN_MS=2_200;
 const EDGE_WALK_HOLD_MS=320;
 const FOLLOW_DISPLAY_HOLD_MS=1_600;
-const STANDALONE_CANVAS_TITLE_MARKER='Avalonz 画布';
+const STANDALONE_CANVAS_TITLE_MARKER='Avaloon 画布';
 
 function clamp(v:number,min:number,max:number):number{
   if(!Number.isFinite(v))return min;
@@ -114,7 +114,7 @@ function pointInBounds(x:number,y:number,b:Bounds):boolean{
     && y>=b.origin.y && y<b.origin.y+b.size.height;
 }
 
-/** Identifies Avalonz standalone canvas windows so the floating pet can perch on their top edge. */
+/** Identifies Avaloon standalone canvas windows so the floating pet can perch on their top edge. */
 export function isStandaloneCanvasWindowTitle(title?:string|null):boolean{
   return typeof title==='string' && title.includes(STANDALONE_CANVAS_TITLE_MARKER);
 }
@@ -221,7 +221,7 @@ export function escapePetToDesktop(
   }
 }
 
-/** Seamlessly transitions the pet from desktop overlay coordinates back into the Avalonz main window. */
+/** Seamlessly transitions the pet from desktop overlay coordinates back into the Avaloon main window. */
 export function returnPetToMainWindow(
   store:PetStore,
   mainBounds:Bounds|null,
@@ -498,7 +498,7 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
         if(isPerchableForegroundWindow(fg)){
           const fgBounds:Bounds={origin:{x:fg.x,y:fg.y},size:{width:fg.width,height:fg.height}};
           const landmarkId=isStandaloneCanvasWindowTitle(fg.title)
-            ? 'avalonz-canvas-window'
+            ? 'avaloon-canvas-window'
             : 'external-window-local';
           const localLandmark=clipWindowToLocalLandmark(landmarkId,fgBounds,area);
           if(localLandmark)landmarks.push(localLandmark);
@@ -515,7 +515,7 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
 
       const mb=untracked(p.mainWindowBounds);
       if(untracked(p.mainWindowVisible) && mb && mb.size.width>=200){
-        const mainLandmark=clipWindowToLocalLandmark('avalonz-main',mb,area);
+        const mainLandmark=clipWindowToLocalLandmark('avaloon-main',mb,area);
         if(mainLandmark)landmarks.push(mainLandmark);
       }
 
@@ -837,8 +837,8 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
         onSelect:()=>p.store.stopToy()
       },
       {type:'separator'},
-      !mainVisible && {label:'唤回 Avalonz 主窗口',onSelect:()=>{p.onDismissAttention?.();p.onRecallMain();}},
-      {label:'跳回 Avalonz 窗内',onSelect:()=>{closeMiniWhisper();p.onReturnToWindow();}},
+      !mainVisible && {label:'唤回 Avaloon 主窗口',onSelect:()=>{p.onDismissAttention?.();p.onRecallMain();}},
+      {label:'跳回 Avaloon 窗内',onSelect:()=>{closeMiniWhisper();p.onReturnToWindow();}},
       !!nextDisplay && {
         label:`跳到下一块屏幕${nextDisplay.name?` (${nextDisplay.name})`:''}`,
         onSelect:()=>{
@@ -893,7 +893,7 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
       w.setBounds({origin:area.origin,size:area.size});
       w.set({capture:!untracked(p.store.hideInCapture)});
     }}
-    title="Avalonz 共生猫灵"
+    title="Avaloon 共生猫灵"
     frame="none"
     transparent
     shadow={false}

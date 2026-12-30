@@ -28,7 +28,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-const TTL: Duration = Duration::from_secs(workbench_protocol::PAIR_TTL_SECONDS);
+const TTL: Duration = Duration::from_secs(avaloon_protocol::PAIR_TTL_SECONDS);
 /// Maximum concurrent inbound peers per host room (Relay + Direct WS).
 pub(super) const MAX_ROOM_PEERS: usize = 32;
 /// Maximum distinct topics retained per background peer before collapsing to `"*"`.
@@ -88,13 +88,13 @@ impl Invite {
         image.write_to(&mut png, image::ImageFormat::Png)?;
         Ok(format!(
             "data:image/png;base64,{}",
-            workbench_protocol::base64_encode(&png.into_inner())
+            avaloon_protocol::base64_encode(&png.into_inner())
         ))
     }
 
     fn pair_token(&self, cfg: &Config, direct_endpoints: &[String]) -> String {
         if self.registered && !cfg.tunnel_domain.is_empty() {
-            return format!("avalonz1:{}#{}", cfg.tunnel_domain, self.code);
+            return format!("avaloon1:{}#{}", cfg.tunnel_domain, self.code);
         }
         if let Some(ep) = direct_endpoints.first()
             && let Ok(lan_tok) = (PairToken::DirectLan {
@@ -128,7 +128,7 @@ impl ClientPeerInfo {
             .trim()
             .to_owned();
         if !relay_url.is_empty()
-            && workbench_protocol::validate_relay_url(&relay_url).is_err()
+            && avaloon_protocol::validate_relay_url(&relay_url).is_err()
             && validate_direct_ws_url(&relay_url).is_err()
         {
             return None;
@@ -1664,7 +1664,7 @@ impl Room {
         let tunnel_ws_url = cfg.tunnel_ws_url();
         let relay_enabled = cfg.enabled
             && cfg.tunnel_configured()
-            && workbench_protocol::validate_relay_url(&tunnel_ws_url).is_ok();
+            && avaloon_protocol::validate_relay_url(&tunnel_ws_url).is_ok();
         ok["relay_enabled"] = json!(relay_enabled);
         if relay_enabled {
             ok["relay_url"] = json!(tunnel_ws_url);
@@ -1942,7 +1942,7 @@ impl Room {
 
     pub(super) fn prepare_pair_url(&self, cfg: &Config) -> Result<(String, String)> {
         ensure!(self.accepting(), "远程通道未连接");
-        let token = workbench_protocol::random_hex(16)?;
+        let token = avaloon_protocol::random_hex(16)?;
         let url = self.pair_url_for(cfg, &token)?;
         Ok((token, url))
     }
@@ -2092,7 +2092,7 @@ impl Room {
                         peer_v2: false,
                         client_peer_info: None,
                         deadline: Instant::now()
-                            + Duration::from_secs(workbench_protocol::DISCONNECT_SECS),
+                            + Duration::from_secs(avaloon_protocol::DISCONNECT_SECS),
                         foreground: None,
                         background: false,
                         caps: TransportCaps::none(),
@@ -2546,7 +2546,7 @@ impl Room {
                         }
                     } else {
                         peer.deadline =
-                            at + Duration::from_secs(workbench_protocol::PAIR_TTL_SECONDS);
+                            at + Duration::from_secs(avaloon_protocol::PAIR_TTL_SECONDS);
                     }
                     peer.pairing = true;
                     st.notify("remote");
@@ -2721,7 +2721,7 @@ impl Room {
                             Err(e) => json!({"id": id, "error": e.to_string()}),
                         }
                     } else {
-                        json!({"id": id, "result": workbench_protocol::base64_encode(&bytes)})
+                        json!({"id": id, "result": avaloon_protocol::base64_encode(&bytes)})
                     }
                 }
                 Ok(remote_storage::Response::Json(value)) => json!({"id": id, "result": value}),

@@ -1,7 +1,7 @@
 use super::{CacheInner, CacheWriteOp, clear_pc_cache, pc_cache_dir};
 use serde_json::{Value, json};
 use std::fs;
-use workbench_protocol::search::{SearchQuery, SearchRoot};
+use avaloon_protocol::search::{SearchQuery, SearchRoot};
 
 fn make_req(id: &str, goal: &str, state: &str) -> Value {
     json!({

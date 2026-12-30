@@ -109,7 +109,7 @@ async fn acp_board_mcp_injects_http_servers_across_new_resume_load_fork_and_reus
                 assert.equal(params.mcpServers.length, 1);
                 const srv = params.mcpServers[0];
                 assert.equal(srv.type, 'http');
-                assert.equal(srv.name, 'workbench_board');
+                assert.equal(srv.name, 'avaloon_board');
                 assert.equal(srv.url, 'http://127.0.0.1:41234/mcp');
                 assert.equal(Array.isArray(srv.headers), true);
                 assert.equal(srv.headers.length, 1);
@@ -248,7 +248,7 @@ async fn acp_board_mcp_injects_http_servers_across_new_resume_load_fork_and_reus
     let ep_load = BoardMcpEndpoint::new("http://127.0.0.1:41234/mcp", "tok-acp-load");
     let expected_mcp = json!([{
         "type": "http",
-        "name": "workbench_board",
+        "name": "avaloon_board",
         "url": "http://127.0.0.1:41234/mcp",
         "headers": [{"name": "Authorization", "value": "Bearer tok-acp-load"}]
     }]);

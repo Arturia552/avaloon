@@ -32,7 +32,7 @@ use tokio_tungstenite::{
 };
 use url::Url;
 
-const MAX_PAIR_TTL: Duration = Duration::from_secs(workbench_protocol::PAIR_TTL_SECONDS);
+const MAX_PAIR_TTL: Duration = Duration::from_secs(avaloon_protocol::PAIR_TTL_SECONDS);
 const PAIR_RATE_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_RATE_MAX_ATTEMPTS: u8 = 10;
 const PAIR_RATE_MAX_SOURCES: usize = 4096;
@@ -92,7 +92,7 @@ impl TunnelPairRegistry {
     ) -> bool {
         if ttl.is_zero()
             || ttl > MAX_PAIR_TTL
-            || !workbench_protocol::valid_short_code(code)
+            || !avaloon_protocol::valid_short_code(code)
             || !valid_id(&bundle.pc)
             || decode::<32>(&bundle.tk).is_err()
             || decode::<16>(&bundle.invite).is_err()
@@ -278,7 +278,7 @@ impl Callback for TunnelHandshakeCallback {
 
         *self.accepted.lock().expect("accepted conn lock poisoned") = Some(conn);
         response.headers_mut().insert(
-            workbench_protocol::RELAY_BINARY_HEADER,
+            avaloon_protocol::RELAY_BINARY_HEADER,
             "1".parse().expect("static header value"),
         );
         Ok(response)

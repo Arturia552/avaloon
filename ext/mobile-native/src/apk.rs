@@ -19,13 +19,13 @@ use tokio::{
     time::{self, Instant},
 };
 use url::Url;
-use workbench_protocol::update::{
+use avaloon_protocol::update::{
     ANDROID_UPDATE_MANIFEST_URL, MAX_RELEASE_REDIRECTS, ReleasePlatform, parse_stable_version,
     validate_android_apk_url, validate_android_tag, validate_release_redirect_url,
 };
 
 const RELEASE_DIR: &str = "android-release";
-const APK_FILE: &str = "Avalonz.apk";
+const APK_FILE: &str = "Avaloon.apk";
 
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -521,7 +521,7 @@ fn format_get_request(url: &Url) -> Result<Vec<u8>, JsError> {
         None => url.path().to_owned(),
     };
     Ok(format!(
-        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nAccept-Encoding: identity\r\nConnection: close\r\nUser-Agent: Avalonz-Mobile\r\n\r\n"
+        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nAccept-Encoding: identity\r\nConnection: close\r\nUser-Agent: Avaloon-Mobile\r\n\r\n"
     )
     .into_bytes())
 }
@@ -1407,7 +1407,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     const VALID_APK_URL: &str =
-        "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk";
+        "https://github.com/Arturia552/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk";
 
     fn system_with_dirs(cache_dir: Option<PathBuf>, data_dir: Option<PathBuf>) -> System {
         let mut sys = System::default();
@@ -1443,7 +1443,7 @@ mod tests {
             "url": VALID_APK_URL,
             "notes": "修复已知问题，优化操作体验\n",
             "commit": "0123456789abcdef",
-            "fileName": "Avalonz.apk"
+            "fileName": "Avaloon.apk"
         })
         .to_string()
     }
@@ -1764,7 +1764,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let download_sys = system_with_dirs(Some(dir.path().to_path_buf()), None);
         let target = path(&download_sys).expect("apk path");
-        let payload = b"avalonz-signed-apk-payload";
+        let payload = b"avaloon-signed-apk-payload";
         let final_resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
             payload.len()
@@ -1840,7 +1840,7 @@ mod tests {
         let single_hop_cases: &[(&str, &str)] = &[
             (
                 "untrusted host",
-                "HTTP/1.1 302 Found\r\nLocation: https://evil.example/Avalonz.apk\r\n\r\n",
+                "HTTP/1.1 302 Found\r\nLocation: https://evil.example/Avaloon.apk\r\n\r\n",
             ),
             (
                 "non-default port",
@@ -1852,7 +1852,7 @@ mod tests {
             ),
             (
                 "other github repo",
-                "HTTP/1.1 302 Found\r\nLocation: https://github.com/other/avaloon/releases/download/android-v0.2.59%2B61/Avalonz.apk\r\n\r\n",
+                "HTTP/1.1 302 Found\r\nLocation: https://github.com/other/avaloon/releases/download/android-v0.2.59%2B61/Avaloon.apk\r\n\r\n",
             ),
             (
                 "self redirect loop",

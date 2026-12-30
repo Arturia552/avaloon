@@ -143,7 +143,7 @@ export function formatDesktopTrayTooltip(state:{
     state.activeTasks>0?state.activeTasks+' 项任务':'',
     state.activeTerminals>0?state.activeTerminals+' 个终端':''
   ].filter(Boolean);
-  const status=running.length?'后台运行中 '+running.join('、'):'Avalonz';
+  const status=running.length?'后台运行中 '+running.join('、'):'Avaloon';
   return [remote,peers,status].filter(Boolean).join(' - ');
 }
 
@@ -1255,7 +1255,7 @@ export function WorkbenchApp(p:{
     const composing=activeStore().composerComposing();
     DesktopMenu.setApplicationMenu([
       {
-        label:'Avalonz',
+        label:'Avaloon',
         submenu:[
           {role:'about'},
           {type:'separator'},
@@ -1667,7 +1667,7 @@ export function WorkbenchApp(p:{
     if(platform.desktop && p.onTogglePetEscape && pet.enabled()){
       list.push({
         id:'pet-escape',
-        label:pet.escaped()?'让猫灵回到 Avalonz 窗内':'让猫灵破壁跃出到桌面悬浮',
+        label:pet.escaped()?'让猫灵回到 Avaloon 窗内':'让猫灵破壁跃出到桌面悬浮',
         description:'切换窗内物理地形与 Windows 透明悬浮桌宠形态',
         icon:'expand',
         keywords:['pet','float','desktop','escape','破壁','悬浮','桌宠'],

@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
 };
-use workbench_protocol::search::{
+use avaloon_protocol::search::{
     CandidateReviewState, MessageCursor, SearchMatchSource, SearchQuery, SessionRecord,
     SessionSearchSource, SessionVisitor, search_sessions,
 };

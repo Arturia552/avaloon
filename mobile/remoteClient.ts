@@ -1,4 +1,4 @@
-import {NativeRemoteClient} from 'workbench-mobile-native';
+import {NativeRemoteClient} from 'avaloon-mobile-native';
 import type {LanDiscoveredPeer,PairLink,RemoteNotice} from '../shared/remote-protocol';
 import {codedError,errorCode,RequestRejected} from '../shared/request';
 import {isChatStreamEvent,type ChatStreamEvent} from '../shared/stream';

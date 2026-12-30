@@ -1,4 +1,4 @@
-//! Thin facade for the Avalonz symbiotic companion pet backend (`/pet/*`).
+//! Thin facade for the Avaloon symbiotic companion pet backend (`/pet/*`).
 //!
 //! Splits responsibilities across `repo/pet/{types,store,forage,brain}.rs`
 //! following the Rust 2024 thin-facade convention (no `mod.rs`).

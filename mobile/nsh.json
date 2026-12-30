@@ -1,12 +1,12 @@
 {
-  "id": "dev.workbench.mobile",
-  "name": "Avalonz",
+  "id": "dev.avaloon.mobile",
+  "name": "Avaloon",
   "version": "0.0.18",
   "build": 60,
   "entry": "App.tsx",
   "icon": "../desktop/icon.png",
   "theme": "../shared/theme.json",
-  "schemes": ["workbench"],
+  "schemes": ["avaloon"],
   "fileTypes": [{"name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"]}],
   "ios": {
     "infoPlist": {"NSCameraUsageDescription": "扫描 PC 工作台上的配对二维码以连接设备。"}
@@ -17,18 +17,18 @@
   },
   "capabilities": {
     "application": true,
-    "fs": {"read": ["${homeDir}/Documents/Inbox", "${homeDir}/tmp/dev.workbench.mobile-Inbox", "${homeDir}/tmp/dev.workbench.mobile-inbox", "${cacheDir}/media-preview"]},
+    "fs": {"read": ["${homeDir}/Documents/Inbox", "${homeDir}/tmp/dev.avaloon.mobile-Inbox", "${homeDir}/tmp/dev.avaloon.mobile-inbox", "${cacheDir}/media-preview"]},
     "notifications": true,
     "audio": true,
     "clipboard": true,
     "picker": true,
     "openUrl": {"schemes": ["http", "https"]},
     "statusBar": true,
-    "webview": {"hosts": ["scanner.invalid", "canvas.avalonz.invalid"], "media": ["camera"]},
+    "webview": {"hosts": ["scanner.invalid", "canvas.avaloon.invalid"], "media": ["camera"]},
     "network": {"hosts": ["*"]}
   },
   "dependencies": {
-    "workbench-mobile-native": {
+    "avaloon-mobile-native": {
       "path": "../ext/mobile-native"
     }
   }

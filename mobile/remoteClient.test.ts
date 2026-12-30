@@ -1,5 +1,5 @@
 import {expect,test} from 'nsh/test';
-import {TerminalClientEngine,TerminalKeyEncoder} from 'workbench-mobile-native';
+import {TerminalClientEngine,TerminalKeyEncoder} from 'avaloon-mobile-native';
 import {registerNativeEngines} from '../shared/nativeEngines';
 import {codedError,errorCode} from '../shared/request';
 import {

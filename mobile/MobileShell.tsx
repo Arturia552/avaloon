@@ -3,7 +3,7 @@ import {BackHandler} from 'nsh/mobile';
 import {AlertDialog,Button} from 'nsh/base';
 import {APP_SHEET_DETENTS,Action,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppToaster,FontScaleSettings,Glyph,MotionScope,captionClass,codeFontFamily,focusRingClass,hapticNotify,hapticSelection,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,pushToast,space,spring,StatusDot,StatusHint,typeClass,typeScale,type SemanticTone} from '../shared/ui';
 import {isDisconnectErrorMessage} from '../desktop/store/repoStore';
-import {MobileNative} from 'workbench-mobile-native';
+import {MobileNative} from 'avaloon-mobile-native';
 import type {LanDiscoveredPeer,PairLink,NotificationLink} from '../shared/remote-protocol';
 import {formatAccessError} from '../shared/request';
 import {createApkUpdate} from './apkUpdate';
@@ -332,7 +332,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
         return {
           tone:'danger',
           badge:'权限已拒绝',
-          detail:'请在系统设置中允许 Avalonz 发送通知。'
+          detail:'请在系统设置中允许 Avaloon 发送通知。'
         };
       case 'default':
         return {

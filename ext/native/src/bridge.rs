@@ -810,13 +810,13 @@ impl Workbench {
     pub fn tray_launch() -> bool {
         std::env::args_os()
             .skip(1)
-            .any(|arg| arg == "--workbench-tray")
+            .any(|arg| arg == "--avaloon-tray")
     }
 
     /// Marks the login entry created by Application.setLaunchAtLogin.
     pub fn mark_login_launch() -> Result<(), JsError> {
         // Workaround for NSH upstream limitation: Application.setLaunchAtLogin does not accept
-        // custom launch arguments, so we append `--workbench-tray` to the HKCU Run value directly.
+        // custom launch arguments, so we append `--avaloon-tray` to the HKCU Run value directly.
         // TODO(longbridge/nsh): remove once setLaunchAtLogin supports passing launch arguments.
         #[cfg(windows)]
         {
@@ -830,11 +830,11 @@ impl Workbench {
                     KEY_READ | KEY_SET_VALUE,
                 )
                 .map_err(JsError::from)?;
-            let id = "dev.workbench.agent";
+            let id = "dev.avaloon.desktop";
             let registered: String = key.get_value(id).map_err(JsError::from)?;
             let exe = nsh_core::restart::program_path().map_err(JsError::from)?;
             let expected = format!("\"{}\"", exe.display());
-            let tray = format!("{expected} --workbench-tray");
+            let tray = format!("{expected} --avaloon-tray");
             if registered != tray {
                 if registered != expected || tray.encode_utf16().count() > 260 {
                     return Err(error_code(

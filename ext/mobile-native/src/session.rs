@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use workbench_protocol::{
+use avaloon_protocol::{
     AuthOutcome, AuthPhase, AuthorizationState, BinaryPayload, CHUNK_BYTES, ChunkReceiver,
     ClientChannel, ClientHandshake, FRAME_BYTES, MAX_DIRECT_ENDPOINTS, OutboundScheduler,
     OutboundStream, PeerCaps, PriorityClass, TransportCaps, WireFrame, base64_encode,
@@ -678,7 +678,7 @@ impl ClientSessionInner {
             let proof = json!({
                 "kind": "client_proof",
                 "sig": established.client_sig(),
-                "device_name": "Avalonz 手机",
+                "device_name": "Avaloon 手机",
                 "caps": merge_cap_names(TransportCaps::all(), peer_caps),
             });
             let proof_wire = established
@@ -1012,7 +1012,7 @@ impl JsValue for SessionAbortSignal {
     }
 }
 
-/// Stateful client-side `workbench/1` E2EE session handling handshake, auth, and chunking.
+/// Stateful client-side `avaloon/1` E2EE session handling handshake, auth, and chunking.
 pub(crate) struct ClientSession {
     conn: String,
     hello_wire: String,

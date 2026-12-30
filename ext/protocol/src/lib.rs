@@ -1,4 +1,4 @@
-//! Shared remote protocol (`workbench/1`) for Avalonz desktop gateway and mobile client.
+//! Shared remote protocol (`avaloon/1`) for Avaloon desktop gateway and mobile client.
 
 pub mod auth;
 pub mod chunks;
@@ -65,7 +65,7 @@ pub const PAIR_TTL_SECONDS: u64 = 300;
 /// Maximum UTF-8 byte length of a relay WebSocket text envelope or binary frame.
 pub const FRAME_BYTES: usize = 512 * 1024;
 /// Response header advertising binary relay frame routing support on `/ws`.
-pub const RELAY_BINARY_HEADER: &str = "x-workbench-binary";
+pub const RELAY_BINARY_HEADER: &str = "x-avaloon-binary";
 /// Capability token advertising bidirectional binary frame framing.
 pub const CAP_BINARY: &str = "bin";
 /// Capability token advertising pre-encryption raw deflate compression.
@@ -76,7 +76,7 @@ pub const CAP_NOTICE: &str = "notice";
 pub const CAP_MULTIPATH: &str = "mp";
 /// Capability token advertising three-tier priority frame multiplexing.
 pub const CAP_MUX: &str = "mux";
-/// Capability token advertising `workbench/2` multi-PC peer collaboration support.
+/// Capability token advertising `avaloon/2` multi-PC peer collaboration support.
 pub const CAP_PEER_V2: &str = "pv2";
 /// Plaintext tag for a binary RPC result record (`[1, id_len, id, payload]`).
 pub const BINARY_RPC_TAG: u8 = 1;
@@ -110,11 +110,11 @@ pub const HEARTBEAT_SECS: u64 = 30;
 pub const DISCONNECT_SECS: u64 = 45;
 
 /// HKDF info label for client-to-host encryption key.
-pub const HKDF_INFO_C2H: &[u8] = b"workbench/1/c2h";
+pub const HKDF_INFO_C2H: &[u8] = b"avaloon/1/c2h";
 /// HKDF info label for host-to-client encryption key.
-pub const HKDF_INFO_H2C: &[u8] = b"workbench/1/h2c";
+pub const HKDF_INFO_H2C: &[u8] = b"avaloon/1/h2c";
 /// HKDF info label for the 4-byte SAS code input.
-pub const HKDF_INFO_SAS: &[u8] = b"workbench/1/sas";
+pub const HKDF_INFO_SAS: &[u8] = b"avaloon/1/sas";
 
 /// Computes the lowercase hexadecimal SHA-256 digest of `data`.
 #[must_use]
@@ -208,11 +208,11 @@ pub fn json_str_field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("缺少字段 {key}"))
 }
 
-/// Computes the `workbench/1` domain-separated SHA-256 digest of `label` and `fields`.
+/// Computes the `avaloon/1` domain-separated SHA-256 digest of `label` and `fields`.
 #[must_use]
 pub fn record_digest(label: &str, fields: &[&str]) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"workbench/1\n");
+    hash.update(b"avaloon/1\n");
     hash.update(label);
     for field in fields {
         hash.update(b"\n");
@@ -979,7 +979,7 @@ macro_rules! define_nsh_text_engine {
             }
         }
 
-        /// Native unified diff parser and `$skill` lexical engine backed by `workbench_protocol`.
+        /// Native unified diff parser and `$skill` lexical engine backed by `avaloon_protocol`.
         #[module]
         pub struct TextEngine;
 
@@ -1711,7 +1711,7 @@ macro_rules! define_nsh_terminal_engine {
             }
         }
 
-        /// Stateful client-side terminal protocol engine backed by `workbench_protocol::terminal`.
+        /// Stateful client-side terminal protocol engine backed by `avaloon_protocol::terminal`.
         #[class]
         pub struct TerminalClientEngine {
             engine: terminal_engine::TerminalClientEngine,
@@ -2525,7 +2525,7 @@ macro_rules! define_nsh_snapshot_engine {
             }
         }
 
-        /// Stateless native snapshot delta-merge helpers backed by `workbench_protocol::snapshot`.
+        /// Stateless native snapshot delta-merge helpers backed by `avaloon_protocol::snapshot`.
         #[module]
         pub struct SnapshotEngine;
 
@@ -2558,7 +2558,7 @@ macro_rules! define_nsh_snapshot_engine {
             }
         }
 
-        /// Stateful multi-PC repository snapshot store backed by `workbench_protocol::snapshot`.
+        /// Stateful multi-PC repository snapshot store backed by `avaloon_protocol::snapshot`.
         #[class]
         pub struct FederationSnapshotStore {
             store: snapshot_engine::FederationSnapshotStore,
@@ -2677,7 +2677,7 @@ macro_rules! define_nsh_snapshot_engine {
                     .collect()
             }
 
-            /// Runs offline session search on one machine using `workbench_protocol::search`.
+            /// Runs offline session search on one machine using `avaloon_protocol::search`.
             pub fn search_machine(
                 &self,
                 pc_id: String,
@@ -2698,7 +2698,7 @@ macro_rules! define_nsh_snapshot_engine {
                     .collect()
             }
 
-            /// Runs cross-PC offline session search across `machines` using `workbench_protocol::search`.
+            /// Runs cross-PC offline session search across `machines` using `avaloon_protocol::search`.
             pub fn search_sessions(
                 &self,
                 machines: Vec<FederationSearchMachine>,

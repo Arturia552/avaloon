@@ -1,7 +1,7 @@
 import {cleanup,computed,keyboardFrame,platform,signal,Text,untracked,View} from 'nsh';
 import {Application} from 'nsh/desktop';
 import {readFile,stat} from 'fs/promises';
-import {MobileNative} from 'workbench-mobile-native';
+import {MobileNative} from 'avaloon-mobile-native';
 import type {RepoStore} from '../desktop/store/repoStore';
 import {Action,captionClass,confirmAlert,layoutSpace,pushToast,space} from '../shared/ui';
 

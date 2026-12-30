@@ -28,8 +28,8 @@ function makeCommand(overrides:Partial<TaskCommand> & {key:string;raw:string}):T
 test('consecutive routine operations fold by category while all commands fold into command groups',()=>{
   const commands:TaskCommand[]=[
     makeCommand({key:'1',raw:'File /C:/Users/57249/.gemini/config/skills/frontend-design/SKILL.md',duration:8}),
-    makeCommand({key:'2',raw:'Run mcp_workbench_board_board_read',duration:8}),
-    makeCommand({key:'3',raw:'Run mcp_workbench_board_memory_read',duration:5}),
+    makeCommand({key:'2',raw:'Run mcp_avaloon_board_board_read',duration:8}),
+    makeCommand({key:'3',raw:'Run mcp_avaloon_board_memory_read',duration:5}),
     makeCommand({key:'4',raw:'File /D:/rust/.worktrees/agent/w1/desktop/components/RepoInspectorTasks.tsx',duration:11}),
     makeCommand({key:'5',raw:'File /D:/rust/.worktrees/agent/w1/desktop/components/inspectorShared.tsx',duration:45}),
     makeCommand({key:'6',raw:'File /D:/rust/.worktrees/agent/w1/DESIGN.md',duration:22}),
@@ -109,7 +109,7 @@ test('consecutive routine operations fold by category while all commands fold in
 test('single and non-success commands always fold into level-1 command groups while single files and tools stay items',()=>{
   const commands:TaskCommand[]=[
     makeCommand({key:'f1',raw:'File /D:/rust/.worktrees/agent/w1/desktop/App.tsx',duration:6}),
-    makeCommand({key:'t1',raw:'Run mcp_workbench_board_board_read',duration:4}),
+    makeCommand({key:'t1',raw:'Run mcp_avaloon_board_board_read',duration:4}),
     makeCommand({key:'c1',raw:'git status --short',duration:15}),
     makeCommand({key:'c2',raw:'cargo check',failed:true,outcome:'failed',duration:420,error:'compile error'}),
     makeCommand({key:'c3',raw:'git diff --stat',duration:11}),
@@ -198,7 +198,7 @@ test('sliceOperationEntries counts attention items folded inside hidden command 
   for(let i=0;i<DEFAULT_OPERATION_WINDOW;i++){
     const raw=i%2===0
       ? `File /D:/rust/.worktrees/agent/w1/src/file_${i}.ts`
-      : `Run mcp_workbench_board_board_read`;
+      : `Run mcp_avaloon_board_board_read`;
     commands.push(makeCommand({key:'v'+i,raw}));
   }
   // Hidden entries beyond DEFAULT_OPERATION_WINDOW:

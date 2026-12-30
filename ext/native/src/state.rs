@@ -1659,7 +1659,7 @@ impl State {
     }
     pub(crate) fn ensure_local_identity_in(
         db: &Connection,
-    ) -> Result<(String, String, workbench_protocol::SigningKey)> {
+    ) -> Result<(String, String, avaloon_protocol::SigningKey)> {
         let initialized = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM remote_config WHERE id=1)",
             [],
@@ -1667,7 +1667,7 @@ impl State {
         )?;
         if !initialized {
             let key =
-                workbench_protocol::SigningKey::from_bytes(&workbench_protocol::random_bytes()?);
+                avaloon_protocol::SigningKey::from_bytes(&avaloon_protocol::random_bytes()?);
             let name = std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "PC".into());
@@ -1686,19 +1686,19 @@ impl State {
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        let identity = workbench_protocol::SigningKey::from_bytes(
-            &workbench_protocol::decode_lower_hex::<32>(&secret_hex)?,
+        let identity = avaloon_protocol::SigningKey::from_bytes(
+            &avaloon_protocol::decode_lower_hex::<32>(&secret_hex)?,
         );
-        let public = workbench_protocol::decode_lower_hex::<32>(&public_hex)?;
+        let public = avaloon_protocol::decode_lower_hex::<32>(&public_hex)?;
         ensure!(
-            workbench_protocol::valid_id(&pc) && identity.verifying_key().as_bytes() == &public,
+            avaloon_protocol::valid_id(&pc) && identity.verifying_key().as_bytes() == &public,
             "PC 身份无效"
         );
         Ok((pc, name, identity))
     }
     pub(crate) fn ensure_local_identity(
         &self,
-    ) -> Result<(String, String, workbench_protocol::SigningKey)> {
+    ) -> Result<(String, String, avaloon_protocol::SigningKey)> {
         self.write_silent(Self::ensure_local_identity_in)
     }
     pub fn gate(&self, scope: &'static str, key: &str) -> Arc<Mutex<()>> {
@@ -2636,7 +2636,7 @@ mod tests {
                  ) STRICT;",
             )?;
 
-            let key = workbench_protocol::SigningKey::from_bytes(&[0x42u8; 32]);
+            let key = avaloon_protocol::SigningKey::from_bytes(&[0x42u8; 32]);
             let sk_hex = hex::encode(key.to_bytes());
             let pk_hex = hex::encode(key.verifying_key().as_bytes());
             db.execute(

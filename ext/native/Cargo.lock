@@ -104,6 +104,86 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "avaloon-canvas"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "flate2",
+ "hex",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_codegen",
+ "oxc_diagnostics",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_transformer",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+]
+
+[[package]]
+name = "avaloon-native"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "avaloon-canvas",
+ "avaloon-protocol",
+ "base64 0.22.1",
+ "dashmap",
+ "futures-util",
+ "hex",
+ "hmac",
+ "image",
+ "jiff",
+ "jsonc-parser",
+ "jsonschema",
+ "libc",
+ "log",
+ "nsh-core",
+ "qrcode",
+ "regex",
+ "rusqlite",
+ "rustls",
+ "schemars",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2 0.11.2",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "toml_edit",
+ "ureq",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+ "winreg",
+]
+
+[[package]]
+name = "avaloon-protocol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "flate2",
+ "hex",
+ "hkdf",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "url",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "base62"
 version = "2.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3639,86 +3719,6 @@ name = "wit-bindgen"
 version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f17a85883d4e6d00e8a97c586de764dabcc06133f7f1d55dce5cdc070ad7fe59"
-
-[[package]]
-name = "workbench-canvas"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "flate2",
- "hex",
- "oxc_allocator",
- "oxc_ast",
- "oxc_codegen",
- "oxc_diagnostics",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_transformer",
- "serde",
- "serde_json",
- "sha2 0.11.2",
-]
-
-[[package]]
-name = "workbench-native"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "dashmap",
- "futures-util",
- "hex",
- "hmac",
- "image",
- "jiff",
- "jsonc-parser",
- "jsonschema",
- "libc",
- "log",
- "nsh-core",
- "qrcode",
- "regex",
- "rusqlite",
- "rustls",
- "schemars",
- "serde",
- "serde-saphyr",
- "serde_json",
- "sha2 0.11.2",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "toml_edit",
- "ureq",
- "url",
- "uuid",
- "windows-sys 0.61.2",
- "winreg",
- "workbench-canvas",
- "workbench-protocol",
-]
-
-[[package]]
-name = "workbench-protocol"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "chacha20poly1305",
- "ed25519-dalek",
- "flate2",
- "hex",
- "hkdf",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "url",
- "x25519-dalek",
- "zeroize",
-]
 
 [[package]]
 name = "writeable"

@@ -1598,7 +1598,7 @@ fn is_whitelisted_board_tool_permission(params: &Value) -> bool {
     let Some(tool_call) = params.get("toolCall").filter(|v| v.is_object()) else {
         return false;
     };
-    // Never auto-approve shell commands or file mutations even if titles mention workbench_board.
+    // Never auto-approve shell commands or file mutations even if titles mention avaloon_board.
     if let Some(kind) = tool_call.get("kind").and_then(non_empty_trimmed)
         && !matches!(kind, "other" | "read" | "search" | "fetch" | "mcp")
     {
@@ -1644,7 +1644,7 @@ fn is_whitelisted_board_tool_permission(params: &Value) -> bool {
         return true;
     }
 
-    // Support generic MCP dispatch tool calls (`call_mcp_tool`) targeting workbench_board.
+    // Support generic MCP dispatch tool calls (`call_mcp_tool`) targeting avaloon_board.
     if let Some(raw_input) = tool_call.get("rawInput").and_then(Value::as_object) {
         let raw_server = ["ServerName", "serverName", "server_name", "mcpServer", "server"]
             .iter()
@@ -1950,7 +1950,7 @@ mod tests {
                 const cases = [
                     {
                         id: 'p-board-qualified',
-                        toolCall: { toolCallId: 'tc-1', kind: 'other', name: 'mcp__workbench_board__board_post' },
+                        toolCall: { toolCallId: 'tc-1', kind: 'other', name: 'mcp__avaloon_board__board_post' },
                         options: [
                             { optionId: 'opt-once', name: 'Allow once', kind: 'allow_once' },
                             { optionId: 'opt-always', name: 'Always', kind: 'allow_always' },
@@ -1962,7 +1962,7 @@ mod tests {
                             toolCallId: 'tc-2',
                             kind: 'other',
                             name: 'call_mcp_tool',
-                            rawInput: { ServerName: 'workbench_board', ToolName: 'board_sleep' },
+                            rawInput: { ServerName: 'avaloon_board', ToolName: 'board_sleep' },
                         },
                         options: [
                             { optionId: 'opt-always-only', name: 'Always', kind: 'allow_always' },
@@ -1974,7 +1974,7 @@ mod tests {
                             toolCallId: 'tc-3',
                             kind: 'read',
                             title: 'board_read',
-                            _meta: { mcp: { server: 'workbench_board', tool: 'board_read' } },
+                            _meta: { mcp: { server: 'avaloon_board', tool: 'board_read' } },
                         },
                         options: [
                             { optionId: 'opt-meta-once', name: 'Allow once', kind: 'allow_once' },
@@ -1985,7 +1985,7 @@ mod tests {
                         toolCall: {
                             toolCallId: 'tc-ctx-1',
                             kind: 'search',
-                            name: 'mcp__workbench_board__context_search',
+                            name: 'mcp__avaloon_board__context_search',
                             rawInput: { query: 'DatabaseError::Timeout', limit: 10 },
                         },
                         options: [
@@ -1999,7 +1999,7 @@ mod tests {
                             kind: 'read',
                             name: 'call_mcp_tool',
                             rawInput: {
-                                ServerName: 'workbench_board',
+                                ServerName: 'avaloon_board',
                                 ToolName: 'context_read',
                                 Arguments: { source: 'capsule', maxChars: 4000 },
                             },
@@ -2013,7 +2013,7 @@ mod tests {
                         toolCall: {
                             toolCallId: 'tc-ctx-3',
                             kind: 'read',
-                            name: 'mcp__workbench_board__context_read',
+                            name: 'mcp__avaloon_board__context_read',
                             rawInput: { path: '/etc/passwd' },
                         },
                         options: [
@@ -2022,7 +2022,7 @@ mod tests {
                     },
                     {
                         id: 'p-spoof-exec',
-                        toolCall: { toolCallId: 'tc-4', kind: 'execute', title: 'mcp__workbench_board__board_read' },
+                        toolCall: { toolCallId: 'tc-4', kind: 'execute', title: 'mcp__avaloon_board__board_read' },
                         options: [{ optionId: 'opt-exec', name: 'Allow once', kind: 'allow_once' }],
                     },
                     {
@@ -2032,12 +2032,12 @@ mod tests {
                     },
                     {
                         id: 'p-unknown-board-tool',
-                        toolCall: { toolCallId: 'tc-6', kind: 'other', name: 'mcp__workbench_board__drop_db' },
+                        toolCall: { toolCallId: 'tc-6', kind: 'other', name: 'mcp__avaloon_board__drop_db' },
                         options: [{ optionId: 'opt-drop', name: 'Allow once', kind: 'allow_once' }],
                     },
                     {
                         id: 'p-no-allow-option',
-                        toolCall: { toolCallId: 'tc-7', kind: 'other', name: 'workbench_board:board_read' },
+                        toolCall: { toolCallId: 'tc-7', kind: 'other', name: 'avaloon_board:board_read' },
                         options: [{ optionId: 'opt-reject', name: 'Reject', kind: 'reject_once' }],
                     },
                 ];
@@ -2063,7 +2063,7 @@ mod tests {
         );
         let client = manager.connect(config).await.expect("connect");
 
-        // Session WITH board MCP enabled approves only valid workbench_board tool calls.
+        // Session WITH board MCP enabled approves only valid avaloon_board tool calls.
         let mut sub_board = client.subscribe_session_with_board_mcp("S_board", true);
         let res_board = client
             .request(
@@ -2111,7 +2111,7 @@ mod tests {
         let cancelled = sub_board.drain_buffered();
         assert_eq!(cancelled.len(), 5, "{cancelled:?}");
 
-        // Session WITHOUT board MCP enabled cancels every single permission request, including workbench_board.
+        // Session WITHOUT board MCP enabled cancels every single permission request, including avaloon_board.
         let mut sub_plain = client.subscribe_session("S_plain");
         let res_plain = client
             .request(

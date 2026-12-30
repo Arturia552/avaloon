@@ -2,10 +2,10 @@
   "version": 2,
   "packages": [
     {
-      "name": "workbench-mobile-native",
+      "name": "avaloon-mobile-native",
       "version": "0.1.0",
       "path": "../ext/mobile-native",
-      "module": "workbench-mobile-native"
+      "module": "avaloon-mobile-native"
     }
   ]
 }

@@ -199,7 +199,7 @@ impl PeerPool {
         let session_id = hex::encode(established.transcript());
         let code = established.code().to_owned();
         let host_pk = established.host_pk().to_owned();
-        let expires_at = Instant::now() + Duration::from_secs(workbench_protocol::PAIR_TTL_SECONDS);
+        let expires_at = Instant::now() + Duration::from_secs(avaloon_protocol::PAIR_TTL_SECONDS);
         let require_local = body["requireLocalApprove"].as_bool().unwrap_or(false);
         let (approve_tx, mut approve_rx) = watch::channel(!require_local);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -536,7 +536,7 @@ async fn wait_for_pair_completion(
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Value> {
     let mut received_pair_ok: Option<Value> = None;
-    let mut heartbeat = time::interval(Duration::from_secs(workbench_protocol::HEARTBEAT_SECS));
+    let mut heartbeat = time::interval(Duration::from_secs(avaloon_protocol::HEARTBEAT_SECS));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     loop {

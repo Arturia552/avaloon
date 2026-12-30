@@ -27,7 +27,7 @@ use windows_sys::Win32::{
     },
     System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
 };
-use workbench_protocol::{
+use avaloon_protocol::{
     update::{
         MAX_RELEASE_REDIRECTS, ReleasePlatform, WINDOWS_INSTALLER_NAME,
         WINDOWS_UPDATE_MANIFEST_URL, parse_stable_version, validate_release_redirect_url,
@@ -38,7 +38,7 @@ use workbench_protocol::{
 
 const DEFAULT_UPDATE_PUBLIC_KEY: &str =
     "7277418a60cfd7bd237c66845d6b6f406ce0baf9283ff2b8ec0da6d81c20a84a";
-const PREFIX: &str = "Avalonz-update-";
+const PREFIX: &str = "Avaloon-update-";
 const SUFFIX_LEN: usize = 6;
 const INSTALLER: &str = WINDOWS_INSTALLER_NAME;
 
@@ -48,21 +48,21 @@ const INSTALLER_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 
-const ENV_PARENT_PID: &str = "AVALONZ_UPDATE_PARENT_PID";
-const ENV_INSTALLER_PATH: &str = "AVALONZ_UPDATE_INSTALLER_PATH";
-const ENV_TARGET_EXE: &str = "AVALONZ_UPDATE_TARGET_EXE";
-const ENV_TEMP_DIR: &str = "AVALONZ_UPDATE_TEMP_DIR";
+const ENV_PARENT_PID: &str = "AVALOON_UPDATE_PARENT_PID";
+const ENV_INSTALLER_PATH: &str = "AVALOON_UPDATE_INSTALLER_PATH";
+const ENV_TARGET_EXE: &str = "AVALOON_UPDATE_TARGET_EXE";
+const ENV_TEMP_DIR: &str = "AVALOON_UPDATE_TEMP_DIR";
 
 const INSTALL_HELPER_SCRIPT: &str = concat!(
     "$ErrorActionPreference = 'Stop'; ",
     "$parentPid = 0; ",
-    "if ([int]::TryParse($env:AVALONZ_UPDATE_PARENT_PID, [ref]$parentPid) -and $parentPid -gt 0) { ",
+    "if ([int]::TryParse($env:AVALOON_UPDATE_PARENT_PID, [ref]$parentPid) -and $parentPid -gt 0) { ",
     "try { Wait-Process -Id $parentPid -Timeout 15 -ErrorAction SilentlyContinue } catch {} ",
     "}; ",
-    "$installer = $env:AVALONZ_UPDATE_INSTALLER_PATH; ",
-    "$target = $env:AVALONZ_UPDATE_TARGET_EXE; ",
-    "$tempDir = $env:AVALONZ_UPDATE_TEMP_DIR; ",
-    "Remove-Item Env:AVALONZ_UPDATE_PARENT_PID,Env:AVALONZ_UPDATE_INSTALLER_PATH,Env:AVALONZ_UPDATE_TARGET_EXE,Env:AVALONZ_UPDATE_TEMP_DIR -ErrorAction SilentlyContinue; ",
+    "$installer = $env:AVALOON_UPDATE_INSTALLER_PATH; ",
+    "$target = $env:AVALOON_UPDATE_TARGET_EXE; ",
+    "$tempDir = $env:AVALOON_UPDATE_TEMP_DIR; ",
+    "Remove-Item Env:AVALOON_UPDATE_PARENT_PID,Env:AVALOON_UPDATE_INSTALLER_PATH,Env:AVALOON_UPDATE_TARGET_EXE,Env:AVALOON_UPDATE_TEMP_DIR -ErrorAction SilentlyContinue; ",
     "$exitCode = -1; ",
     "try { ",
     "if (-not [string]::IsNullOrWhiteSpace($installer) -and (Test-Path -LiteralPath $installer -PathType Leaf)) { ",
@@ -728,7 +728,7 @@ mod tests {
         ffi::OsStr,
         sync::atomic::{AtomicUsize, Ordering},
     };
-    use workbench_protocol::{SigningKey, sign_record_digest};
+    use avaloon_protocol::{SigningKey, sign_record_digest};
 
     fn test_signing_key() -> (SigningKey, String) {
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
@@ -767,7 +767,7 @@ mod tests {
         let (signing_key, public_key) = test_signing_key();
         let root = tempfile::tempdir()?;
         let store = PreparedStore::new();
-        let payload = b"Avalonz installer v1.0.0";
+        let payload = b"Avaloon installer v1.0.0";
         let release_v1 = signed_release(&signing_key, "1.0.0", payload);
         let downloads = AtomicUsize::new(0);
 
@@ -847,7 +847,7 @@ mod tests {
         );
         let mut bad_url = release_v1.clone();
         bad_url["url"] = json!(
-            "https://evil.example/Arturia552/avaloon/releases/download/windows-v1.0.0/Avalonz-setup.exe"
+            "https://evil.example/Arturia552/avaloon/releases/download/windows-v1.0.0/Avaloon-setup.exe"
         );
         assert!(
             prepare_with(&store, &bad_url, Some(&public_key), root.path(), |_| {
@@ -910,7 +910,7 @@ mod tests {
         // install_with refuses tampered metadata before spawning helper, restores cache on
         // spawn failure, and consumes cached installer on successful launch.
         let powershell = powershell_executable_from(Path::new(r"C:\Windows"));
-        let target_exe = Path::new(r"C:\Program Files\Avalonz\Avalonz.exe");
+        let target_exe = Path::new(r"C:\Program Files\Avaloon\Avaloon.exe");
         let ctx = InstallContext {
             public_key: Some(&public_key),
             temp_root: root.path(),

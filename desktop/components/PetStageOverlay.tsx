@@ -267,7 +267,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
       modeItem('hidden'),
       !!p.onToggleEscape && {type:'separator'},
       !!p.onToggleEscape && {
-        label:untracked(p.store.escaped)?'回到 Avalonz 窗内':'破壁跃出到桌面悬浮',
+        label:untracked(p.store.escaped)?'回到 Avaloon 窗内':'破壁跃出到桌面悬浮',
         onSelect:()=>p.onToggleEscape?.()
       }
     ];

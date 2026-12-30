@@ -34,7 +34,7 @@ export async function installerHash(path) {
 
 export function recordDigest(version, sha256, notes) {
   return createHash('sha256')
-    .update(['workbench/1', 'windows-update/v1', version, sha256, notes].join('\n'))
+    .update(['avaloon/1', 'windows-update/v1', version, sha256, notes].join('\n'))
     .digest();
 }
 

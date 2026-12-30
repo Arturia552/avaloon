@@ -22,8 +22,8 @@ ${paths}
 </svg>`);
 }
 
-write('assets/brand/avalonz.svg',`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254" fill="#0d1019">
-  <title>Avalonz</title>
+write('assets/brand/avaloon.svg',`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254" fill="#0d1019">
+  <title>Avaloon</title>
   <style>
     @media (prefers-reduced-motion:no-preference) {
       .eyes {transform-origin:426px 375px;animation:blink 5.2s infinite}
@@ -47,7 +47,7 @@ write('assets/brand/avalonz.svg',`<svg xmlns="http://www.w3.org/2000/svg" viewBo
 </svg>`);
 
 write('assets/brand/core.svg',`<svg xmlns="http://www.w3.org/2000/svg" viewBox="-100 -100 200 200">
-  <title>Avalonz AI</title>
+  <title>Avaloon AI</title>
   <style>
     @media (prefers-reduced-motion:no-preference) {
       .weave {animation:turn 5.2s linear infinite;transform-origin:50% 50%}

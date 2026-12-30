@@ -75,7 +75,7 @@ impl BoardMcpEndpoint {
         &self.token
     }
 
-    /// Returns the canonical MCP server identifier (`workbench_board`).
+    /// Returns the canonical MCP server identifier (`avaloon_board`).
     #[must_use]
     pub(crate) const fn server_name(&self) -> &'static str {
         BOARD_MCP_SERVER_NAME
@@ -489,7 +489,7 @@ impl BoardMcpServer {
     ) -> Result<(BoardMcpEndpoint, BoardTokenGuard)> {
         spec.validate()?;
         let addr = self.ensure_started(state)?;
-        let raw_bytes = workbench_protocol::random_bytes::<32>()
+        let raw_bytes = avaloon_protocol::random_bytes::<32>()
             .context("生成公告板 MCP 随机令牌失败")?;
         let token = hex::encode(raw_bytes);
         let token_hash = hash_token(&token);
@@ -874,7 +874,7 @@ async fn handle_connection(
                 &mut stream,
                 401,
                 "Unauthorized",
-                &[("WWW-Authenticate", r#"Bearer realm="workbench_board""#)],
+                &[("WWW-Authenticate", r#"Bearer realm="avaloon_board""#)],
                 &json!({"error": "unauthorized"}),
                 close_after,
             )

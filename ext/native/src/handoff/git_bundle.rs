@@ -108,11 +108,11 @@ pub(crate) fn compute_repo_identity(root: &Path) -> Result<RepoIdentity> {
         .to_owned();
     let norm_origin = normalize_git_origin(&raw_origin).unwrap_or_default();
     let fingerprint = if !norm_origin.is_empty() {
-        short_sha256("avalonz-repo-origin", &norm_origin)
+        short_sha256("avaloon-repo-origin", &norm_origin)
     } else if !root_commit.is_empty() {
-        short_sha256("avalonz-repo-root", &root_commit)
+        short_sha256("avaloon-repo-root", &root_commit)
     } else {
-        short_sha256("avalonz-repo-local", &top.replace('\\', "/"))
+        short_sha256("avaloon-repo-local", &top.replace('\\', "/"))
     };
     Ok(RepoIdentity {
         root: top,

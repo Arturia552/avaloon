@@ -27,8 +27,8 @@ export const CANVAS_MAX_VERSIONS_PER_CANVAS=32;
 export const CANVAS_MAX_WRITES_PER_TURN=6;
 export const CHART_DOWNSAMPLE_THRESHOLD=500;
 export const CANVAS_POST_MESSAGE_MAX_BYTES=2048;
-export const CANVAS_SANDBOX_HOST='canvas.avalonz.invalid';
-export const CANVAS_SANDBOX_ORIGIN='https://canvas.avalonz.invalid/';
+export const CANVAS_SANDBOX_HOST='canvas.avaloon.invalid';
+export const CANVAS_SANDBOX_ORIGIN='https://canvas.avaloon.invalid/';
 export const CANVAS_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
 export const CANVAS_APP_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://esm.sh https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://esm.sh https://cdn.jsdelivr.net; img-src data: blob: https:; font-src data: https:; connect-src https://esm.sh https://cdn.jsdelivr.net; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
 const MERMAID_CDN_ESM_URL='https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs';
@@ -772,7 +772,7 @@ function wrapHtmlSandboxFallback(raw:string,theme:CanvasTheme):WrappedHtmlSandbo
   let html:string;
   if(headInsert>=0)html=cleaned.slice(0,headInsert)+preamble+cleaned.slice(headInsert);
   else if(htmlInsert>=0)html=cleaned.slice(0,htmlInsert)+`<head>${preamble}</head>`+cleaned.slice(htmlInsert);
-  else html=`<!doctype html><html lang="zh-CN" data-avalonz-theme="${theme}"><head>${preamble}</head><body>${cleaned}</body></html>`;
+  else html=`<!doctype html><html lang="zh-CN" data-avaloon-theme="${theme}"><head>${preamble}</head><body>${cleaned}</body></html>`;
   return {html,warnings};
 }
 
@@ -798,7 +798,7 @@ function wrapMermaidSandboxFallback(source:string,theme:CanvasTheme):WrappedMerm
     +`<script type="module">const source=${jsonForScriptTag(source)};const config=${jsonForScriptTag(config)};const cdnUrl=${jsonForScriptTag(MERMAID_CDN_ESM_URL)};`
     +`function post(o){try{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}catch(_){}}`
     +`function fail(msg){var text=String(msg||'Mermaid 渲染失败');if(text.length>1800)text=text.slice(0,1800);var el=document.getElementById('error');if(el){el.textContent=text;el.style.display='block';}post({type:'runtime_error',message:text});}`
-    +`async function run(){try{const mod=await import(cdnUrl);const lib=mod&&(mod.default||mod);if(!lib||typeof lib.render!=='function'){fail('Mermaid 运行时未加载');return;}lib.initialize(config);const result=await lib.render('avalonz-mermaid-diagram',source);const svg=typeof result==='string'?result:(result&&typeof result.svg==='string'?result.svg:'');if(!svg){fail('Mermaid 未生成有效 SVG');return;}const host=document.getElementById('diagram');if(host)host.innerHTML=svg;post({type:'mermaid_svg',svg:svg});post({type:'ready'});const h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0)post({type:'resize',height:h});}catch(err){fail(err&&err.message?err.message:String(err));}}`
+    +`async function run(){try{const mod=await import(cdnUrl);const lib=mod&&(mod.default||mod);if(!lib||typeof lib.render!=='function'){fail('Mermaid 运行时未加载');return;}lib.initialize(config);const result=await lib.render('avaloon-mermaid-diagram',source);const svg=typeof result==='string'?result:(result&&typeof result.svg==='string'?result.svg:'');if(!svg){fail('Mermaid 未生成有效 SVG');return;}const host=document.getElementById('diagram');if(host)host.innerHTML=svg;post({type:'mermaid_svg',svg:svg});post({type:'ready'});const h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0)post({type:'resize',height:h});}catch(err){fail(err&&err.message?err.message:String(err));}}`
     +`run();</script></body></html>`;
   return {html};
 }

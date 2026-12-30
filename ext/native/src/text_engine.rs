@@ -1,3 +1,3 @@
-//! Native `DiffIndex` class and `TextEngine` module backed by `workbench_protocol`.
+//! Native `DiffIndex` class and `TextEngine` module backed by `avaloon_protocol`.
 
-workbench_protocol::define_nsh_text_engine!(crate::registry);
+avaloon_protocol::define_nsh_text_engine!(crate::registry);

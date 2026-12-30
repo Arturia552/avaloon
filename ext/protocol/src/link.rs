@@ -1,4 +1,4 @@
-//! Parsing, validation, and formatting for `workbench://` links and relay URLs.
+//! Parsing, validation, and formatting for `avaloon://` links and relay URLs.
 
 use crate::{decode_lower_hex, valid_id, valid_short_code};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -45,7 +45,7 @@ pub enum NotificationLink {
     },
 }
 
-/// Union of supported `workbench://` remote links.
+/// Union of supported `avaloon://` remote links.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteLink {
     Pair(PairLink),
@@ -185,20 +185,20 @@ fn append_ws_role_query(mut url: Url, pc: &str, client_conn: Option<&str>) -> Re
     Ok(url)
 }
 
-/// Parses and strictly validates a `workbench://pair` or `workbench://open` URI.
+/// Parses and strictly validates a `avaloon://pair` or `avaloon://open` URI.
 ///
 /// # Errors
 /// Returns an error if the URI scheme, host, query fields, or field formats are invalid.
 pub fn parse_remote_link(input: &str) -> Result<RemoteLink> {
-    let uri = Url::parse(input).map_err(|_| anyhow!("无效的 workbench 链接"))?;
+    let uri = Url::parse(input).map_err(|_| anyhow!("无效的 avaloon 链接"))?;
     ensure!(
-        uri.scheme() == "workbench"
+        uri.scheme() == "avaloon"
             && uri.username().is_empty()
             && uri.password().is_none()
             && uri.port().is_none()
             && uri.fragment().is_none()
             && uri.path().is_empty(),
-        "无效的 workbench 链接"
+        "无效的 avaloon 链接"
     );
     let mut query = unique_query_params(&uri)?;
     let pc = take_query_param(&mut query, "pc")?;
@@ -226,13 +226,13 @@ pub fn parse_remote_link(input: &str) -> Result<RemoteLink> {
             }),
             _ => bail!("未知的通知类型"),
         },
-        _ => bail!("未知的 workbench 链接"),
+        _ => bail!("未知的 avaloon 链接"),
     };
     ensure!(query.is_empty(), "包含未预期的链接字段");
     Ok(result)
 }
 
-/// Parses a `workbench://pair` URI, rejecting notification links.
+/// Parses a `avaloon://pair` URI, rejecting notification links.
 ///
 /// # Errors
 /// Returns an error if the URI is invalid or is not a pairing link.
@@ -243,7 +243,7 @@ pub fn parse_pair_link(input: &str) -> Result<PairLink> {
     }
 }
 
-/// Formats and round-trip validates a [`RemoteLink`] into a `workbench://` URI.
+/// Formats and round-trip validates a [`RemoteLink`] into a `avaloon://` URI.
 ///
 /// # Errors
 /// Returns an error if any field violates [`parse_remote_link`] rules.
@@ -256,7 +256,7 @@ pub fn format_remote_link(link: &RemoteLink) -> Result<String> {
 fn link_url(link: &RemoteLink) -> Url {
     match link {
         RemoteLink::Pair(pair) => {
-            let mut u = Url::parse("workbench://pair").expect("static pair URL");
+            let mut u = Url::parse("avaloon://pair").expect("static pair URL");
             u.query_pairs_mut()
                 .append_pair("url", &pair.url)
                 .append_pair("pc", &pair.pc)
@@ -265,7 +265,7 @@ fn link_url(link: &RemoteLink) -> Url {
             u
         }
         RemoteLink::Notification(NotificationLink::Repo { pc, root, req }) => {
-            let mut u = Url::parse("workbench://open").expect("static open URL");
+            let mut u = Url::parse("avaloon://open").expect("static open URL");
             u.query_pairs_mut()
                 .append_pair("pc", pc)
                 .append_pair("kind", "repo")
@@ -390,11 +390,11 @@ pub fn build_direct_host_ws_url(endpoint_url: &str, pc: &str) -> Result<Url> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PairToken {
-    /// Full `workbench://pair?...` URI carrying redeemed relay credentials.
+    /// Full `avaloon://pair?...` URI carrying redeemed relay credentials.
     Link(PairLink),
-    /// Compact relay short-code token (`avalonz1:<relay_host[:port]>#<6char_code>`).
+    /// Compact relay short-code token (`avaloon1:<relay_host[:port]>#<6char_code>`).
     ShortCode { host: String, code: String },
-    /// Direct LAN pairing token (`avalonz1-lan://<ip_or_host>:<port>?pc=<pc>&tk=<tk>&invite=<invite>`).
+    /// Direct LAN pairing token (`avaloon1-lan://<ip_or_host>:<port>?pc=<pc>&tk=<tk>&invite=<invite>`).
     Lan {
         host: String,
         port: u16,
@@ -487,8 +487,8 @@ impl PairToken {
         }
     }
 
-    /// Parses a single-string pairing token (`workbench://pair?...`, `avalonz1:<host>#<code>`,
-    /// or `avalonz1-lan://<host>:<port>?pc=<pc>&tk=<tk>&invite=<invite>`).
+    /// Parses a single-string pairing token (`avaloon://pair?...`, `avaloon1:<host>#<code>`,
+    /// or `avaloon1-lan://<host>:<port>?pc=<pc>&tk=<tk>&invite=<invite>`).
     ///
     /// # Errors
     /// Returns an error if the token does not match any supported format or fails validation.
@@ -520,11 +520,11 @@ impl FromStr for PairToken {
 pub fn parse_pair_token(input: &str) -> Result<PairToken> {
     let trimmed = input.trim();
     ensure!(!trimmed.is_empty(), "配对口令不能为空");
-    if trimmed.starts_with("workbench://") {
+    if trimmed.starts_with("avaloon://") {
         return Ok(PairToken::Link(parse_pair_link(trimmed)?));
     }
-    if let Some(rest) = trimmed.strip_prefix("avalonz1:") {
-        let (host, code) = rest.split_once('#').context("无效的 avalonz1 配对口令")?;
+    if let Some(rest) = trimmed.strip_prefix("avaloon1:") {
+        let (host, code) = rest.split_once('#').context("无效的 avaloon1 配对口令")?;
         let token = PairToken::ShortCode {
             host: host.to_owned(),
             code: code.to_owned(),
@@ -532,10 +532,10 @@ pub fn parse_pair_token(input: &str) -> Result<PairToken> {
         token.validate()?;
         return Ok(token);
     }
-    if trimmed.starts_with("avalonz1-lan://") {
+    if trimmed.starts_with("avaloon1-lan://") {
         let uri = Url::parse(trimmed).map_err(|_| anyhow!("无效的局域网配对口令"))?;
         ensure!(
-            uri.scheme() == "avalonz1-lan"
+            uri.scheme() == "avaloon1-lan"
                 && uri.username().is_empty()
                 && uri.password().is_none()
                 && uri.fragment().is_none()
@@ -577,14 +577,14 @@ pub fn format_pair_token(token: &PairToken) -> Result<String> {
     token.validate()?;
     let formatted = match token {
         PairToken::Link(link) => format_remote_link(&RemoteLink::Pair(link.clone()))?,
-        PairToken::ShortCode { host, code } => format!("avalonz1:{host}#{code}"),
+        PairToken::ShortCode { host, code } => format!("avaloon1:{host}#{code}"),
         PairToken::Lan {
             host,
             port,
             pc,
             tk,
             invite,
-        } => format!("avalonz1-lan://{host}:{port}?pc={pc}&tk={tk}&invite={invite}"),
+        } => format!("avaloon1-lan://{host}:{port}?pc={pc}&tk={tk}&invite={invite}"),
     };
     ensure!(
         &parse_pair_token(&formatted)? == token,

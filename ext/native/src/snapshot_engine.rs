@@ -1,3 +1,3 @@
-//! Native `SnapshotEngine` module and `FederationSnapshotStore` class backed by `workbench_protocol`.
+//! Native `SnapshotEngine` module and `FederationSnapshotStore` class backed by `avaloon_protocol`.
 
-workbench_protocol::define_nsh_snapshot_engine!(crate::registry);
+avaloon_protocol::define_nsh_snapshot_engine!(crate::registry);
