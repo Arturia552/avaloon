@@ -816,10 +816,7 @@ fn antigravity_quota(result: Result<Value>) -> ProviderQuota {
             QuotaStatus::Unauthenticated,
             "请先运行 agy login 登录 Antigravity",
         ),
-        Err(_) => (
-            QuotaStatus::Error,
-            "无法通过 ACP /usage 获取 Antigravity 额度",
-        ),
+        Err(_) => (QuotaStatus::Error, "无法获取 Antigravity 额度"),
     };
     ProviderQuota {
         provider: QuotaProvider::Antigravity,

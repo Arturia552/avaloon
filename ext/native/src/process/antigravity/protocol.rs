@@ -158,7 +158,7 @@ impl Prompt {
 }
 
 /// Recommended minimum Antigravity CLI version baseline.
-pub(crate) const MIN_CLI_VERSION: &str = "1.6.2";
+pub(crate) const MIN_CLI_VERSION: &str = "1.6.5";
 const MIN_STEER_VERSION: (u32, u32, u32) = (1, 5, 0);
 
 #[must_use]

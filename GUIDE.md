@@ -4,7 +4,7 @@ Avalonz 是一款本地优先的 Git 仓库多代理开发工作台。在 Window
 
 ## 开始使用
 
-1. 在本机安装 Git 和所选代理的 CLI（Codex 或 Antigravity）。使用 Codex 时，运行 `codex --version` 核对版本是否满足 [App Server 协议要求](docs/codex-integration.md)；使用 Antigravity 时，推荐安装 `agy >= 1.6.2`（涵盖 ADC token 刷新、流静默关闭挂死修复、`useG1Credits` 生效、`cwd` 切换修复与 `PreToolUse` 工具参数改写通知，详见 [Antigravity 会话说明](docs/antigravity-session.md)）。按需运行 `codex login` 或 `agy login` 登录，启动工作台后在「设置」的「运行环境」确认账号就绪；若 Antigravity 版本低于 `1.6.2`，界面会展示柔和升级提示但不阻断运行。
+1. 在本机安装 Git 和所选代理的 CLI（Codex 或 Antigravity）。使用 Codex 时，运行 `codex --version` 核对版本是否满足 [App Server 协议要求](docs/codex-integration.md)；使用 Antigravity 时，推荐安装 `agy >= 1.6.5`（涵盖 ADC token 刷新、流静默关闭挂死修复、`useG1Credits` 生效、`cwd` 切换修复、`PreToolUse` 工具参数改写通知与空原因归属 hook 名称、ACP 错误步骤不吐脏 chunk、多进程原子写 MCP 缓存防懒加载退化、`call_mcp_tool` 去除未声明 `toolSummary`、静默登录与无邮箱配额刷新、`agy conversations clean` 摘要库压缩、Gemini API Key 保留历史思考，详见 [Antigravity 会话说明](docs/antigravity-session.md)）。按需运行 `codex login` 或 `agy login` 登录，启动工作台后在「设置」的「运行环境」确认账号就绪；若 Antigravity 版本低于 `1.6.5`，界面会展示柔和升级提示但不阻断运行。
 2. 运行 `Avalonz-setup.exe` 安装到当前用户目录，或解压便携包后运行 `Avalonz.exe`。升级前先退出旧后台并备份数据目录。首次启动时，工作台会将版本 120 至 132 的数据库自动升级到 133（补齐共生猫灵 5 张表、会话画布表与 6 张 FTS5 索引，幂等回填并执行外键完整性校验），保留已有仓库、会话、消息、公告板记录与本人设备配对记录。其他不兼容的数据库会被拒绝打开。
 3. 在侧栏添加并选择本机 Git 仓库，在同一页提问、讨论方案或描述开发需求；也可通过侧栏搜索框（「搜索会话、消息、公告板或记忆」）或命令面板（「搜索会话、消息、公告板、记忆或命令」）跨会话检索标题、消息、公告板、时间线与生效仓库记忆。协调员可直接回复、给出选择题、提交待确认的计划，或立即派工；如需直连原生代理对话不触发编排，可在会话设置菜单切换「原生对话」，空闲时可随时与编排模式互切。
 4. 在输入框添加文件、拖放文件或粘贴截图，可随消息发送图片及 UTF-8 / 带 BOM 的 UTF-16 文本文档。单个文件上限 8 MiB，单次最多 16 个文件、合计 32 MiB。桌面端按仓库会话自动保存草稿、待发附件与代码引用，关窗后重开可继续编辑，发送失败时也会保留草稿。
@@ -12,7 +12,7 @@ Avalonz 是一款本地优先的 Git 仓库多代理开发工作台。在 Window
 
 手机也可以连接这台 PC，远程处理 PC 侧栏已添加的仓库会话。首次连接请按[手机远程工作台使用指南](mobile/README.md)完成配对，完整产品能力说明见[功能文档](docs/features.md)。
 
-桌面端和手机端查看的是 PC 上的账号额度。工作台使用 Antigravity CLI（推荐 `>= 1.6.2`）的 [ACP `/usage`](docs/antigravity-session.md#当前-acp-用量查询) 查询各模型组的剩余额度和重置时间，并在无空闲会话时通过单进程轻量探测池（`agy acp`，同用于模型选项、最低推理强度与输入预测探测）快速查询，重型多会话并发执行则继续使用 `--process-per-session` 进程池。`/usage` 解析会按小节边界忽略 `### Plan` 等额外小节，并兼容 `Quota info unavailable`、`<N> remaining` 与无计量说明分组：账号已就绪但未返回百分比数值时，界面优先显示对应说明并保持就绪态，不计为 0%。Codex 和 Antigravity 独立缓存，最长 60 秒，可手动刷新。
+桌面端和手机端查看的是 PC 上的账号额度。Antigravity CLI（推荐 `>= 1.6.5`）的独立 `/quota` 查询直接运行无头 `agy usage --json` 获取各模型组剩余额度与重置时间，不再创建临时 ACP 会话；业务轮次收尾则继续复用当前会话的 [ACP `/usage`](docs/antigravity-session.md#当前-acp-用量查询) 同步更新上下文窗口与额度缓存。单进程轻量探测池（`agy acp`）继续用于模型选项、最低推理强度与输入预测探测，重型多会话并发执行则继续使用 `--process-per-session` 进程池。用量解析兼容 `Quota info unavailable`、`<N> remaining` 与无计量说明分组（ACP `/usage` 同时按小节边界忽略 `### Plan` 等额外小节）：账号已就绪但未返回百分比数值时，界面优先显示对应说明并保持就绪态，不计为 0%。Codex 和 Antigravity 独立缓存，最长 60 秒，可手动刷新。
 
 ## 仓库会话与交付
 

@@ -9,8 +9,7 @@ use super::{
     protocol::{
         ContextUsage, SchemaInstructionMode, StructuredReplyError, append_stopped, appends_stopped,
         attach_board_mcp, is_rpc_error, map_request_error, parse_context_usage,
-        parse_structured_reply, parse_usage_command_available, parse_usage_report, prepare_prompt,
-        prompt_stopped, user_blocks,
+        parse_structured_reply, parse_usage_report, prepare_prompt, prompt_stopped, user_blocks,
     },
     server::{Client, Config, Error, InFlight, Manager, SessionEvent, SessionLease, Subscription},
     session::{
@@ -362,35 +361,6 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         {
             *config_options = update["configOptions"].take();
         }
-    }
-
-    async fn wait_for_usage_command(&mut self) -> Result<()> {
-        let cancel = self.cancel;
-        let cancelled = cancel.cancelled();
-        tokio::pin!(cancelled);
-        let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + OPTIONS_TIMEOUT);
-        tokio::pin!(deadline);
-        while self.meta.usage_command.is_none() {
-            let event = tokio::select! {
-                biased;
-                _ = &mut cancelled => bail!("已停止"),
-                _ = &mut deadline => {
-                    return Err(anyhow::Error::new(Error::Timeout)
-                        .context("等待 Antigravity /usage 命令超时"));
-                }
-                event = self.sub.recv() => event.context("Antigravity ACP 输出提前结束")?,
-            };
-            if let SessionEvent::Update(update) = event
-                && update["sessionUpdate"] == "available_commands_update"
-            {
-                self.meta.usage_command = Some(parse_usage_command_available(&update));
-            }
-        }
-        ensure!(
-            self.meta.usage_command == Some(true),
-            "Antigravity ACP 未提供 /usage"
-        );
-        Ok(())
     }
 
     async fn cancel_prompt_silent(&mut self, pending: &mut InFlight) {
@@ -2715,47 +2685,6 @@ impl Manager {
                 .select_model(&cwd, &mut options, model)
                 .await
                 .map(|_| options);
-            runner.close().await;
-            drop(lease);
-            outcome
-        })
-        .await;
-        (result, ephemeral)
-    }
-
-    pub(crate) async fn usage(
-        &self,
-        server: Config,
-        dir: &Path,
-        limit: Duration,
-        on_ephemeral: Option<EphemeralCleanup>,
-    ) -> (Result<Value>, Vec<String>) {
-        let mut ephemeral = Vec::new();
-        let cancel = Cancellation::default();
-        let cache = self.default_options_cache();
-        let generation = cache.generation();
-        let server_identity = server.normalized_for_options_cache();
-        let result = run_with_timeout(limit, "Antigravity 额度查询超时", &cancel, async {
-            let (cwd, lease, opened) = self
-                .open_ephemeral_session(server, dir, &cancel, &on_ephemeral, &mut ephemeral)
-                .await?;
-            let (mut runner, options, _, _) =
-                opened.into_runner(&lease, None, &cancel, None, |_| {});
-            cache.put_if_current(
-                generation,
-                DefaultOptionsKey {
-                    server: server_identity,
-                    cwd,
-                },
-                &options,
-            );
-            let outcome = async {
-                runner.wait_for_usage_command().await?;
-                let (data, _) = runner.query_usage(OPTIONS_TIMEOUT).await?;
-                ensure!(data["groups"].is_array(), "Antigravity 账号额度不可用");
-                Ok(data)
-            }
-            .await;
             runner.close().await;
             drop(lease);
             outcome

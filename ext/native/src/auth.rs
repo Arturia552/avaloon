@@ -649,7 +649,16 @@ fn parse_auth_mode_hint(hint: &str) -> Option<AuthMode> {
     if lower.is_empty() {
         return None;
     }
-    if lower.contains("google") || lower.contains("oauth") {
+    let normalized = lower.replace(['_', '-'], " ");
+    if normalized.contains("google cloud")
+        || normalized.contains("application default")
+        || normalized.contains("adc")
+        || normalized.contains("workforce")
+        || normalized.contains("wif")
+        || normalized.contains("vertex")
+    {
+        Some(AuthMode::External)
+    } else if lower.contains("google") || lower.contains("oauth") {
         Some(AuthMode::GoogleOauth)
     } else if lower.contains("api") && lower.contains("key") {
         Some(AuthMode::ApiKey)
@@ -667,6 +676,16 @@ fn signed_in_regex() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"(?i)(?:signed|logged)\s+in\s+as\s+(.+?)(?:\s*\(([^)]+)\))?\.?\s*$")
             .expect("valid signed-in regex")
+    })
+}
+
+fn signed_in_mode_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:signed|logged)\s+in\s+(?:\(([^)]+)\)|(?:via|with)\s+(.+?))\.?\s*$",
+        )
+        .expect("valid signed-in mode regex")
     })
 }
 
@@ -779,6 +798,21 @@ pub(crate) fn parse_agy_account_status(raw: &str) -> Option<AccountSummary> {
 
     if lower.contains("api key") && (lower.contains("signed in") || lower.contains("logged in")) {
         return Some(AccountSummary::labeled(AuthMode::ApiKey, "API Key"));
+    }
+
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(caps) = signed_in_mode_regex().captures(line) {
+            let Some(raw_mode) = caps.get(1).or_else(|| caps.get(2)) else {
+                continue;
+            };
+            let mode = raw_mode.as_str().trim().trim_end_matches('.').trim();
+            if mode.is_empty() {
+                continue;
+            }
+            if let Some(auth_mode) = parse_auth_mode_hint(mode) {
+                return Some(AccountSummary::labeled(auth_mode, mode));
+            }
+        }
     }
 
     None

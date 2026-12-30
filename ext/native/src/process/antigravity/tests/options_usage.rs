@@ -276,14 +276,15 @@ fn parse_usage_report_splits_sections_case_insensitively_and_truncates_plan() ->
 
 #[test]
 fn is_version_supported_checks_min_cli_version_boundaries() {
-    assert_eq!(MIN_CLI_VERSION, "1.6.2");
-    assert_eq!(parse_cli_version(MIN_CLI_VERSION), Some((1, 6, 2)));
+    assert_eq!(MIN_CLI_VERSION, "1.6.5");
+    assert_eq!(parse_cli_version(MIN_CLI_VERSION), Some((1, 6, 5)));
 
     for unsupported in [
-        "1.6.1",
-        "v1.6.1",
-        "agy 1.6.1",
-        "1.6.1-rc.1",
+        "1.6.4",
+        "v1.6.4",
+        "agy 1.6.4",
+        "1.6.4-rc.1",
+        "1.6.2",
         "1.5.31",
         "0.9.9",
     ] {
@@ -295,12 +296,12 @@ fn is_version_supported_checks_min_cli_version_boundaries() {
     }
 
     for supported in [
-        "1.6.2",
-        "v1.6.2",
-        "agy 1.6.2",
-        "1.6.2-rc.1",
-        "1.6.3",
-        "v1.6.3",
+        "1.6.5",
+        "v1.6.5",
+        "agy 1.6.5",
+        "1.6.5-rc.1",
+        "1.6.6",
+        "v1.6.6",
         "1.10.0",
         "2.0.0",
     ] {
@@ -311,7 +312,7 @@ fn is_version_supported_checks_min_cli_version_boundaries() {
         );
     }
 
-    for unknown in ["", "   ", "unknown", "1.6", "1.6.2.1"] {
+    for unknown in ["", "   ", "unknown", "1.6", "1.6.5.1"] {
         assert_eq!(
             is_version_supported(unknown),
             None,
@@ -467,92 +468,6 @@ async fn default_options_snapshot_reuses_and_invalidates_on_clear_and_close_all(
         .to_owned();
     assert_ne!(label_1.split(':').next(), label_4.split(':').next());
     assert!(label_4.ends_with(":v4"), "{label_4}");
-
-    // Manager::usage warms default options snapshot so a subsequent options() call hits cache.
-    let usage_script = r#"
-            const assert = require('node:assert/strict');
-            const send = msg => console.log(JSON.stringify({ jsonrpc: '2.0', ...msg }));
-            assert.deepEqual(process.argv.slice(1), ['acp']);
-            let opens = 0;
-            require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
-                const { id, method, params } = JSON.parse(line);
-                if (method === 'initialize') {
-                    return send({
-                        id,
-                        result: {
-                            protocolVersion: 1,
-                            agentCapabilities: { sessionCapabilities: { close: {} } },
-                        },
-                    });
-                }
-                if (method === 'session/new') {
-                    opens += 1;
-                    assert.equal(opens, 1, 'options() should reuse snapshot warmed by usage()');
-                    const sid = '20000000-0000-4000-8000-000000000001';
-                    send({
-                        method: 'session/update',
-                        params: {
-                            sessionId: sid,
-                            update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'usage' }] },
-                        },
-                    });
-                    return send({
-                        id,
-                        result: {
-                            sessionId: sid,
-                            configOptions: [
-                                {
-                                    id: 'model',
-                                    category: 'model',
-                                    currentValue: 'm-usage',
-                                    options: [{ value: 'm-usage', name: 'Usage Model' }],
-                                },
-                                {
-                                    id: 'thought_level',
-                                    category: 'thought_level',
-                                    currentValue: 'medium',
-                                    options: [{ value: 'medium', name: 'Medium' }],
-                                },
-                            ],
-                        },
-                    });
-                }
-                if (method === 'session/prompt') {
-                    send({
-                        method: 'session/update',
-                        params: {
-                            sessionId: params.sessionId,
-                            update: {
-                                sessionUpdate: 'agent_message_chunk',
-                                content: {
-                                    type: 'text',
-                                    text: '### Session\n- Context: 10 / 100\n### Quota\n- **Pro**\n- Five Hour Limit Remaining: 90%',
-                                },
-                            },
-                        },
-                    });
-                    return send({ id, result: { stopReason: 'end_turn' } });
-                }
-                if (method === 'session/close') return send({ id, result: {} });
-                assert.fail(`unexpected method ${method}`);
-            });
-        "#;
-    let usage_cfg = node_config(usage_script, ProcessMode::SingleProcess);
-    let usage_manager = Manager::new();
-    let (usage_res, usage_eph) = usage_manager
-        .usage(usage_cfg.clone(), tmp.path(), Duration::from_secs(10), None)
-        .await;
-    usage_res?;
-    assert_eq!(usage_eph.len(), 1);
-    let (warmed_opts, warmed_eph) = usage_manager
-        .options(usage_cfg, tmp.path(), None, None)
-        .await;
-    let warmed_opts = warmed_opts?;
-    assert!(warmed_eph.is_empty());
-    assert_eq!(
-        serde_json::to_value(&warmed_opts)?["models"][0]["id"],
-        "m-usage"
-    );
     Ok(())
 }
 

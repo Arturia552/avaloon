@@ -960,6 +960,7 @@ pub(super) type MockReview =
 pub(super) const AGY_OPTIONS_TTL: Duration = Duration::from_secs(300);
 const AGY_LOWEST_EFFORT_TTL: Duration = AGY_OPTIONS_TTL;
 const PREDICT_EFFORT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const AGY_USAGE_CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 pub(crate) fn trim_explicit_model(model: Option<&str>) -> Option<&str> {
     model
@@ -984,6 +985,104 @@ fn extract_agy_lowest_effort(options: &antigravity::SessionOptions) -> Option<St
     let value = serde_json::to_value(options).ok()?;
     let efforts = value["efforts"].as_array()?;
     models::lowest_effort(efforts.iter().filter_map(|item| item["id"].as_str()))
+}
+
+fn agy_usage_json_error(value: &Value) -> Option<String> {
+    for candidate in [
+        value.get("error"),
+        value.get("message"),
+        value.get("response"),
+        value.get("command").and_then(|cmd| cmd.get("error")),
+        value.get("command").and_then(|cmd| cmd.get("message")),
+    ] {
+        let Some(field) = candidate else {
+            continue;
+        };
+        if let Some(text) = field.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(text.to_owned());
+        }
+        if let Some(text) = field
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+fn agy_usage_output_summary(stderr: &str, stdout: &str, code: i32) -> String {
+    let err = stderr.trim();
+    let out = stdout.trim();
+    match (err.is_empty(), out.is_empty()) {
+        (false, true) => super::exec::command_error_tail(err).to_owned(),
+        (true, false) => super::exec::command_error_tail(out).to_owned(),
+        (false, false) => {
+            let combined = format!("{err}\n{out}");
+            super::exec::command_error_tail(&combined).to_owned()
+        }
+        (true, true) => format!("退出码 {code}"),
+    }
+}
+
+fn parse_agy_usage_json_output(output: &super::exec::CapturedOutput) -> Result<Value> {
+    let stdout_raw = String::from_utf8_lossy(&output.stdout);
+    let stdout_trimmed = stdout_raw.trim().trim_start_matches('\u{feff}').trim();
+    let parsed =
+        (!stdout_trimmed.is_empty()).then(|| serde_json::from_str::<Value>(stdout_trimmed));
+
+    if output.code != 0 {
+        let detail = parsed
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(agy_usage_json_error)
+            .unwrap_or_else(|| {
+                agy_usage_output_summary(&output.stderr, stdout_trimmed, output.code)
+            });
+        bail!("Antigravity usage 执行失败: {detail}");
+    }
+
+    let mut value = match parsed {
+        Some(Ok(value)) => value,
+        Some(Err(err)) => {
+            let summary = agy_usage_output_summary(&output.stderr, stdout_trimmed, output.code);
+            bail!("Antigravity usage 返回无效 JSON: {err} ({summary})");
+        }
+        None => {
+            let summary = agy_usage_output_summary(&output.stderr, stdout_trimmed, output.code);
+            bail!("Antigravity usage 返回空输出: {summary}");
+        }
+    };
+
+    if value["status"].as_str() != Some("SUCCESS") {
+        let status = value["status"].as_str().unwrap_or("unknown");
+        let detail = agy_usage_json_error(&value).unwrap_or_else(|| {
+            agy_usage_output_summary(&output.stderr, stdout_trimmed, output.code)
+        });
+        bail!("Antigravity usage 状态异常 ({status}): {detail}");
+    }
+
+    let Some(data) = value
+        .get_mut("command")
+        .and_then(|command| command.get_mut("data"))
+        .map(Value::take)
+        .filter(Value::is_object)
+    else {
+        if let Some(detail) = agy_usage_json_error(&value) {
+            bail!("Antigravity usage 响应缺少 command.data: {detail}");
+        }
+        bail!("Antigravity usage 响应缺少 command.data");
+    };
+
+    let valid_data = data["groups"].is_array()
+        || (data["groups"].is_null()
+            && data["description"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()));
+    ensure!(valid_data, "Antigravity 账号额度不可用");
+    Ok(data)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1234,14 +1333,23 @@ impl Agent {
         dir: &Path,
         timeout: std::time::Duration,
     ) -> Result<Value> {
-        let cmd = self.command(Cli::Antigravity);
-        let server = self.acp_probe_config(cmd);
-        let (result, ephemeral) = self
-            .acp_servers
-            .usage(server, dir, timeout, self.agy_ephemeral_cleanup())
-            .await;
-        self.clean_agy_conversations(&ephemeral);
-        result
+        let mut cmd = self.command(Cli::Antigravity);
+        cmd.args(["usage", "--json"]);
+        if !dir.as_os_str().is_empty() {
+            cmd.current_dir(dir);
+        }
+        let cancel = Cancellation::default();
+        let run = super::exec::run_separated_async(cmd, &cancel);
+        tokio::pin!(run);
+        let output = match tokio::time::timeout(timeout, &mut run).await {
+            Ok(result) => result?,
+            Err(elapsed) => {
+                cancel.cancel();
+                let _ = tokio::time::timeout(AGY_USAGE_CANCEL_GRACE, &mut run).await;
+                return Err(anyhow::Error::new(elapsed).context("Antigravity 额度查询超时"));
+            }
+        };
+        parse_agy_usage_json_output(&output)
     }
 
     pub(crate) fn agy_options(
