@@ -34,7 +34,7 @@ permissions:
   contents: read
 
 env:
-  NSH_VERSION: v0.11.0
+  NSH_VERSION: v0.12.0
   RUST_VERSION: '1.101.0'
   NODE_VERSION: '24'
   INNO_SETUP_VERSION: '6.4.3'

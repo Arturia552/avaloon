@@ -1081,8 +1081,10 @@ export function AuthLoginModal(p:AuthLoginModalProps){
                 p.store.clearActionError(target.provider);
               }
             }}
+            keyboardType="ascii-capable"
             autoCapitalize="none"
             autoCorrect={false}
+            spellCheck={false}
             readonly={submitting() || cancelling()}
             submitBehavior="submit"
             onSubmit={()=>void handleSubmitCode()}

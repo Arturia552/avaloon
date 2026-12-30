@@ -1326,7 +1326,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           </Text>
           <View class="gap-2">
             <Text class="text-foreground" style={dialogStyles.label}>仓库内相对路径</Text>
-            <AppInput autoFocus autoCorrect={false} accessibilityLabel="仓库内相对路径"
+            <AppInput autoFocus autoCorrect={false} spellCheck={false} accessibilityLabel="仓库内相对路径"
               placeholder="例如 docs/design.md"
               submitBehavior="submit"
               disabled={exportRepoBusy()}

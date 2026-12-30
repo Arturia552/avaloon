@@ -23,6 +23,8 @@ export type MediaPlaybackResult={
 };
 
 const MAX_MEDIA_PLAYBACK_CACHE=32;
+const MAX_MOBILE_MEDIA_BLOB_ITEM_BYTES=8*1024*1024;
+const MAX_MOBILE_MEDIA_BLOB_TOTAL_BYTES=16*1024*1024;
 const SCOPED_RELATIVE_PREVIEW_PREFIX='rel-preview\0';
 
 function isScopedRelativePreviewKey(key:string):boolean{
@@ -122,7 +124,80 @@ export function createAttachmentsController(deps:AttachmentsDeps){
   const messagePathsByRoot=new Map<string,Map<string,number>>();
   const messagePathRootCounts=new Map<string,number>();
   const fullPreviewReleases=new Set<()=>void>();
+  const ephemeralMediaReleases=new Set<()=>void>();
   const mediaPlaybackCache=new Map<string,MediaPlaybackResult>();
+  let mediaPlaybackBlobBytes=0;
+
+  function cachedBlobBytes(entry:MediaPlaybackResult):number{
+    if(!entry.url.startsWith('blob:'))return 0;
+    return typeof entry.bytes==='number' && Number.isFinite(entry.bytes) && entry.bytes>0
+      ? entry.bytes
+      : 0;
+  }
+  function deleteMediaPlaybackEntry(key:string){
+    const entry=mediaPlaybackCache.get(key);
+    if(!entry)return;
+    mediaPlaybackCache.delete(key);
+    mediaPlaybackBlobBytes=Math.max(0,mediaPlaybackBlobBytes-cachedBlobBytes(entry));
+    releasePreviewUrl(entry.url);
+  }
+  function clearMediaPlaybackCache(){
+    for(const entry of mediaPlaybackCache.values()){
+      releasePreviewUrl(entry.url);
+    }
+    mediaPlaybackCache.clear();
+    mediaPlaybackBlobBytes=0;
+  }
+  function canCacheMediaPlayback(entry:MediaPlaybackResult):boolean{
+    if(!mobile || !entry.url.startsWith('blob:'))return true;
+    const size=entry.bytes;
+    return typeof size==='number' && Number.isFinite(size) && size>=0 && size<=MAX_MOBILE_MEDIA_BLOB_ITEM_BYTES;
+  }
+  function trackEphemeralMediaUrl(url:string,signal?:AbortSignal){
+    if(!url.startsWith('blob:'))return;
+    if(signal?.aborted){
+      releasePreviewUrl(url);
+      return;
+    }
+    let released=false;
+    const release=()=>{
+      if(released)return;
+      released=true;
+      ephemeralMediaReleases.delete(release);
+      signal?.removeEventListener('abort',release);
+      releasePreviewUrl(url);
+    };
+    ephemeralMediaReleases.add(release);
+    if(signal)signal.addEventListener('abort',release,{once:true});
+  }
+  function cacheMediaPlaybackEntry(key:string,entry:MediaPlaybackResult){
+    const existing=mediaPlaybackCache.get(key);
+    if(existing){
+      mediaPlaybackCache.delete(key);
+      mediaPlaybackBlobBytes=Math.max(0,mediaPlaybackBlobBytes-cachedBlobBytes(existing));
+      if(existing.url!==entry.url)releasePreviewUrl(existing.url);
+    }
+    const itemBytes=cachedBlobBytes(entry);
+    const enforceBlobBudget=mobile && entry.url.startsWith('blob:');
+    while(
+      mediaPlaybackCache.size>=MAX_MEDIA_PLAYBACK_CACHE
+      || (enforceBlobBudget && mediaPlaybackCache.size>0 && mediaPlaybackBlobBytes+itemBytes>MAX_MOBILE_MEDIA_BLOB_TOTAL_BYTES)
+    ){
+      const oldest=mediaPlaybackCache.keys().next().value;
+      if(oldest===undefined)break;
+      deleteMediaPlaybackEntry(oldest);
+    }
+    mediaPlaybackCache.set(key,entry);
+    mediaPlaybackBlobBytes+=itemBytes;
+  }
+  function liveDraftMediaKeys():Set<string>{
+    const keys=new Set<string>();
+    for(const path of referencedDraftPaths()){
+      keys.add(path);
+      if(isReusableRepoFile(path))keys.add(canonicalAttachmentPath(path));
+    }
+    return keys;
+  }
 
   function clearMessagePreviewErrors(){
     if(Object.keys(untracked(messagePreviewErrors)).length)messagePreviewErrors.set({});
@@ -133,7 +208,7 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     for(const key of untracked(messagePreviewReads))if(isScopedRelativePreviewKey(key))relEvicted.add(key);
     for(const key of Object.keys(untracked(messagePreviewErrors)))if(isScopedRelativePreviewKey(key))relEvicted.add(key);
     for(const key of Array.from(mediaPlaybackCache.keys())){
-      if(isScopedRelativePreviewKey(key))mediaPlaybackCache.delete(key);
+      if(isScopedRelativePreviewKey(key))deleteMediaPlaybackEntry(key);
     }
     if(relEvicted.size)evictMessagePreviews(relEvicted);
     if(Object.keys(untracked(messagePreviewErrors)).length)messagePreviewErrors.set({});
@@ -171,8 +246,22 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     const current=untracked(imagePreviews);
     const reading=untracked(previewReads);
     const currentKeys=Object.keys(current);
-    if(!currentKeys.length && !reading.length)return;
+    let hasMobileMedia=false;
+    for(const key of mediaPlaybackCache.keys()){
+      if(key.startsWith(mobileUploadPrefix)){
+        hasMobileMedia=true;
+        break;
+      }
+    }
+    if(!currentKeys.length && !reading.length && !hasMobileMedia)return;
     const live=referencedDraftPaths();
+    if(hasMobileMedia){
+      for(const key of Array.from(mediaPlaybackCache.keys())){
+        if(key.startsWith(mobileUploadPrefix) && !live.has(key)){
+          deleteMediaPlaybackEntry(key);
+        }
+      }
+    }
     const evicted=new Set<string>();
     let changed=false;
     const next:Record<string,string>={};
@@ -290,7 +379,7 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     for(const key of Object.keys(untracked(messagePreviewErrors)))collect(key);
     for(const key of Array.from(mediaPlaybackCache.keys())){
       const parsed=parseScopedRelativePreviewKey(key);
-      if(parsed && removed.has(parsed.normRoot))mediaPlaybackCache.delete(key);
+      if(parsed && removed.has(parsed.normRoot))deleteMediaPlaybackEntry(key);
     }
     evictMessagePreviews(evicted);
   }
@@ -309,7 +398,7 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     for(const key of Array.from(mediaPlaybackCache.keys())){
       const parsed=parseScopedRelativePreviewKey(key);
       if(parsed && parsed.normRoot===normRoot && parsed.normReq && removed.has(parsed.normReq)){
-        mediaPlaybackCache.delete(key);
+        deleteMediaPlaybackEntry(key);
       }
     }
     evictMessagePreviews(evicted);
@@ -320,7 +409,8 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     const errors=untracked(messagePreviewErrors);
     const currentKeys=Object.keys(current);
     const errorKeys=Object.keys(errors);
-    if(!currentKeys.length && !reading.length && !errorKeys.length)return;
+    const mediaKeys=Array.from(mediaPlaybackCache.keys());
+    if(!currentKeys.length && !reading.length && !errorKeys.length && !mediaKeys.length)return;
     const live=new Set<string>();
     const liveRoots=new Set(untracked(repos).map(normalizeRepoRootKey).filter(Boolean));
     const liveReqIdsByRoot=new Map<string,Set<string>>();
@@ -331,7 +421,36 @@ export function createAttachmentsController(deps:AttachmentsDeps){
         liveReqIdsByRoot.set(normRoot,new Set(snap.requirements.map(r=>r.id)));
       }
       for(const msg of snap.messages){
-        for(const item of messageAttachments(msg))if(item.path)live.add(item.path);
+        for(const item of messageAttachments(msg)){
+          if(item.path){
+            live.add(item.path);
+            if(isReusableRepoFile(item.path))live.add(canonicalAttachmentPath(item.path));
+          }
+        }
+      }
+    }
+    if(mediaKeys.length){
+      const draftMediaKeys=liveDraftMediaKeys();
+      for(const key of mediaKeys){
+        const parsed=parseScopedRelativePreviewKey(key);
+        if(parsed){
+          if(!parsed.normRoot || !liveRoots.has(parsed.normRoot)){
+            deleteMediaPlaybackEntry(key);
+            continue;
+          }
+          if(parsed.normReq){
+            const reqIds=liveReqIdsByRoot.get(parsed.normRoot);
+            if(reqIds && !reqIds.has(parsed.normReq))deleteMediaPlaybackEntry(key);
+          }
+          continue;
+        }
+        if(key.startsWith(mobileUploadPrefix)){
+          if(!draftMediaKeys.has(key))deleteMediaPlaybackEntry(key);
+          continue;
+        }
+        if(key.startsWith('repo-file:') && !live.has(key) && !draftMediaKeys.has(key)){
+          deleteMediaPlaybackEntry(key);
+        }
       }
     }
     const evicted=new Set<string>();
@@ -359,6 +478,7 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     const errors=untracked(messagePreviewErrors);
     let next:Record<string,string>|undefined;
     let nextErrors:Record<string,string>|undefined;
+    let draftMediaKeys:Set<string>|undefined;
     for(const key of evicted){
       if(messagePreviewSeq.has(key))messagePreviewSeq.set(key,messagePreviewSeq.get(key)!+1);
       if(current[key]){
@@ -369,6 +489,13 @@ export function createAttachmentsController(deps:AttachmentsDeps){
       if(errors[key]){
         nextErrors??={...errors};
         delete nextErrors[key];
+      }
+      if(mediaPlaybackCache.size){
+        const mediaKey=isReusableRepoFile(key)?canonicalAttachmentPath(key):key;
+        if(mediaPlaybackCache.has(mediaKey)){
+          draftMediaKeys??=liveDraftMediaKeys();
+          if(!draftMediaKeys.has(mediaKey))deleteMediaPlaybackEntry(mediaKey);
+        }
       }
     }
     if(next)messagePreviews.set(next);
@@ -432,8 +559,8 @@ export function createAttachmentsController(deps:AttachmentsDeps){
   function removeAttachment(filePath:string){
     const key=draftKey();
     const canonical=canonicalAttachmentPath(filePath);
-    mediaPlaybackCache.delete(filePath);
-    mediaPlaybackCache.delete(canonical);
+    deleteMediaPlaybackEntry(filePath);
+    deleteMediaPlaybackEntry(canonical);
     deps.bumpFillDraftSeq();
     batch(()=>{
       draftFiles.set({...draftFiles(),[key]:(draftFiles()[key]??[]).filter(p=>p!==filePath)});
@@ -685,7 +812,7 @@ export function createAttachmentsController(deps:AttachmentsDeps){
         ? requestPath
         : messagePreviewCacheKey(requestPath,scope);
     if(options?.force){
-      mediaPlaybackCache.delete(cacheKey);
+      deleteMediaPlaybackEntry(cacheKey);
     }else{
       const cached=mediaPlaybackCache.get(cacheKey);
       if(cached){
@@ -702,8 +829,11 @@ export function createAttachmentsController(deps:AttachmentsDeps){
       if(isClosed() || reqSignal.aborted)return null;
       throw err;
     }
-    if(isClosed() || reqSignal.aborted)return null;
     const url=typeof res?.url==='string'?res.url.trim():'';
+    if(isClosed() || reqSignal.aborted){
+      releasePreviewUrl(url);
+      return null;
+    }
     if(!url)return null;
     const resolved:MediaPlaybackResult={
       mime:typeof res?.mime==='string'?res.mime:'',
@@ -711,11 +841,11 @@ export function createAttachmentsController(deps:AttachmentsDeps){
       ...(typeof res?.name==='string' && res.name?{name:res.name}:{}),
       ...(typeof res?.bytes==='number' && Number.isFinite(res.bytes) && res.bytes>=0?{bytes:res.bytes}:{})
     };
-    mediaPlaybackCache.delete(cacheKey);
-    mediaPlaybackCache.set(cacheKey,resolved);
-    if(mediaPlaybackCache.size>MAX_MEDIA_PLAYBACK_CACHE){
-      const oldest=mediaPlaybackCache.keys().next().value;
-      if(oldest!==undefined)mediaPlaybackCache.delete(oldest);
+    if(canCacheMediaPlayback(resolved)){
+      cacheMediaPlaybackEntry(cacheKey,resolved);
+    }else{
+      deleteMediaPlaybackEntry(cacheKey);
+      trackEphemeralMediaUrl(resolved.url,signal);
     }
     return resolved;
   }
@@ -758,7 +888,9 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     Object.values(untracked(messagePreviews)).forEach(releasePreviewUrl);
     for(const release of Array.from(fullPreviewReleases))release();
     fullPreviewReleases.clear();
-    mediaPlaybackCache.clear();
+    for(const release of Array.from(ephemeralMediaReleases))release();
+    ephemeralMediaReleases.clear();
+    clearMediaPlaybackCache();
   }
 
   return {

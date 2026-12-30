@@ -7,8 +7,8 @@ import {
 import {canvasKindLabel,prepareChartSpec,supportsViewportSwitch,type CanvasKind,type CanvasSummary} from '../shared/canvas';
 import {matchRanges} from './components/matchRanges';
 import {
-  Action,AndroidCodeBlock,AppPopover,Collapsible,CompactIconButton,Glyph,IconButton,Spinner,StatusHint,TextView,
-  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,usesAndroidPlainCodeBlock,
+  Action,AppPopover,Collapsible,CompactIconButton,Glyph,IconButton,Spinner,StatusHint,TextView,
+  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,
   type SymbolName,type TextViewStyles
 } from '../shared/ui';
 import {prepareOutgoingSkills,splitLeadingSkills,type ChatSkill} from '../shared/skills';
@@ -835,7 +835,6 @@ export function ReportBody(p:{
   const markdown=computed(()=>p.body);
   const canPreviewBlock=()=>!!p.onPreviewCodeBlock && !p.streaming;
   const showCaret=computed(()=>!!p.streaming && !p.finishing);
-  const plainCodeBlock=()=>usesAndroidPlainCodeBlock();
   const interactionOptions=():MarkdownInteractionOptions=>({
     repo:p.repo,
     repoRoot:p.repoRoot,
@@ -847,11 +846,9 @@ export function ReportBody(p:{
     streamingCaret={showCaret()?<StreamingCaret small={p.small}/>:undefined}
     ref={p.search?.bind} searchMatches={p.search?.ranges()}
     styles={p.styles??markdownStyles(p.small)}
-    renderCodeBlock={plainCodeBlock()?(block:TextViewCodeBlock)=>
-      <AndroidCodeBlock block={block} small={p.small} onPreview={canPreviewBlock()?p.onPreviewCodeBlock:undefined}/>:undefined}
-    codeBlockActions={plainCodeBlock()?undefined:canPreviewBlock()?codeBlockActionsWithCanvas:codeBlockActions}
-    renderCodeBlockAction={plainCodeBlock()?undefined:canPreviewBlock()?renderCodeBlockActionContent:undefined}
-    onCodeBlockAction={plainCodeBlock()?undefined:canPreviewBlock()?(e:TextViewCodeActionEvent)=>{
+    codeBlockActions={canPreviewBlock()?codeBlockActionsWithCanvas:codeBlockActions}
+    renderCodeBlockAction={canPreviewBlock()?renderCodeBlockActionContent:undefined}
+    onCodeBlockAction={canPreviewBlock()?(e:TextViewCodeActionEvent)=>{
       if(e.id===CODE_BLOCK_PREVIEW_ACTION_ID)p.onPreviewCodeBlock?.(e.code);
     }:undefined}
     codeBlockScrollbar={platform.desktop} tableScrollbar={platform.desktop}
@@ -1190,7 +1187,6 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
   function outgoingBody(){
     const compactBadge=()=>!!p.mobile || !p.wide;
     const hasBody=()=>outgoingText().length>0;
-    const plainCodeBlock=()=>usesAndroidPlainCodeBlock();
     return <View style={{minWidth:0,maxWidth:'100%'}}>
       <If when={leadingSkills().length>0}>
         <View style={{marginBottom:hasBody()?space.sm:0}}>
@@ -1200,11 +1196,9 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
       <If when={hasBody()}>
         <TextView testID={tid('message-outgoing-text')} selectable={!p.mobile} markdown={outgoingSkills()?.markdown??outgoingText()} options={markdownOptions} styles={markdownStyles(false,true)}
           ref={search.bind} searchMatches={search.ranges()}
-          renderCodeBlock={plainCodeBlock()?(block:TextViewCodeBlock)=>
-            <AndroidCodeBlock block={block} outgoing onPreview={p.onPreviewCodeBlock}/>:undefined}
-          codeBlockActions={plainCodeBlock()?undefined:p.onPreviewCodeBlock?codeBlockActionsWithCanvas:codeBlockActions}
-          renderCodeBlockAction={plainCodeBlock()?undefined:p.onPreviewCodeBlock?renderCodeBlockActionContent:undefined}
-          onCodeBlockAction={plainCodeBlock()?undefined:p.onPreviewCodeBlock?(e:TextViewCodeActionEvent)=>{
+          codeBlockActions={p.onPreviewCodeBlock?codeBlockActionsWithCanvas:codeBlockActions}
+          renderCodeBlockAction={p.onPreviewCodeBlock?renderCodeBlockActionContent:undefined}
+          onCodeBlockAction={p.onPreviewCodeBlock?(e:TextViewCodeActionEvent)=>{
             if(e.id===CODE_BLOCK_PREVIEW_ACTION_ID)p.onPreviewCodeBlock?.(e.code);
           }:undefined}
           codeBlockScrollbar={platform.desktop} tableScrollbar={platform.desktop}

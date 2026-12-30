@@ -247,7 +247,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
                 <View class={layoutSpace.tightGap}>
                   <Text class={`${typeClass.label} text-muted-foreground`}>远端域名</Text>
                   <AppInput variant="plain" class={fieldClass} accessibilityLabel="远端域名" placeholder="pc.example.com 或粘贴配对口令"
-                    readonly={!!p.stage} keyboardType="url" autoCapitalize="none" autoCorrect={false}
+                    readonly={!!p.stage} keyboardType="url" autoCapitalize="none" autoCorrect={false} spellCheck={false}
                     value={domain()} onChange={e=>onDomainChange(e.value)} style={fieldStyle()}/>
                 </View>
                 <View class={layoutSpace.tightGap}>
@@ -262,7 +262,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
                     </If>
                   </View>
                   <AppInput variant="plain" class={fieldClass} accessibilityLabel="六位短码或配对口令" placeholder="A7K9M2 或 avaloon1:域名#短码"
-                    readonly={!!p.stage} autoCapitalize="characters" autoCorrect={false}
+                    readonly={!!p.stage} keyboardType="ascii-capable" autoCapitalize="characters" autoCorrect={false} spellCheck={false}
                     value={code()} onChange={e=>onCodeChange(e.value)}
                     style={{...fieldStyle(),letterSpacing:code().length<=6?2:0,...codeFont,...tabular}}/>
                 </View>

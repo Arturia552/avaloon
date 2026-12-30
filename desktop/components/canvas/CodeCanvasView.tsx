@@ -6,6 +6,7 @@ import type {
   EditorBlock,EditorBounds,EditorDecoration,EditorRange,EditorRef,EditorSelection
 } from 'nsh/base';
 import {
+  buildInlineDiffLineNumbers,
   composeInlineDiffReview,
   type CanvasDiffHunk,
   type CanvasInlineEditResponse,
@@ -245,6 +246,19 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
     const session=reviewSession();
     if(!session)return null;
     return composeInlineDiffReview(session.baseContent,session.hunks,decisions());
+  });
+
+  const reviewLineLabels=computed<string[]|null>(()=>{
+    const session=reviewSession();
+    const review=composedReview();
+    if(!session || !review || review.error)return null;
+    return buildInlineDiffLineNumbers(session.baseContent,session.hunks,decisions());
+  });
+
+  const editorLineNumbers=computed<boolean|((line:number)=>string)>(()=>{
+    const labels=reviewLineLabels();
+    if(!labels)return true;
+    return (line:number)=>labels[line]??String(line+1);
   });
 
   const blockLayoutById=computed(()=>{
@@ -1010,7 +1024,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
         value={editorValue()}
         language={p.language??undefined}
         readOnly={isEditorReadOnly()}
-        lineNumbers
+        lineNumbers={editorLineNumbers()}
         softWrap={false}
         decorations={editorDecorations()}
         blocks={editorBlocks()}

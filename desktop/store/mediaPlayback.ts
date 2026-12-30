@@ -429,6 +429,7 @@ export function createAudioPlaybackController(
   let player:AudioPlayer|null=null;
   let unsubs:Array<()=>void>=[];
   let loadAbort:AbortController|null=null;
+  let playerUrlAbort:AbortController|null=null;
   let opSeq=0;
   let playerSeq=0;
   let syncSeq=0;
@@ -446,6 +447,11 @@ export function createAudioPlaybackController(
       const old=player;
       player=null;
       try{old.dispose();}catch{}
+    }
+    if(playerUrlAbort){
+      const ctrl=playerUrlAbort;
+      playerUrlAbort=null;
+      ctrl.abort();
     }
     if(!disposed)hasPlayer.set(false);
   }
@@ -625,9 +631,13 @@ export function createAudioPlaybackController(
       return;
     }
     if(loadAbort===abort)loadAbort=null;
-    if(disposed || myOp!==opSeq || abort.signal.aborted)return;
+    if(disposed || myOp!==opSeq || abort.signal.aborted){
+      abort.abort();
+      return;
+    }
 
     if(!media || !media.url){
+      abort.abort();
       releaseGlobalAudio(controllerId);
       batch(()=>{
         buffering.set(false);
@@ -642,6 +652,7 @@ export function createAudioPlaybackController(
     try{
       instance=new AudioPlayer(media.url);
     }catch(err){
+      abort.abort();
       releaseGlobalAudio(controllerId);
       const code=readErrorCode(err);
       batch(()=>{
@@ -654,6 +665,7 @@ export function createAudioPlaybackController(
 
     const myPlayerSeq=++playerSeq;
     player=instance;
+    playerUrlAbort=abort;
     hasPlayer.set(true);
     unsubs=[
       instance.on('load',ev=>{
@@ -1026,6 +1038,8 @@ export function createDialogMediaController(
       }).then(res=>{
         if(disposed || seq!==videoSeq || controller.signal.aborted)return;
         if(!res || !res.url){
+          if(activeVideoAbort===controller)activeVideoAbort=null;
+          controller.abort();
           batch(()=>{
             videoStatus.set('unavailable');
             videoUrl.set(null);
@@ -1041,6 +1055,8 @@ export function createDialogMediaController(
         });
       }).catch(err=>{
         if(disposed || seq!==videoSeq || controller.signal.aborted)return;
+        if(activeVideoAbort===controller)activeVideoAbort=null;
+        controller.abort();
         batch(()=>{
           videoStatus.set('error');
           videoUrl.set(null);
@@ -1086,6 +1102,8 @@ export function createDialogMediaController(
 
   function onVideoError(e:{message:string;code?:string}){
     if(disposed)return;
+    activeVideoAbort?.abort();
+    activeVideoAbort=null;
     batch(()=>{
       videoBuffering.set(false);
       videoUrl.set(null);

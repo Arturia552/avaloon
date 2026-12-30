@@ -25,6 +25,5 @@ export {
   type SheetDetent
 } from './Dialog';
 export * from './Primitives';
-export * from './CodeBlock';
 export * from './Prism';
 export * from './Toast';

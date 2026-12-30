@@ -336,14 +336,6 @@ pub(crate) fn resolve_cache_roots(sys: &System) -> Result<CacheRoots, JsError> {
     CacheRoots::from_dirs(cache_dir, data_dir)
 }
 
-/// Resolves `<cache_dir>/media-preview` on the JS engine thread for native media playback caching.
-pub(crate) fn resolve_media_preview_cache_dir(sys: &System) -> PathBuf {
-    resolve_cache_roots(sys)
-        .map(|roots| roots.primary)
-        .unwrap_or_else(|_| headless_cache_dir())
-        .join("media-preview")
-}
-
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     path.components().collect()
 }

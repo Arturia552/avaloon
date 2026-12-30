@@ -4,7 +4,14 @@
   "version": "0.0.18",
   "build": 60,
   "entry": "App.tsx",
-  "icon": "../desktop/icon.png",
+  "icon": {
+    "ios": "../desktop/icon.png",
+    "android": {
+      "foreground": "../assets/brand/android-adaptive-foreground.svg",
+      "background": "#26f9b9",
+      "monochrome": "../assets/brand/android-adaptive-monochrome.svg"
+    }
+  },
   "theme": "../shared/theme.json",
   "schemes": ["avaloon"],
   "fileTypes": [{"name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"]}],
@@ -13,11 +20,15 @@
   },
   "android": {
     "usesCleartextTraffic": true,
-    "permissions": ["REQUEST_INSTALL_PACKAGES", "CAMERA", "POST_NOTIFICATIONS"]
+    "permissions": ["REQUEST_INSTALL_PACKAGES", "CAMERA", "POST_NOTIFICATIONS"],
+    "features": [
+      {"name": "android.hardware.camera", "required": false},
+      {"name": "android.hardware.camera.autofocus", "required": false}
+    ]
   },
   "capabilities": {
     "application": true,
-    "fs": {"read": ["${homeDir}/Documents/Inbox", "${homeDir}/tmp/dev.avaloon.mobile-Inbox", "${homeDir}/tmp/dev.avaloon.mobile-inbox", "${cacheDir}/media-preview"]},
+    "fs": {"read": ["${homeDir}/Documents/Inbox", "${homeDir}/tmp/dev.avaloon.mobile-Inbox", "${homeDir}/tmp/dev.avaloon.mobile-inbox"]},
     "notifications": true,
     "audio": true,
     "clipboard": true,

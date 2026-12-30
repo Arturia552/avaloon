@@ -18,7 +18,7 @@ import {Message,promoteCodeBlockToCanvas} from './WorkbenchUI';
 import {DiscussionModal,type DiscussionDetail} from './components/DiscussionModal';
 import {isMessageImageAttachment,MEDIA_GRID_MAX_VISIBLE,MessageAttachments} from './components/MessageAttachments';
 import {DiscussionSummary,discussionLabels,QuestionOptions} from './components/QuestionOptions';
-import {RepoComposer} from './components/RepoComposer';
+import {RepoComposer,type ComposerDragOver} from './components/RepoComposer';
 import type {OpenPreviewFn} from './components/AttachmentPreviewDialog';
 import type {PetStore} from './store/petStore';
 import {fileUriToPath} from './store/pasteImage';
@@ -325,17 +325,47 @@ function summarizeCoordinatorError(raw:string):{title:string;detail:string}{
   return {title:brief.length>110?brief.slice(0,108)+'…':brief,detail:clean};
 }
 
+type FileDragModifiers={shift?:boolean;alt?:boolean};
+
+function wantsPathInsert(modifiers?:FileDragModifiers):boolean{
+  return Boolean(modifiers?.shift || modifiers?.alt);
+}
+
+function formatDroppedPath(path:string):string{
+  return path.includes('`')?`\`\` ${path} \`\``:`\`${path}\``;
+}
+
+function insertDroppedPaths(r:RepoStore,paths:readonly string[]){
+  const unique=[...new Set(paths.map(p=>p.trim()).filter(Boolean))];
+  if(!unique.length)return;
+  const formatted=unique.map(formatDroppedPath).join(unique.length>1?'\n':' ');
+  const prev=r.draftValue();
+  const sep=!prev?'':/\s$/.test(prev)?'':unique.length>1?'\n':' ';
+  r.setDraftValue(prev+sep+formatted,true);
+  r.focusComposer();
+}
+
 export function createComposerDrop(r:RepoStore){
-  const dragOver=signal<'file'|'code'|null>(null);
+  const dragOver=signal<ComposerDragOver>(null);
   const leave=()=>dragOver.set(null);
   return {
     dragOver,
     files:{
       onFileDragEnter:()=>dragOver.set('file'),
+      onFileDragOver:(e:{modifiers?:FileDragModifiers})=>{
+        const next:ComposerDragOver=wantsPathInsert(e?.modifiers)?'file-path':'file';
+        if(untracked(dragOver)!==next)dragOver.set(next);
+      },
       onFileDragLeave:leave,
-      onFileDrop:(e:{uris:string[]})=>{
+      onFileDrop:(e:{uris:string[];modifiers?:FileDragModifiers})=>{
         leave();
-        r.attachPaths(e.uris.map(fileUriToPath).filter(Boolean));
+        const paths=e.uris.map(fileUriToPath).filter(Boolean);
+        if(!paths.length)return;
+        if(wantsPathInsert(e?.modifiers)){
+          insertDroppedPaths(r,paths);
+          return;
+        }
+        r.attachPaths(paths);
       }
     },
     refs:{
@@ -1273,7 +1303,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
                     label="跳过验证并合并" disabled={mergeQuestionDisabled()}/>
                 </View>
               }>
-                <AppInput autoCorrect={false} accessibilityLabel="候选验证命令" placeholder="验证命令" value={testCommand()}
+                <AppInput keyboardType="ascii-capable" autoCorrect={false} spellCheck={false} accessibilityLabel="候选验证命令" placeholder="验证命令" value={testCommand()}
                   onChange={e=>commandDraft.set({key:commandKey(),text:e.value})}/>
                 <View class={cardActionRow}>
                   <Action shape="card" variant="primary" size={p.compact()?'lg':'md'} fullWidth={p.compact()} centered touch={p.compact()} label="验证通过后合并"

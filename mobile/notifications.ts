@@ -1,6 +1,7 @@
 import {batch,effect,Notifications,signal,Storage,untracked,type NotificationPermission} from 'nsh';
 import {AppSettings} from 'nsh/mobile';
 import {MobileNative} from 'avaloon-mobile-native';
+import appIcon from './notification-icon.png';
 import type {RemoteNotice} from '../shared/remote-protocol';
 import {formatAccessError,isAccessDeniedError} from '../shared/request';
 
@@ -21,11 +22,13 @@ export type NoticeViewState={
 export type NotificationsApi=Pick<typeof Notifications,'permission'|'requestPermission'|'show'|'close'|'on'>;
 export type AppSettingsApi=Pick<typeof AppSettings,'available'|'open'>;
 export type NotificationStorage=Pick<typeof Storage,'getItem'|'setItem'>;
+export type NotificationIcon=NonNullable<Parameters<NotificationsApi['show']>[0]['icon']>;
 
 export type NotificationControllerOptions={
   notifications?:NotificationsApi;
   appSettings?:AppSettingsApi;
   storage?:NotificationStorage;
+  icon?:NotificationIcon;
 };
 
 export function sessionNoticeId(target:NoticeSessionTarget):string{
@@ -43,6 +46,7 @@ export function createNotificationController(options:NotificationControllerOptio
   const api:NotificationsApi=options.notifications??Notifications;
   const settings:AppSettingsApi=options.appSettings??AppSettings;
   const storage:NotificationStorage=options.storage??Storage;
+  const icon:NotificationIcon=options.icon??appIcon;
 
   const enabled=signal(true);
   const permission=signal<NotificationPermission|null>(null);
@@ -192,7 +196,13 @@ export function createNotificationController(options:NotificationControllerOptio
     try{
       const id=sessionNoticeId(notice);
       const title=notice.title.trim() || 'Avaloon';
-      return Boolean(await api.show({id,title,body:notice.body}));
+      return Boolean(await api.show({
+        id,
+        title,
+        body:notice.body,
+        icon,
+        actions:[{id:'open',label:'打开会话'}]
+      }));
     }catch(err){
       if(isAccessDeniedError(err)){
         if(!closed)accessError.set(formatAccessError(err));
@@ -215,10 +225,10 @@ export function createNotificationController(options:NotificationControllerOptio
     }
   }
 
-  function onPress(listener:(id:string)=>void):()=>void{
+  function onPress(listener:(id:string,action?:string)=>void):()=>void{
     try{
       return api.on('press',event=>{
-        if(!closed && event?.id)listener(event.id);
+        if(!closed && event?.id)listener(event.id,event.action??undefined);
       });
     }catch(err){
       if(isAccessDeniedError(err) && !closed){

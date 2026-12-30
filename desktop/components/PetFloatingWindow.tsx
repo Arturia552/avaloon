@@ -1146,6 +1146,7 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
     closable
     closeOnPress={false}
     closeOnEscape
+    smoothWheel
     workspaces="all"
     defaultPosition={miniWhisperBounds().origin}
     defaultSize={miniWhisperBounds().size}

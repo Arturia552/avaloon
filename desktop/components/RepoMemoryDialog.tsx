@@ -510,7 +510,7 @@ function RepoMemoryDialogContent(p:{
           </View>
           <View class="flex-1 gap-1" style={{minWidth:180}}>
             <Text class="text-foreground" style={dialogStyles.label}>标签（可选，逗号或空格分隔）</Text>
-            <AppInput autoCorrect={false} accessibilityLabel="记忆标签" placeholder="例如 sqlite, api, mobile"
+            <AppInput autoCorrect={false} spellCheck={false} accessibilityLabel="记忆标签" placeholder="例如 sqlite, api, mobile"
               readonly={busy()}
               value={formTags()} onChange={e=>formTags.set(e.value)}/>
           </View>

@@ -70,8 +70,12 @@ const terminalWorkbench=Workbench as typeof Workbench & TerminalWorkbench;
 function readActiveTerminals():number{
   return typeof terminalWorkbench.activeTerminals==='function'?terminalWorkbench.activeTerminals():0;
 }
-function bindNotificationPress(onPress:()=>void):()=>void{
-  try{return Notifications.on('press',onPress);}
+function bindNotificationPress(onPress:(event:{id:string;action?:string})=>void):()=>void{
+  try{
+    return Notifications.on('press',event=>{
+      onPress({id:event.id,action:event.action??undefined});
+    });
+  }
   catch{return ()=>{};}
 }
 
@@ -237,13 +241,19 @@ function App(){
     return await notificationRequest;
   }
 
-  async function notifyTrayAttention(id:string,title:string,body:string){
+  async function notifyTrayAttention(id:string,title:string,body:string,actions?:Array<{id:string;label:string}>){
     try{
       const permission=await ensureNotificationPermission(true);
       if(disposed)return;
       if(permission==='granted'){
         missedTrayNotice=false;
-        await Notifications.show({id,title,body});
+        await Notifications.show({
+          id,
+          title,
+          body,
+          icon:appIcon,
+          ...(actions?.length?{actions}:{})
+        });
       }else if(permission==='denied'){
         missedTrayNotice=true;
       }
@@ -293,13 +303,15 @@ function App(){
   const stops=[
     Application.on('reopen',trayCtrl.reopen),
     Application.on('secondInstance',trayCtrl.reopen),
-    bindNotificationPress(trayCtrl.reopen),
+    bindNotificationPress(event=>{
+      if(!event.action || event.action==='open')trayCtrl.reopen();
+    }),
     Workbench.on('remote',()=>void trayCtrl.refreshRemote().catch(()=>{})),
     Workbench.on('change',topic=>{
       const pet=untracked(petStore);
       if(topic==='attention' && !window?.state()?.focused){
         if(window)window.requestAttention();
-        else void notifyTrayAttention('avaloon-attention','Avaloon','会话有新结果待查看。');
+        else void notifyTrayAttention('avaloon-attention','Avaloon','会话有新结果待查看。',[{id:'open',label:'查看结果'}]);
         showFloatingAttention({
           title:'会话有新进展',
           body:'后台任务已完成或等待你的确认，点此唤回工作台。',
@@ -311,7 +323,7 @@ function App(){
         const pcId=topic.startsWith('peer:')?topic.slice(5,topic.lastIndexOf(':')):'';
         const label=pcId?(trayCtrl.peerNames.get(pcId)||pcId):'其他 PC';
         if(window)window.requestAttention();
-        else void notifyTrayAttention('avaloon-peer-attention','Avaloon - 跨机待办',label+' 有会话待确认或审查。');
+        else void notifyTrayAttention('avaloon-peer-attention','Avaloon - 跨机待办',label+' 有会话待确认或审查。',[{id:'open',label:'查看跨机待办'}]);
         showFloatingAttention({
           title:'跨机待办提醒',
           body:label+' 有会话待确认或审查。',
@@ -433,7 +445,7 @@ function App(){
           floatingAttention.set(null);
         }
       }}
-      id="main" title="Avaloon" titleBar={{style:'hidden',height:36}} minSize={{width:380,height:420}} defaultSize={{width:1180,height:780}} restoreBounds>
+      id="main" title="Avaloon" titleBar={{style:'hidden',height:36}} minSize={{width:380,height:420}} defaultSize={{width:1180,height:780}} restoreBounds smoothWheel>
       <MotionScope active={()=>trayCtrl.visible() && !mainMinimized()}>
         <View class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0}}>
           <TitleBar testID="app-titlebar" class="items-center bg-sidebar" style={{minHeight:36}}>

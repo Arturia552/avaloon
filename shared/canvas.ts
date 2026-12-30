@@ -1658,3 +1658,60 @@ export function composeInlineDiffReview(
       : []
   };
 }
+
+function countCanvasLines(content:string):number{
+  if(!content.length)return 0;
+  let count=1;
+  for(let i=content.indexOf('\n');i>=0;i=content.indexOf('\n',i+1))count++;
+  return count;
+}
+
+export function buildInlineDiffLineNumbers(
+  baseContent:string,
+  hunks:readonly CanvasDiffHunk[],
+  decisions:readonly InlineDiffDecision[]
+):string[]{
+  const baseTotal=countCanvasLines(baseContent);
+  const labels:string[]=[];
+  let baseCursor=0;
+
+  for(let idx=0;idx<hunks.length;idx++){
+    const hunk=hunks[idx];
+    const decision:InlineDiffDecision=decisions[idx]??'pending';
+    const baseStart=Number.isFinite(hunk.baseStartLine)?Math.max(0,Math.trunc(hunk.baseStartLine)):0;
+    const baseEnd=Number.isFinite(hunk.baseEndLine)?Math.max(0,Math.trunc(hunk.baseEndLine)):0;
+    const rawStart=Math.min(Math.max(0,baseStart-1),baseTotal);
+    const rawEnd=baseEnd<baseStart
+      ? rawStart
+      : Math.max(rawStart,Math.min(baseEnd,baseTotal));
+    const hunkBaseStart=Math.max(rawStart,baseCursor);
+    const hunkBaseEnd=Math.max(rawEnd,hunkBaseStart);
+
+    for(let lineIdx=baseCursor;lineIdx<hunkBaseStart;lineIdx++){
+      labels.push(String(lineIdx+1));
+    }
+
+    if(decision==='pending'){
+      for(let i=0;i<hunk.addedLines.length;i++){
+        labels.push(`+${labels.length+1}`);
+      }
+    }else if(decision==='accepted'){
+      for(let i=0;i<hunk.addedLines.length;i++){
+        labels.push(String(labels.length+1));
+      }
+    }else{
+      const restoredStart=baseStart>0?baseStart:hunkBaseStart+1;
+      for(let i=0;i<hunk.removedLines.length;i++){
+        labels.push(String(restoredStart+i));
+      }
+    }
+
+    baseCursor=hunkBaseEnd;
+  }
+
+  for(let lineIdx=baseCursor;lineIdx<baseTotal;lineIdx++){
+    labels.push(String(lineIdx+1));
+  }
+
+  return labels;
+}

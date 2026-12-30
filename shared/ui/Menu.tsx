@@ -39,6 +39,7 @@ export interface AppMenuProps{
   offset?:number;
   margin?:number;
   minWidth?:number;
+  header?:JSX.Element;
   trigger:JSX.Element;
   children:JSX.Element;
 }
@@ -57,6 +58,7 @@ export function AppMenu(p:AppMenuProps){
     popupStyle={menuSurface(p.minWidth??184)}
     popupStartingStyle={edgeStyle()}
     popupEndingStyle={edgeStyle()}
+    header={p.header}
     trigger={p.trigger}>
     <View class={layoutSpace.tightGap}>{p.children}</View>
   </Menu>;
@@ -67,6 +69,7 @@ export interface AppContextMenuProps{
   minWidth?:number;
   class?:string;
   style?:ViewStyle;
+  header?:JSX.Element;
   trigger:JSX.Element;
   children:JSX.Element;
 }
@@ -87,6 +90,7 @@ export function AppContextMenu(p:AppContextMenuProps){
     popupStyle={menuSurface(p.minWidth??164)}
     popupStartingStyle={edgeStyle()}
     popupEndingStyle={edgeStyle()}
+    header={p.header}
     trigger={p.trigger}>
     <View class={layoutSpace.tightGap}>{p.children}</View>
   </ContextMenu>;

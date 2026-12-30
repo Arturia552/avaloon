@@ -46,6 +46,88 @@ write('assets/brand/avaloon.svg',`<svg xmlns="http://www.w3.org/2000/svg" viewBo
   </g>
 </svg>`);
 
+const adaptiveTransform='translate(26.481 20.855) scale(0.05115)';
+const parseBrandSubpaths=d=>{
+  const tokens=d.match(/[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)/g)??[];
+  const subpaths=[];
+  let i=0,cx=0,cy=0,sx=0,sy=0,cur=null;
+  const num=()=>Number(tokens[i++]);
+  while(i<tokens.length){
+    const cmd=tokens[i++];
+    if(cmd==='M'){
+      cx=num();cy=num();sx=cx;sy=cy;
+      cur={start:[cx,cy],segs:[]};
+      subpaths.push(cur);
+      while(i<tokens.length&&!/[a-zA-Z]/.test(tokens[i])){const x=num(),y=num();cur.segs.push(['L',cx,cy,x,y]);cx=x;cy=y;}
+    }else if(cmd==='L'){
+      while(i<tokens.length&&!/[a-zA-Z]/.test(tokens[i])){const x=num(),y=num();cur.segs.push(['L',cx,cy,x,y]);cx=x;cy=y;}
+    }else if(cmd==='Q'){
+      while(i<tokens.length&&!/[a-zA-Z]/.test(tokens[i])){const x1=num(),y1=num(),x2=num(),y2=num();cur.segs.push(['Q',cx,cy,x1,y1,x2,y2]);cx=x2;cy=y2;}
+    }else if(cmd==='C'){
+      while(i<tokens.length&&!/[a-zA-Z]/.test(tokens[i])){const x1=num(),y1=num(),x2=num(),y2=num(),x3=num(),y3=num();cur.segs.push(['C',cx,cy,x1,y1,x2,y2,x3,y3]);cx=x3;cy=y3;}
+    }else if(cmd==='Z'||cmd==='z'){
+      if(cx!==sx||cy!==sy)cur.segs.push(['L',cx,cy,sx,sy]);
+      cx=sx;cy=sy;
+    }else throw new Error('Unsupported brand path command: '+cmd);
+  }
+  return subpaths;
+};
+const subpathSignedArea=sp=>{
+  const pts=[sp.start];
+  for(const s of sp.segs){
+    if(s[0]==='L')pts.push([s[3],s[4]]);
+    else if(s[0]==='Q'){
+      for(let k=1;k<=24;k++){const t=k/24,u=1-t;pts.push([u*u*s[1]+2*u*t*s[3]+t*t*s[5],u*u*s[2]+2*u*t*s[4]+t*t*s[6]]);}
+    }else if(s[0]==='C'){
+      for(let k=1;k<=24;k++){const t=k/24,u=1-t;pts.push([u*u*u*s[1]+3*u*u*t*s[3]+3*u*t*t*s[5]+t*t*t*s[7],u*u*u*s[2]+3*u*u*t*s[4]+3*u*t*t*s[6]+t*t*t*s[8]]);}
+    }
+  }
+  let area=0;
+  for(let i=0;i<pts.length;i++){const [x0,y0]=pts[i],[x1,y1]=pts[(i+1)%pts.length];area+=x0*y1-x1*y0;}
+  return area/2;
+};
+const toCutoutPath=d=>parseBrandSubpaths(d).map(sp=>{
+  const rev=subpathSignedArea(sp)>0;
+  const segs=rev?[...sp.segs].reverse():sp.segs;
+  const last=sp.segs[sp.segs.length-1];
+  const start=rev?(last[0]==='L'?[last[3],last[4]]:last[0]==='Q'?[last[5],last[6]]:[last[7],last[8]]):sp.start;
+  let out=`M${start[0]} ${start[1]}`;
+  for(const s of segs){
+    if(!rev)out+=s[0]==='L'?`L${s[3]} ${s[4]}`:s[0]==='Q'?`Q${s[3]} ${s[4]} ${s[5]} ${s[6]}`:`C${s[3]} ${s[4]} ${s[5]} ${s[6]} ${s[7]} ${s[8]}`;
+    else out+=s[0]==='L'?`L${s[1]} ${s[2]}`:s[0]==='Q'?`Q${s[3]} ${s[4]} ${s[1]} ${s[2]}`:`C${s[5]} ${s[6]} ${s[3]} ${s[4]} ${s[1]} ${s[2]}`;
+  }
+  return out+'Z';
+}).join('');
+const monoCutouts=`${toCutoutPath(brand.eyes)} ${toCutoutPath(brand.nose)}`;
+
+write('assets/brand/android-adaptive-foreground.svg',`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="432" height="432" fill="#0d1019">
+  <title>Avaloon</title>
+  <g transform="${adaptiveTransform}">
+    <path d="${brand.body}"/>
+    <path d="${brand.tail}" fill="none" stroke="#0d1019" stroke-width="89" stroke-linecap="round"/>
+    <path d="${brand.head} ${brand.whiskers}"/>
+    <path fill="#4ce9c4" d="${brand.nose}"/>
+    <path fill="#4ce9c4" d="${brand.eyes}"/>
+    <g transform="rotate(13 426 355)">
+      <ellipse cx="426" cy="354" rx="13" ry="35"/>
+      <ellipse cx="583" cy="355" rx="9" ry="28"/>
+    </g>
+  </g>
+</svg>`);
+
+write('assets/brand/android-adaptive-monochrome.svg',`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="432" height="432" fill="#ffffff">
+  <title>Avaloon</title>
+  <g transform="${adaptiveTransform}">
+    <path d="${brand.body}"/>
+    <path d="${brand.tail}" fill="none" stroke="#ffffff" stroke-width="89" stroke-linecap="round"/>
+    <path d="${brand.head} ${brand.whiskers} ${monoCutouts}"/>
+    <g transform="rotate(13 426 355)">
+      <ellipse cx="426" cy="354" rx="13" ry="35"/>
+      <ellipse cx="583" cy="355" rx="9" ry="28"/>
+    </g>
+  </g>
+</svg>`);
+
 write('assets/brand/core.svg',`<svg xmlns="http://www.w3.org/2000/svg" viewBox="-100 -100 200 200">
   <title>Avaloon AI</title>
   <style>

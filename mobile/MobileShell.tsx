@@ -213,7 +213,10 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     void open(url).catch(e=>{message.set(formatAccessError(e));hapticNotify('error');});
   }
   const stopLinks=UrlScheme.on('open',event=>openLink(event.url));
-  const stopNotices=notifications.onPress(openLink);
+  const stopNotices=notifications.onPress((id,action)=>{
+    if(action && action!=='open')return;
+    openLink(id);
+  });
   const stopBack=BackHandler.on('press',()=>{
     if(apk?.prompt()){void apk.dismiss();return true;}
     if(appSettings()){appSettings.set(false);return true;}
@@ -291,9 +294,8 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
         if(existing)await existing.then(cache=>cache.discard()).catch(()=>{});
         await MobileNative.clearOfflineCache(binding.pc).catch(()=>{});
         const prefixes=['mobile-draft/','mobile-layout/'].map(k=>k+binding.pc+'/');
-        for(const k of await Storage.keys()){
-          if(k==='mobile-cache/'+binding.pc || prefixes.some(prefix=>k.startsWith(prefix)))await Storage.removeItem(k);
-        }
+        const keysToDelete=(await Storage.keys()).filter(k=>k==='mobile-cache/'+binding.pc || prefixes.some(prefix=>k.startsWith(prefix)));
+        await Promise.all(keysToDelete.map(k=>Storage.removeItem(k)));
       })().finally(()=>{
         if(clearing.get(binding.pc)===cleanupTask)clearing.delete(binding.pc);
       });

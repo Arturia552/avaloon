@@ -1,4 +1,4 @@
-import {Animated,batch,cleanup,colorScheme,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type GestureResponderEvent,type JSX,type PressEvent,type ViewStyle} from 'nsh';
+import {Animated,batch,cleanup,colorScheme,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type JSX,type PressEvent,type ViewStyle} from 'nsh';
 import {Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,Button,Tab} from 'nsh/base';
 import {
   Action,AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,AppTabs,Glyph,IconButton,MotionScope,Spinner,StatusDot,
@@ -1210,37 +1210,9 @@ export function RepoSidebar(p:{
     transitionTimingFunction:easeOutCurve
   });
 
-  let touchX=0,touchY=0;
-  let sessionTapCancelled=false;
   const sessionsActive=()=>!isMobile || (p.visible() && lifecycle()==='active');
   const railHidden=()=>p.railCollapsed() || !sessionsActive();
   const mobileTap=isMobile?createMobileSessionTap(sessionsActive):undefined;
-  function cancelSessionTap(){
-    sessionTapCancelled=true;
-    mobileTap?.cancel();
-  }
-  function trackSessionTouch(e:GestureResponderEvent){
-    if(e.touches.length>1 || Math.hypot(e.pageX-touchX,e.pageY-touchY)>=8)cancelSessionTap();
-  }
-  const sessionTouchHandlers=platform.desktop?{}:{
-    onTouchStartCapture(e:GestureResponderEvent){
-      mobileTap?.cancel();
-      touchX=e.pageX;
-      touchY=e.pageY;
-      // Workaround (upstream longbridge/nsh): a cancelled scroll/pan touch gesture can still dispatch onPress after touch end.
-      sessionTapCancelled=e.touches.length>1;
-    },
-    onTouchMoveCapture:trackSessionTouch,
-    onTouchEndCapture:trackSessionTouch,
-    onTouchCancelCapture:cancelSessionTap,
-    onScrollDragStart:cancelSessionTap
-  };
-
-  function sessionPress(select:()=>void){
-    return ()=>{
-      if(!sessionTapCancelled)select();
-    };
-  }
 
   function openRepoReq(root:string,rid:string){
     if(!sessionsActive())return;
@@ -1262,7 +1234,7 @@ export function RepoSidebar(p:{
       disabled={!sessionsActive()}
       searchHit={searchHit?.()}
       searchTokens={searchTokens()}
-      onPressDown={sessionPress(()=>mobileTap!.begin(key()))}
+      onPressDown={()=>mobileTap!.begin(key())}
       onPress={e=>{if(mobileTap!.accept(key(),e.clickCount))openRepoReq(root(),rid());}}/>;
   }
 
@@ -2020,7 +1992,7 @@ export function RepoSidebar(p:{
                 dotTestID={'sidebar-active-dot-'+rid()+'-'+entry().tone}
                 current={r().activeRepo()===root() && r().requirement()===rid()}
                 disabled={!sessionsActive()}
-                onPressDown={sessionPress(()=>mobileTap!.begin(key()))}
+                onPressDown={()=>mobileTap!.begin(key())}
                 onPress={e=>{if(mobileTap!.accept(key(),e.clickCount))openRepoReq(root(),rid());}}/>;
               return renderPhoneSessionMenu(root,req,row(),{
                 tone:()=>entry().tone,
@@ -2080,7 +2052,8 @@ export function RepoSidebar(p:{
             </If>
           </View>
         </If>
-        <AppScroll class="flex-1" {...sessionTouchHandlers}
+        <AppScroll class="flex-1"
+          onScrollDragStart={isMobile?()=>mobileTap?.cancel():undefined}
           scrollValue={phone() && !reduceMotion()?phoneHeaderMotion?.scrollY:undefined}
           scrollbarInset={phone()?{top:phoneTopOverlayHeight(),bottom:phoneBottomOverlayHeight()}:undefined}
           keyboardShouldPersistTaps={phone()?'handled':undefined}
@@ -2127,12 +2100,12 @@ export function RepoSidebar(p:{
                               };
                               return <Button testID={'inbox-item-'+item().pcId+'-'+item().requirementId}
                                 accessibilityLabel={a11yLabel()}
-                                onPress={sessionPress(()=>{
+                                onPress={()=>{
                                   const cur=item();
                                   hapticSelection();
                                   p.onCloseDrawer();
                                   void peerStore.selectMachineRequirement(cur.pcId,cur.root,cur.requirementId);
-                                })}
+                                }}
                                 class={'w-full flex-row items-center px-2 py-1 rounded-lg bg-transparent hover:bg-muted/65 active:bg-accent '+focusRingClass}
                                 activeStyle={pressScale()}
                                 style={{minWidth:0,...pressTransition()}}>
@@ -2321,13 +2294,13 @@ export function RepoSidebar(p:{
                                       const att=attention();
                                       return att?`${title()} · ${attentionTooltipText(att)}`:title();
                                     };
-                                    const openFedReq=sessionPress(()=>{
+                                    const openFedReq=()=>{
                                       const cur=item();
                                       hapticSelection();
                                       p.onCloseDrawer();
                                       const terms=platform.desktop && searchTokens().length?searchTokens():undefined;
                                       void peerStore.selectMachineRequirement(machineId,root,cur.id,terms);
-                                    });
+                                    };
                                     const row=()=><View class="relative" style={{minWidth:0}}>
                                       <Button testID={'fed-req-'+machineId+'-'+rid()}
                                         accessibilityLabel={a11yLabel()}
@@ -2659,7 +2632,7 @@ export function RepoSidebar(p:{
                               return att?estimateAttentionPillClearance(att.badge):0;
                             };
                             const hit=()=>localSearchHits()?.get(rowKey());
-                            const openLocalReq=sessionPress(()=>openRepoReq(root,rid()));
+                            const openLocalReq=()=>openRepoReq(root,rid());
                             const row=()=><View class={isMobile?undefined:'relative'} style={isMobile?undefined:{minWidth:0}}
                               onFocusIn={()=>focusedReqId.set(rowKey())}
                               onFocusOut={()=>{const k=rowKey();if(focusedReqId()===k)focusedReqId.set(null);}}>

@@ -17,6 +17,7 @@ import {parseCodeReferenceTarget} from '../store/diffReference';
 import {isRequirementActive,type NativeDiscussMode,type RepoStore} from '../store/repoStore';
 
 export type SelectedOption={index:number;label:string};
+export type ComposerDragOver='code'|'file'|'file-path'|null;
 
 export function formatOptionReply(options:string[],note:string){
   const picked=options.length>1?options.map(label=>'- '+label).join('\n'):(options[0]??'');
@@ -104,7 +105,7 @@ export function RepoComposer(p:{
   bottomInset?:()=>number;
   agentSheetOpen?:Signal<boolean>;
   optionsSheetOpen?:Signal<boolean>;
-  dragOver?:()=>'code'|'file'|null;
+  dragOver?:()=>ComposerDragOver;
   autoFocusRequest?:()=>number;
   autoFocusBlocked?:()=>boolean;
   onAutoFocusHandled?:(id:number)=>void;
@@ -348,6 +349,12 @@ export function RepoComposer(p:{
   const bottomInset=()=>p.bottomInset?.()??0;
   const composerBusy=()=>isRequirementActive(req()?.state) || r.interrupting() || r.discussing();
   const isDragOver=()=>!!p.dragOver?.();
+  const dragOverLabel=()=>{
+    const kind=p.dragOver?.();
+    if(kind==='code')return '松开引用代码';
+    if(kind==='file-path')return '松开仅插入路径引用';
+    return '松开添加附件（按住 Shift 仅插入路径）';
+  };
   const composerLit=()=>editing() || isDragOver();
 
   const rawSkillToken=computed(()=>{
@@ -757,7 +764,7 @@ export function RepoComposer(p:{
             : (!reduceMotion()?{transitionProperty:'border-color, background-color',transitionDuration:motion.fast,transitionTimingFunction:easeOutCurve}:{}))
         }}>
         <If when={isDragOver()}>
-          <Text class={`${typeClass.label} text-ring px-2`}>{p.dragOver?.()==='code'?'松开引用代码':'松开添加附件'}</Text>
+          <Text class={`${typeClass.label} text-ring px-2`}>{dragOverLabel()}</Text>
         </If>
         <If when={mobileTrayCollapsed()} else={(()=>{
           const trayBody=()=><>

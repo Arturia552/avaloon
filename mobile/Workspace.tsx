@@ -669,6 +669,21 @@ export function createWorkspaceConnection(options:{
         return {mime:preview.mime,dataUrl} as T;
       }
     }
+    if(isMediaRoute && value && typeof value==='object'){
+      const media=value as {mime?:unknown;bytes?:unknown;name?:unknown;blob?:unknown};
+      if(typeof media.mime==='string' && media.blob instanceof Blob){
+        const url=trackPreviewUrl(URL.createObjectURL(media.blob));
+        const bytes=typeof media.bytes==='number' && Number.isFinite(media.bytes) && media.bytes>=0
+          ? media.bytes
+          : media.blob.size;
+        return {
+          mime:media.mime,
+          bytes,
+          ...(typeof media.name==='string' && media.name?{name:media.name}:{}),
+          url
+        } as T;
+      }
+    }
     if(isPetState && cache && (options.remoteClient || !cache.nativeInstance)){
       void cache.remember(route,body,value,{deferPersist:true}).catch(()=>{});
     }

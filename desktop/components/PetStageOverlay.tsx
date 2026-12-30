@@ -120,14 +120,27 @@ export function PetStageOverlay(p:PetStageOverlayProps){
   let dragStartY=0;
   let orbDragStartX=0;
   let orbDragStartY=0;
+  let fileDragActive=false;
   let disposed=false;
-  cleanup(()=>{disposed=true;});
+  cleanup(()=>{
+    disposed=true;
+    if(fileDragActive){
+      fileDragActive=false;
+      p.store.setPointer(0,0,false);
+    }
+  });
 
   const isSuspended=computed(()=>Boolean(p.suspended?.()));
   const active=computed(()=>p.store.visible() && !isSuspended());
   const motionPaused=computed(()=>!active() || !isMotionLifecycleActive() || !isMotionActive());
   const isMobile=!platform.desktop;
   const spriteMetrics=computed(()=>getPetSpriteMetrics({isMobile}));
+
+  effect(()=>{
+    if(!active() && (untracked(feedHover) || fileDragActive)){
+      resetFileDragHover();
+    }
+  });
 
   effect(()=>{
     const w=stageWidth();
@@ -284,8 +297,33 @@ export function PetStageOverlay(p:PetStageOverlayProps){
     void p.store.feed(payload);
   }
 
+  function handleFileDragEnter(){
+    fileDragActive=true;
+    if(!untracked(feedHover))feedHover.set(true);
+  }
+
+  function handleFileDragOver(e:{position:{x:number;y:number}}){
+    fileDragActive=true;
+    if(!untracked(feedHover))feedHover.set(true);
+    const f=untracked(p.store.frame);
+    const m=untracked(spriteMetrics);
+    const stageX=f.x-m.hitboxW*0.5+e.position.x;
+    const stageY=f.y-m.hitboxH+m.hitboxBottomOffset+e.position.y;
+    if(Number.isFinite(stageX) && Number.isFinite(stageY)){
+      p.store.setPointer(stageX,stageY,true);
+    }
+  }
+
+  function resetFileDragHover(){
+    if(untracked(feedHover))feedHover.set(false);
+    if(fileDragActive){
+      fileDragActive=false;
+      p.store.setPointer(0,0,false);
+    }
+  }
+
   function handleFileDrop(e:{uris:string[];links:string[];files:{name:string;type:string;size:number}[]}){
-    feedHover.set(false);
+    resetFileDragHover();
     const firstFile=e.files[0];
     const firstUri=e.uris[0];
     const firstLink=e.links[0];
@@ -444,8 +482,9 @@ export function PetStageOverlay(p:PetStageOverlayProps){
         onDragEnter={()=>{feedHover.set(true);}}
         onDragLeave={()=>{feedHover.set(false);}}
         onDrop={e=>handleDropValue(e.value)}
-        onFileDragEnter={()=>{feedHover.set(true);}}
-        onFileDragLeave={()=>{feedHover.set(false);}}
+        onFileDragEnter={handleFileDragEnter}
+        onFileDragOver={handleFileDragOver}
+        onFileDragLeave={resetFileDragHover}
         onFileDrop={handleFileDrop}
         {...panResponder.panHandlers}
         style={{

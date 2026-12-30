@@ -247,7 +247,7 @@ export function TokenCost(p:{
               <Each of={activeFields()} key={field=>field.key}>{field=>
                 <View class="flex-1 gap-1" style={{minWidth:90}}>
                   <Text class={captionClass}>{field().label}</Text>
-                  <AppInput autoCorrect={false} accessibilityLabel={row().label+' '+field().label+'单价'} readonly={saving()}
+                  <AppInput autoCorrect={false} spellCheck={false} accessibilityLabel={row().label+' '+field().label+'单价'} readonly={saving()}
                     value={draft()[field().key]} onChange={e=>draft.set({...draft(),[field().key]:e.value})}/>
                 </View>
               }</Each>

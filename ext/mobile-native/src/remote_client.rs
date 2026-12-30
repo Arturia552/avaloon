@@ -19,14 +19,11 @@ use nsh_core::{
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 use tokio::{
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
@@ -52,8 +49,6 @@ type WsSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const MEDIA_RPC_TIMEOUT: Duration = Duration::from_secs(180);
-const MEDIA_PREVIEW_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
-const MEDIA_PREVIEW_CACHE_MAX_FILES: usize = 32;
 const LAN_PAIR_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const LAN_AUTH_TIMEOUT: Duration = Duration::from_millis(2_500);
 const PAIRING_SILENCE_TIMEOUT: Duration = Duration::from_secs(DISCONNECT_SECS);
@@ -422,6 +417,12 @@ pub enum RpcReplyValue {
         mime: String,
         data: nsh_core::ImageData,
     },
+    /// Native `ImageData`-backed audio/video preview delivered as `{ mime, bytes, blob }` (zero JS-heap copy).
+    MediaPreview {
+        mime: String,
+        bytes: i64,
+        data: nsh_core::ImageData,
+    },
     /// Raw binary payload for non-preview binary RPC responses.
     Binary(Vec<u8>),
 }
@@ -452,6 +453,29 @@ impl Ret for RpcReplyValue {
                 }
                 Ok(obj)
             }
+            Self::MediaPreview { mime, bytes, data } => {
+                let obj = JsOwned::new(host, host.new_object()?);
+                let mime_val = JsOwned::new(host, host.new_string(&mime)?);
+                host.set_field(obj.get().raw(), "mime", mime_val.into_raw())?;
+                let bytes_val = JsOwned::new(host, host.new_number(bytes as f64));
+                host.set_field(obj.get().raw(), "bytes", bytes_val.into_raw())?;
+                match host.new_blob(&data, &mime) {
+                    Ok(blob_raw) => {
+                        let blob = JsOwned::new(host, blob_raw);
+                        host.set_field(obj.get().raw(), "blob", blob.into_raw())?;
+                    }
+                    Err(err) => {
+                        if data.bytes().len() > crate::MAX_ATTACHMENT_BYTES {
+                            return Err(err);
+                        }
+                        let data_url =
+                            format!("data:{mime};base64,{}", base64_encode(data.bytes()));
+                        let url_val = JsOwned::new(host, host.new_string(&data_url)?);
+                        host.set_field(obj.get().raw(), "url", url_val.into_raw())?;
+                    }
+                }
+                Ok(obj)
+            }
         }
     }
 }
@@ -467,76 +491,18 @@ fn rpc_timeout_for(route: &str, payload_bytes: usize) -> Duration {
     }
 }
 
-fn media_path_to_file_url(path: &Path) -> Result<String, JsError> {
-    let resolved = fs::canonicalize(path)
-        .or_else(|_| std::path::absolute(path))
-        .map_err(|e| js_err(format!("解析媒体缓存路径失败: {e}")))?;
-    #[cfg(windows)]
-    let normalized = {
-        let raw = resolved.to_string_lossy();
-        if let Some(stripped) = raw.strip_prefix(r"\\?\")
-            && !stripped.starts_with(r"UNC\")
-        {
-            PathBuf::from(stripped)
-        } else {
-            resolved
-        }
-    };
-    #[cfg(not(windows))]
-    let normalized = resolved;
-    url::Url::from_file_path(&normalized)
-        .map(String::from)
-        .map_err(|()| js_err("无法构造媒体文件 URL"))
+struct PayloadSlice {
+    buf: Vec<u8>,
+    offset: usize,
 }
 
-fn prune_media_preview_cache(cache_dir: &Path, keep: &Path) {
-    let Ok(entries) = fs::read_dir(cache_dir) else {
-        return;
-    };
-    let keep_name = keep.file_name().map(std::ffi::OsStr::to_os_string);
-    let mut keep_bytes = fs::metadata(keep).map_or(0, |meta| meta.len());
-    let mut keep_seen = false;
-    let mut candidates: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() || file_type.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(".tmp") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if keep_name.as_ref().is_some_and(|k| k == &name) {
-            keep_bytes = meta.len();
-            keep_seen = true;
-            continue;
-        }
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        candidates.push((entry.path(), meta.len(), modified));
-    }
-    candidates.sort_by_key(|(_, _, modified)| *modified);
-    let mut total_bytes = keep_bytes
-        .saturating_add(candidates.iter().map(|(_, len, _)| *len).sum::<u64>());
-    let mut total_files = usize::from(keep_seen).saturating_add(candidates.len());
-    for (path, len, _) in candidates {
-        if total_bytes <= MEDIA_PREVIEW_CACHE_MAX_BYTES
-            && total_files <= MEDIA_PREVIEW_CACHE_MAX_FILES
-        {
-            break;
-        }
-        if fs::remove_file(&path).is_ok() {
-            total_bytes = total_bytes.saturating_sub(len);
-            total_files = total_files.saturating_sub(1);
-        }
+impl AsRef<[u8]> for PayloadSlice {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[self.offset..]
     }
 }
 
-fn persist_binary_media_preview(cache_dir: &Path, payload: &[u8]) -> Result<Value, JsError> {
+fn parse_binary_media_preview(payload: Vec<u8>) -> Result<RpcReplyValue, JsError> {
     if payload.len() < 2 {
         return Err(js_err_code("ERR_INVALID_ARGUMENT", "媒体数据无效"));
     }
@@ -546,53 +512,25 @@ fn persist_binary_media_preview(cache_dir: &Path, payload: &[u8]) -> Result<Valu
     }
     let mime = std::str::from_utf8(&payload[1..1 + mime_len])
         .map_err(|_| js_err_code("ERR_INVALID_ARGUMENT", "媒体数据无效"))?;
-    let ext = crate::media_ext_for_mime(mime)
-        .ok_or_else(|| js_err_code("ERR_INVALID_ARGUMENT", "文件不是音视频"))?;
-    let raw_bytes = &payload[1 + mime_len..];
-    if raw_bytes.is_empty() || raw_bytes.len() > crate::MAX_MEDIA_ATTACHMENT_BYTES {
+    if crate::media_ext_for_mime(mime).is_none() {
+        return Err(js_err_code("ERR_INVALID_ARGUMENT", "文件不是音视频"));
+    }
+    let offset = 1 + mime_len;
+    let raw_len = payload.len() - offset;
+    if raw_len == 0 || raw_len > crate::MAX_MEDIA_ATTACHMENT_BYTES {
         return Err(js_err_code("ERR_INVALID_ARGUMENT", "媒体附件大小无效"));
     }
-    let full_hex = avaloon_protocol::sha256_hex(raw_bytes);
-    let key = &full_hex[..32];
-    fs::create_dir_all(cache_dir)
-        .map_err(|e| js_err_code("ERR_STORAGE_UNAVAILABLE", format!("创建媒体缓存目录失败: {e}")))?;
-    let target = cache_dir.join(format!("{key}.{ext}"));
-    let expected_len = u64::try_from(raw_bytes.len())
+    let bytes = i64::try_from(raw_len)
         .map_err(|_| js_err_code("ERR_INVALID_ARGUMENT", "媒体附件大小无效"))?;
-    let already_cached = fs::symlink_metadata(&target).is_ok_and(|meta| {
-        !meta.file_type().is_symlink() && meta.is_file() && meta.len() == expected_len
-    });
-    if already_cached {
-        if let Ok(file) = fs::OpenOptions::new().write(true).open(&target) {
-            let _ = file.set_modified(SystemTime::now());
-        }
-    } else {
-        let mut temp = tempfile::NamedTempFile::new_in(cache_dir).map_err(|e| {
-            js_err_code("ERR_STORAGE_UNAVAILABLE", format!("写入媒体缓存失败: {e}"))
-        })?;
-        temp.write_all(raw_bytes).map_err(|e| {
-            js_err_code("ERR_STORAGE_UNAVAILABLE", format!("写入媒体缓存失败: {e}"))
-        })?;
-        match temp.persist_noclobber(&target) {
-            Ok(_) => {}
-            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                return Err(js_err_code(
-                    "ERR_STORAGE_UNAVAILABLE",
-                    format!("保存媒体缓存失败: {}", err.error),
-                ));
-            }
-        }
-    }
-    prune_media_preview_cache(cache_dir, &target);
-    let url = media_path_to_file_url(&target)?;
-    let bytes = i64::try_from(raw_bytes.len())
-        .map_err(|_| js_err_code("ERR_INVALID_ARGUMENT", "媒体附件大小无效"))?;
-    Ok(json!({
-        "mime": mime,
-        "bytes": bytes,
-        "url": url,
-    }))
+    let mime = mime.to_owned();
+    Ok(RpcReplyValue::MediaPreview {
+        mime,
+        bytes,
+        data: nsh_core::ImageData::new(PayloadSlice {
+            buf: payload,
+            offset,
+        }),
+    })
 }
 
 fn parse_binary_image_preview(payload: Vec<u8>) -> Result<RpcReplyValue, JsError> {
@@ -1041,7 +979,6 @@ struct InFlightRpc {
 struct WorkspaceActor {
     rt: tokio::runtime::Handle,
     policy: DialPolicy,
-    media_cache_dir: PathBuf,
     device_id: String,
     seed_hex: String,
     binding: RemoteBinding,
@@ -1066,7 +1003,6 @@ impl WorkspaceActor {
     fn new(
         rt: tokio::runtime::Handle,
         policy: DialPolicy,
-        media_cache_dir: PathBuf,
         config: WorkspaceClientConfig,
         cache: Option<Arc<AsyncMutex<CacheInner>>>,
         event_tx: mpsc::UnboundedSender<RemoteEvent>,
@@ -1080,7 +1016,6 @@ impl WorkspaceActor {
         let mut actor = Self {
             rt,
             policy,
-            media_cache_dir,
             device_id: config.device_id,
             seed_hex: config.seed_hex,
             binding: config.binding,
@@ -1594,18 +1529,7 @@ impl WorkspaceActor {
                     if rpc.route == "/attachments/preview" {
                         let _ = tx.send(parse_binary_image_preview(bytes));
                     } else if rpc.route == "/attachments/media" {
-                        let cache_dir = self.media_cache_dir.clone();
-                        let rt = self.rt.clone();
-                        rt.spawn(async move {
-                            let res = tokio::task::spawn_blocking(move || {
-                                persist_binary_media_preview(&cache_dir, &bytes)
-                            })
-                            .await
-                            .map_err(|e| js_err(format!("写入媒体缓存失败: {e}")))
-                            .and_then(|inner| inner)
-                            .map(RpcReplyValue::Json);
-                            let _ = tx.send(res);
-                        });
+                        let _ = tx.send(parse_binary_media_preview(bytes));
                     } else {
                         let _ = tx.send(Ok(RpcReplyValue::Binary(bytes)));
                     }
@@ -2917,13 +2841,11 @@ impl NativeRemoteClient {
     ) -> Self {
         let rt = shared_runtime_handle();
         let policy = DialPolicy::from_system(&sys);
-        let media_cache_dir = crate::resolve_media_preview_cache_dir(&sys);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let actor = WorkspaceActor::new(
             rt.clone(),
             policy,
-            media_cache_dir,
             config,
             cache,
             event_tx,
@@ -3125,7 +3047,8 @@ impl NativeRemoteClient {
     }
 
     /// Executes an encrypted RPC request, directly persisting cacheable replies in Rust and
-    /// returning native `ImageData`-backed preview blobs for binary `/attachments/preview`.
+    /// returning native `ImageData`-backed preview blobs for binary `/attachments/preview`
+    /// and `/attachments/media`.
     pub async fn request(
         this: Instance<Self>,
         route: String,

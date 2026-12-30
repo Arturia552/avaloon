@@ -85,6 +85,7 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
       closeOnPress={true}
       closeOnEscape={true}
       restoreBounds={true}
+      smoothWheel={true}
       onOpenChange={e=>{if(!e.open)p.onClose();}}>
       <View testID="canvas-standalone-window" class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0}}>
         <TitleBar testID="canvas-standalone-titlebar" class="items-center bg-sidebar border-b border-border/70" style={{minHeight:40}}>
