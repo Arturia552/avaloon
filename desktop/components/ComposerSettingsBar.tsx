@@ -70,7 +70,6 @@ export function createComposerSettingsBarState(r:RepoStore):ComposerSettingsBarS
   };
 }
 
-/** Borderless quiet settings bar rendered directly below the composer card on the warm paper canvas. */
 export function ComposerSettingsBar(p:{
   repo:RepoStore;
   hidden?:()=>boolean;
@@ -157,10 +156,9 @@ export function ComposerSettingsBar(p:{
       testID="composer-settings-bar"
       class="flex-row items-center"
       style={{
-        marginTop:r.mobile?space.sm:space.xs,
-        paddingHorizontal:space.xs,
-        gap:r.mobile?space.xs:space.sm,
-        justifyContent:r.mobile?'space-between':'flex-start',
+        marginTop:r.mobile?0:space.xs,
+        paddingHorizontal:r.mobile?0:space.xs,
+        gap:r.mobile?0:space.sm,
         minWidth:0,
         display:p.hidden?.()?'none':'flex'
       }}>
@@ -168,6 +166,7 @@ export function ComposerSettingsBar(p:{
         <View style={{flexShrink:1,minWidth:0}}>
           <SessionAgentFields
             quietBar
+            embedded={r.mobile}
             existing={!!r.requirement()}
             root={r.activeRepo()}
             agentCatalog={r.agentCatalog}
@@ -182,10 +181,12 @@ export function ComposerSettingsBar(p:{
             disabled={state.agentDisabled()}/>
         </View>
       </If>
+      <If when={r.mobile}><View class="flex-1"/></If>
       <If when={state.showExecutionOptions()}>
-        <View class="flex-row items-center shrink-0" style={{gap:r.mobile?space.xs:space.sm,flexShrink:0}}>
+        <View class="flex-row items-center shrink-0" style={{maxWidth:r.mobile && state.showAgent()?'55%':undefined,flexShrink:0}}>
           <ExecutionOptionsTrigger
             repo={r}
+            embedded={r.mobile}
             controls={state.controls}
             open={optionsOpen()}
             onOpenChange={setOptionsOpen}/>

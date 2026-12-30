@@ -281,6 +281,7 @@ function OptionSettingSwitch(p:{
 /** Quiet-bar trigger and desktop popover / mobile bottom sheet for execution options. */
 export function ExecutionOptionsTrigger(p:{
   repo:RepoStore;
+  embedded?:boolean;
   controls?:SessionSettingsControls;
   open?:boolean;
   onOpenChange?:(open:boolean)=>void;
@@ -309,7 +310,7 @@ export function ExecutionOptionsTrigger(p:{
     reviewerEnabled:s.reviewerEnabled()
   }));
   const busy=computed(()=>s.skipBusy() || s.reviewerBusy());
-  const visualHeight=()=>touch?28:26;
+  const visualHeight=()=>p.embedded?(mobileTouchSize()??44):touch?28:26;
   const popoverWidth=()=>Math.min(DESKTOP_OPTIONS_POPOVER_WIDTH,Math.max(0,windowSize().width-space.md*2));
 
   const bothSkipped=computed(()=>s.skipModuleVerification() && s.skipFullVerification());
@@ -320,7 +321,7 @@ export function ExecutionOptionsTrigger(p:{
   const isMuted=()=>summary().tone==='muted';
   const hasLabel=()=>triggerLabel().length>0;
   const triggerHitSlop=()=>{
-    if(!touch)return undefined;
+    if(!touch || p.embedded)return undefined;
     const base=quietBarTouchHitSlop(visualHeight());
     if(!base || hasLabel())return base;
     const target=mobileTouchSize();
@@ -350,12 +351,16 @@ export function ExecutionOptionsTrigger(p:{
         'bg-muted/85':isMuted() && open()
       }}
       activeStyle={pressScale()}
-      style={{minHeight:visualHeight(),minWidth:hasLabel()?undefined:visualHeight(),borderRadius:radius.md,flexShrink:0,...pressTransition()}}>
+      style={{
+        minHeight:visualHeight(),minWidth:hasLabel() && !p.embedded?undefined:visualHeight(),
+        maxWidth:p.embedded?'100%':undefined,
+        borderRadius:p.embedded && !hasLabel()?visualHeight()/2:radius.md,flexShrink:0,...pressTransition()
+      }}>
       <View accessible={false} class="shrink-0">
         <If when={busy()} else={
           <If when={isWarning()} else={
             <If when={isLead()} else={
-              <Glyph name="settings" size={touch?14:13} tone={open()?'default':'muted'} animate={false}/>
+              <Glyph name="settings" size={p.embedded?17:touch?14:13} tone={open()?'default':'muted'} animate={false}/>
             }>
               <StatusDot tone="lead"/>
             </If>
@@ -375,7 +380,7 @@ export function ExecutionOptionsTrigger(p:{
             'text-foreground':isMuted() && open(),
             'text-muted-foreground group-hover:text-foreground':isMuted() && !open()
           }}
-          style={{numberOfLines:1}}>
+          style={{numberOfLines:1,...(p.embedded?{minWidth:0,flexShrink:1,textOverflow:'ellipsis' as const}:{})}}>
           {triggerLabel()}
         </Text>
       </If>

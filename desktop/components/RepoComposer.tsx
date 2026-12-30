@@ -1,10 +1,10 @@
-import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,fontScale,keyboardFrame,keymap,lifecycle,linkedSignal,motions,Overlay,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type InputRef,type Signal,type ViewRef} from 'nsh';
+import {Animated,batch,cleanup,colorScheme,computed,createAnimatedValue,createMotion,effect,fontScale,keyboardFrame,keymap,lifecycle,linkedSignal,motions,Overlay,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type InputRef,type Signal,type ViewRef} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   applyPickedSkill,hasLeadingSkillMention,inferCaret,removeSkillMention,skillAtCaret,skillCatalogTtlMs,splitLeadingSkills,type ChatSkill,type SkillWorkflow
 } from '../../shared/skills';
 import {
-  Action,AppMenu,AppMenuItem,AppOverlay,AppScroll,Glyph,PrismComposerShell,Spinner,StatusHint,captionClass,chatLayout,chatType,codeFont,easeOutCurve,floatingComposerSurface,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileGlassIslandSurface,mobileTouchSize,motion,pressScale,pressTransition,radius,space,spring,springLayout,tabular,tooltip,typeClass,typeScale,type TypeMetric
+  Action,AppMenu,AppMenuItem,AppOverlay,AppScroll,Glyph,PrismComposerShell,Spinner,StatusHint,captionClass,chatLayout,chatType,codeFont,color,easeOutCurve,floatingComposerSurface,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileGlassIslandSurface,mobileTouchSize,motion,pressScale,pressTransition,radius,space,spring,springLayout,tabular,tooltip,typeClass,typeScale,withAlpha,type TypeMetric
 } from '../../shared/ui';
 import {SkillPicker} from '../SkillPicker';
 import {ComposerAttachments,ComposerUploadStatus} from './ComposerAttachments';
@@ -30,6 +30,7 @@ const COMPOSER_INPUT_MAX_BASE=124;
 
 export function createComposerInputHeight(options:{
   metric:()=>TypeMetric;
+  maxLines?:number;
   scale:()=>number;
   draftKey:()=>string;
   body:()=>string;
@@ -39,7 +40,9 @@ export function createComposerInputHeight(options:{
   const base=signal<{height:number;scale:number}|null>(null);
   const singleLineHeight=()=>Math.round(options.metric().lineHeight*options.scale());
   const minMeasuredHeight=()=>Math.ceil(options.metric().fontSize*options.scale());
-  const maxInputHeight=()=>Math.max(singleLineHeight(),Math.round(COMPOSER_INPUT_MAX_BASE*Math.max(1,options.scale()))-COMPOSER_INPUT_PAD_TOTAL);
+  const maxInputHeight=()=>options.maxLines
+    ? singleLineHeight()*options.maxLines
+    : Math.max(singleLineHeight(),Math.round(COMPOSER_INPUT_MAX_BASE*Math.max(1,options.scale()))-COMPOSER_INPUT_PAD_TOTAL);
   const scaleHeight=(height:number,fromScale:number,toScale:number)=>
     fromScale===toScale?height:Math.ceil(height*(fromScale>0?toScale/fromScale:1)-0.01);
   const minInputHeight=()=>{
@@ -206,8 +209,10 @@ export function RepoComposer(p:{
     if(!text.startsWith('$'))return {skills:[],prefix:'',body:text};
     return splitLeadingSkills(text,r.skills()??[]);
   });
+  const inputMetric=r.mobile?{fontSize:16,lineHeight:22}:typeScale.body;
   const composerHeight=createComposerInputHeight({
-    metric:()=>typeScale.body,
+    metric:()=>inputMetric,
+    maxLines:r.mobile?6:undefined,
     scale:fontScale,
     draftKey:()=>r.draftKey(),
     body:()=>parsedLeading().body,
@@ -346,6 +351,7 @@ export function RepoComposer(p:{
   const sendDisabled=computed(()=>controlsBusy() || composing() || !hasDraft());
   const isCentered=()=>!!p.centered?.();
   const isFloating=()=>typeof p.floating==='function'?p.floating():!!p.floating;
+  const useGlass=()=>r.mobile || isFloating();
   const bottomInset=()=>p.bottomInset?.()??0;
   const composerBusy=()=>isRequirementActive(req()?.state) || r.interrupting() || r.discussing();
   const isDragOver=()=>!!p.dragOver?.();
@@ -599,7 +605,8 @@ export function RepoComposer(p:{
       height={inputHeight}
       compact={p.compact}
       tags={!r.mobile}
-      paddingVertical={COMPOSER_INPUT_PAD_Y}
+      mobileMetric={r.mobile?inputMetric:undefined}
+      paddingVertical={r.mobile?0:COMPOSER_INPUT_PAD_Y}
       onRemove={removeSkill}
       inputRef={el=>{
         composerInput=el;
@@ -607,7 +614,9 @@ export function RepoComposer(p:{
         scheduleAutoFocus(untracked(()=>p.autoFocusRequest?.()??0),el);
       }}
       accessibilityLabel="输入消息或补充说明"
-      placeholder={nativeLive()?(r.mobile?'输入下一条消息（默认排队）':'输入消息：Enter 排队，'+interruptShortcutLabel()+' 打断并发送'):inactive()?'输入消息或问题':r.mobile?'继续补充或调整':'继续补充或调整后，会重新评估相关任务'}
+      placeholder={r.mobile
+        ? nativeLive()?'输入下一条消息（默认排队）':inactive()?'说说你想做什么':'继续补充或调整'
+        : nativeLive()?'输入消息：Enter 排队，'+interruptShortcutLabel()+' 打断并发送':inactive()?'输入消息或问题':'继续补充或调整后，会重新评估相关任务'}
       prediction={desktopPrediction}
       predictionActive={()=>!r.mobile && editing() && !pickerOpen()}
       onAcceptPrediction={acceptPrediction}
@@ -632,18 +641,52 @@ export function RepoComposer(p:{
       onChange={e=>onDraftChange(e.value)}/>;
   }
 
+  function SettingsBar(){
+    return <ComposerSettingsBar
+      repo={r}
+      hidden={reviewIdle}
+      agentSheetOpen={p.agentSheetOpen}
+      optionsSheetOpen={p.optionsSheetOpen}
+      onPopupOpenChange={open=>settingsPopupOpen.set(open)}/>;
+  }
+
+  const touchSize=mobileTouchSize()??44;
+  function SendButton(){
+    if(!r.mobile)return <Action variant="primary" shape="composer" centered touch={p.compact()}
+      icon="send"
+      disabled={sendDisabled()}
+      busy={r.discussing()} label={r.discussing()?'发送中':'发送'} hint={r.discussing()?undefined:'发送 (Enter)'}
+      onPress={()=>void sendMessage()}/>;
+
+    const dark=()=>colorScheme()==='dark';
+    return <Button accessibilityLabel={r.discussing()?'发送中':'发送'} disabled={sendDisabled()} busy={r.discussing()}
+      onPress={()=>void sendMessage()}
+      class={'items-center justify-center rounded-full '+focusRingClass}
+      activeStyle={sendDisabled()?undefined:pressScale(true)}
+      style={{width:touchSize,height:touchSize,...pressTransition(true)}}>
+      <View class="items-center justify-center rounded-full" style={{
+        width:36,height:36,
+        backgroundColor:sendDisabled()?withAlpha(color.ink,dark()?0.12:0.07):dark()?color.ink:color.brandInk,
+        ...pressTransition(true)
+      }}>
+        <If when={r.discussing()} else={
+          <Glyph name="send" size={21} ink={sendDisabled()?withAlpha(color.muted,dark()?0.8:0.48):color.paper}/>
+        }>
+          <Spinner size={18} tone="muted"/>
+        </If>
+      </View>
+    </Button>;
+  }
+
   function SendControls(){
     return <If when={!!stopAction()} else={
       <If when={nativeDualSend()} else={
         <View style={reduceMotion()?undefined:{transform:[{scale:sendScale}]}}>
-          <Action variant="primary" shape="composer" centered touch={r.mobile || p.compact()}
-            icon="send"
-            disabled={sendDisabled()}
-            busy={r.discussing()} label={r.discussing()?'发送中':'发送'} hint={r.discussing()?undefined:'发送 (Enter)'}
-            onPress={()=>void sendMessage()}/>
+          <SendButton/>
         </View>
       }>
-        <View testID="composer-native-send-controls" class="flex-row items-center gap-2 shrink-0">
+        <View testID="composer-native-send-controls" class="flex-row items-center shrink-0"
+          classList={{'flex-wrap justify-end w-full gap-3':r.mobile,'gap-2':!r.mobile}}>
           <Action variant="tonal" size={r.mobile?'md':p.compact()?'sm':'md'} shape={r.mobile?'default':'composer'} centered touch={r.mobile}
             leadingIcon="send"
             disabled={sendDisabled()}
@@ -749,17 +792,18 @@ export function RepoComposer(p:{
           queueMicrotask(()=>{if(!disposed && latestComposerBox===v && untracked(composerBox)!==v)composerBox.set(v);});
         }}
         onLayout={e=>composerWidth.set(e.bounds.size.width)}
-        class="p-2 gap-1"
+        class={r.mobile?'gap-1':'p-2 gap-1'}
         classList={{
-          'bg-secondary':!isFloating() && isDragOver(),
-          'bg-card':!isFloating() && !isDragOver(),
-          'border':!isFloating(),
-          'border-input':!isFloating() && !composerLit(),
-          'border-transparent':!isFloating() && composerLit()
+          'bg-secondary':!useGlass() && isDragOver(),
+          'bg-card':!useGlass() && !isDragOver(),
+          'border':!useGlass(),
+          'border-input':!useGlass() && !composerLit(),
+          'border-transparent':!useGlass() && composerLit()
         }}
         style={{
           borderRadius:r.mobile?radius.composerPill:radius.composer,
-          ...(isFloating()
+          ...(r.mobile?{paddingTop:5,paddingHorizontal:6,paddingBottom:6}:{}),
+          ...(useGlass()
             ? floatingComposerSurface({active:editing(),busy:composerBusy(),dragOver:isDragOver(),mobile:r.mobile})
             : (!reduceMotion()?{transitionProperty:'border-color, background-color',transitionDuration:motion.fast,transitionTimingFunction:easeOutCurve}:{}))
         }}>
@@ -977,16 +1021,23 @@ export function RepoComposer(p:{
             <SendControls/>
           </View>
         </>}>
-          <View class="flex-row items-center gap-1">
+          <View focusable={false} hitSlop={space.xs} onPress={()=>{if(!editing())composerInput?.focus();}}
+            style={{paddingHorizontal:space.xs,paddingTop:11,paddingBottom:space.xs,minHeight:touchSize-2*space.xs}}>
+            <Input/>
+          </View>
+          <View class="flex-row items-center">
             <AppMenu open={addMenuOpen()} onOpenChange={e=>{
               if(e.open && !canOpenAddMenu())return;
               if(e.open)composerInput?.blur();
               addMenuOpen.set(e.open);
             }}
               placement="top" align="start" minWidth={200} trigger={
-                <Action variant="ghost" touch centered shape="composer" icon="plus"
-                  label="添加内容"
-                  disabled={!canOpenAddMenu()}/>
+                <Button accessibilityLabel="添加内容" disabled={!canOpenAddMenu()}
+                  class={'items-center justify-center rounded-full active:bg-accent disabled:opacity-45 '+focusRingClass}
+                  activeStyle={pressScale(true)}
+                  style={{width:touchSize,height:touchSize,flexShrink:0,...pressTransition(true)}}>
+                  <Glyph name="plus" size={22} tone="muted"/>
+                </Button>
               }>
               <>
                 <AppMenuItem icon="attach" label="添加文件" disabled={!canAddContent()} onSelect={()=>{addMenuOpen.set(false);void r.pickFiles();}}/>
@@ -996,7 +1047,7 @@ export function RepoComposer(p:{
                 </If>
               </>
             </AppMenu>
-            <View class="flex-1" style={{minWidth:0}}><Input/></View>
+            <View class="flex-1" style={{minWidth:0}}><SettingsBar/></View>
             <If when={!nativeDualSend()}><SendControls/></If>
           </View>
           <If when={nativeDualSend()}>
@@ -1007,12 +1058,7 @@ export function RepoComposer(p:{
         </If>
       </View>
     </PrismComposerShell>
-      <ComposerSettingsBar
-        repo={r}
-        hidden={reviewIdle}
-        agentSheetOpen={p.agentSheetOpen}
-        optionsSheetOpen={p.optionsSheetOpen}
-        onPopupOpenChange={open=>settingsPopupOpen.set(open)}/>
+      <If when={!r.mobile}><SettingsBar/></If>
     </View>
     <If when={editing() && !pickerOpen() && (composerAnchor() || composerBox())}>
       <View accessible={false} style={{position:'absolute',width:0,height:0,pointerEvents:'none'}}>

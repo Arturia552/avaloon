@@ -21,12 +21,14 @@ export function PrismComposerShell(p:PrismComposerShellProps){
     ? withAlpha(color.focus,dark()?0.58:0.48)
     : activeBorder()
       ? withAlpha(color.accent,dark()?0.34:0.28)
-      : 'transparent';
+      : p.mobilePill?color.glassBorder:'transparent';
   const shadow=()=>activeBorder()
     ? [{x:0,y:4,blur:16,color:withAlpha(color.shadowSoft,dark()?0.28:0.09)}]
-    : p.floating
-      ? [{x:0,y:3,blur:14,color:withAlpha(color.shadowSoft,dark()?0.22:0.06)}]
-      : softShadow();
+    : p.mobilePill
+      ? [{x:0,y:5,blur:17,color:color.shadowSoft},{x:0,y:1,blur:4,color:color.shadowSoft}]
+      : p.floating
+        ? [{x:0,y:3,blur:14,color:withAlpha(color.shadowSoft,dark()?0.22:0.06)}]
+        : softShadow();
   return <View testID="composer-border" style={{
     borderRadius:(p.mobilePill?radius.composerPill:radius.composer)+1,
     borderWidth:1,

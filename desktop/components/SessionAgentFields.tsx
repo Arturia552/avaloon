@@ -89,6 +89,7 @@ export function SessionAgentFields(p:OptionSource & {
   disabled:boolean;
   compact?:boolean;
   quietBar?:boolean;
+  embedded?:boolean;
   topBar?:boolean;
   topBarStacked?:boolean;
   topBarBottomInteractive?:boolean;
@@ -124,19 +125,19 @@ export function SessionAgentFields(p:OptionSource & {
   const popoverWidth=()=>Math.min(DESKTOP_POPOVER_MAX_WIDTH,Math.max(0,windowSize().width-space.md*2));
   const stackedTopBar=()=>!!p.topBar && !!p.topBarStacked;
   const compactPill=()=>!!p.existing && !p.topBar && !quietBar();
-  const quietBarHeight=()=>touch?28:26;
+  const quietBarHeight=()=>p.embedded?(mobileTouchSize()??44):touch?28:26;
   const triggerClass=()=>stackedTopBar()
     ? ('flex-row items-center gap-1 pl-0 pr-1 bg-transparent hover:bg-muted/60 active:bg-accent/65 '+focusRingClass)
     : p.topBar
       ? ('flex-row items-center gap-2 px-2 bg-transparent hover:bg-muted/60 active:bg-accent/65 '+focusRingClass)
       : quietBar()
-        ? ('group flex-row items-center gap-1 px-2 rounded-lg '+focusRingClass)
+        ? ('group flex-row items-center gap-1 rounded-lg '+(p.embedded?'px-1.5 ':'px-2 ')+focusRingClass)
         : compactPill()
           ? ('flex-row items-center justify-center gap-1 px-2.5 rounded-full bg-secondary/75 border border-border/60 hover:bg-muted active:bg-accent '+focusRingClass)
           : ('flex-row items-center justify-center gap-1 px-2 hover:bg-muted active:bg-accent '+focusRingClass);
   const triggerStyle=()=>({
     minHeight:stackedTopBar()?20:p.topBar?(mobileTouchSize()??44):quietBar()?quietBarHeight():compactPill()?(p.compact?28:26):p.compact?36:32,
-    minWidth:stackedTopBar()?0:p.topBar?(mobileTouchSize()??44):0,
+    minWidth:stackedTopBar()?0:p.topBar || p.embedded?(mobileTouchSize()??44):0,
     alignSelf:p.topBar?'flex-start' as const:undefined,
     maxWidth:'100%' as const,
     borderRadius:stackedTopBar()?radius.sm:quietBar()?radius.md:compactPill()?999:radius.composerInner,
@@ -144,6 +145,7 @@ export function SessionAgentFields(p:OptionSource & {
     ...pressTransition()
   });
   const triggerHitSlop=()=>{
+    if(p.embedded)return undefined;
     if(touch && stackedTopBar()){
       const target=mobileTouchSize()??44;
       const visual=21;
@@ -205,7 +207,7 @@ export function SessionAgentFields(p:OptionSource & {
         <Text class={p.topBar
           ? `${typeClass.heading} text-foreground`
           : quietBar()
-            ? `${typeClass.caption} font-medium ${open()?'text-foreground':'text-muted-foreground group-hover:text-foreground'}`
+            ? `${p.embedded?typeClass.label:typeClass.caption} font-medium ${open()?'text-foreground':'text-muted-foreground group-hover:text-foreground'}`
             : compactPill()
               ? `${typeClass.micro} font-medium text-foreground`
               : `${typeClass.caption} font-medium text-foreground`}
@@ -221,7 +223,7 @@ export function SessionAgentFields(p:OptionSource & {
           </Text>
         </View>
       </If>
-      <If when={!quietBar()}>
+      <If when={!quietBar() || p.embedded}>
         <View class="shrink-0">
           <Glyph name={open()?'chevronUp':'chevronDown'} size={compactPill()?11:stackedTopBar()?12:13} tone="muted" animate={false}/>
         </View>

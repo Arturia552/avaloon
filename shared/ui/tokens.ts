@@ -948,16 +948,12 @@ export function floatingComposerSurface(options?:{active?:boolean;busy?:boolean;
       boxShadow:[insetTop]
     };
   }
-  const glass=supportsLiquidGlass();
-  const base=drag?color.tintInfo:color.paper;
+  const dark=colorScheme()==='dark';
   const hi=drag?color.tintInfo:color.surfaceElevated;
-  const lo=drag?color.source:color.surfaceSubtle;
+  const lo=drag?color.source:color.paper;
   return {
     ...nativeLiquidGlassStyle('regular',drag?withAlpha(color.tintInfo,0.50):color.glassTint),
-    backgroundColor:withAlpha(base,glass?0.88:0.95),
-    backgroundImage:`linear-gradient(180deg, ${withAlpha(hi,glass?0.93:0.96)} 0%, ${withAlpha(lo,glass?0.87:0.93)} 100%)`,
-    borderWidth:1,
-    borderColor:prismLit?'transparent':color.inputLine
+    backgroundImage:`linear-gradient(165deg, ${hi} 0%, ${withAlpha(lo,dark?0.9:0.76)} 100%)`
   };
 }
 

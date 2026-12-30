@@ -1,7 +1,7 @@
-import {effect,keymap,platform,Text,View,type InputRef} from 'nsh';
+import {colorScheme,effect,keymap,platform,Text,View,type InputRef} from 'nsh';
 import {Button} from 'nsh/base';
 import type {ChatSkill} from '../../shared/skills';
-import {AppInput,Glyph,focusRingClass,hapticImpact,mobileTouchSize,pressScale,pressTransition,skillBadgeSurface,space,tooltip,typeClass,typeScale,type InputProps} from '../../shared/ui';
+import {AppInput,Glyph,color,focusRingClass,hapticImpact,mobileTouchSize,pressScale,pressTransition,skillBadgeSurface,space,tooltip,typeClass,typeScale,withAlpha,type InputProps,type TypeMetric} from '../../shared/ui';
 import {SkillStarIcon} from './SkillBadge';
 
 export type ParsedLeadingSkills={skills:ChatSkill[];prefix:string;body:string};
@@ -84,6 +84,7 @@ export function SkillInput(p:{
   caret:()=>{start:number;end:number};
   composing:()=>boolean;
   height:()=>number;
+  mobileMetric?:TypeMetric;
   compact?:()=>boolean;
   /** Whether to render leading `$skill` chips above the input. Defaults to `true`. */
   tags?:boolean;
@@ -162,8 +163,11 @@ export function SkillInput(p:{
         }}
         onContentSizeChange={p.onContentSizeChange}
         onSubmit={p.onSubmit}
-        class={`bg-transparent text-foreground px-2 ${typeClass.body}`}
-        style={{minWidth:0,height:p.height(),paddingTop:0,paddingBottom:0}}
+        class={`bg-transparent text-foreground px-2 ${p.mobileMetric?'':typeClass.body}`}
+        style={{
+          minWidth:0,height:p.height(),paddingTop:0,paddingBottom:0,
+          ...(p.mobileMetric?{...p.mobileMetric,placeholderColor:colorScheme()==='dark'?color.muted:withAlpha(color.muted,0.72)}:{})
+        }}
         value={p.parsed().body} onChange={e=>p.onChange?.({value:p.parsed().prefix+e.value})}/>
     </View>
   </View>;
