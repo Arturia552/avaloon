@@ -1317,7 +1317,6 @@ export function RepositoryWorkbench(p:{
                   <CoordinatorPanel repo={r} compact={p.compact} gutter={gutter}
                     topOverlayOffset={headerHeight}
                     scrollValue={r.mobile?threadScrollY:undefined}
-                    dockedInspectorOpen={showDock}
                     mobileAgentSheetOpen={mobileAgentSheetOpen}
                     mobileOptionsSheetOpen={mobileOptionsSheetOpen}
                     pet={p.pet}

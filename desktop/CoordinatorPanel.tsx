@@ -351,7 +351,6 @@ export function createComposerDrop(r:RepoStore){
 }
 
 export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()=>number;topOverlayOffset?:()=>number;
-  dockedInspectorOpen?:()=>boolean;
   autoFocusBlocked?:()=>boolean;scrollValue?:AnimatedValue;
   mobileAgentSheetOpen?:Signal<boolean>;
   mobileOptionsSheetOpen?:Signal<boolean>;
@@ -360,11 +359,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const r=p.repo;
   const drop=createComposerDrop(r);
   const showErrorDetail=linkedSignal(()=>{void r.draftKey();return false;});
-  const boardManualToggle=linkedSignal<boolean|null>(()=>{
-    void r.draftKey();
-    void p.dockedInspectorOpen?.();
-    return null;
-  });
+  const boardManualToggle=linkedSignal<boolean|null>(()=>{void r.draftKey();return null;});
   const expandedSkills=linkedSignal<Record<string,string>>(()=>{void r.draftKey();return {};});
   const expandedThinking=linkedSignal<Map<string,Set<string>>>(()=>{void r.draftKey();return new Map();});
   const viewedDiscussion=linkedSignal<DiscussionDetail|null>(()=>{void r.draftKey();return null;});
@@ -448,8 +443,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const commandDraft=signal({key:'',text:''});
   const testCommand=()=>commandDraft().key===commandKey()?commandDraft().text:'';
   const {execution,skipModuleVerification,skipFullVerification}=createSessionSettingsState(r);
-  const isBoardCollapsed=computed(()=>boardManualToggle()??(!!p.dockedInspectorOpen?.() ||
-    (!r.mobile && (execution()==='merged' || execution()==='applied'))));
+  const isBoardCollapsed=computed(()=>boardManualToggle()??
+    (!r.mobile && (execution()==='merged' || execution()==='applied')));
   let milestoneSeq=0,lastMountedMilestone='';
   const deliveredCheckScale=createAnimatedValue(1);
   let lastDeliveryReq=untracked(()=>req()?.id??'');
