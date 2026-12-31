@@ -155,6 +155,7 @@ function mapWorkspaceEvent(rawEv:NativeRemoteEvent):WorkspaceClientEvent|null{
   switch(ev.kind){
     case 'status':{
       if(ev.status!=='connecting' && ev.status!=='reconnecting' && ev.status!=='online' && ev.status!=='offline')return null;
+      if(ev.status==='offline' && ev.code)console.warn('mobile workspace offline',ev.code);
       const route=fromNativeRoute(ev.route);
       return {
         kind:'status',

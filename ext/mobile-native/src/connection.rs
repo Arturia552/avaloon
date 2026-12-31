@@ -2,15 +2,18 @@
 
 use crate::lan_discovery::LanDiscoveredPeer;
 use ConnectionEventKind as Kind;
+use nsh_core::platform::NetworkKind;
 use std::collections::VecDeque;
 
-const HEARTBEAT_MS: u64 = 30_000;
-const DISCONNECT_MS: u64 = 45_000;
+const HEARTBEAT_MS: u64 = avaloon_protocol::WORKSPACE_HEARTBEAT_SECS * 1_000;
+const DISCONNECT_MS: u64 = avaloon_protocol::WORKSPACE_DISCONNECT_SECS * 1_000;
+const RELAY_HANDSHAKE_MS: u64 = avaloon_protocol::DISCONNECT_SECS * 1_000;
+const PROBE_MS: u64 = 10_000;
 const SUSPEND_DRIFT_MS: u64 = 5_000;
 const DIRECT_TIMEOUT_MS: u64 = 2_500;
 const DIRECT_RETRY_MS: u64 = 15_000;
 const STABLE_MS: u64 = 10_000;
-const BACKOFF_MS: [u64; 5] = [1_000, 2_000, 5_000, 15_000, 30_000];
+const BACKOFF_MS: [u64; 4] = [1_000, 2_000, 5_000, 10_000];
 const BACKGROUND_MS: u64 = 20_000;
 const TERMINAL_BACKGROUND_MS: u64 = 300_000;
 
@@ -126,7 +129,10 @@ impl Link {
         match self.phase {
             Phase::Dialing => self.handshake_until,
             Phase::Open => self.handshake_until.min(self.ping_at),
-            Phase::Waiting(_) | Phase::Active => self.silent_until.min(self.ping_at),
+            Phase::Waiting(_) | Phase::Active if !self.probing => {
+                (self.silent_until - PROBE_MS).min(self.ping_at)
+            }
+            Phase::Waiting(_) | Phase::Active => self.silent_until,
         }
     }
 
@@ -152,14 +158,17 @@ impl Link {
     }
 
     fn probe(&mut self, now: u64, events: &mut Vec<ConnectionEvent>) {
-        if self.waiting_expired(now) {
+        if self.probing || self.waiting_expired(now) {
             return;
         }
-        if !self.probing && now + (DISCONNECT_MS - HEARTBEAT_MS) >= self.silent_until {
-            self.probing = true;
-            self.silent_until = now + (DISCONNECT_MS - HEARTBEAT_MS);
-            events.push(self.ping(now));
-        }
+        self.probing = true;
+        // Only a suspended active socket can get one fresh window past its deadline.
+        self.silent_until = if now >= self.silent_until {
+            now + PROBE_MS
+        } else {
+            self.silent_until.min(now + PROBE_MS)
+        };
+        events.push(self.ping(now));
     }
 }
 
@@ -188,9 +197,10 @@ pub(crate) struct NativeConnection {
     stable_at: Option<u64>,
     rejected: bool,
     busy: bool,
-    network: Option<(bool, String)>,
+    network: Option<(bool, NetworkKind)>,
     background_since: Option<u64>,
     background_until: Option<u64>,
+    keep_alive: bool,
     closed: bool,
     events: Vec<ConnectionEvent>,
 }
@@ -215,6 +225,7 @@ impl NativeConnection {
             network: None,
             background_since: None,
             background_until: None,
+            keep_alive: false,
             closed: false,
             events: Vec::new(),
         }
@@ -226,6 +237,7 @@ impl NativeConnection {
             return vec![];
         }
         let now = now();
+        let could_connect = self.can_connect();
         let updated = context.routes.is_some();
         let mut identity_changed = false;
         if let Some(routes) = context.routes {
@@ -233,56 +245,77 @@ impl NativeConnection {
             self.routes = routes;
             self.rejected = false;
         }
-        let network = (context.online, context.network_kind);
-        let changed = identity_changed || self.network.as_ref() != Some(&network);
+        let kind = NetworkKind::parse(&context.network_kind).unwrap_or_default();
+        let network = (context.online, kind);
+        let changed = self.network != Some(network);
         let initialized = self.network.replace(network).is_some();
-        if !context.active {
-            let entering = self.background_since.is_none();
-            let since = *self.background_since.get_or_insert(now);
+        let entering = !context.active && self.background_since.is_none();
+        let resume = context.active && self.background_since.is_some();
+        self.keep_alive = context.keep_alive;
+        if context.active {
+            self.background_since = None;
+        } else {
+            self.background_since.get_or_insert(now);
             if entering && initialized {
                 self.events.push(ConnectionEvent::new(Kind::Background, 0));
             }
+        }
+
+        let expired = self.background_until.take().is_some_and(|at| at <= now);
+        let reset = changed || identity_changed || (updated && self.active().is_none());
+        let grace_only = !context.active && !self.keep_alive;
+        let dialing =
+            self.active().is_none() && (!self.links.is_empty() || self.attempt.discovery.is_some());
+        if reset || expired || grace_only || (entering && self.active().is_some()) {
             self.cancel_attempt();
+        }
+        if !context.online {
             if changed {
-                self.offline();
-            } else if let Some(generation) = self.active() {
-                if entering {
-                    self.events
-                        .push(ConnectionEvent::presence(generation, false));
-                }
-                self.background_until = if context.keep_alive {
-                    None
-                } else if context.terminal_keep_alive {
-                    Some(since + TERMINAL_BACKGROUND_MS)
-                } else {
-                    Some(since + BACKGROUND_MS)
-                };
-                if self.background_until.is_some_and(|at| at <= now) {
-                    self.offline();
-                }
+                self.offline("network_offline");
             }
             return self.finish();
         }
+        if identity_changed {
+            self.offline("binding_changed");
+        } else if expired {
+            self.offline("background_timeout");
+        } else if grace_only && let Some(since) = self.background_since {
+            if self.active().is_some() {
+                let grace = if context.terminal_keep_alive {
+                    TERMINAL_BACKGROUND_MS
+                } else {
+                    BACKGROUND_MS
+                };
+                if since + grace <= now {
+                    self.offline("background_timeout");
+                } else {
+                    self.background_until = Some(since + grace);
+                }
+            } else if dialing || !initialized {
+                self.offline("background");
+            }
+        }
 
-        let resume = self.background_since.take().is_some();
-        let expired = self.background_until.take().is_some_and(|at| at <= now);
-        if expired || (changed && (!context.online || identity_changed)) {
-            self.cancel_attempt();
-            self.offline();
-        }
-        if resume
-            && let Some(link) = self
-                .links
-                .iter_mut()
-                .find(|l| matches!(l.phase, Phase::Active))
+        if let Some(link) = self
+            .links
+            .iter_mut()
+            .find(|l| matches!(l.phase, Phase::Active))
         {
-            link.probe(now, &mut self.events);
-            self.events
-                .push(ConnectionEvent::presence(link.generation, true));
-            self.events
-                .push(ConnectionEvent::new(Kind::Resume, link.generation));
+            if changed || (resume && now + PROBE_MS >= link.silent_until) {
+                link.probe(now, &mut self.events);
+            } else if resume && link.ping_at <= now {
+                self.events.push(link.ping(now));
+            }
+            if entering || resume {
+                self.events
+                    .push(ConnectionEvent::presence(link.generation, context.active));
+            }
+            if resume {
+                self.events
+                    .push(ConnectionEvent::new(Kind::Resume, link.generation));
+            }
         }
-        if changed || resume || (updated && self.active().is_none()) {
+        if self.can_connect() && (reset || resume || !could_connect) {
             self.failures = 0;
             self.connect(now, false);
         }
@@ -415,7 +448,7 @@ impl NativeConnection {
     pub(crate) fn tick(&mut self) -> Vec<ConnectionEvent> {
         let now = now();
         if self.background_until.is_some_and(|at| at <= now) {
-            self.offline();
+            self.offline("background_timeout");
             return self.finish();
         }
         let mut expired = Vec::new();
@@ -425,7 +458,8 @@ impl NativeConnection {
                 continue;
             }
             if matches!(link.phase, Phase::Active | Phase::Waiting(_))
-                && now - deadline >= SUSPEND_DRIFT_MS
+                && now + PROBE_MS >= link.silent_until
+                && (now < link.silent_until || now >= link.silent_until + SUSPEND_DRIFT_MS)
             {
                 link.probe(now, &mut self.events);
             }
@@ -490,8 +524,12 @@ impl NativeConnection {
     fn can_connect(&self) -> bool {
         !self.closed
             && !self.rejected
-            && self.background_since.is_none()
+            && (self.background_since.is_none() || self.keep_alive)
             && matches!(self.network, Some((true, _)))
+    }
+
+    fn allow_direct(&self) -> bool {
+        self.routes.relay_url.is_none() || !matches!(self.network, Some((_, NetworkKind::Cellular)))
     }
 
     fn finish(&mut self) -> Vec<ConnectionEvent> {
@@ -527,16 +565,25 @@ impl NativeConnection {
         }
     }
 
-    fn offline(&mut self) {
+    fn offline(&mut self, reason: &'static str) {
         self.close_active();
-        self.events.push(ConnectionEvent::new(Kind::Offline, 0));
+        self.events.push(ConnectionEvent {
+            code: Some(reason.into()),
+            ..ConnectionEvent::new(Kind::Offline, 0)
+        });
     }
 
     fn connect(&mut self, now: u64, reconnecting: bool) {
-        self.cancel_attempt();
-        if !self.can_connect() || self.links.iter().any(|l| l.mode == ConnectionMode::Direct) {
+        if !self.can_connect()
+            || self.attempt.discovery.is_some()
+            || self
+                .links
+                .iter()
+                .any(|l| !matches!(l.phase, Phase::Active) || l.mode == ConnectionMode::Direct)
+        {
             return;
         }
+        self.cancel_attempt();
         if self.active().is_none() {
             let kind = if reconnecting {
                 Kind::Reconnecting
@@ -545,6 +592,11 @@ impl NativeConnection {
             };
             self.events.push(ConnectionEvent::new(kind, 0));
             self.dial_relay(now);
+        } else if self.background_since.is_some() {
+            return;
+        }
+        if !self.allow_direct() {
+            return;
         }
         self.attempt
             .endpoints
@@ -567,7 +619,7 @@ impl NativeConnection {
         let timeout = if mode == ConnectionMode::Direct {
             DIRECT_TIMEOUT_MS
         } else {
-            DISCONNECT_MS
+            RELAY_HANDSHAKE_MS
         };
         let link = Link {
             generation: self.generation,
@@ -587,7 +639,9 @@ impl NativeConnection {
         if !self.can_connect() || self.links.iter().any(|l| l.mode == ConnectionMode::Direct) {
             return;
         }
-        while let Some(url) = self.attempt.endpoints.pop_front() {
+        while self.allow_direct()
+            && let Some(url) = self.attempt.endpoints.pop_front()
+        {
             if !url.is_empty() && !self.attempt.tried.contains(&url) {
                 self.attempt.tried.push(url.clone());
                 self.dial(ConnectionMode::Direct, url, now);
@@ -598,10 +652,16 @@ impl NativeConnection {
             return;
         }
         if self.active().is_some() {
-            self.retry = Some((Retry::Connect, now + DIRECT_RETRY_MS));
+            if self.allow_direct() && self.background_since.is_none() {
+                self.retry = Some((Retry::Connect, now + DIRECT_RETRY_MS));
+            }
         } else if self.links.is_empty() {
             let error = self.attempt.access_error.take();
-            self.offline();
+            self.offline(if error.is_some() {
+                "access_denied"
+            } else {
+                "connect_failed"
+            });
             if let Some(error) = error {
                 self.events.push(error);
             } else {
@@ -629,11 +689,13 @@ impl NativeConnection {
         self.retry = None;
         self.attempt.access_error = None;
         let direct = link.mode == ConnectionMode::Direct;
-        self.events
-            .push(ConnectionEvent::presence(link.generation, true));
+        self.events.push(ConnectionEvent::presence(
+            link.generation,
+            self.background_since.is_none(),
+        ));
         self.events.push(link.route_event(Kind::Online));
         self.links.push(link);
-        if direct {
+        if direct || self.background_since.is_some() || !self.allow_direct() {
             self.cancel_attempt();
         } else {
             self.attempt
@@ -656,10 +718,6 @@ impl NativeConnection {
         let link = self.links.remove(index);
         self.events
             .push(ConnectionEvent::new(Kind::Close, generation));
-        if link.handshake_expired(now) {
-            self.next_direct(now);
-            return;
-        }
         let was_active = matches!(link.phase, Phase::Active);
         let rejected = matches!(code, "ERR_NOT_AUTHORIZED" | "ERR_REPAIR_REQUIRED");
         let access = matches!(code, "ERR_ACCESS_DENIED" | "ERR_HOST_KEY_MISMATCH")
@@ -672,16 +730,20 @@ impl NativeConnection {
         if was_active && self.stable_at.is_some_and(|at| at <= now) {
             self.failures = 0;
         }
-        if was_active && self.promote(now) {
-            return;
-        }
         if rejected || (was_active && access) {
             self.cancel_attempt();
+            self.rejected |= rejected;
             if self.active().is_none() {
-                self.rejected = rejected;
-                self.offline();
+                self.offline(if rejected {
+                    "authorization_rejected"
+                } else {
+                    "access_denied"
+                });
                 self.events.push(error());
             }
+            return;
+        }
+        if was_active && self.promote(now) {
             return;
         }
         if !was_active {
@@ -692,7 +754,14 @@ impl NativeConnection {
             return;
         }
 
-        self.offline();
+        self.offline(match code {
+            "ETIMEDOUT" => "write_timeout",
+            "ERR_WS_WRITE" => "write_failed",
+            "ERR_WS_READ" => "read_failed",
+            "ERR_SESSION_CLOSED" => "peer_closed",
+            _ if link.silent_until <= now => "heartbeat_timeout",
+            _ => "protocol_error",
+        });
         if !self.can_connect() {
             return;
         }

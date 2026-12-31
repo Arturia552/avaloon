@@ -110,6 +110,10 @@ pub const CHUNK_TIMEOUT_SECS: u64 = 30;
 pub const HEARTBEAT_SECS: u64 = 30;
 /// Idle disconnect threshold in seconds.
 pub const DISCONNECT_SECS: u64 = 45;
+/// Heartbeat ping interval in seconds for mobile-to-desktop workspace connections.
+pub const WORKSPACE_HEARTBEAT_SECS: u64 = 20;
+/// Idle disconnect threshold in seconds for mobile-to-desktop workspace connections.
+pub const WORKSPACE_DISCONNECT_SECS: u64 = 75;
 
 /// HKDF info label for client-to-host encryption key.
 pub const HKDF_INFO_C2H: &[u8] = b"avaloon/1/c2h";

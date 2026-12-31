@@ -5,7 +5,8 @@ use super::{
 };
 use crate::state::now;
 use anyhow::{Context, Result};
-use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
+use avaloon_protocol::AuthMode;
+use futures_util::{Sink, SinkExt, StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -30,12 +31,14 @@ use tokio_tungstenite::{
     },
 };
 use url::Url;
-use avaloon_protocol::AuthMode;
 
 pub(crate) const MAX_DIRECT_PEERS: usize = 32;
 pub(super) const DIRECT_OUTBOUND_QUEUE_LIMIT: usize = 512;
 pub(super) const DIRECT_OUTBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
-const DIRECT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const DIRECT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const DIRECT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const PAIR_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) enum DirectInbound {
     Connected {
@@ -65,6 +68,7 @@ pub(super) struct DirectPeerQueue {
     queued_bytes: usize,
     max_messages: usize,
     max_bytes: usize,
+    write_timeout: Duration,
     closed: bool,
 }
 
@@ -75,6 +79,7 @@ impl DirectPeerQueue {
             queued_bytes: 0,
             max_messages,
             max_bytes,
+            write_timeout: DIRECT_WRITE_TIMEOUT,
             closed: false,
         }
     }
@@ -133,37 +138,51 @@ pub(super) struct DirectPeerSender {
 }
 
 impl DirectPeerSender {
-    fn new() -> (
-        Self,
-        Arc<Mutex<DirectPeerQueue>>,
-        Arc<Notify>,
-        watch::Receiver<bool>,
-    ) {
+    fn new() -> (Self, watch::Receiver<bool>) {
         Self::with_limits(DIRECT_OUTBOUND_QUEUE_LIMIT, DIRECT_OUTBOUND_MAX_BYTES)
     }
 
     pub(super) fn with_limits(
         max_messages: usize,
         max_bytes: usize,
-    ) -> (
-        Self,
-        Arc<Mutex<DirectPeerQueue>>,
-        Arc<Notify>,
-        watch::Receiver<bool>,
-    ) {
-        let state = Arc::new(Mutex::new(DirectPeerQueue::new(max_messages, max_bytes)));
-        let notify = Arc::new(Notify::new());
+    ) -> (Self, watch::Receiver<bool>) {
         let (close_tx, close_rx) = watch::channel(false);
         (
             Self {
-                state: state.clone(),
-                notify: notify.clone(),
+                state: Arc::new(Mutex::new(DirectPeerQueue::new(max_messages, max_bytes))),
+                notify: Arc::new(Notify::new()),
                 close_tx,
             },
-            state,
-            notify,
             close_rx,
         )
+    }
+
+    fn use_pairing_timeout(&self) {
+        self.state
+            .lock()
+            .expect("direct peer queue lock poisoned")
+            .write_timeout = PAIR_WRITE_TIMEOUT;
+    }
+
+    async fn write_to(&self, sink: &mut (impl Sink<Message> + Unpin)) -> &'static str {
+        loop {
+            let (next, timeout) = {
+                let mut state = self.state.lock().expect("direct peer queue lock poisoned");
+                (state.pop_next(), state.write_timeout)
+            };
+            let Some(msg) = next else {
+                self.notify.notified().await;
+                continue;
+            };
+            if msg.is_close() {
+                return "主动关闭";
+            }
+            match time::timeout(timeout, sink.send(msg)).await {
+                Ok(Ok(())) => tokio::task::yield_now().await,
+                Ok(Err(_)) => return "发送失败",
+                Err(_) => return "写入超时",
+            }
+        }
     }
 
     pub(super) fn send(&self, priority: PriorityClass, msg: Message) -> bool {
@@ -178,7 +197,7 @@ impl DirectPeerSender {
                 true
             }
             DirectEnqueue::Overflowed => {
-                log::warn!("直连对端出站队列超出上限，已断开慢速对端");
+                log::warn!("网关连接断开，出站队列溢出");
                 let _ = self.close_tx.send_replace(true);
                 self.notify.notify_one();
                 false
@@ -515,21 +534,20 @@ async fn serve_direct_stream(
                         {
                             let reply = json!({"kind": "pong", "ts": ts}).to_string();
                             let _ = time::timeout(
-                                DIRECT_WRITE_TIMEOUT,
+                                PROBE_WRITE_TIMEOUT,
                                 ws.send(Message::Text(reply.into())),
                             )
                             .await;
                         }
                     }
                     Message::Ping(d) => {
-                        let _ =
-                            time::timeout(DIRECT_WRITE_TIMEOUT, ws.send(Message::Pong(d))).await;
+                        let _ = time::timeout(PROBE_WRITE_TIMEOUT, ws.send(Message::Pong(d))).await;
                     }
                     Message::Close(_) => break,
                     _ => {}
                 }
             }
-            let _ = time::timeout(DIRECT_WRITE_TIMEOUT, ws.close(None)).await;
+            let _ = time::timeout(DIRECT_CLOSE_TIMEOUT, ws.close(None)).await;
             Ok(())
         }
         AcceptedRole::Client { conn, mode } => {
@@ -544,7 +562,7 @@ async fn serve_direct_stream(
 }
 
 pub(super) async fn serve_direct_client_stream<S>(
-    mut ws: WebSocketStream<S>,
+    ws: WebSocketStream<S>,
     conn: String,
     mode: Option<AuthMode>,
     inbound_tx: mpsc::Sender<DirectInbound>,
@@ -555,13 +573,17 @@ where
     let Ok(conn_bytes) = decode::<16>(&conn) else {
         return Ok(());
     };
-    let (sender, queue, notify, mut close_rx) = DirectPeerSender::new();
-    let _queue_guard = QueueCloseGuard(queue.clone());
+    let (sender, mut close_rx) = DirectPeerSender::new();
+    let _queue_guard = QueueCloseGuard(sender.state.clone());
+    let mut pairing = mode == Some(AuthMode::Pair);
+    if pairing {
+        sender.use_pairing_timeout();
+    }
     if inbound_tx
         .send(DirectInbound::Connected {
             conn: conn.clone(),
             sender: sender.clone(),
-            lan_pair_only: mode == Some(AuthMode::Pair),
+            lan_pair_only: pairing,
         })
         .await
         .is_err()
@@ -569,132 +591,110 @@ where
         return Ok(());
     }
 
+    let (mut sink, mut stream) = ws.split();
     let mut last = Instant::now();
-    let mut heartbeat = time::interval_at(
-        last + Duration::from_secs(avaloon_protocol::HEARTBEAT_SECS),
-        Duration::from_secs(avaloon_protocol::HEARTBEAT_SECS),
-    );
-    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut force_closed = false;
+    let mut last_ping = last;
+    let mut pending_inbound = None;
 
-    loop {
-        if *close_rx.borrow() {
-            force_closed = true;
-            break;
-        }
-        let next_out = {
-            queue
-                .lock()
-                .expect("direct peer queue lock poisoned")
-                .pop_next()
-        };
-        if let Some(out_msg) = next_out {
-            if out_msg.is_close() {
-                break;
-            }
-            let sent = tokio::select! {
-                biased;
-                _ = wait_closed(&mut close_rx) => {
-                    force_closed = true;
-                    false
-                }
-                res = time::timeout(DIRECT_WRITE_TIMEOUT, ws.send(out_msg)) => {
-                    matches!(res, Ok(Ok(())))
-                }
+    // Keep one send and its deadline alive across reads and heartbeat ticks.
+    let reason = {
+        let writer = sender.write_to(&mut sink);
+        tokio::pin!(writer);
+        loop {
+            let (heartbeat, idle) = if pairing {
+                (
+                    avaloon_protocol::HEARTBEAT_SECS,
+                    avaloon_protocol::DISCONNECT_SECS,
+                )
+            } else {
+                (
+                    avaloon_protocol::WORKSPACE_HEARTBEAT_SECS,
+                    avaloon_protocol::WORKSPACE_DISCONNECT_SECS,
+                )
             };
-            if !sent {
-                break;
-            }
-            // Yield after sending so P0/P1 arrivals or inbound messages interleave cleanly.
-            tokio::task::yield_now().await;
-            continue;
-        }
-
-        tokio::select! {
-            biased;
-            _ = wait_closed(&mut close_rx) => {
-                force_closed = true;
-                break;
-            }
-            _ = time::sleep_until(last + Duration::from_secs(avaloon_protocol::DISCONNECT_SECS)) => {
-                break;
-            }
-            _ = notify.notified() => {}
-            _ = heartbeat.tick() => {
-                if !sender.send(
-                    PriorityClass::P0Control,
-                    Message::Text(json!({"kind": "ping", "ts": now()}).to_string().into()),
-                ) {
-                    force_closed = true;
-                    break;
+            tokio::select! {
+                biased;
+                _ = wait_closed(&mut close_rx) => return Ok(()),
+                _ = inbound_tx.closed() => break "网关关闭",
+                _ = time::sleep_until(last + Duration::from_secs(idle)) => break "静默超时",
+                _ = time::sleep_until(last_ping + Duration::from_secs(heartbeat)) => {
+                    last_ping = Instant::now();
+                    if !sender.send(
+                        PriorityClass::P0Control,
+                        Message::Text(json!({"kind": "ping", "ts": now()}).to_string().into()),
+                    ) {
+                        return Ok(());
+                    }
                 }
-            }
-            incoming = ws.next() => {
-                let Some(Ok(message)) = incoming else {
-                    break;
-                };
-                last = Instant::now();
-                match message {
-                    Message::Text(text) => {
-                        let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                            break;
-                        };
-                        match val.get("kind").and_then(Value::as_str) {
-                            Some("ping") => {
-                                let Some(ts) = val["ts"].as_u64() else {
-                                    break;
-                                };
-                                if !sender.send(
-                                    PriorityClass::P0Control,
-                                    Message::Text(json!({"kind": "pong", "ts": ts}).to_string().into()),
-                                ) {
-                                    force_closed = true;
-                                    break;
+                permit = inbound_tx.reserve(), if pending_inbound.is_some() => {
+                    let Ok(permit) = permit else {
+                        break "网关关闭";
+                    };
+                    permit.send(pending_inbound.take().expect("pending inbound frame"));
+                }
+                reason = &mut writer => break reason,
+                incoming = stream.next(), if pending_inbound.is_none() => {
+                    let message = match incoming {
+                        Some(Ok(message)) => message,
+                        Some(Err(_)) => break "接收失败",
+                        None => break "对端断开",
+                    };
+                    last = Instant::now();
+                    match message {
+                        Message::Text(text) => {
+                            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                                break "无效消息";
+                            };
+                            match val.get("kind").and_then(Value::as_str) {
+                                Some("ping") => {
+                                    let Some(ts) = val["ts"].as_u64() else {
+                                        break "无效心跳";
+                                    };
+                                    if !sender.send(
+                                        PriorityClass::P0Control,
+                                        Message::Text(json!({"kind": "pong", "ts": ts}).to_string().into()),
+                                    ) {
+                                        return Ok(());
+                                    }
                                 }
+                                Some("pong") => {}
+                                Some("handshake" | "frame") => {
+                                    if val.get("conn").and_then(Value::as_str) != Some(conn.as_str()) {
+                                        break "连接标识不匹配";
+                                    }
+                                    if val["data"]["kind"] == "hello" {
+                                        if mode == Some(AuthMode::Auth) && val["data"]["mode"] != "auth" {
+                                            break "认证模式不匹配";
+                                        }
+                                        if mode.is_none() && val["kind"] == "handshake"
+                                            && val["data"]["mode"] == "pair"
+                                        {
+                                            pairing = true;
+                                            sender.use_pairing_timeout();
+                                        }
+                                    }
+                                    pending_inbound = Some(DirectInbound::Text { value: val });
+                                }
+                                _ => break "无效消息",
                             }
-                            Some("pong") => {}
-                            Some("handshake" | "frame") => {
-                                if val.get("conn").and_then(Value::as_str) != Some(conn.as_str()) {
-                                    break;
-                                }
-                                if mode == Some(AuthMode::Auth) && val["data"]["kind"] == "hello"
-                                    && val["data"]["mode"] != "auth"
-                                {
-                                    break;
-                                }
-                                if inbound_tx.send(DirectInbound::Text { value: val }).await.is_err() {
-                                    break;
-                                }
+                        }
+                        Message::Binary(bytes) => {
+                            if bytes.get(..16) != Some(conn_bytes.as_slice()) {
+                                break "连接标识不匹配";
                             }
-                            _ => break,
+                            pending_inbound = Some(DirectInbound::Binary { bytes: Vec::from(bytes) });
                         }
+                        // Tungstenite flushes its automatic pong on the next read or write.
+                        Message::Ping(_) | Message::Pong(_) => {}
+                        Message::Close(_) => break "对端关闭",
+                        _ => break "无效消息",
                     }
-                    Message::Binary(bytes) => {
-                        if bytes.get(..16) != Some(conn_bytes.as_slice()) {
-                            break;
-                        }
-                        if inbound_tx.send(DirectInbound::Binary {
-                            bytes: Vec::from(bytes),
-                        }).await.is_err() {
-                            break;
-                        }
-                    }
-                    Message::Ping(data) => {
-                        if !sender.send(PriorityClass::P0Control, Message::Pong(data)) {
-                            force_closed = true;
-                            break;
-                        }
-                    }
-                    Message::Pong(_) => {}
-                    Message::Close(_) => break,
-                    _ => break,
                 }
             }
         }
-    }
-    if !force_closed {
-        let _ = time::timeout(DIRECT_WRITE_TIMEOUT, ws.close(None)).await;
-    }
+    };
+    log::info!("网关连接断开，{reason}");
+    let _ = time::timeout(DIRECT_CLOSE_TIMEOUT, sink.close()).await;
     Ok(())
 }
 

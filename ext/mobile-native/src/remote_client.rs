@@ -58,6 +58,7 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_EVENT_BATCH: usize = 64;
+const MAX_LINK_COMMAND_BATCH: usize = 8;
 
 static SHARED_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 static SHARED_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -292,7 +293,7 @@ pub struct RemoteEvent {
     /// Delivered notification when `kind == Notice`.
     #[prop(skip_none)]
     pub notice: Option<RemoteNotice>,
-    /// SAS code when `kind == Pending`, or structured error code when `kind == Error`.
+    /// SAS code, structured error code, or sanitized offline reason.
     #[prop(skip_none)]
     pub code: Option<String>,
     /// User-facing error message when `kind == Error`.
@@ -1669,9 +1670,10 @@ impl WorkspaceActor {
                     self.active_gen = None;
                     self.fail_all_in_flight("连接已断开");
                     clear_failure_details = true;
-                    let _ = self
-                        .event_tx
-                        .send(RemoteEvent::status("offline", None, false));
+                    let _ = self.event_tx.send(RemoteEvent {
+                        code: event.code,
+                        ..RemoteEvent::status("offline", None, false)
+                    });
                 }
                 ConnectionEventKind::Error => {
                     let (permission, resource) = self
@@ -1780,7 +1782,7 @@ async fn run_workspace_writer<S, E>(
     while let Some(msg) = write_rx.recv().await {
         let res = match time::timeout(write_timeout, ws_sink.send(msg)).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(js_err(format!("写入连接失败: {e}"))),
+            Ok(Err(e)) => Err(js_err_code("ERR_WS_WRITE", format!("写入连接失败: {e}"))),
             Err(_) => Err(js_err_code("ETIMEDOUT", "写入连接超时")),
         };
         let failed = res.is_err();
@@ -1923,11 +1925,13 @@ async fn run_workspace_link(mut params: WorkspaceLinkParams) {
     let mut write_busy = false;
     let mut failure: Option<LinkFailure> = None;
 
-    loop {
+    'link: loop {
         if !write_busy {
-            // Drain all pending commands first so P0Control / P1Interactive frames preempt P2Bulk chunks.
-            let mut should_close = false;
-            while let Ok(cmd) = params.cmd_rx.try_recv() {
+            // Stage a bounded batch before sealing just one frame in priority order.
+            for _ in 0..MAX_LINK_COMMAND_BATCH {
+                let Ok(cmd) = params.cmd_rx.try_recv() else {
+                    break;
+                };
                 if handle_link_cmd(
                     generation,
                     cmd,
@@ -1937,12 +1941,8 @@ async fn run_workspace_link(mut params: WorkspaceLinkParams) {
                     &mut rpc_streams,
                     &params.event_tx,
                 ) {
-                    should_close = true;
-                    break;
+                    break 'link;
                 }
-            }
-            if should_close {
-                break;
             }
 
             let next_msg = if let Some(msg) = raw_outbound.pop_front() {
@@ -1969,12 +1969,10 @@ async fn run_workspace_link(mut params: WorkspaceLinkParams) {
                     break;
                 }
                 write_busy = true;
-                continue;
             }
         }
 
         tokio::select! {
-            biased;
             done = write_done_rx.recv(), if write_busy => {
                 write_busy = false;
                 match done {
@@ -2057,10 +2055,8 @@ async fn run_workspace_link(mut params: WorkspaceLinkParams) {
                         break;
                     }
                 }
-                Some(Ok(Message::Ping(payload))) => {
-                    raw_outbound.push_back(Message::Pong(payload));
-                }
-                Some(Ok(Message::Pong(_))) => {}
+                // Tungstenite queues the WebSocket pong. Workspace pings use JSON.
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 Some(Ok(Message::Close(_))) | None => {
                     failure = Some(LinkFailure::from_js_err(js_err_code(
                         "ERR_SESSION_CLOSED",
@@ -2070,7 +2066,7 @@ async fn run_workspace_link(mut params: WorkspaceLinkParams) {
                 }
                 Some(Ok(_)) => {}
                 Some(Err(err)) => {
-                    failure = Some(LinkFailure::from_js_err(js_err(format!("连接中断: {err}"))));
+                    failure = Some(LinkFailure::from_js_err(js_err_code("ERR_WS_READ", format!("连接中断: {err}"))));
                     break;
                 }
             }
@@ -2806,6 +2802,8 @@ fn min_deadline(hard: Instant, silence: Option<Instant>) -> Instant {
 
 async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
+        // A busy actor recreates this timer on every event. Don't round an overdue wake up again.
+        Some(at) if at <= Instant::now() => {}
         Some(at) => time::sleep_until(at).await,
         None => std::future::pending::<()>().await,
     }
