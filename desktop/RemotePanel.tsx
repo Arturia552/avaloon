@@ -3,7 +3,6 @@ import {Button} from 'nsh/base';
 import {Application} from 'nsh/desktop';
 import {Workbench,type Operation} from 'avaloon-native';
 import {
-  parsePairTokenInput,
   type AuthorizedDeviceItem,
   type LanDiscoveredPeer,
   type PeerIntroductionItem,
@@ -12,7 +11,7 @@ import {
 import {formatAccessError} from '../shared/request';
 import {callWorkbenchOperation,desktopRequest} from './client';
 import {
-  Action,AppInput,AppProgress,AppSwitch,Collapsible,Glyph,StatusDot,
+  Action,AppInput,AppProgress,AppSelect,AppSwitch,Collapsible,Glyph,StatusDot,
   captionClass,chatType,codeFont,color,confirmAlert,dialogStyles,easeOutCurve,focusRingClass,layoutSpace,motion,pressScale,pressTransition,pushToast,radius,softShadow,spring,tabular,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
 
@@ -51,6 +50,9 @@ export type RemoteStatus={
   enabled:boolean;online:boolean;pcId?:string;pcName:string;
   relayUrl?:string;
   tunnelDomain?:string;hasTunnelToken?:boolean;tunnelPort?:number;cloudflaredPath?:string;
+  directPort?:number;
+  allowCgnatDirect?:boolean;
+  localRepos?:string[];
   tunnel?:TunnelStatus;
   directEndpoints?:string[];
   lanDiscovery?:boolean;
@@ -66,35 +68,13 @@ export type RemoteStatus={
 };
 
 const DEFAULT_TUNNEL_PORT=8787;
+const DEFAULT_DIRECT_PORT=41821;
 const EMPTY_BINARY_STATUS:TunnelBinaryStatus={
   available:false,path:null,version:null,source:null,installing:false,installError:null
 };
 
 export function remoteRequest(op:Operation,body:object={}):Promise<RemoteStatus>{
   return callWorkbenchOperation<RemoteStatus>(op,body);
-}
-
-function statusTunnelDomain(data:RemoteStatus):string{
-  if(typeof data.tunnelDomain==='string')return data.tunnelDomain.trim();
-  if(typeof data.tunnel?.domain==='string')return data.tunnel.domain.trim();
-  const raw=(data.relayUrl??'').trim();
-  if(!raw)return '';
-  try{return new URL(raw).host || raw;}catch{return raw;}
-}
-
-function statusTunnelPort(data:RemoteStatus):number{
-  const candidate=data.tunnelPort??data.tunnel?.port;
-  return typeof candidate==='number' && Number.isInteger(candidate) && candidate>=1 && candidate<=65535
-    ? candidate
-    : DEFAULT_TUNNEL_PORT;
-}
-
-function parseTunnelPort(raw:string):number|null{
-  const trimmed=raw.trim();
-  if(!trimmed)return DEFAULT_TUNNEL_PORT;
-  if(!/^\d+$/.test(trimmed))return null;
-  const n=Number(trimmed);
-  return Number.isInteger(n) && n>=1 && n<=65535?n:null;
 }
 
 function binarySourceLabel(source:CloudflaredBinarySource|null|undefined):string{
@@ -118,48 +98,49 @@ function pendingDeviceMode(pending:{deviceKind?:string;isPc?:boolean}):'mobile'|
   return pending.deviceKind==='mobile' || pending.isPc===false?'mobile':'owner_pc';
 }
 
-function normalizeIntro(raw:PeerIntroductionItem):PeerIntroductionItem{
-  const peerPc=(raw.peerPc??'').trim();
+function peerLinkMeta(peer:RemotePeerSummary):{
+  label:string;
+  dotTone:SemanticTone;
+  badgeClass:string;
+  textClass:string;
+}{
+  if(peer.revoked){
+    return {
+      label:'授权已吊销',
+      dotTone:'danger',
+      badgeClass:'bg-destructive/10 border-destructive/30',
+      textClass:'text-destructive'
+    };
+  }
+  if(!peer.online || peer.linkMode==='offline'){
+    return {
+      label:'离线只读',
+      dotTone:'muted',
+      badgeClass:'bg-card border-border/70',
+      textClass:'text-muted-foreground'
+    };
+  }
+  const inbound=peer.linkDirection==='inbound';
+  const label=peer.linkMode==='direct'
+    ? (inbound?'反向直连':'直连')
+    : (inbound?'反向隧道':'隧道');
   return {
-    ...raw,
-    introducerPc:(raw.introducerPc??'').trim(),
-    peerPc,
-    peerName:(raw.peerName??'').trim() || peerPc,
-    peerPk:(raw.peerPk??'').trim(),
-    relayUrl:raw.relayUrl??null,
-    issuedAt:Number(raw.issuedAt??0),
-    signature:raw.signature??''
-  };
-}
-
-function normalizeOutbound(
-  raw:Partial<OutboundPendingState>|null|undefined,
-  fallback?:{peerId?:string;peerName?:string}
-):OutboundPendingState|null{
-  if(!raw?.code)return null;
-  const peerId=raw.peerId || fallback?.peerId;
-  return {
-    peerId,
-    peerName:(raw.peerName || fallback?.peerName || peerId || '其他 PC').trim(),
-    code:raw.code,
-    sessionId:raw.sessionId
+    label,
+    dotTone:'success',
+    badgeClass:'bg-card border-border/70',
+    textClass:'text-muted-foreground'
   };
 }
 
 type ConnectPairResponse=Partial<OutboundPendingState> & {status?:'pending'};
-
-type PeersListResponse=RemotePeerSummary[]|{
-  peers?:RemotePeerSummary[];
-  lanPeers?:LanDiscoveredPeer[];
-  introductions?:PeerIntroductionItem[];
-  outboundPending?:OutboundPendingState|null;
-};
 
 export function RemotePanel(){
   const status=signal<RemoteStatus|null>(null),loadError=signal(''),error=signal(''),operation=signal('');
   const confirming=signal(false);
   const busy=()=>!!operation();
   const domain=signal(''),token=signal(''),portInput=signal(String(DEFAULT_TUNNEL_PORT)),customPath=signal(''),name=signal('');
+  const directPortInput=signal(String(DEFAULT_DIRECT_PORT));
+  const allowCgnatDirect=signal(true);
   const configOpen=signal(false);
   const advancedOpen=signal(false);
   const login=signal<boolean|null>(null);
@@ -170,6 +151,10 @@ export function RemotePanel(){
   const introductions=signal<PeerIntroductionItem[]>([]);
   const outboundPending=signal<OutboundPendingState|null>(null);
   const pairInput=signal('');
+  const expandedPeers=signal<Record<string,boolean>>({});
+  const peerNameDrafts=signal<Record<string,string>>({});
+  const mapLocalDrafts=signal<Record<string,string>>({});
+  const mapRemoteDrafts=signal<Record<string,string>>({});
 
   let initialized=false,configTouched=false,version=0,closed=false;
 
@@ -179,14 +164,13 @@ export function RemotePanel(){
     try{
       const prevOnline=!!status()?.online;
       const next=await remoteRequest('remoteStatus');
-      const peerRes=next.peers!==undefined
-        ? null
-        : await desktopRequest<PeersListResponse>('/peers/list',{}).catch(()=>null);
       if(closed || current!==version)return;
       if(!initialized){
         batch(()=>{
-          domain.set(statusTunnelDomain(next));
-          portInput.set(String(statusTunnelPort(next)));
+          domain.set(next.tunnelDomain??'');
+          portInput.set(String(next.tunnelPort??DEFAULT_TUNNEL_PORT));
+          directPortInput.set(String(next.directPort??DEFAULT_DIRECT_PORT));
+          allowCgnatDirect.set(next.allowCgnatDirect??true);
           customPath.set(next.cloudflaredPath??'');
           name.set(next.pcName??'');
           configOpen.set(!next.enabled || (!next.online && !next.directEndpoints?.length));
@@ -195,22 +179,14 @@ export function RemotePanel(){
       }else if(next.enabled && next.online && !prevOnline && !configTouched){
         configOpen.set(false);
       }
-      const nextPeers=next.peers??(Array.isArray(peerRes)?peerRes:(peerRes?.peers??[]));
-      const nextLan=next.lanPeers??(!Array.isArray(peerRes)?(peerRes?.lanPeers??[]):[]);
-      const rawIntros=next.introductions??(!Array.isArray(peerRes)?(peerRes?.introductions??[]):[]);
-      const nextIntros=rawIntros.map(normalizeIntro);
-      const rawOutbound=next.outboundPending!==undefined
-        ? next.outboundPending
-        : (!Array.isArray(peerRes) && peerRes?.outboundPending!==undefined?peerRes.outboundPending:outboundPending());
-      const nextOutbound=normalizeOutbound(rawOutbound);
 
       batch(()=>{
         loadError.set('');
         status.set(next);
-        peers.set(nextPeers);
-        lanPeers.set(nextLan);
-        introductions.set(nextIntros);
-        outboundPending.set(nextOutbound??null);
+        peers.set(next.peers??[]);
+        lanPeers.set(next.lanPeers??[]);
+        introductions.set(next.introductions??[]);
+        outboundPending.set(next.outboundPending??null);
       });
     }catch(e){
       if(!closed && current===version){
@@ -260,20 +236,13 @@ export function RemotePanel(){
 
   function configure(enabled:boolean){
     if(busy())return;
-    let parsedPort=DEFAULT_TUNNEL_PORT;
-    if(enabled){
-      const nextPort=parseTunnelPort(portInput());
-      if(nextPort===null){
-        error.set('本机回环端口须为 1-65535 的整数');
-        return;
-      }
-      parsedPort=nextPort;
-    }
     const wasEnabled=!!status()?.enabled;
     return run(!enabled?'disable':wasEnabled?'reconnect':'enable',async()=>{
       const tunnelDomain=domain().trim();
       const tunnelToken=token().trim();
       const cloudflaredPath=customPath().trim();
+      const tunnelPortRaw=portInput().trim();
+      const directPortRaw=directPortInput().trim();
       const body=!enabled
         ? {enabled}
         : {
@@ -281,18 +250,22 @@ export function RemotePanel(){
             pcName:name().trim(),
             tunnelDomain,
             ...(tunnelToken?{tunnelToken}:{}),
-            tunnelPort:parsedPort,
+            tunnelPort:tunnelPortRaw || DEFAULT_TUNNEL_PORT,
+            directPort:directPortRaw || DEFAULT_DIRECT_PORT,
+            allowCgnatDirect:allowCgnatDirect(),
             cloudflaredPath
           };
       const updated=await remoteRequest('remoteConfigure',body);
       if(closed)return;
-      const updatedDomain=statusTunnelDomain(updated);
+      const updatedDomain=updated.tunnelDomain??'';
       const lanFailed=enabled && !updated.directEndpoints?.length && !updatedDomain;
       configTouched=false;
       batch(()=>{
         token.set('');
         domain.set(updatedDomain);
-        portInput.set(String(statusTunnelPort(updated)));
+        portInput.set(String(updated.tunnelPort??DEFAULT_TUNNEL_PORT));
+        directPortInput.set(String(updated.directPort??DEFAULT_DIRECT_PORT));
+        allowCgnatDirect.set(updated.allowCgnatDirect??true);
         customPath.set(updated.cloudflaredPath??'');
         name.set(updated.pcName??'');
         status.set(updated);
@@ -347,17 +320,11 @@ export function RemotePanel(){
   function connectByToken(){
     const raw=pairInput().trim();
     if(!raw)return;
-    const parsed=parsePairTokenInput(raw);
     return run('connectPair',async()=>{
-      const res=await desktopRequest<ConnectPairResponse>('/peers/connect-pair',{
-        token:raw,
-        ...(parsed?.kind==='relay-short'?{host:parsed.host,shortCode:parsed.code}:{})
-      });
+      const res=await desktopRequest<ConnectPairResponse>('/peers/connect-pair',{token:raw});
       if(closed)return;
       pairInput.set('');
-      const nextOut=normalizeOutbound(res,{
-        peerName:parsed?.kind==='relay-short'?parsed.host:'其他 PC'
-      });
+      const nextOut=res?.code?(res as OutboundPendingState):null;
       outboundPending.set(nextOut);
       pushToast(nextOut?'请在目标 PC 核对 6 位校验码，一致后再授权':'已发送配对请求','success');
     });
@@ -372,9 +339,85 @@ export function RemotePanel(){
         ...(peer.pkFingerprint?{pkFingerprint:peer.pkFingerprint}:{})
       });
       if(closed)return;
-      const nextOut=normalizeOutbound(res,{peerId:peer.pcId,peerName:peer.name});
-      if(nextOut)outboundPending.set(nextOut);
+      if(res?.code)outboundPending.set(res as OutboundPendingState);
       pushToast('已向 '+peer.name+' 申请配对','success');
+    });
+  }
+
+  function togglePeerManage(peer:RemotePeerSummary){
+    const nextOpen=!expandedPeers()[peer.pcId];
+    batch(()=>{
+      expandedPeers.set({...expandedPeers(),[peer.pcId]:nextOpen});
+      if(nextOpen && peerNameDrafts()[peer.pcId]===undefined){
+        peerNameDrafts.set({...peerNameDrafts(),[peer.pcId]:peer.name});
+      }
+    });
+  }
+
+  async function removePeer(peer:RemotePeerSummary){
+    if(busy() || confirming())return;
+    confirming.set(true);
+    let answer:Awaited<ReturnType<typeof confirmAlert>>|undefined;
+    try{
+      answer=await confirmAlert({
+        title:'移除 "'+peer.name+'"？',
+        description:'将从此 PC 的已配对列表中移除该节点及其仓库路径映射。',
+        closeOnEscape:true,
+        closeOnBackdropPress:true,
+        actions:[
+          {id:'cancel',label:'取消',role:'cancel'},
+          {id:'remove',label:'移除',role:'destructive'}
+        ]
+      });
+    }catch(e){
+      if(!closed)error.set(formatAccessError(e));
+      return;
+    }finally{
+      confirming.set(false);
+    }
+    if(closed || answer?.action!=='remove')return;
+    await run('removePeer:'+peer.pcId,async()=>{
+      await desktopRequest('/peers/configure',{peerId:peer.pcId,remove:true});
+      if(!closed){
+        const nextExpanded={...expandedPeers()};
+        delete nextExpanded[peer.pcId];
+        expandedPeers.set(nextExpanded);
+        pushToast('已移除 '+peer.name,'success');
+      }
+    });
+  }
+
+  function savePeerName(peer:RemotePeerSummary){
+    const nextName=(peerNameDrafts()[peer.pcId]??peer.name).trim();
+    if(!nextName)return;
+    return run('renamePeer:'+peer.pcId,async()=>{
+      await desktopRequest('/peers/configure',{peerId:peer.pcId,name:nextName});
+      if(!closed){
+        const nextDrafts={...peerNameDrafts()};
+        delete nextDrafts[peer.pcId];
+        peerNameDrafts.set(nextDrafts);
+        pushToast('已更新显示名称','success');
+      }
+    });
+  }
+
+  function saveRepoMapping(peerId:string,localRoot:string,remoteRoot:string){
+    const trimmedLocal=localRoot.trim();
+    const trimmedRemote=remoteRoot.trim();
+    if(!trimmedLocal)return;
+    const key=(trimmedRemote?'mapRepo:':'unmapRepo:')+peerId+':'+trimmedLocal;
+    return run(key,async()=>{
+      await desktopRequest('/handoff/map-repo',{
+        targetPcId:peerId,
+        localRoot:trimmedLocal,
+        remoteRoot:trimmedRemote
+      });
+      if(!closed){
+        if(trimmedRemote){
+          mapRemoteDrafts.set({...mapRemoteDrafts(),[peerId]:''});
+        }
+        pushToast(trimmedRemote?'已保存仓库路径映射':'已删除仓库路径映射','success');
+      }
     });
   }
 
@@ -476,7 +519,7 @@ export function RemotePanel(){
     </If>}>{data=>{
       const showConfig=()=>!data().enabled || configOpen();
       const lanReady=()=>data().enabled && !!data().directEndpoints?.length;
-      const savedDomain=()=>statusTunnelDomain(data());
+      const savedDomain=()=>data().tunnelDomain??'';
       const hasTunnel=()=>!!savedDomain();
       const hasTunnelToken=()=>Boolean(data().hasTunnelToken);
       const tunnelConfigured=()=>Boolean(data().tunnel?.configured??(hasTunnel() && hasTunnelToken()));
@@ -492,13 +535,8 @@ export function RemotePanel(){
       const tunnelInstallError=()=>tunnelBinary().installError?.trim() || '';
       const binaryInstalling=()=>tunnelBinary().installing || operation()==='tunnelInstall';
       const tunnelActiveConnections=()=>data().tunnel?.activeConnections??0;
-      const parsedPort=()=>parseTunnelPort(portInput());
-      const portInvalid=()=>parsedPort()===null;
-      const liveOriginUrl=()=>{
-        const port=parsedPort();
-        if(port!==null)return 'http://127.0.0.1:'+port;
-        return data().tunnel?.originUrl || ('http://127.0.0.1:'+statusTunnelPort(data()));
-      };
+      const liveOriginUrl=()=>data().tunnel?.originUrl || ('http://127.0.0.1:'+(data().tunnelPort??DEFAULT_TUNNEL_PORT));
+      const localRepos=()=>data().localRepos??[];
       const tunnelStatusMeta=():{tone:SemanticTone;activity:'static'|'running';label:string;dangerText?:boolean}=>{
         if(!hasTunnel())return {tone:'muted',activity:'static',label:'Tunnel 未配置'};
         if(!data().enabled)return {tone:'muted',activity:'static',label:'Tunnel 已关闭'};
@@ -520,15 +558,7 @@ export function RemotePanel(){
         }
         return parts.join(' - ');
       };
-      const inviteToken=()=>{
-        const inv=data().invite;
-        if(!inv)return '';
-        if(inv.pairToken)return inv.pairToken;
-        if(data().pairToken)return data().pairToken!;
-        const host=savedDomain();
-        if(inv.shortCode && host)return 'avaloon1:'+host+'#'+inv.shortCode;
-        return '';
-      };
+      const inviteToken=()=>data().invite?.pairToken ?? data().pairToken ?? '';
 
       return <>
         <If when={introductions().length>0}>
@@ -834,19 +864,142 @@ export function RemotePanel(){
             <View testID="paired-peers-list" class="gap-2 border-t border-border/60 pt-3">
               <Text class="text-foreground" style={dialogStyles.label}>已配对 PC</Text>
               <Each of={peers()} key={item=>item.pcId}>
-                {peer=><View class={rowClass}>
-                  <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-                    <StatusDot tone={peer().online?'success':'muted'}/>
-                    <Text class="text-foreground" style={{...dialogStyles.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                      {peer().name}
-                    </Text>
-                    <View class="px-2 rounded bg-card border border-border/70" style={{flexShrink:0}}>
-                      <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>
-                        {!peer().online?'离线只读':peer().linkMode==='direct'?'直连':'隧道'}
-                      </Text>
+                {peer=>{
+                  const meta=()=>peerLinkMeta(peer());
+                  const jobs=()=>peer().activeJobs??0;
+                  const expanded=()=>!!expandedPeers()[peer().pcId];
+                  const nameDraft=()=>peerNameDrafts()[peer().pcId]??peer().name;
+                  const overrides=()=>peer().repoOverrides??[];
+                  const selectedLocal=()=>{
+                    const repos=localRepos();
+                    const picked=mapLocalDrafts()[peer().pcId];
+                    if(picked && repos.includes(picked))return picked;
+                    return repos[0]??'';
+                  };
+                  const remoteDraft=()=>mapRemoteDrafts()[peer().pcId]??'';
+                  const nameUnchanged=()=>!nameDraft().trim() || nameDraft().trim()===peer().name;
+
+                  return <View testID={'peer-row-'+peer().pcId} class={`rounded-lg bg-muted/50 border border-border/60 ${layoutSpace.rowPad} gap-2`}>
+                    <View class="flex-row items-center justify-between gap-2">
+                      <View class="flex-row flex-wrap items-center gap-2 flex-1" style={{minWidth:0}}>
+                        <View style={{flexShrink:0}}><StatusDot tone={meta().dotTone}/></View>
+                        <Text class="text-foreground" style={{...dialogStyles.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                          {peer().name}
+                        </Text>
+                        <View class={`px-2 rounded border ${meta().badgeClass}`} style={{flexShrink:0}}>
+                          <Text class={`${typeClass.micro} font-medium ${meta().textClass}`}>
+                            {meta().label}
+                          </Text>
+                        </View>
+                        <If when={jobs()>0}>
+                          <View class="px-2 rounded border border-primary/30 bg-primary/10" style={{flexShrink:0}}>
+                            <Text class={`${typeClass.micro} font-medium text-primary`} style={tabular}>
+                              {jobs()+' 个活跃任务'}
+                            </Text>
+                          </View>
+                        </If>
+                      </View>
+                      <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+                        <View testID={'peer-manage-toggle-'+peer().pcId}>
+                          <Action variant="ghost" size="sm" centered
+                            label={expanded()?'收起':'管理'}
+                            trailingIcon={expanded()?'chevronUp':'chevronDown'}
+                            onPress={()=>togglePeerManage(peer())}/>
+                        </View>
+                        <View testID={'peer-remove-'+peer().pcId}>
+                          <Action variant="danger-chip" size="sm" centered
+                            disabled={busy() || confirming()}
+                            busy={operation()==='removePeer:'+peer().pcId} busyLabel="移除中"
+                            label="移除" onPress={()=>void removePeer(peer())}/>
+                        </View>
+                      </View>
                     </View>
-                  </View>
-                </View>}
+
+                    <Collapsible open={expanded()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
+                      <View testID={'peer-manage-panel-'+peer().pcId} class="border-t border-border/60 pt-3 gap-3">
+                        <View class="gap-2">
+                          <Text class="text-foreground" style={dialogStyles.label}>显示名称</Text>
+                          <View class="flex-row items-center gap-2">
+                            <AppInput class="flex-1" style={{minWidth:0}} accessibilityLabel={'修改 '+peer().name+' 显示名称'}
+                              value={nameDraft()}
+                              submitBehavior="submit" onSubmit={()=>{if(!nameUnchanged())void savePeerName(peer());}}
+                              onChange={e=>peerNameDrafts.set({...peerNameDrafts(),[peer().pcId]:e.value})}/>
+                            <Action variant="secondary" size="sm" centered
+                              disabled={busy() || nameUnchanged()}
+                              busy={operation()==='renamePeer:'+peer().pcId} busyLabel="保存中"
+                              label="保存名称" onPress={()=>void savePeerName(peer())}/>
+                          </View>
+                        </View>
+
+                        <View class="gap-2">
+                          <View class="gap-1">
+                            <Text class="text-foreground" style={dialogStyles.label}>仓库路径映射</Text>
+                            <Text class={captionClass} style={dialogStyles.description}>
+                              为跨机迁移与补丁投递指定本机仓库对应的远端路径（留空默认按 Git 源地址与根提交自动匹配）。
+                            </Text>
+                          </View>
+
+                          <If when={overrides().length>0} else={
+                            <Text class={captionClass} style={dialogStyles.description}>暂无手动路径映射</Text>
+                          }>
+                            <View class="gap-1.5">
+                              <Each of={overrides()} key={item=>item.localRoot}>
+                                {mapping=><View class={`flex-row items-center justify-between gap-2 rounded-lg bg-card border border-border/70 ${layoutSpace.rowPad}`}>
+                                  <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+                                    <Text class={`${typeClass.caption} text-foreground`}
+                                      style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                                      {mapping().localRoot}
+                                    </Text>
+                                    <Text class={captionClass}
+                                      style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                                      {'-> '+mapping().remoteRoot}
+                                    </Text>
+                                  </View>
+                                  <Action variant="danger-text" size="sm" centered
+                                    disabled={busy()}
+                                    busy={operation()==='unmapRepo:'+peer().pcId+':'+mapping().localRoot}
+                                    busyLabel="删除中"
+                                    label="删除"
+                                    onPress={()=>void saveRepoMapping(peer().pcId,mapping().localRoot,'')}/>
+                                </View>}
+                              </Each>
+                            </View>
+                          </If>
+
+                          <If when={localRepos().length>0} else={
+                            <Text class={captionClass} style={dialogStyles.description}>
+                              请先在侧栏添加本机 Git 仓库后再配置路径映射。
+                            </Text>
+                          }>
+                            <View class="gap-2 rounded-lg bg-card/70 border border-border/60 p-2.5">
+                              <AppSelect compact accessibilityLabel="选择本机仓库"
+                                placeholder="选择本机仓库"
+                                items={localRepos().map(repo=>({value:repo,title:repo}))}
+                                value={selectedLocal()}
+                                minWidth={220}
+                                onChange={e=>mapLocalDrafts.set({...mapLocalDrafts(),[peer().pcId]:e.value??''})}/>
+                              <View class="flex-row items-center gap-2">
+                                <AppInput autoCorrect={false} spellCheck={false} class="flex-1" style={{minWidth:0}}
+                                  accessibilityLabel="远端仓库路径"
+                                  placeholder="远端 PC 仓库路径（例如 D:\projects\my-app）"
+                                  value={remoteDraft()}
+                                  submitBehavior="submit"
+                                  onSubmit={()=>{if(selectedLocal() && remoteDraft().trim())void saveRepoMapping(peer().pcId,selectedLocal(),remoteDraft());}}
+                                  onChange={e=>mapRemoteDrafts.set({...mapRemoteDrafts(),[peer().pcId]:e.value})}/>
+                                <Action variant="secondary" size="sm" centered
+                                  disabled={busy() || !selectedLocal() || !remoteDraft().trim()}
+                                  busy={operation()==='mapRepo:'+peer().pcId+':'+selectedLocal()}
+                                  busyLabel="保存中"
+                                  label="保存映射"
+                                  onPress={()=>void saveRepoMapping(peer().pcId,selectedLocal(),remoteDraft())}/>
+                              </View>
+                            </View>
+                          </If>
+                        </View>
+                      </View>
+                    }/>
+                  </View>;
+                }}
               </Each>
             </View>
           </If>
@@ -909,7 +1062,7 @@ export function RemotePanel(){
             <View class="flex-1 gap-1" style={{minWidth:0}}>
               <Text class="text-foreground" style={dialogStyles.title}>高级网络与后台运行</Text>
               <Text class={captionClass} style={{...dialogStyles.description,numberOfLines:1,textOverflow:'ellipsis'}}>
-                手动口令连接、隧道端口与路径、登录自启及防睡眠
+                手动口令连接、直连与隧道端口、虚拟内网直连及后台运行
               </Text>
             </View>
             <View style={{
@@ -964,6 +1117,36 @@ export function RemotePanel(){
 
               <View class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.cardPadDesktop} gap-3`}>
                 <View class="gap-2">
+                  <Text class="text-foreground" style={dialogStyles.label}>局域网直连端口</Text>
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <AppInput testID="direct-port-input" autoCorrect={false} spellCheck={false}
+                      style={{width:112,fontFamily:codeFont.fontFamily,...tabular}}
+                      accessibilityLabel="局域网直连端口"
+                      placeholder={String(DEFAULT_DIRECT_PORT)}
+                      value={directPortInput()}
+                      onChange={e=>{configTouched=true;directPortInput.set(e.value);}}/>
+                    <Text class={`flex-1 ${captionClass}`} style={{...dialogStyles.description,minWidth:200}}>
+                      默认 41821，填 0 自动分配随机端口；端口被占用时自动回退。
+                    </Text>
+                  </View>
+                </View>
+
+                <View testID="allow-cgnat-direct-switch" class="border-t border-border/50 pt-2">
+                  <AppSwitch
+                    disabled={busy()}
+                    checked={allowCgnatDirect()}
+                    accessibilityLabel="允许虚拟内网直连（100.64.0.0/10，如 Tailscale / ZeroTier）"
+                    onChange={e=>{configTouched=true;allowCgnatDirect.set(e.checked);}}>
+                    <View class="flex-1 gap-1" style={{minWidth:0}}>
+                      <Text class="text-foreground" style={dialogStyles.label}>允许虚拟内网直连（100.64.0.0/10，如 Tailscale / ZeroTier）</Text>
+                      <Text class={captionClass} style={dialogStyles.description}>
+                        开启后优先局域网直连并按需探测虚拟内网地址，关闭则仅限局域网私有地址与公网隧道。
+                      </Text>
+                    </View>
+                  </AppSwitch>
+                </View>
+
+                <View class="gap-2 border-t border-border/50 pt-2">
                   <Text class="text-foreground" style={dialogStyles.label}>本机回环端口</Text>
                   <View class="flex-row flex-wrap items-center gap-2">
                     <AppInput autoCorrect={false} spellCheck={false} style={{width:112,fontFamily:codeFont.fontFamily,...tabular}} accessibilityLabel="本机回环端口"
@@ -971,7 +1154,6 @@ export function RemotePanel(){
                       value={portInput()} onChange={e=>{
                         configTouched=true;
                         portInput.set(e.value);
-                        if(error()==='本机回环端口须为 1-65535 的整数' && parseTunnelPort(e.value)!==null)error.set('');
                       }}/>
                     <View testID="tunnel-origin-hint" class={`flex-1 flex-row items-center justify-between gap-2 rounded-lg bg-card border border-border/70 ${layoutSpace.rowPad}`}
                       style={{minWidth:220}}>
@@ -985,9 +1167,6 @@ export function RemotePanel(){
                         onPress={()=>void copyText(liveOriginUrl(),'回源地址')}/>
                     </View>
                   </View>
-                  <If when={portInvalid()}>
-                    <Text class="text-destructive" style={typeScale.caption}>端口须为 1-65535 的整数</Text>
-                  </If>
                 </View>
                 <View class="gap-2">
                   <Text class="text-foreground" style={dialogStyles.label}>自定义 cloudflared 路径 (可选)</Text>
@@ -999,7 +1178,7 @@ export function RemotePanel(){
                   <View style={dialogStyles.actions}>
                     <Action variant="secondary" size="sm" centered disabled={busy()}
                       busy={operation()==='reconnect'} busyLabel="保存中"
-                      label="应用端口与路径"
+                      label="应用网络配置"
                       onPress={()=>void configure(true)}/>
                   </View>
                 </If>

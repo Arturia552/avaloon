@@ -132,7 +132,9 @@ impl Host {
         let url = status["invite"]["url"].as_str().expect("invite url");
         let parsed = avaloon_protocol::parse_pair_link(url).expect("valid pair link");
         assert_eq!(parsed.url, format!("wss://{}/ws", self.cfg.tunnel_domain));
-        assert_eq!(parsed.tk, self.cfg.direct_only_ticket("client"));
+        assert!(super::crypto::decode::<32>(&parsed.tk).is_ok());
+        assert_ne!(parsed.tk, self.cfg.direct_only_ticket("client"));
+        assert!(self.room.tickets().valid_client_ticket(&parsed.tk));
         parsed.invite
     }
 

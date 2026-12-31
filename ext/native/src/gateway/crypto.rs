@@ -12,17 +12,19 @@ pub(crate) use avaloon_protocol::{
 pub(crate) const PEER_INTRO_MAX_AGE_SECS: u64 = 86_400;
 pub(crate) const INTRO_FUTURE_SKEW_SECS: u64 = 300;
 
-fn is_cgnat_ipv4(ip: std::net::Ipv4Addr) -> bool {
+pub(crate) fn is_cgnat_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let octets = ip.octets();
     octets[0] == 100 && (64..=127).contains(&octets[1])
 }
 
+pub(crate) fn is_cgnat_direct_url(input: &str) -> bool {
+    url::Url::parse(input)
+        .ok()
+        .is_some_and(|u| matches!(u.host(), Some(url::Host::Ipv4(ip)) if is_cgnat_ipv4(ip)))
+}
+
 pub(crate) fn validate_direct_ws_url(input: &str) -> Result<url::Url> {
-    let url = avaloon_protocol::validate_direct_ws_url(input)?;
-    if let Some(url::Host::Ipv4(ip)) = url.host() {
-        ensure!(!is_cgnat_ipv4(ip), "不支持 100.64.0.0/10 直连地址");
-    }
-    Ok(url)
+    avaloon_protocol::validate_direct_ws_url(input)
 }
 
 pub(crate) fn build_direct_client_ws_url(

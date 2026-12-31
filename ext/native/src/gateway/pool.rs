@@ -1,13 +1,16 @@
 use super::{
+    RpcIdempotencyCache, RpcLimits,
     chunks::{FRAME, PriorityClass, Receiver, classify_json_priority, random_hex},
-    config::Config,
+    config::{Config, IngressTickets},
     crypto::{
         BinaryPayload, ClientChannel, ClientHandshake, DirectEndpointCandidate, MutualGrantPayload,
         PairLink, PairToken, PathSwitchFrame, PeerCaps, PeerIntroduction, TransportCaps,
-        build_direct_client_ws_url, decode, merge_cap_names, valid_id, validate_direct_ws_url,
-        validate_redeem_bundle, validate_relay_url, verify_peer_introduction,
+        build_direct_client_ws_url, decode, is_cgnat_direct_url, merge_cap_names, valid_id,
+        validate_direct_ws_url, validate_redeem_bundle, validate_relay_url,
+        verify_peer_introduction,
     },
     lan_discovery::LanDiscovery,
+    room::{RepoNotice, ReverseCall, ReverseReply},
 };
 use crate::state::{State, field, now};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -32,7 +35,10 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+    tungstenite::{
+        Error as WsError, Message, client::IntoClientRequest, http::StatusCode,
+        protocol::WebSocketConfig,
+    },
 };
 use avaloon_protocol::{RELAY_BINARY_HEADER, base64_encode, build_client_ws_url};
 
@@ -66,6 +72,23 @@ impl PeerLinkMode {
             Self::Offline => "offline",
         }
     }
+
+    pub(crate) const fn rank(self) -> u8 {
+        match self {
+            Self::Offline => 0,
+            Self::Relay => 1,
+            Self::Direct => 2,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct InboundBidirEntry {
+    pub(crate) conn: String,
+    pub(crate) transcript: [u8; 32],
+    pub(crate) link_mode: PeerLinkMode,
+    pub(crate) active_jobs: usize,
+    pub(crate) tx: mpsc::Sender<ReverseCall>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +99,7 @@ pub(crate) struct LocalPeerIdentity {
     pub relay_url: String,
     pub client_ticket: String,
     pub direct_endpoints: Vec<String>,
+    pub allow_cgnat_direct: bool,
 }
 
 impl LocalPeerIdentity {
@@ -91,13 +115,19 @@ impl LocalPeerIdentity {
             },
             client_ticket: cfg.direct_only_ticket("client"),
             direct_endpoints,
+            allow_cgnat_direct: cfg.allow_cgnat_direct,
         }
     }
 
-    fn peer_info_json(&self) -> Value {
+    pub(super) fn peer_info_json_with_ticket(&self, client_ticket: &str) -> Value {
+        let tk = if !client_ticket.is_empty() {
+            client_ticket
+        } else {
+            self.client_ticket.as_str()
+        };
         json!({
             "relay_url": self.relay_url,
-            "client_ticket": self.client_ticket,
+            "client_ticket": tk,
             "direct_endpoints": self.direct_endpoints,
         })
     }
@@ -122,6 +152,8 @@ struct WorkerStatus {
     active_endpoint: Option<String>,
     rtt_ms: Option<u64>,
     attempted: bool,
+    revoked: bool,
+    active_jobs: usize,
 }
 
 enum WorkerCall {
@@ -139,12 +171,18 @@ enum WorkerCall {
         bytes: Vec<u8>,
         reply: oneshot::Sender<Result<Value>>,
     },
+    Notice {
+        notice_id: String,
+        pc: String,
+        notice: RepoNotice,
+    },
     RefreshConfig,
     Shutdown,
 }
 
 struct WorkerEntry {
     tx: mpsc::Sender<WorkerCall>,
+    inbound_notify: Arc<Notify>,
     status: Arc<Mutex<WorkerStatus>>,
     task: JoinHandle<()>,
 }
@@ -166,7 +204,11 @@ pub(crate) struct PeerPool {
     rt: Handle,
     local: Arc<Mutex<LocalPeerIdentity>>,
     lan: Arc<LanDiscovery>,
+    tickets: IngressTickets,
+    limits: RpcLimits,
+    idempotency: RpcIdempotencyCache,
     shutdown: AtomicBool,
+    inbound_bidir: Arc<Mutex<HashMap<String, InboundBidirEntry>>>,
     workers: Mutex<HashMap<String, WorkerEntry>>,
     outbound_pending: Mutex<Option<OutboundPairEntry>>,
     introductions: Arc<Mutex<HashMap<String, PeerIntroduction>>>,
@@ -179,21 +221,29 @@ impl Drop for PeerPool {
 }
 
 impl PeerPool {
-    pub(crate) fn new(
+    pub(super) fn new(
         st: Arc<State>,
         rt: Handle,
         local: LocalPeerIdentity,
         lan: Arc<LanDiscovery>,
+        tickets: IngressTickets,
+        limits: RpcLimits,
+        idempotency: RpcIdempotencyCache,
     ) -> Arc<Self> {
+        let restored_intros = load_persisted_introductions(&st, &local.pc_id);
         let pool = Arc::new(Self {
             st,
             rt,
             local: Arc::new(Mutex::new(local)),
             lan,
+            tickets,
+            limits,
+            idempotency,
             shutdown: AtomicBool::new(false),
+            inbound_bidir: Arc::new(Mutex::new(HashMap::new())),
             workers: Mutex::new(HashMap::new()),
             outbound_pending: Mutex::new(None),
-            introductions: Arc::new(Mutex::new(HashMap::new())),
+            introductions: Arc::new(Mutex::new(restored_intros)),
         });
         pool.sync_workers();
         pool
@@ -215,6 +265,9 @@ impl PeerPool {
             let _ = entry.cancel_tx.send(true);
             entry.task.abort();
             handles.push(entry.task);
+        }
+        if let Ok(mut guard) = self.inbound_bidir.lock() {
+            guard.clear();
         }
         let drained: Vec<WorkerEntry> = self
             .workers
@@ -243,6 +296,166 @@ impl PeerPool {
 
     pub(crate) fn update_local_identity(&self, next: LocalPeerIdentity) {
         *self.local.lock().expect("local identity lock poisoned") = next;
+        self.refresh_all_workers();
+    }
+
+    pub(crate) fn register_inbound_bidir(
+        &self,
+        peer_id: String,
+        conn: String,
+        transcript: [u8; 32],
+        link_mode: PeerLinkMode,
+        active_jobs: usize,
+        tx: mpsc::Sender<ReverseCall>,
+    ) {
+        if self.is_shutdown() {
+            return;
+        }
+        {
+            let mut guard = self
+                .inbound_bidir
+                .lock()
+                .expect("inbound bidir lock poisoned");
+            guard.insert(
+                peer_id.clone(),
+                InboundBidirEntry {
+                    conn,
+                    transcript,
+                    link_mode,
+                    active_jobs,
+                    tx,
+                },
+            );
+        }
+        let notify = self
+            .workers
+            .lock()
+            .expect("peer workers lock poisoned")
+            .get(&peer_id)
+            .map(|w| w.inbound_notify.clone());
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+        self.st.notify("remote");
+        self.st.notify(&format!("peer:{peer_id}:*"));
+        let st_rec = Arc::clone(&self.st);
+        let pid_rec = peer_id;
+        self.rt.spawn(async move {
+            crate::handoff::reconcile_peer_transfers_async(&st_rec, &pid_rec).await;
+        });
+    }
+
+    pub(crate) fn unregister_inbound_bidir(&self, peer_id: &str, conn: &str) {
+        let removed = {
+            let mut guard = self
+                .inbound_bidir
+                .lock()
+                .expect("inbound bidir lock poisoned");
+            if guard.get(peer_id).is_some_and(|e| e.conn == conn) {
+                guard.remove(peer_id);
+                true
+            } else {
+                false
+            }
+        };
+        if !removed {
+            return;
+        }
+        let (notify, outbound_online) = {
+            let guard = self.workers.lock().expect("peer workers lock poisoned");
+            if let Some(w) = guard.get(peer_id) {
+                let online = w
+                    .status
+                    .lock()
+                    .expect("worker status lock poisoned")
+                    .link_mode
+                    != PeerLinkMode::Offline;
+                (Some(w.inbound_notify.clone()), online)
+            } else {
+                (None, false)
+            }
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+        self.st.notify("remote");
+        if !outbound_online {
+            self.st.notify("*");
+        }
+    }
+
+    pub(crate) fn update_inbound_active_jobs(
+        &self,
+        peer_id: &str,
+        conn: &str,
+        active_jobs: usize,
+    ) {
+        let changed = {
+            let mut guard = self
+                .inbound_bidir
+                .lock()
+                .expect("inbound bidir lock poisoned");
+            if let Some(entry) = guard.get_mut(peer_id)
+                && entry.conn == conn
+                && entry.active_jobs != active_jobs
+            {
+                entry.active_jobs = active_jobs;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.st.notify("remote");
+        }
+    }
+
+    pub(super) fn has_online_outbound_peers(&self) -> bool {
+        if self.is_shutdown() {
+            return false;
+        }
+        self.workers
+            .lock()
+            .expect("peer workers lock poisoned")
+            .values()
+            .any(|w| {
+                w.status
+                    .lock()
+                    .expect("worker status lock poisoned")
+                    .link_mode
+                    != PeerLinkMode::Offline
+            })
+    }
+
+    pub(super) fn broadcast_notice(&self, notice_id: &str, pc: &str, notice: &RepoNotice) {
+        if self.is_shutdown() {
+            return;
+        }
+        let senders: Vec<mpsc::Sender<WorkerCall>> = self
+            .workers
+            .lock()
+            .expect("peer workers lock poisoned")
+            .values()
+            .filter_map(|w| {
+                let online = w
+                    .status
+                    .lock()
+                    .expect("worker status lock poisoned")
+                    .link_mode
+                    != PeerLinkMode::Offline;
+                online.then(|| w.tx.clone())
+            })
+            .collect();
+        for tx in senders {
+            let _ = tx.try_send(WorkerCall::Notice {
+                notice_id: notice_id.to_owned(),
+                pc: pc.to_owned(),
+                notice: notice.clone(),
+            });
+        }
+    }
+
+    pub(crate) fn refresh_all_workers(&self) {
         if self.is_shutdown() {
             return;
         }
@@ -258,10 +471,40 @@ impl PeerPool {
         }
     }
 
+    pub(crate) fn refresh_peer(&self, peer_id: &str) {
+        if self.is_shutdown() {
+            return;
+        }
+        let tx = self
+            .workers
+            .lock()
+            .expect("peer workers lock poisoned")
+            .get(peer_id)
+            .map(|w| w.tx.clone());
+        if let Some(tx) = tx {
+            let _ = tx.try_send(WorkerCall::RefreshConfig);
+        }
+    }
+
+    pub(crate) fn sync_introductions_from_db(&self) {
+        let local_pc = self
+            .local
+            .lock()
+            .expect("local identity lock poisoned")
+            .pc_id
+            .clone();
+        let persisted = load_persisted_introductions(&self.st, &local_pc);
+        *self
+            .introductions
+            .lock()
+            .expect("introductions lock poisoned") = persisted;
+    }
+
     pub(crate) fn sync_workers(self: &Arc<Self>) {
         if self.is_shutdown() {
             return;
         }
+        self.sync_introductions_from_db();
         if let Ok(stored) = load_all_peers(&self.st) {
             self.sync_workers_with(&stored);
         }
@@ -280,7 +523,10 @@ impl PeerPool {
             return;
         }
         let pool = self.clone();
-        self.rt.spawn_blocking(move || pool.sync_workers());
+        self.rt.spawn_blocking(move || {
+            pool.sync_workers();
+            pool.refresh_all_workers();
+        });
     }
 
     fn sync_workers_with(self: &Arc<Self>, stored: &[StoredPeer]) {
@@ -314,28 +560,62 @@ impl PeerPool {
                 guard.remove(&peer.pc_id);
             }
             let (tx, rx) = mpsc::channel(64);
+            let inbound_notify = Arc::new(Notify::new());
             let status = Arc::new(Mutex::new(WorkerStatus {
                 link_mode: PeerLinkMode::Offline,
                 connection_id: None,
                 active_endpoint: None,
                 rtt_ms: None,
                 attempted: false,
+                revoked: false,
+                active_jobs: 0,
             }));
             let st = self.st.clone();
             let local = self.local.clone();
             let lan = self.lan.clone();
             let intros = self.introductions.clone();
+            let inbound_bidir = self.inbound_bidir.clone();
+            let inbound_notify_clone = inbound_notify.clone();
+            let limits = self.limits.clone();
+            let idempotency = self.idempotency.clone();
             let status_clone = status.clone();
             let peer_pc = peer.pc_id.clone();
             let task = self.rt.spawn(async move {
-                run_peer_worker(st, local, lan, intros, peer_pc, status_clone, rx).await;
+                run_peer_worker(
+                    st,
+                    local,
+                    lan,
+                    intros,
+                    inbound_bidir,
+                    inbound_notify_clone,
+                    limits,
+                    idempotency,
+                    peer_pc,
+                    status_clone,
+                    rx,
+                )
+                .await;
             });
-            guard.insert(peer.pc_id.clone(), WorkerEntry { tx, status, task });
+            guard.insert(
+                peer.pc_id.clone(),
+                WorkerEntry {
+                    tx,
+                    inbound_notify,
+                    status,
+                    task,
+                },
+            );
         }
     }
 
     pub(crate) fn store_verified_introduction(&self, intro: PeerIntroduction) {
-        insert_verified_introduction(&self.st, &self.introductions, intro);
+        let local_pc = self
+            .local
+            .lock()
+            .expect("local identity lock poisoned")
+            .pc_id
+            .clone();
+        let _ = insert_verified_introduction(&self.st, &self.introductions, &local_pc, intro);
     }
 
     pub(crate) fn pending_introductions(&self) -> Vec<PeerIntroduction> {
@@ -351,9 +631,13 @@ impl PeerPool {
     }
 
     pub(crate) fn pending_introductions_json(&self) -> Vec<Value> {
+        let names = load_known_peer_names(&self.st);
         self.pending_introductions()
             .iter()
-            .map(peer_introduction_json)
+            .map(|intro| {
+                let introducer_name = names.get(&intro.introducer_pc).map(String::as_str);
+                peer_introduction_json(intro, introducer_name)
+            })
             .collect()
     }
 
@@ -372,27 +656,36 @@ impl PeerPool {
             let _ = expired.cancel_tx.send(true);
         }
         match guard.as_ref() {
-            Some(p) => json!({
-                "sessionId": p.session_id,
-                "peerId": p.peer_id,
-                "peerName": p.peer_name,
-                "code": p.code,
-                "hostPublicKey": p.host_public_key,
-                "expiresInMs": p.expires_at.saturating_duration_since(now_inst).as_millis() as u64,
-            }),
+            Some(p) => {
+                let normalized_name = if !p.peer_name.trim().is_empty() {
+                    p.peer_name.trim()
+                } else if !p.peer_id.trim().is_empty() {
+                    p.peer_id.trim()
+                } else {
+                    "其他 PC"
+                };
+                json!({
+                    "sessionId": p.session_id,
+                    "peerId": p.peer_id,
+                    "peerName": normalized_name,
+                    "code": p.code,
+                    "hostPublicKey": p.host_public_key,
+                    "expiresInMs": p.expires_at.saturating_duration_since(now_inst).as_millis() as u64,
+                })
+            }
             None => Value::Null,
         }
     }
 
     pub(crate) fn sync_and_list_peers(self: &Arc<Self>) -> Result<Value> {
         self.lan.probe_now();
-        let stored = load_all_peers(&self.st)?;
+        let (stored, overrides) = load_peers_and_overrides(&self.st)?;
         self.sync_workers_with(&stored);
-        Ok(self.list_peers_from(&stored))
+        Ok(self.list_peers_from(&stored, overrides))
     }
 
-    fn list_peers_from(&self, stored: &[StoredPeer]) -> Value {
-        let peers = self.peer_summaries_from(stored);
+    fn list_peers_from(&self, stored: &[StoredPeer], overrides: PeerOverridesMap) -> Value {
+        let peers = self.peer_summaries_from(stored, overrides);
         let lan_peers = self.lan.peers();
         let intros = self.pending_introductions_json();
         let outbound_pending = self.outbound_pending_json();
@@ -405,11 +698,40 @@ impl PeerPool {
     }
 
     pub(crate) fn peer_summaries(&self) -> Result<Vec<Value>> {
-        let stored = load_all_peers(&self.st)?;
-        Ok(self.peer_summaries_from(&stored))
+        let (stored, overrides) = load_peers_and_overrides(&self.st)?;
+        Ok(self.peer_summaries_from(&stored, overrides))
     }
 
-    fn peer_summaries_from(&self, stored: &[StoredPeer]) -> Vec<Value> {
+    fn snapshot_inbound_links(&self) -> HashMap<String, InboundLinkSnapshot> {
+        self.inbound_bidir
+            .lock()
+            .expect("inbound bidir lock poisoned")
+            .iter()
+            .map(|(pc_id, entry)| {
+                (
+                    pc_id.clone(),
+                    InboundLinkSnapshot {
+                        conn: entry.conn.clone(),
+                        link_mode: entry.link_mode,
+                        active_jobs: entry.active_jobs,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn peer_summaries_from(
+        &self,
+        stored: &[StoredPeer],
+        mut overrides: PeerOverridesMap,
+    ) -> Vec<Value> {
+        let local_pc_id = self
+            .local
+            .lock()
+            .expect("local identity lock poisoned")
+            .pc_id
+            .clone();
+        let inbound_map = self.snapshot_inbound_links();
         let workers = self.workers.lock().expect("peer workers lock poisoned");
         stored
             .iter()
@@ -417,7 +739,15 @@ impl PeerPool {
                 let status = workers
                     .get(&p.pc_id)
                     .map(|entry| entry.status.lock().expect("worker status lock poisoned"));
-                peer_summary_json(p, status.as_deref())
+                let inbound = inbound_map.get(&p.pc_id);
+                let peer_overrides = overrides.remove(&p.pc_id).unwrap_or_default();
+                peer_summary_json(
+                    &local_pc_id,
+                    p,
+                    status.as_deref(),
+                    inbound,
+                    peer_overrides,
+                )
             })
             .collect()
     }
@@ -427,20 +757,30 @@ impl PeerPool {
             return Vec::new();
         };
         self.sync_workers_with(&stored);
+        let local_pc_id = self
+            .local
+            .lock()
+            .expect("local identity lock poisoned")
+            .pc_id
+            .clone();
+        let inbound_map = self.snapshot_inbound_links();
         let workers = self.workers.lock().expect("peer workers lock poisoned");
         stored
             .into_iter()
             .filter(|p| p.role == "owner")
             .map(|p| {
-                let (link_mode, rtt_ms) = match workers.get(&p.pc_id) {
-                    Some(entry) => {
-                        let st = entry.status.lock().expect("worker status lock poisoned");
-                        (st.link_mode, st.rtt_ms)
-                    }
-                    None => (PeerLinkMode::Offline, None),
-                };
+                let status = workers
+                    .get(&p.pc_id)
+                    .map(|entry| entry.status.lock().expect("worker status lock poisoned"));
+                let inbound = inbound_map.get(&p.pc_id);
                 let peer_overrides = overrides.remove(&p.pc_id).unwrap_or_default();
-                owner_peer_overview_json(&p, link_mode, rtt_ms, peer_overrides)
+                owner_peer_overview_json(
+                    &local_pc_id,
+                    &p,
+                    status.as_deref(),
+                    inbound,
+                    peer_overrides,
+                )
             })
             .collect()
     }
@@ -505,18 +845,16 @@ impl PeerPool {
             Ok(())
         })?;
         self.st.notify("remote");
-        let stored = load_all_peers(&self.st)?;
+        let (stored, overrides) = load_peers_and_overrides(&self.st)?;
         self.sync_workers_with(&stored);
-        if let Some(entry) = self
-            .workers
-            .lock()
-            .expect("peer workers lock poisoned")
-            .get(peer_id)
-        {
-            let _ = entry.tx.try_send(WorkerCall::RefreshConfig);
-        }
-        Ok(self.list_peers_from(&stored))
+        self.refresh_peer(peer_id);
+        Ok(self.list_peers_from(&stored, overrides))
     }
+}
+
+enum DialWsError {
+    Unauthorized,
+    Other(anyhow::Error),
 }
 
 fn validate_relay_or_direct_ws(url: &str) -> Result<()> {
@@ -531,27 +869,55 @@ fn client_caps(binary: bool) -> TransportCaps {
     caps
 }
 
-pub(super) async fn dial_ws(
+async fn dial_ws_with_status(
     ws_url: &str,
     ticket: &str,
     timeout_dur: Duration,
-) -> Result<(WsSocket, bool)> {
-    let mut req = ws_url.into_client_request()?;
-    req.headers_mut()
-        .insert("Authorization", format!("Bearer {ticket}").parse()?);
+) -> std::result::Result<(WsSocket, bool), DialWsError> {
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| DialWsError::Other(e.into()))?;
+    req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {ticket}")
+            .parse()
+            .map_err(|e: tokio_tungstenite::tungstenite::http::header::InvalidHeaderValue| {
+                DialWsError::Other(e.into())
+            })?,
+    );
     let limits = WebSocketConfig::default()
         .max_frame_size(Some(FRAME))
         .max_message_size(Some(FRAME));
-    let (socket, response) = time::timeout(
+    let (socket, response) = match time::timeout(
         timeout_dur,
         connect_async_with_config(req, Some(limits), true),
     )
-    .await??;
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(WsError::Http(resp))) if resp.status() == StatusCode::UNAUTHORIZED => {
+            return Err(DialWsError::Unauthorized);
+        }
+        Ok(Err(e)) => return Err(DialWsError::Other(e.into())),
+        Err(e) => return Err(DialWsError::Other(e.into())),
+    };
     let binary = response
         .headers()
         .get(RELAY_BINARY_HEADER)
         .is_some_and(|v| v == "1");
     Ok((socket, binary))
+}
+
+pub(super) async fn dial_ws(
+    ws_url: &str,
+    ticket: &str,
+    timeout_dur: Duration,
+) -> Result<(WsSocket, bool)> {
+    match dial_ws_with_status(ws_url, ticket, timeout_dur).await {
+        Ok(ok) => Ok(ok),
+        Err(DialWsError::Unauthorized) => bail!("远端节点拒绝了连接票据 (401)"),
+        Err(DialWsError::Other(err)) => Err(err),
+    }
 }
 
 async fn recv_handshake_ack(socket: &mut WsSocket, expected_conn: &str) -> Result<Value> {
@@ -630,8 +996,12 @@ async fn recv_encrypted_control(
 fn insert_verified_introduction(
     st: &State,
     intros: &Mutex<HashMap<String, PeerIntroduction>>,
+    local_pc: &str,
     intro: PeerIntroduction,
-) {
+) -> Result<()> {
+    if intro.peer_pc == local_pc {
+        return Ok(());
+    }
     let already_paired = st
         .read_snapshot(|db| {
             Ok(db.query_row(
@@ -642,13 +1012,168 @@ fn insert_verified_introduction(
         })
         .unwrap_or(false);
     if already_paired {
-        return;
+        let _ = st.write_silent(|db| {
+            db.execute(
+                "DELETE FROM pending_peer_intros WHERE peer_pc=?",
+                [&intro.peer_pc],
+            )?;
+            Ok(())
+        });
+        intros
+            .lock()
+            .expect("introductions lock poisoned")
+            .remove(&intro.peer_pc);
+        return Ok(());
     }
+    let payload = serde_json::to_string(&intro)?;
+    let issued_at = i64::try_from(intro.issued_at).unwrap_or(0);
+    st.write_silent(|db| {
+        db.execute(
+            "INSERT INTO pending_peer_intros(peer_pc, introducer_pc, payload, issued_at)
+             VALUES(?,?,?,?)
+             ON CONFLICT(peer_pc) DO UPDATE SET
+                introducer_pc=excluded.introducer_pc,
+                payload=excluded.payload,
+                issued_at=excluded.issued_at",
+            params![intro.peer_pc, intro.introducer_pc, payload, issued_at],
+        )?;
+        Ok(())
+    })?;
     intros
         .lock()
         .expect("introductions lock poisoned")
         .insert(intro.peer_pc.clone(), intro);
     st.notify("remote");
+    Ok(())
+}
+
+fn load_persisted_introductions(st: &State, local_pc: &str) -> HashMap<String, PeerIntroduction> {
+    let mut out = HashMap::new();
+    let mut stale_peers = Vec::new();
+    let loaded = st.read_snapshot(|db| {
+        let mut stmt = db.prepare_cached(
+            "SELECT peer_pc, introducer_pc, payload FROM pending_peer_intros ORDER BY issued_at, peer_pc",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut valid = Vec::new();
+        let mut stale = Vec::new();
+        for (peer_pc, introducer_pc, payload) in rows {
+            if peer_pc == local_pc {
+                stale.push(peer_pc);
+                continue;
+            }
+            let already_paired: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM remote_peers WHERE pc_id=?)",
+                    [&peer_pc],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if already_paired {
+                stale.push(peer_pc);
+                continue;
+            }
+            let Ok(intro) = serde_json::from_str::<PeerIntroduction>(&payload) else {
+                stale.push(peer_pc);
+                continue;
+            };
+            if intro.peer_pc != peer_pc || intro.introducer_pc != introducer_pc {
+                stale.push(peer_pc);
+                continue;
+            }
+            let introducer_pk: Option<String> = db
+                .query_row(
+                    "SELECT host_public_key FROM remote_peers WHERE pc_id=? AND role='owner'",
+                    [&introducer_pc],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .or_else(|| {
+                    db.query_row(
+                        "SELECT public_key FROM remote_devices WHERE id=? AND kind='owner_pc'",
+                        [&introducer_pc],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
+            let Some(pk) = introducer_pk else {
+                stale.push(peer_pc);
+                continue;
+            };
+            if verify_peer_introduction(&pk, &intro).is_err() {
+                stale.push(peer_pc);
+                continue;
+            }
+            valid.push(intro);
+        }
+        Ok((valid, stale))
+    });
+    if let Ok((valid, stale)) = loaded {
+        for intro in valid {
+            out.insert(intro.peer_pc.clone(), intro);
+        }
+        stale_peers = stale;
+    }
+    if !stale_peers.is_empty() {
+        let _ = st.write_silent(|db| {
+            for peer_pc in &stale_peers {
+                db.execute("DELETE FROM pending_peer_intros WHERE peer_pc=?", [peer_pc])?;
+            }
+            Ok(())
+        });
+    }
+    out
+}
+
+fn load_known_peer_names(st: &State) -> HashMap<String, String> {
+    st.read_snapshot(|db| {
+        let mut names = HashMap::new();
+        let mut stmt = db.prepare_cached("SELECT id, name FROM remote_devices")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            if let Ok((id, name)) = row {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    names.insert(id, trimmed.to_owned());
+                }
+            }
+        }
+        let mut stmt = db.prepare_cached("SELECT pc_id, name FROM remote_peers")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            if let Ok((id, name)) = row {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    names.insert(id, trimmed.to_owned());
+                }
+            }
+        }
+        Ok(names)
+    })
+    .unwrap_or_default()
+}
+
+fn load_local_device_ticket(st: &State, peer_pc_id: &str) -> Option<String> {
+    st.read_snapshot(|db| {
+        Ok(db
+            .query_row(
+                "SELECT client_ticket FROM remote_devices WHERE id=?",
+                [peer_pc_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    })
+    .ok()
+    .flatten()
+    .filter(|tk| decode::<32>(tk).is_ok())
 }
 
 fn map_stored_peer(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredPeer> {
@@ -671,59 +1196,166 @@ fn map_stored_peer(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredPeer> {
     })
 }
 
-fn peer_summary_json(p: &StoredPeer, status: Option<&WorkerStatus>) -> Value {
-    let link_mode = status.map_or(PeerLinkMode::Offline, |st| st.link_mode);
-    json!({
+struct InboundLinkSnapshot {
+    conn: String,
+    link_mode: PeerLinkMode,
+    active_jobs: usize,
+}
+
+struct EffectivePeerView<'a> {
+    link_mode: PeerLinkMode,
+    link_direction: Option<&'static str>,
+    connection_id: Option<&'a str>,
+    active_endpoint: Option<&'a str>,
+    rtt_ms: Option<u64>,
+    revoked: bool,
+    active_jobs: usize,
+}
+
+fn resolve_effective_view<'a>(
+    local_pc_id: &str,
+    peer_pc_id: &str,
+    outbound: Option<&'a WorkerStatus>,
+    inbound: Option<&'a InboundLinkSnapshot>,
+) -> EffectivePeerView<'a> {
+    let out_mode = outbound.map_or(PeerLinkMode::Offline, |st| st.link_mode);
+    let in_mode = inbound.map_or(PeerLinkMode::Offline, |st| st.link_mode);
+    let prefer_inbound = in_mode != PeerLinkMode::Offline
+        && (in_mode.rank() > out_mode.rank()
+            || (in_mode.rank() == out_mode.rank() && local_pc_id > peer_pc_id));
+    if prefer_inbound {
+        let entry = inbound.expect("inbound present when prefer_inbound");
+        EffectivePeerView {
+            link_mode: entry.link_mode,
+            link_direction: Some("inbound"),
+            connection_id: Some(entry.conn.as_str()),
+            active_endpoint: None,
+            rtt_ms: None,
+            revoked: false,
+            active_jobs: entry.active_jobs,
+        }
+    } else if out_mode != PeerLinkMode::Offline {
+        let st = outbound.expect("outbound present when out_mode online");
+        EffectivePeerView {
+            link_mode: st.link_mode,
+            link_direction: Some("outbound"),
+            connection_id: st.connection_id.as_deref(),
+            active_endpoint: st.active_endpoint.as_deref(),
+            rtt_ms: st.rtt_ms,
+            revoked: false,
+            active_jobs: st.active_jobs,
+        }
+    } else {
+        EffectivePeerView {
+            link_mode: PeerLinkMode::Offline,
+            link_direction: None,
+            connection_id: None,
+            active_endpoint: None,
+            rtt_ms: None,
+            revoked: outbound.is_some_and(|st| st.revoked),
+            active_jobs: 0,
+        }
+    }
+}
+
+fn peer_summary_json(
+    local_pc_id: &str,
+    p: &StoredPeer,
+    status: Option<&WorkerStatus>,
+    inbound: Option<&InboundLinkSnapshot>,
+    repo_overrides: Vec<Value>,
+) -> Value {
+    let view = resolve_effective_view(local_pc_id, &p.pc_id, status, inbound);
+    let online = view.link_mode != PeerLinkMode::Offline;
+    let display_name = if p.name.trim().is_empty() {
+        p.pc_id.as_str()
+    } else {
+        p.name.trim()
+    };
+    let mut item = json!({
         "pcId": p.pc_id,
-        "name": p.name,
+        "name": display_name,
         "hostPublicKey": p.host_public_key,
         "relayUrl": p.relay_url,
         "directEndpoints": p.direct_endpoints,
         "role": p.role,
-        "online": link_mode != PeerLinkMode::Offline,
-        "linkMode": link_mode.as_str(),
-        "connectionId": status.and_then(|st| st.connection_id.as_deref()),
-        "activeEndpoint": status.and_then(|st| st.active_endpoint.as_deref()),
-        "rttMs": status.and_then(|st| st.rtt_ms),
+        "online": online,
+        "revoked": view.revoked,
+        "linkMode": view.link_mode.as_str(),
+        "activeJobs": view.active_jobs,
+        "repoOverrides": repo_overrides,
+        "connectionId": view.connection_id,
+        "activeEndpoint": view.active_endpoint,
+        "rttMs": view.rtt_ms,
         "createdAt": p.created_at,
         "lastSeenAt": p.last_seen_at,
-    })
+    });
+    if let Some(dir) = view.link_direction {
+        item["linkDirection"] = json!(dir);
+    }
+    item
 }
 
-fn peer_introduction_json(intro: &PeerIntroduction) -> Value {
-    json!({
-        "introducerPc": intro.introducer_pc,
-        "peerPc": intro.peer_pc,
-        "peerName": intro.peer_name,
-        "peerPk": intro.peer_pk,
-        "relayUrl": intro.relay_url,
+fn peer_introduction_json(intro: &PeerIntroduction, introducer_name: Option<&str>) -> Value {
+    let peer_pc = intro.peer_pc.trim();
+    let peer_name = intro.peer_name.trim();
+    let normalized_name = if peer_name.is_empty() {
+        peer_pc
+    } else {
+        peer_name
+    };
+    let relay_url = intro.relay_url.trim();
+    let mut item = json!({
+        "introducerPc": intro.introducer_pc.trim(),
+        "peerPc": peer_pc,
+        "peerName": normalized_name,
+        "peerPk": intro.peer_pk.trim(),
+        "relayUrl": if relay_url.is_empty() { Value::Null } else { json!(relay_url) },
         "clientTicket": intro.client_ticket,
         "directEndpoints": intro.direct_endpoints,
         "issuedAt": intro.issued_at,
         "signature": intro.signature,
-    })
+    });
+    if let Some(name) = introducer_name.map(str::trim).filter(|s| !s.is_empty()) {
+        item["introducerName"] = json!(name);
+    }
+    item
 }
 
 fn owner_peer_overview_json(
+    local_pc_id: &str,
     p: &StoredPeer,
-    link_mode: PeerLinkMode,
-    rtt_ms: Option<u64>,
+    status: Option<&WorkerStatus>,
+    inbound: Option<&InboundLinkSnapshot>,
     repo_overrides: Vec<Value>,
 ) -> Value {
-    json!({
+    let view = resolve_effective_view(local_pc_id, &p.pc_id, status, inbound);
+    let online = view.link_mode != PeerLinkMode::Offline;
+    let display_name = if p.name.trim().is_empty() {
+        p.pc_id.as_str()
+    } else {
+        p.name.trim()
+    };
+    let mut item = json!({
         "pcId": p.pc_id,
-        "name": p.name,
+        "name": display_name,
         "hostPublicKey": p.host_public_key,
         "role": p.role,
-        "online": link_mode != PeerLinkMode::Offline,
-        "linkMode": link_mode.as_str(),
-        "rttMs": rtt_ms,
+        "online": online,
+        "revoked": view.revoked,
+        "linkMode": view.link_mode.as_str(),
+        "rttMs": view.rtt_ms,
         "directEndpoints": p.direct_endpoints,
         "relayUrl": p.relay_url,
         "lastSeenAt": p.last_seen_at,
         "repoOverrides": repo_overrides,
         "repoMatched": false,
-    })
+        "activeJobs": view.active_jobs,
+    });
+    if let Some(dir) = view.link_direction {
+        item["linkDirection"] = json!(dir);
+    }
+    item
 }
 
 fn load_all_peers_in(db: &rusqlite::Connection) -> Result<Vec<StoredPeer>> {
@@ -789,7 +1421,7 @@ pub(crate) fn fallback_owner_peers_from_db(st: &State) -> Vec<Value> {
         .filter(|p| p.role == "owner")
         .map(|p| {
             let peer_overrides = overrides.remove(&p.pc_id).unwrap_or_default();
-            owner_peer_overview_json(&p, PeerLinkMode::Offline, None, peer_overrides)
+            owner_peer_overview_json("", &p, None, None, peer_overrides)
         })
         .collect()
 }

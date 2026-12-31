@@ -78,6 +78,8 @@ pub const CAP_MULTIPATH: &str = "mp";
 pub const CAP_MUX: &str = "mux";
 /// Capability token advertising `avaloon/2` multi-PC peer collaboration support.
 pub const CAP_PEER_V2: &str = "pv2";
+/// Capability token advertising single-connection bidirectional RPC and event multiplexing.
+pub const CAP_BIDIR: &str = "bidir";
 /// Plaintext tag for a binary RPC result record (`[1, id_len, id, payload]`).
 pub const BINARY_RPC_TAG: u8 = 1;
 /// Plaintext tag for a binary JSON record (`[2, flags, payload]`).

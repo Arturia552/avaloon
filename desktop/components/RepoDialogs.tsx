@@ -471,7 +471,7 @@ export function RepoDialogs(p:{repo:RepoStore;peerStore?:PeerStore;width:()=>num
                 <Each of={handoffTargets()} key={item=>item.pcId}>
                   {item=><RadioOption
                     checked={targetPc()===item().pcId}
-                    label={item().name+' ('+(item().linkMode==='direct'?'直连':'中继')+')'}
+                    label={item().name+' ('+(item().linkMode==='direct'?'直连':'隧道')+')'}
                     onSelect={()=>targetPc.set(item().pcId)}/>}
                 </Each>
               </RadioGroup>

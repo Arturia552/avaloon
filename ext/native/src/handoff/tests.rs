@@ -1,4 +1,4 @@
-use super::{create_incremental_bundle, receive_session, transfer::export_session_package};
+use super::{create_incremental_bundle, export::export_session_package, receive_session};
 use crate::{
     project::git,
     repo,
@@ -67,6 +67,7 @@ fn export_and_receive_session_preserve_message_timing_fields_and_nulls() -> Resu
     })?;
     st_b.write(&root_b, |db| {
         db.execute("INSERT INTO projects VALUES(?)", [&root_b])?;
+        db.execute("INSERT INTO listed_projects VALUES(?)", [&root_b])?;
         db.execute(
             "INSERT INTO sessions(id,root,goal,state,branch,base) VALUES('s-timing',?,'旧会话','handed_off','main',?)",
             params![root_b, base],
@@ -158,6 +159,7 @@ fn handoff_exports_and_restores_capsule_observations_with_remapping_and_legacy_c
     // Seed noise rows on PC B so all target IDs shift away from source IDs, plus stale capsule/observations.
     st_b.write(&root_b, |db| {
         db.execute("INSERT INTO projects VALUES(?)", [&root_b])?;
+        db.execute("INSERT INTO listed_projects VALUES(?)", [&root_b])?;
         db.execute(
             "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
              VALUES('s-noise',?2,'占位','running',1,'main',?3),

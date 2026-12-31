@@ -7,32 +7,23 @@ export type ParsedPairingToken=
   | {kind:'short_code';host:string;code:string}
   | {kind:'pair_link';host:string;link:PairLink};
 
+type NativeParsedPairToken=
+  | ParsedPairingToken
+  | {kind:'lan';host:string;port:number;pc:string;tk:string;invite:string;endpoint:string};
+
+const mobileNativePair=MobileNative as typeof MobileNative & {
+  parsePairToken?:(input:string)=>unknown;
+};
+
 export function parsePairingToken(input:string):ParsedPairingToken|null{
-  const trimmed=input.trim();
-  if(!trimmed)return null;
-  const compact=/^avaloon1:([^#\s]+)#([A-Za-z0-9]+)$/i.exec(trimmed);
-  if(compact){
-    const code=compact[2].toUpperCase();
-    if(!MobileNative.isValidShortCode(code))return null;
-    try{
-      const host=MobileNative.validateRelayHost(compact[1]);
-      return {kind:'short_code',host,code};
-    }catch{
-      return null;
-    }
+  if(!input.trim())return null;
+  try{
+    const parsed=mobileNativePair.parsePairToken?.(input) as NativeParsedPairToken|null|undefined;
+    if(parsed && (parsed.kind==='short_code' || parsed.kind==='pair_link'))return parsed;
+    return null;
+  }catch{
+    return null;
   }
-  if(/^avaloon:\/\/pair(?:\?|$)/i.test(trimmed)){
-    const normalized='avaloon://pair'+trimmed.slice('avaloon://pair'.length);
-    try{
-      const link=MobileNative.parsePairLink(normalized);
-      let host='';
-      try{host=new URL(link.url).host;}catch{}
-      return {kind:'pair_link',host,link};
-    }catch{
-      return null;
-    }
-  }
-  return null;
 }
 
 export async function redeem(domain:string,shortCode:string,signal:AbortSignal):Promise<PairLink>{

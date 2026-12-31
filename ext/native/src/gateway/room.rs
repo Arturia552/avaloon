@@ -4,11 +4,11 @@ use super::{
         PriorityClass, Receiver, SinglePlaintext, TextDecodeScope, TextInboundStage1,
         TrackedOutboundStream, classify_json_priority,
     },
-    config::Config,
+    config::{Config, IngressTickets},
     crypto::{
-        BinaryPayload, Channel, MutualGrantPayload, Opening, PairToken, PeerIntroduction,
-        StaticSecret, TransportCaps, decode, intersect_caps, random, sign_peer_introduction,
-        validate_direct_ws_url,
+        BinaryPayload, Channel, MutualGrantPayload, Opening, PairToken, PeerCaps, PeerIntroduction,
+        StaticSecret, TransportCaps, decode, intersect_caps, merge_cap_names, random,
+        sign_peer_introduction, valid_id, validate_direct_ws_url, verify_peer_introduction,
     },
     tunnel_ingress::{TunnelPairBundle, TunnelPairRegistry},
 };
@@ -18,7 +18,7 @@ use crate::{
     state::{State, field, now},
     terminal::TerminalEvent,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
@@ -26,7 +26,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 const TTL: Duration = Duration::from_secs(avaloon_protocol::PAIR_TTL_SECONDS);
 /// Maximum concurrent inbound peers per host room (Relay + Direct WS).
@@ -42,8 +42,12 @@ pub(super) const PENDING_INBOUND_MAX_FRAMES: usize = 256;
 /// Hard per-peer limit on queued inbound bytes before disconnecting the peer.
 pub(super) const PENDING_INBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum direct endpoints stored per peer record.
+const MAX_PEER_DIRECT_ENDPOINTS: usize = 8;
+
 pub(super) struct PreparedPair {
     pub(super) token: String,
+    pub(super) ticket: String,
     pub(super) url: String,
     pub(super) qr: String,
 }
@@ -54,6 +58,7 @@ pub(super) fn encode_pair_qr(url: &str) -> Result<String> {
 
 struct Invite {
     token: String,
+    ticket: String,
     url: String,
     qr: String,
     code: String,
@@ -100,7 +105,7 @@ impl Invite {
             && let Ok(lan_tok) = (PairToken::DirectLan {
                 endpoint: ep.clone(),
                 pc: cfg.pc.clone(),
-                tk: cfg.direct_only_ticket("client"),
+                tk: self.ticket.clone(),
                 invite: self.token.clone(),
             })
             .format()
@@ -138,17 +143,19 @@ impl ClientPeerInfo {
             .and_then(Value::as_str)
             .filter(|tk| decode::<32>(tk).is_ok())?
             .to_owned();
-        let direct_endpoints = info
-            .get("direct_endpoints")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .filter(|ep| validate_direct_ws_url(ep).is_ok())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let mut direct_endpoints = Vec::new();
+        if let Some(arr) = info.get("direct_endpoints").and_then(Value::as_array) {
+            for ep in arr.iter().filter_map(Value::as_str) {
+                if validate_direct_ws_url(ep).is_ok()
+                    && !direct_endpoints.iter().any(|existing| existing == ep)
+                {
+                    direct_endpoints.push(ep.to_owned());
+                    if direct_endpoints.len() >= MAX_PEER_DIRECT_ENDPOINTS {
+                        break;
+                    }
+                }
+            }
+        }
         Some(Self {
             relay_url,
             client_ticket,
@@ -275,6 +282,50 @@ impl QueuedInbound {
     }
 }
 
+pub(crate) enum ReverseReply {
+    Json(Value),
+    Binary(Vec<u8>),
+}
+
+pub(crate) enum ReverseCall {
+    Json {
+        conn: String,
+        transcript: [u8; 32],
+        id: String,
+        route: String,
+        body: Value,
+        priority: PriorityClass,
+        reply: oneshot::Sender<Result<ReverseReply>>,
+    },
+    BinaryUpload {
+        conn: String,
+        transcript: [u8; 32],
+        id: String,
+        route: String,
+        meta: Value,
+        bytes: Vec<u8>,
+        reply: oneshot::Sender<Result<ReverseReply>>,
+    },
+}
+
+pub(super) enum BidirLifecycleEvent {
+    Activated {
+        peer_id: String,
+        conn: String,
+        transcript: [u8; 32],
+        active_jobs: usize,
+    },
+    Deactivated {
+        peer_id: String,
+        conn: String,
+    },
+    ActiveJobsUpdated {
+        peer_id: String,
+        conn: String,
+        active_jobs: usize,
+    },
+}
+
 struct ActivePeer {
     identity: PeerIdentity,
     crypto: PeerCryptoState,
@@ -282,6 +333,7 @@ struct ActivePeer {
     pending_inbound: VecDeque<QueuedInbound>,
     pending_inbound_bytes: usize,
     outbound: PeerOutboundQueue,
+    pending_reverse_calls: HashMap<String, oneshot::Sender<Result<ReverseReply>>>,
 }
 
 impl ActivePeer {
@@ -301,6 +353,13 @@ impl ActivePeer {
             pending_inbound: VecDeque::new(),
             pending_inbound_bytes: 0,
             outbound: PeerOutboundQueue::default(),
+            pending_reverse_calls: HashMap::new(),
+        }
+    }
+
+    fn fail_pending_reverse_calls(&mut self, reason: &str) {
+        for (_, reply) in self.pending_reverse_calls.drain() {
+            let _ = reply.send(Err(anyhow!("远端 PC 当前离线 ({reason})")));
         }
     }
 
@@ -341,6 +400,10 @@ enum HostDecodedInbound {
         meta: Value,
         payload: Vec<u8>,
     },
+    BinaryRpcResponse {
+        id: String,
+        payload: Vec<u8>,
+    },
 }
 
 enum HostInboundStage1 {
@@ -356,6 +419,13 @@ enum OffloadDoneKind {
     OutboundReplyEncoded {
         conn: String,
         transcript: [u8; 32],
+        result: Result<EncodedOutbound>,
+    },
+    OutboundReverseCallEncoded {
+        conn: String,
+        transcript: [u8; 32],
+        id: String,
+        priority: PriorityClass,
         result: Result<EncodedOutbound>,
     },
     OutboundSlotEncoded {
@@ -432,12 +502,21 @@ struct Peer {
     pairing: bool,
     transport_binary: bool,
     peer_v2: bool,
+    bidir_requested: bool,
+    bidir: bool,
+    active_jobs: usize,
     client_peer_info: Option<ClientPeerInfo>,
     deadline: Instant,
     foreground: Option<Instant>,
     background: bool,
     caps: TransportCaps,
     deferred_topics: BTreeSet<String>,
+}
+
+fn negotiated_cap_names(caps: TransportCaps, bidir: bool) -> Vec<&'static str> {
+    let mut peer_caps = PeerCaps::none();
+    peer_caps.bidir = bidir;
+    merge_cap_names(caps, peer_caps)
 }
 
 impl Peer {
@@ -447,6 +526,18 @@ impl Peer {
 
     fn uses_mobile_routes(&self, kind: DeviceKind) -> bool {
         kind == DeviceKind::Mobile
+    }
+
+    fn negotiated_cap_names(&self) -> Vec<&'static str> {
+        negotiated_cap_names(self.caps, self.bidir)
+    }
+
+    fn text_decode_scope(&self) -> TextDecodeScope {
+        if self.bidir {
+            TextDecodeScope::HostBidir
+        } else {
+            TextDecodeScope::Host
+        }
     }
 
     fn is_foreground(&self, at: Instant) -> bool {
@@ -581,9 +672,15 @@ fn run_host_inbound_stage1(
     crypto: &mut PeerCryptoBox,
     conn: &str,
     caps: TransportCaps,
+    bidir: bool,
     queued: QueuedInbound,
     policy: AssembledDecodePolicy,
 ) -> Result<HostInboundStage1> {
+    let scope = if bidir {
+        TextDecodeScope::HostBidir
+    } else {
+        TextDecodeScope::Host
+    };
     match queued {
         QueuedInbound::TextData { data, at } => {
             let bytes = crypto.channel.decrypt(&data)?;
@@ -592,7 +689,7 @@ fn run_host_inbound_stage1(
                 &bytes,
                 caps,
                 at,
-                TextDecodeScope::Host,
+                scope,
                 policy,
             )? {
                 TextInboundStage1::None => Ok(HostInboundStage1::None),
@@ -618,8 +715,11 @@ fn run_host_inbound_stage1(
                         HostDecodedInbound::BinaryRpcRequest { id, meta, payload },
                     ))
                 }
-                BinaryInboundStage1::Decoded(BinaryPayload::RpcResponse { .. }) => {
-                    bail!("无效业务请求");
+                BinaryInboundStage1::Decoded(BinaryPayload::RpcResponse { id, payload }) => {
+                    ensure!(bidir, "无效业务请求");
+                    Ok(HostInboundStage1::Decoded(
+                        HostDecodedInbound::BinaryRpcResponse { id, payload },
+                    ))
                 }
                 BinaryInboundStage1::NeedsDecode(assembled) => {
                     Ok(HostInboundStage1::NeedsBinaryDecode(assembled))
@@ -652,6 +752,62 @@ fn role_for_kind(kind: DeviceKind) -> Option<&'static str> {
     }
 }
 
+fn build_pending_outbound_intros(
+    st: &State,
+    cfg: &Config,
+    target_pc_id: &str,
+) -> Result<Vec<PeerIntroduction>> {
+    let rows = st.read_snapshot(|db| {
+        let mut stmt = db.prepare_cached(
+            "SELECT rp.pc_id, rp.name, rp.host_public_key, rp.relay_url, rp.client_ticket, rp.direct_endpoints
+             FROM pending_outbound_intros poi
+             JOIN remote_peers rp ON rp.pc_id = poi.intro_peer_pc
+             WHERE poi.target_pc_id = ? AND rp.role = 'owner' AND rp.pc_id != ?
+             ORDER BY poi.issued_at, rp.pc_id",
+        )?;
+        let rows = stmt
+            .query_map(params![target_pc_id, target_pc_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })?;
+
+    let issued_at = (now().max(0) as u64) / 1000;
+    let mut intros = Vec::with_capacity(rows.len());
+    for (p_id, p_name, p_pk, p_relay, p_tk, p_eps_json) in rows {
+        if decode::<32>(&p_pk).is_err() || decode::<32>(&p_tk).is_err() {
+            continue;
+        }
+        let p_eps: Vec<String> = serde_json::from_str::<Vec<String>>(&p_eps_json)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|ep| validate_direct_ws_url(ep).is_ok())
+            .take(MAX_PEER_DIRECT_ENDPOINTS)
+            .collect();
+        let mut intro = PeerIntroduction::default();
+        intro.introducer_pc = cfg.pc.clone();
+        intro.peer_pc = p_id;
+        intro.peer_name = p_name;
+        intro.peer_pk = p_pk;
+        intro.relay_url = p_relay;
+        intro.client_ticket = p_tk;
+        intro.direct_endpoints = p_eps;
+        intro.issued_at = issued_at;
+        if sign_peer_introduction(&cfg.identity, &mut intro).is_ok() {
+            intros.push(intro);
+        }
+    }
+    Ok(intros)
+}
+
 #[derive(Default)]
 pub(super) struct Room {
     pub online: bool,
@@ -663,7 +819,9 @@ pub(super) struct Room {
     endpoint_generation: u64,
     pub evicted_direct_conns: Vec<String>,
     pub mutual_peer_updated: bool,
+    bidir_events: Vec<BidirLifecycleEvent>,
     pair_registry: TunnelPairRegistry,
+    tickets: IngressTickets,
     invite: Option<Invite>,
     peers: HashMap<String, Peer>,
     next_notice_id: u64,
@@ -674,9 +832,13 @@ pub(super) struct Room {
 }
 
 impl Room {
-    pub(super) fn with_pair_registry(pair_registry: TunnelPairRegistry) -> Self {
+    pub(super) fn with_services(
+        pair_registry: TunnelPairRegistry,
+        tickets: IngressTickets,
+    ) -> Self {
         Self {
             pair_registry,
+            tickets,
             ..Self::default()
         }
     }
@@ -684,6 +846,11 @@ impl Room {
     #[cfg(test)]
     pub(super) fn pair_registry(&self) -> &TunnelPairRegistry {
         &self.pair_registry
+    }
+
+    #[cfg(test)]
+    pub(super) fn tickets(&self) -> &IngressTickets {
+        &self.tickets
     }
 
     pub(super) fn enable_offload(&mut self) {
@@ -720,6 +887,10 @@ impl Room {
 
     pub(super) fn is_direct_inbound_backpressured(&self) -> bool {
         self.is_transport_inbound_backpressured(true)
+    }
+
+    pub(super) fn drain_bidir_events(&mut self) -> Vec<BidirLifecycleEvent> {
+        std::mem::take(&mut self.bidir_events)
     }
 
     pub(super) async fn recv_offload(&mut self) -> Option<OffloadDone> {
@@ -794,10 +965,11 @@ impl Room {
                 Inbound(QueuedInbound),
             }
 
-            let (step, caps, transcript) = {
+            let (step, caps, bidir, transcript) = {
                 let Some(peer) = self.peers.get_mut(conn) else {
                     break;
                 };
+                let bidir = peer.bidir;
                 let Phase::Active(active) = &mut peer.phase else {
                     break;
                 };
@@ -823,7 +995,7 @@ impl Room {
                 } else {
                     Step::None
                 };
-                (step, peer.caps, active.identity.transcript)
+                (step, peer.caps, bidir, active.identity.transcript)
             };
 
             match step {
@@ -976,6 +1148,7 @@ impl Room {
                                     &mut crypto,
                                     &conn_owned,
                                     caps,
+                                    bidir,
                                     queued,
                                     AssembledDecodePolicy::DeferLarge,
                                 );
@@ -1012,6 +1185,7 @@ impl Room {
                             crypto,
                             conn,
                             caps,
+                            bidir,
                             queued,
                             AssembledDecodePolicy::DeferLarge,
                         )
@@ -1021,6 +1195,7 @@ impl Room {
                         conn,
                         transcript,
                         caps,
+                        bidir,
                         at,
                         stage1,
                         PostDecodePump::DeferToCaller,
@@ -1070,6 +1245,56 @@ impl Room {
                     Err(_) => {
                         self.remove_peer(st, &conn);
                         st.notify("remote");
+                        Vec::new()
+                    }
+                }
+            }
+            OffloadDoneKind::OutboundReverseCallEncoded {
+                conn,
+                transcript,
+                id,
+                priority,
+                result,
+            } => {
+                let matched = matches!(
+                    self.peers.get(&conn),
+                    Some(Peer { phase: Phase::Active(active), bidir: true, .. })
+                        if active.identity.transcript == transcript
+                );
+                if !matched {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(encoded) => {
+                        let should_pump = if let Some(Peer {
+                            phase: Phase::Active(active),
+                            ..
+                        }) = self.peers.get_mut(&conn)
+                        {
+                            if active.pending_reverse_calls.contains_key(&id) {
+                                active.outbound.push_encoded(priority, encoded);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if should_pump {
+                            self.pump_peer_crypto(st, &conn, relay_backpressured)
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(Peer {
+                            phase: Phase::Active(active),
+                            ..
+                        }) = self.peers.get_mut(&conn)
+                            && let Some(reply) = active.pending_reverse_calls.remove(&id)
+                        {
+                            let _ = reply.send(Err(err));
+                        }
                         Vec::new()
                     }
                 }
@@ -1146,10 +1371,11 @@ impl Room {
                 at,
                 result,
             } => {
-                let caps = match self.peers.get_mut(&conn) {
+                let (caps, bidir) = match self.peers.get_mut(&conn) {
                     Some(Peer {
                         phase: Phase::Active(active),
                         caps,
+                        bidir,
                         ..
                     }) if active.identity.transcript == transcript => {
                         let Some(crypto) = crypto else {
@@ -1158,7 +1384,7 @@ impl Room {
                             return Vec::new();
                         };
                         active.crypto = PeerCryptoState::Idle(crypto);
-                        *caps
+                        (*caps, *bidir)
                     }
                     _ => return Vec::new(),
                 };
@@ -1167,6 +1393,7 @@ impl Room {
                     &conn,
                     transcript,
                     caps,
+                    bidir,
                     at,
                     result,
                     PostDecodePump::DeferToCaller,
@@ -1213,6 +1440,7 @@ impl Room {
         conn: &str,
         transcript: [u8; 32],
         caps: TransportCaps,
+        bidir: bool,
         at: Instant,
         stage1: Result<HostInboundStage1>,
         pump: PostDecodePump,
@@ -1246,7 +1474,10 @@ impl Room {
                                             payload,
                                         })
                                     }
-                                    BinaryPayload::RpcResponse { .. } => bail!("无效业务请求"),
+                                    BinaryPayload::RpcResponse { id, payload } => {
+                                        ensure!(bidir, "无效业务请求");
+                                        Ok(HostDecodedInbound::BinaryRpcResponse { id, payload })
+                                    }
                                 }
                             });
                         OffloadDoneKind::InboundStage2 {
@@ -1273,14 +1504,18 @@ impl Room {
                 {
                     active.inbound_decoding = true;
                 }
+                let scope = if bidir {
+                    TextDecodeScope::HostBidir
+                } else {
+                    TextDecodeScope::Host
+                };
                 let conn_owned = conn.to_owned();
                 let conn_err = conn.to_owned();
                 let offload = self.offload.as_mut().expect("offload enabled");
                 offload.spawn_blocking_done(
                     move || {
-                        let result =
-                            chunks::decode_assembled_text(&assembled, caps, TextDecodeScope::Host)
-                                .map(HostDecodedInbound::Json);
+                        let result = chunks::decode_assembled_text(&assembled, caps, scope)
+                            .map(HostDecodedInbound::Json);
                         OffloadDoneKind::InboundStage2 {
                             conn: conn_owned,
                             transcript,
@@ -1328,6 +1563,7 @@ impl Room {
                     &mut self.out,
                     self.offload.as_mut(),
                     &mut self.mutual_peer_updated,
+                    &mut self.bidir_events,
                     st,
                     conn,
                     peer,
@@ -1351,6 +1587,18 @@ impl Room {
                             binary_payload: Some(payload),
                         })
                     })
+                }
+                HostDecodedInbound::BinaryRpcResponse { id, payload } => {
+                    if !peer.bidir {
+                        Err(anyhow!("无效业务请求"))
+                    } else {
+                        if let Phase::Active(active) = &mut peer.phase
+                            && let Some(reply) = active.pending_reverse_calls.remove(&id)
+                        {
+                            let _ = reply.send(Ok(ReverseReply::Binary(payload)));
+                        }
+                        Ok(None)
+                    }
                 }
             }
         };
@@ -1467,7 +1715,16 @@ impl Room {
     }
 
     fn remove_peer(&mut self, st: &State, conn: &str) -> Option<Peer> {
-        let peer = self.peers.remove(conn)?;
+        let mut peer = self.peers.remove(conn)?;
+        if let Phase::Active(active) = &mut peer.phase {
+            active.fail_pending_reverse_calls("连接已断开");
+            if peer.bidir {
+                self.bidir_events.push(BidirLifecycleEvent::Deactivated {
+                    peer_id: active.identity.device_id.clone(),
+                    conn: conn.to_owned(),
+                });
+            }
+        }
         self.ready_rpcs.retain(|rpc| rpc.conn != conn);
         self.detach_peer(st, conn);
         Some(peer)
@@ -1485,6 +1742,7 @@ impl Room {
         ) -> Result<()>,
     ) {
         let mut removed = Vec::new();
+        let mut deactivated_bidir = Vec::new();
         let mut to_pump = Vec::new();
         let out = &mut self.out;
         let offload = &mut self.offload;
@@ -1496,10 +1754,20 @@ impl Room {
                 }
                 true
             } else {
+                if let Phase::Active(active) = &mut peer.phase {
+                    active.fail_pending_reverse_calls("连接已断开");
+                    if peer.bidir {
+                        deactivated_bidir.push((active.identity.device_id.clone(), conn.clone()));
+                    }
+                }
                 removed.push(conn.clone());
                 false
             }
         });
+        for (peer_id, conn) in deactivated_bidir {
+            self.bidir_events
+                .push(BidirLifecycleEvent::Deactivated { peer_id, conn });
+        }
         if !removed.is_empty() {
             for conn in &removed {
                 self.detach_peer(st, conn);
@@ -1513,9 +1781,18 @@ impl Room {
     }
 
     fn reset_for_reconnect(&mut self, st: &State) {
-        let old_conns: Vec<String> = self.peers.keys().cloned().collect();
-        for conn in &old_conns {
-            st.terminals.detach_connection(conn);
+        let mut deactivated_bidir = std::mem::take(&mut self.bidir_events);
+        for (conn, mut peer) in self.peers.drain() {
+            st.terminals.detach_connection(&conn);
+            if let Phase::Active(active) = &mut peer.phase {
+                active.fail_pending_reverse_calls("网关重连");
+                if peer.bidir {
+                    deactivated_bidir.push(BidirLifecycleEvent::Deactivated {
+                        peer_id: active.identity.device_id.clone(),
+                        conn,
+                    });
+                }
+            }
         }
         let direct_endpoints = std::mem::take(&mut self.direct_endpoints);
         let endpoint_generation = self.endpoint_generation;
@@ -1525,13 +1802,17 @@ impl Room {
             .chain(std::mem::take(&mut self.evicted_direct_conns))
             .collect();
         self.pair_registry.clear();
+        self.tickets.set_invite_ticket(None);
         let pair_registry = self.pair_registry.clone();
+        let tickets = self.tickets.clone();
         *self = Room {
             reconnect: true,
             direct_endpoints,
             endpoint_generation,
             evicted_direct_conns: evicted_direct,
+            bidir_events: deactivated_bidir,
             pair_registry,
+            tickets,
             offload,
             ..Room::default()
         };
@@ -1551,6 +1832,7 @@ impl Room {
             if inv.registered {
                 self.pair_registry.unregister(&inv.token);
             }
+            self.tickets.set_invite_ticket(None);
             st.notify("remote");
         }
         let mut expired = Vec::new();
@@ -1589,10 +1871,11 @@ impl Room {
     }
 
     fn cancel(&mut self, st: &State) -> Result<()> {
-        if let Some(i) = self.invite.take()
-            && i.registered
-        {
-            self.pair_registry.unregister(&i.token);
+        if let Some(i) = self.invite.take() {
+            if i.registered {
+                self.pair_registry.unregister(&i.token);
+            }
+            self.tickets.set_invite_ticket(None);
         }
         if let Some(conn) = self
             .peers
@@ -1653,11 +1936,15 @@ impl Room {
                 })
                 .collect::<BTreeSet<_>>()
         );
+        status["peers"] = json!([]);
+        status["lanPeers"] = json!([]);
+        status["introductions"] = json!([]);
+        status["outboundPending"] = Value::Null;
         status["tunnel"] = cfg.default_tunnel_status(self.online);
         Ok(status)
     }
 
-    fn add_mobile_routes(&self, cfg: &Config, ok: &mut Value) {
+    fn add_mobile_routes(&self, cfg: &Config, device_ticket: &str, ok: &mut Value) {
         ok["host_pc"] = json!(cfg.pc);
         ok["pc_name"] = json!(cfg.name);
         ok["direct_endpoints"] = json!(&self.direct_endpoints);
@@ -1666,9 +1953,9 @@ impl Room {
             && cfg.tunnel_configured()
             && avaloon_protocol::validate_relay_url(&tunnel_ws_url).is_ok();
         ok["relay_enabled"] = json!(relay_enabled);
+        ok["client_ticket"] = json!(device_ticket);
         if relay_enabled {
             ok["relay_url"] = json!(tunnel_ws_url);
-            ok["client_ticket"] = json!(cfg.direct_only_ticket("client"));
         }
     }
 
@@ -1691,19 +1978,21 @@ impl Room {
             unreachable!()
         };
 
+        let device_ticket = avaloon_protocol::random_hex(32)?;
         let accepting = self.accepting();
-        let saved: Result<(Option<MutualGrantPayload>, Vec<PeerIntroduction>, Option<PeerIntroduction>)> =
+        let saved: Result<(Option<MutualGrantPayload>, Vec<PeerIntroduction>, bool)> =
             st.write_silent(|db| {
                 ensure!(accepting && Instant::now() < peer.deadline, "配对请求已过期");
                 let time = now();
                 let bound = db.execute(
                     "INSERT INTO remote_devices(
-                        id, name, public_key, created_at, last_seen_at, kind
-                     ) VALUES(?,?,?,?,?,?)
+                        id, name, public_key, created_at, last_seen_at, kind, client_ticket
+                     ) VALUES(?,?,?,?,?,?,?)
                      ON CONFLICT(id) DO UPDATE SET
                         name=excluded.name,
                         last_seen_at=excluded.last_seen_at,
-                        kind=excluded.kind
+                        kind=excluded.kind,
+                        client_ticket=excluded.client_ticket
                      WHERE remote_devices.public_key=excluded.public_key",
                     params![
                         channel.id(),
@@ -1712,13 +2001,14 @@ impl Room {
                         time,
                         time,
                         kind.as_str(),
+                        device_ticket,
                     ],
                 )?;
                 ensure!(bound == 1, "设备已绑定其他公钥");
 
                 let mut mutual_grant = None;
                 let mut intros_for_new_peer = Vec::new();
-                let mut intro_of_new_peer = None;
+                let mut queued_outbound_intros = false;
 
                 if kind == DeviceKind::OwnerPc {
                     let issued_at = (time.max(0) as u64) / 1000;
@@ -1739,6 +2029,11 @@ impl Room {
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     drop(stmt);
+
+                    let existing_owner_ids: Vec<String> = existing_owners
+                        .iter()
+                        .map(|(p_id, ..)| p_id.clone())
+                        .collect();
 
                     for (p_id, p_name, p_pk, p_relay, p_tk, p_eps_json) in existing_owners {
                         if decode::<32>(&p_pk).is_err() || decode::<32>(&p_tk).is_err() {
@@ -1786,17 +2081,15 @@ impl Room {
                                 time,
                             ],
                         )?;
-                        let mut rev_intro = PeerIntroduction::default();
-                        rev_intro.introducer_pc = cfg.pc.clone();
-                        rev_intro.peer_pc = channel.id().to_owned();
-                        rev_intro.peer_name = name.clone();
-                        rev_intro.peer_pk = channel.pk().to_owned();
-                        rev_intro.relay_url = info.relay_url.clone();
-                        rev_intro.client_ticket = info.client_ticket.clone();
-                        rev_intro.direct_endpoints = info.direct_endpoints.clone();
-                        rev_intro.issued_at = issued_at;
-                        if sign_peer_introduction(&cfg.identity, &mut rev_intro).is_ok() {
-                            intro_of_new_peer = Some(rev_intro);
+                        for target_pc_id in &existing_owner_ids {
+                            db.execute(
+                                "INSERT INTO pending_outbound_intros(target_pc_id, intro_peer_pc, issued_at)
+                                 VALUES(?,?,?)
+                                 ON CONFLICT(target_pc_id, intro_peer_pc) DO UPDATE SET
+                                    issued_at=excluded.issued_at",
+                                params![target_pc_id, channel.id(), time],
+                            )?;
+                            queued_outbound_intros = true;
                         }
                     }
 
@@ -1809,20 +2102,21 @@ impl Room {
                     } else {
                         String::new()
                     };
-                    grant.client_ticket = cfg.direct_only_ticket("client");
+                    grant.client_ticket = device_ticket.clone();
                     grant.direct_endpoints = self.direct_endpoints.clone();
                     mutual_grant = Some(grant);
                 }
 
                 ensure!(Instant::now() < peer.deadline, "配对请求已过期");
-                Ok((mutual_grant, intros_for_new_peer, intro_of_new_peer))
+                Ok((mutual_grant, intros_for_new_peer, queued_outbound_intros))
             });
 
         if saved.is_ok() {
             st.auth_cache.invalidate_device(channel.id());
+            let _ = self.tickets.refresh_devices(st);
         }
         st.notify("remote");
-        let (mutual_grant, introductions, rev_intro) = match saved {
+        let (mutual_grant, introductions, queued_outbound_intros) = match saved {
             Ok(tuple) => tuple,
             Err(e) => {
                 let reason = if Instant::now() >= peer.deadline {
@@ -1844,20 +2138,21 @@ impl Room {
             st.notify("*");
         }
 
+        peer.bidir = kind == DeviceKind::OwnerPc && peer.bidir_requested;
         let mut ok = json!({
             "kind": "pair_ok",
             "pc_name": cfg.name,
-            "caps": peer.caps.to_cap_names(),
+            "caps": negotiated_cap_names(peer.caps, peer.bidir),
         });
         if let Some(role) = role_for_kind(kind) {
             ok["role"] = json!(role);
         }
         if mobile_routes {
-            self.add_mobile_routes(cfg, &mut ok);
+            self.add_mobile_routes(cfg, &device_ticket, &mut ok);
         } else {
             ok["host_pc"] = json!(&cfg.pc);
             ok["direct_endpoints"] = json!(&self.direct_endpoints);
-            ok["client_ticket"] = json!(cfg.direct_only_ticket("client"));
+            ok["client_ticket"] = json!(&device_ticket);
         }
         if let Some(grant) = mutual_grant {
             ok["mutual_grant"] = serde_json::to_value(grant)?;
@@ -1866,16 +2161,33 @@ impl Room {
 
         self.push_text(channel.encrypt_frame(&conn, &serde_json::to_vec(&ok)?)?);
         let new_peer_id = channel.id().to_owned();
-        peer.phase = Phase::Active(ActivePeer::new(channel));
+        let new_transcript = *channel.transcript();
+        let mut active = ActivePeer::new(channel);
+        if peer.bidir {
+            let mut needs_pump = false;
+            let _ = push_active_json(
+                &mut self.out,
+                self.offload.as_mut(),
+                &conn,
+                peer.caps,
+                &mut active,
+                &json!({"kind": "peer_sync", "active_jobs": st.active()}),
+                None,
+                &mut needs_pump,
+            );
+            self.bidir_events.push(BidirLifecycleEvent::Activated {
+                peer_id: new_peer_id.clone(),
+                conn: conn.clone(),
+                transcript: new_transcript,
+                active_jobs: peer.active_jobs,
+            });
+        }
+        peer.phase = Phase::Active(active);
         peer.pairing = false;
         self.peers.insert(conn.clone(), peer);
 
-        // Broadcast signed introduction of the new owner PC to other active v2 owner_pc peers.
-        if let Some(intro) = rev_intro {
-            let intro_msg = json!({
-                "kind": "peer_intro",
-                "introduction": intro,
-            });
+        // Push persisted pending outbound introductions to online v2 owner_pc peers.
+        if queued_outbound_intros {
             let mut to_pump = Vec::new();
             for (other_conn, other_peer) in &mut self.peers {
                 if other_conn == &conn || !other_peer.peer_v2 {
@@ -1896,20 +2208,32 @@ impl Room {
                             Ok(g.kind == DeviceKind::OwnerPc)
                         })
                         .unwrap_or(false);
-                    if is_owner {
-                        let mut needs_pump = false;
-                        let _ = push_active_json(
-                            &mut self.out,
-                            self.offload.as_mut(),
-                            other_conn,
-                            other_peer.caps,
-                            other_active,
-                            &intro_msg,
-                            None,
-                            &mut needs_pump,
-                        );
-                        if needs_pump {
-                            to_pump.push(other_conn.clone());
+                    if is_owner
+                        && let Ok(pending_intros) = build_pending_outbound_intros(
+                            st,
+                            cfg,
+                            &other_active.identity.device_id,
+                        )
+                    {
+                        for intro in pending_intros {
+                            let intro_msg = json!({
+                                "kind": "peer_intro",
+                                "introduction": intro,
+                            });
+                            let mut needs_pump = false;
+                            let _ = push_active_json(
+                                &mut self.out,
+                                self.offload.as_mut(),
+                                other_conn,
+                                other_peer.caps,
+                                other_active,
+                                &intro_msg,
+                                None,
+                                &mut needs_pump,
+                            );
+                            if needs_pump {
+                                to_pump.push(other_conn.clone());
+                            }
                         }
                     }
                 }
@@ -1922,9 +2246,9 @@ impl Room {
         Ok(())
     }
 
-    fn pair_url_for(&self, cfg: &Config, token: &str) -> Result<String> {
+    fn pair_url_for(&self, cfg: &Config, token: &str, ticket: &str) -> Result<String> {
         if self.online && !cfg.tunnel_domain.is_empty() {
-            cfg.pair_url(token)
+            cfg.pair_url(token, ticket)
         } else {
             let ep = self
                 .direct_endpoints
@@ -1933,18 +2257,19 @@ impl Room {
             (PairToken::DirectLan {
                 endpoint: ep.clone(),
                 pc: cfg.pc.clone(),
-                tk: cfg.direct_only_ticket("client"),
+                tk: ticket.to_owned(),
                 invite: token.to_owned(),
             })
             .format()
         }
     }
 
-    pub(super) fn prepare_pair_url(&self, cfg: &Config) -> Result<(String, String)> {
+    pub(super) fn prepare_pair_url(&self, cfg: &Config) -> Result<(String, String, String)> {
         ensure!(self.accepting(), "远程通道未连接");
         let token = avaloon_protocol::random_hex(16)?;
-        let url = self.pair_url_for(cfg, &token)?;
-        Ok((token, url))
+        let ticket = avaloon_protocol::random_hex(32)?;
+        let url = self.pair_url_for(cfg, &token, &ticket)?;
+        Ok((token, ticket, url))
     }
 
     pub(super) fn local(
@@ -1961,20 +2286,23 @@ impl Room {
             "/remote/background" => cfg.background(st, body)?,
             "/remote/configure" => {
                 cfg.save(st, body)?;
+                self.tickets.sync_config(cfg);
+                let _ = self.tickets.refresh_devices(st);
                 self.reset_for_reconnect(st);
             }
             "/remote/pair" => {
                 ensure!(self.accepting(), "远程通道未连接");
-                let (token, url, qr) = match prepared_pair {
+                let (token, ticket, url, qr) = match prepared_pair {
                     Some(prepared) => {
-                        let expected_url = self.pair_url_for(cfg, &prepared.token)?;
+                        let expected_url =
+                            self.pair_url_for(cfg, &prepared.token, &prepared.ticket)?;
                         ensure!(expected_url == prepared.url, "远程配置已变更，请重试");
-                        (prepared.token, prepared.url, prepared.qr)
+                        (prepared.token, prepared.ticket, prepared.url, prepared.qr)
                     }
                     None => {
-                        let (token, url) = self.prepare_pair_url(cfg)?;
+                        let (token, ticket, url) = self.prepare_pair_url(cfg)?;
                         let qr = Invite::qr(&url)?;
-                        (token, url, qr)
+                        (token, ticket, url, qr)
                     }
                 };
                 self.cancel(st)?;
@@ -1983,7 +2311,7 @@ impl Room {
                 if self.online && !cfg.tunnel_domain.is_empty() {
                     let bundle = TunnelPairBundle {
                         pc: cfg.pc.clone(),
-                        tk: cfg.direct_only_ticket("client"),
+                        tk: ticket.clone(),
                         invite: token.clone(),
                     };
                     ensure!(
@@ -1992,8 +2320,10 @@ impl Room {
                     );
                     registered = true;
                 }
+                self.tickets.set_invite_ticket(Some(ticket.clone()));
                 self.invite = Some(Invite {
                     token,
+                    ticket,
                     url,
                     qr,
                     code,
@@ -2020,12 +2350,26 @@ impl Room {
             }
             "/remote/revoke" => {
                 let id = field(body, "deviceId")?;
-                st.write_silent(|db| {
+                let removed_peer = st.write_silent(|db| {
                     db.execute("DELETE FROM remote_devices WHERE id=?", [id])?;
-                    Ok(())
+                    let peers_deleted = db.execute("DELETE FROM remote_peers WHERE pc_id=?", [id])?;
+                    db.execute(
+                        "DELETE FROM pending_outbound_intros WHERE target_pc_id=? OR intro_peer_pc=?",
+                        params![id, id],
+                    )?;
+                    db.execute(
+                        "DELETE FROM pending_peer_intros WHERE peer_pc=? OR introducer_pc=?",
+                        params![id, id],
+                    )?;
+                    Ok(peers_deleted > 0)
                 })?;
                 st.auth_cache.invalidate_device(id);
                 st.apk.lock().expect("APK build lock").forget(id);
+                let _ = self.tickets.refresh_devices(st);
+                self.mutual_peer_updated = true;
+                if removed_peer {
+                    st.notify("*");
+                }
                 let matching_conns: Vec<String> = self
                     .peers
                     .iter()
@@ -2046,6 +2390,7 @@ impl Room {
                 if had_relay_peer {
                     // The relay closes client sockets when their host leaves the room.
                     self.reset_for_reconnect(st);
+                    self.mutual_peer_updated = true;
                 }
             }
             _ => bail!("未知远程设置操作"),
@@ -2090,6 +2435,9 @@ impl Room {
                         pairing: false,
                         transport_binary,
                         peer_v2: false,
+                        bidir_requested: false,
+                        bidir: false,
+                        active_jobs: 0,
                         client_peer_info: None,
                         deadline: Instant::now()
                             + Duration::from_secs(avaloon_protocol::DISCONNECT_SECS),
@@ -2178,11 +2526,13 @@ impl Room {
         } else {
             AssembledDecodePolicy::Inline
         };
-        let (stage1, caps, transcript) = {
+        let (stage1, caps, bidir, transcript) = {
             let Some(peer) = self.peers.get_mut(conn) else {
                 return Ok(None);
             };
             let caps = peer.caps;
+            let bidir = peer.bidir;
+            let scope = peer.text_decode_scope();
             let Phase::Active(active) = &mut peer.phase else {
                 return Ok(None);
             };
@@ -2197,7 +2547,7 @@ impl Room {
                     &bytes,
                     caps,
                     at,
-                    TextDecodeScope::Host,
+                    scope,
                     policy,
                 )? {
                     TextInboundStage1::None => Ok(HostInboundStage1::None),
@@ -2209,13 +2559,14 @@ impl Room {
                     }
                 }
             })();
-            (stage1, caps, transcript)
+            (stage1, caps, bidir, transcript)
         };
         let rpcs = self.apply_host_inbound_stage1(
             st,
             conn,
             transcript,
             caps,
+            bidir,
             at,
             stage1,
             PostDecodePump::Pump {
@@ -2280,11 +2631,12 @@ impl Room {
         } else {
             AssembledDecodePolicy::Inline
         };
-        let (stage1, caps, transcript) = {
+        let (stage1, caps, bidir, transcript) = {
             let Some(peer) = self.peers.get_mut(&conn) else {
                 return Ok(None);
             };
             let caps = peer.caps;
+            let bidir = peer.bidir;
             let Phase::Active(active) = &mut peer.phase else {
                 return Ok(None);
             };
@@ -2312,21 +2664,25 @@ impl Room {
                     }) => Ok(HostInboundStage1::Decoded(
                         HostDecodedInbound::BinaryRpcRequest { id, meta, payload },
                     )),
-                    BinaryInboundStage1::Decoded(BinaryPayload::RpcResponse { .. }) => {
-                        bail!("无效业务请求");
+                    BinaryInboundStage1::Decoded(BinaryPayload::RpcResponse { id, payload }) => {
+                        ensure!(bidir, "无效业务请求");
+                        Ok(HostInboundStage1::Decoded(
+                            HostDecodedInbound::BinaryRpcResponse { id, payload },
+                        ))
                     }
                     BinaryInboundStage1::NeedsDecode(assembled) => {
                         Ok(HostInboundStage1::NeedsBinaryDecode(assembled))
                     }
                 }
             })();
-            (stage1, caps, transcript)
+            (stage1, caps, bidir, transcript)
         };
         let rpcs = self.apply_host_inbound_stage1(
             st,
             &conn,
             transcript,
             caps,
+            bidir,
             at,
             stage1,
             PostDecodePump::Pump {
@@ -2341,6 +2697,7 @@ impl Room {
         out: &mut Vec<Outbound>,
         mut offload: Option<&mut OffloadChannel>,
         mutual_peer_updated: &mut bool,
+        bidir_events: &mut Vec<BidirLifecycleEvent>,
         st: &State,
         conn: &str,
         peer: &mut Peer,
@@ -2394,6 +2751,26 @@ impl Room {
                 return Ok(None);
             }
             Some("path_switch") => {
+                return Ok(None);
+            }
+            Some("peer_intro_ack") => {
+                let intro_peer_pc = msg
+                    .get("peer_pc")
+                    .or_else(|| msg.get("peerPc"))
+                    .and_then(Value::as_str)
+                    .filter(|s| valid_id(s))
+                    .context("无效节点引荐回执")?;
+                if let Phase::Active(active_peer) = &peer.phase {
+                    let target_pc_id = active_peer.identity.device_id.as_str();
+                    let _ = st.write_silent(|db| {
+                        db.execute(
+                            "DELETE FROM pending_outbound_intros
+                             WHERE target_pc_id=? AND intro_peer_pc=?",
+                            params![target_pc_id, intro_peer_pc],
+                        )?;
+                        Ok(())
+                    });
+                }
                 return Ok(None);
             }
             Some("peer_sync") => {
@@ -2464,9 +2841,217 @@ impl Room {
                         st.notify("remote");
                     }
                 }
+                if let Some(jobs_u64) = msg.get("active_jobs").and_then(Value::as_u64)
+                    && let Phase::Active(active_peer) = &peer.phase
+                {
+                    let allow_jobs = peer.bidir
+                        || remote_storage::authorize_grant_cached(
+                            st,
+                            &Device {
+                                id: &active_peer.identity.device_id,
+                                public_key: &active_peer.identity.public_key,
+                            },
+                        )
+                        .is_ok_and(|grant| grant.kind == DeviceKind::OwnerPc);
+                    if allow_jobs {
+                        let jobs = usize::try_from(jobs_u64).unwrap_or(usize::MAX);
+                        if peer.active_jobs != jobs {
+                            peer.active_jobs = jobs;
+                            if peer.bidir {
+                                bidir_events.push(BidirLifecycleEvent::ActiveJobsUpdated {
+                                    peer_id: active_peer.identity.device_id.clone(),
+                                    conn: conn.to_owned(),
+                                    active_jobs: jobs,
+                                });
+                            }
+                        }
+                    }
+                }
                 return Ok(None);
             }
-            None | Some("rpc") => {}
+            Some("event") if peer.bidir => {
+                if let Some(topic) = msg["topic"].as_str().filter(|t| !t.is_empty())
+                    && let Phase::Active(active_peer) = &peer.phase
+                {
+                    st.notify(&format!("peer:{}:{topic}", active_peer.identity.device_id));
+                }
+                return Ok(None);
+            }
+            Some("notice") if peer.bidir => {
+                if let Phase::Active(active_peer) = &mut peer.phase {
+                    let peer_id = active_peer.identity.device_id.clone();
+                    if let Some(nid) = msg["id"].as_str().filter(|s| !s.is_empty()) {
+                        let ack = json!({"kind": "notice_ack", "id": nid, "handled": true});
+                        let _ = push_active_json(
+                            out,
+                            offload.as_deref_mut(),
+                            conn,
+                            caps,
+                            active_peer,
+                            &ack,
+                            None,
+                            needs_pump,
+                        );
+                    }
+                    st.notify(&format!("peer:{peer_id}:attention"));
+                }
+                return Ok(None);
+            }
+            Some("terminal") if peer.bidir => {
+                if let Phase::Active(active_peer) = &peer.phase
+                    && let Some(raw_event) = msg.get("event")
+                    && let Ok(event) = serde_json::from_value::<TerminalEvent>(raw_event.clone())
+                {
+                    let _ = st
+                        .terminal_events
+                        .send(event.with_peer_id(Some(active_peer.identity.device_id.clone())));
+                }
+                return Ok(None);
+            }
+            Some("stream") if peer.bidir => {
+                if let Phase::Active(active_peer) = &peer.phase
+                    && let Some(raw_event) = msg.get_mut("event").map(Value::take)
+                    && let Ok(event) = serde_json::from_value::<StreamEvent>(raw_event)
+                    && !event.root().is_empty()
+                    && !event.requirement().is_empty()
+                {
+                    let _ = st
+                        .stream_events
+                        .send(event.with_peer_id(Some(active_peer.identity.device_id.clone())));
+                }
+                return Ok(None);
+            }
+            Some("direct_endpoints") if peer.bidir => {
+                let urls: Vec<String> = msg["endpoints"]
+                    .as_array()
+                    .map(|arr| {
+                        let mut deduped = Vec::new();
+                        for ep in arr.iter().filter_map(|item| {
+                            item.as_str()
+                                .or_else(|| item.get("url").and_then(Value::as_str))
+                        }) {
+                            if validate_direct_ws_url(ep).is_ok()
+                                && !deduped.iter().any(|existing| existing == ep)
+                            {
+                                deduped.push(ep.to_owned());
+                                if deduped.len() >= MAX_PEER_DIRECT_ENDPOINTS {
+                                    break;
+                                }
+                            }
+                        }
+                        deduped
+                    })
+                    .unwrap_or_default();
+                if !urls.is_empty()
+                    && let Phase::Active(active_peer) = &peer.phase
+                    && let Ok(eps_json) = serde_json::to_string(&urls)
+                {
+                    let dev_id = active_peer.identity.device_id.as_str();
+                    let dev_pk = active_peer.identity.public_key.as_str();
+                    let updated = st
+                        .write_silent(|db| {
+                            let changed = db.execute(
+                                "UPDATE remote_peers SET direct_endpoints=?, last_seen_at=?
+                                 WHERE pc_id=? AND host_public_key=? AND direct_endpoints!=?",
+                                params![eps_json, now(), dev_id, dev_pk, eps_json],
+                            )?;
+                            Ok(changed > 0)
+                        })
+                        .unwrap_or(false);
+                    if updated {
+                        *mutual_peer_updated = true;
+                        st.notify("remote");
+                    }
+                }
+                return Ok(None);
+            }
+            Some("peer_intro") if peer.bidir => {
+                if let Phase::Active(active_peer) = &mut peer.phase
+                    && let Ok(intro) =
+                        serde_json::from_value::<PeerIntroduction>(msg["introduction"].clone())
+                    && intro.introducer_pc == active_peer.identity.device_id
+                    && verify_peer_introduction(&active_peer.identity.public_key, &intro).is_ok()
+                {
+                    let intro_peer_pc = intro.peer_pc.clone();
+                    let saved = st
+                        .write_silent(|db| {
+                            let local_pc: Option<String> = db
+                                .query_row("SELECT pc FROM remote_config WHERE id=1", [], |r| {
+                                    r.get(0)
+                                })
+                                .optional()?;
+                            if local_pc.as_deref() == Some(intro.peer_pc.as_str()) {
+                                return Ok(false);
+                            }
+                            let already_paired: bool = db.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM remote_peers WHERE pc_id=?)",
+                                [&intro.peer_pc],
+                                |r| r.get(0),
+                            )?;
+                            if already_paired {
+                                db.execute(
+                                    "DELETE FROM pending_peer_intros WHERE peer_pc=?",
+                                    [&intro.peer_pc],
+                                )?;
+                                return Ok(false);
+                            }
+                            let payload = serde_json::to_string(&intro)?;
+                            let issued_at = i64::try_from(intro.issued_at).unwrap_or(0);
+                            db.execute(
+                                "INSERT INTO pending_peer_intros(peer_pc, introducer_pc, payload, issued_at)
+                                 VALUES(?,?,?,?)
+                                 ON CONFLICT(peer_pc) DO UPDATE SET
+                                    introducer_pc=excluded.introducer_pc,
+                                    payload=excluded.payload,
+                                    issued_at=excluded.issued_at",
+                                params![intro.peer_pc, intro.introducer_pc, payload, issued_at],
+                            )?;
+                            Ok(true)
+                        })
+                        .unwrap_or(false);
+                    let ack = json!({
+                        "kind": "peer_intro_ack",
+                        "peer_pc": intro_peer_pc,
+                    });
+                    let _ = push_active_json(
+                        out,
+                        offload.as_deref_mut(),
+                        conn,
+                        caps,
+                        active_peer,
+                        &ack,
+                        None,
+                        needs_pump,
+                    );
+                    if saved {
+                        *mutual_peer_updated = true;
+                        st.notify("remote");
+                    }
+                }
+                return Ok(None);
+            }
+            None | Some("rpc") => {
+                if peer.bidir
+                    && msg.get("route").is_none()
+                    && (msg.get("result").is_some() || msg.get("error").is_some())
+                {
+                    if let Some(id_str) = msg.get("id").and_then(Value::as_str)
+                        && let Phase::Active(active_peer) = &mut peer.phase
+                        && let Some(reply) = active_peer.pending_reverse_calls.remove(id_str)
+                    {
+                        if let Some(err) = msg.get("error").and_then(Value::as_str) {
+                            let _ = reply.send(Err(anyhow!("{err}")));
+                        } else {
+                            let val = msg
+                                .get_mut("result")
+                                .map(Value::take)
+                                .unwrap_or(Value::Null);
+                            let _ = reply.send(Ok(ReverseReply::Json(val)));
+                        }
+                    }
+                    return Ok(None);
+                }
+            }
             _ => bail!("无效业务请求"),
         }
         ensure!(
@@ -2544,6 +3129,7 @@ impl Room {
                         if invite.registered {
                             self.pair_registry.unregister(&invite.token);
                         }
+                        self.tickets.set_invite_ticket(None);
                     } else {
                         peer.deadline =
                             at + Duration::from_secs(avaloon_protocol::PAIR_TTL_SECONDS);
@@ -2567,6 +3153,7 @@ impl Room {
                 let proof_json: Value = serde_json::from_slice(&bytes)?;
                 let (name, client_caps, peer_caps) = ch.proof_with_peer_caps(&proof_json)?;
                 peer.peer_v2 = peer_caps.multipath || peer_caps.peer_v2;
+                peer.bidir_requested = peer_caps.bidir;
                 peer.client_peer_info = ClientPeerInfo::from_proof(&proof_json);
                 let mut host_caps = TransportCaps::all();
                 host_caps.binary = peer.transport_binary;
@@ -2576,10 +3163,25 @@ impl Room {
                     self.push_text(ch.encrypt_frame(conn, br#"{"kind":"pair_pending"}"#)?);
                     Phase::Pending(ch, name)
                 } else {
-                    let kind = match st.write_silent(|db| {
-                        remote_storage::authorize_handshake(db, ch.id(), ch.pk())
+                    let (kind, device_ticket, ticket_upgraded) = match st.write_silent(|db| {
+                        let kind = remote_storage::authorize_handshake(db, ch.id(), ch.pk())?;
+                        let current_ticket: String = db.query_row(
+                            "SELECT client_ticket FROM remote_devices WHERE id=? AND public_key=?",
+                            params![ch.id(), ch.pk()],
+                            |r| r.get(0),
+                        )?;
+                        if decode::<32>(&current_ticket).is_ok() {
+                            Ok((kind, current_ticket, false))
+                        } else {
+                            let generated = avaloon_protocol::random_hex(32)?;
+                            db.execute(
+                                "UPDATE remote_devices SET client_ticket=? WHERE id=? AND public_key=?",
+                                params![generated, ch.id(), ch.pk()],
+                            )?;
+                            Ok((kind, generated, true))
+                        }
                     }) {
-                        Ok(kind) => kind,
+                        Ok(tuple) => tuple,
                         Err(err) => {
                             if self.direct_conns.contains(conn) {
                                 self.push_text(ch.encrypt_frame(conn, br#"{"kind":"auth_end"}"#)?);
@@ -2587,23 +3189,344 @@ impl Room {
                             return Err(err);
                         }
                     };
+                    if ticket_upgraded {
+                        let _ = self.tickets.refresh_devices(st);
+                    }
+                    peer.bidir = kind == DeviceKind::OwnerPc && peer.bidir_requested;
                     let mut ok = json!({
                         "kind": "auth_ok",
-                        "caps": peer.caps.to_cap_names(),
+                        "caps": peer.negotiated_cap_names(),
                     });
                     if peer.uses_mobile_routes(kind) {
-                        self.add_mobile_routes(cfg, &mut ok);
-                    } else if peer.peer_v2 && !self.direct_endpoints.is_empty() {
-                        ok["direct_endpoints"] = json!(&self.direct_endpoints);
+                        self.add_mobile_routes(cfg, &device_ticket, &mut ok);
+                    } else {
+                        ok["client_ticket"] = json!(&device_ticket);
+                        if peer.peer_v2 && !self.direct_endpoints.is_empty() {
+                            ok["direct_endpoints"] = json!(&self.direct_endpoints);
+                        }
                     }
                     self.push_text(ch.encrypt_frame(conn, &serde_json::to_vec(&ok)?)?);
-                    Phase::Active(ActivePeer::new(ch))
+                    let mut active = ActivePeer::new(ch);
+                    if peer.bidir {
+                        let mut needs_pump = false;
+                        let _ = push_active_json(
+                            &mut self.out,
+                            self.offload.as_mut(),
+                            conn,
+                            peer.caps,
+                            &mut active,
+                            &json!({"kind": "peer_sync", "active_jobs": st.active()}),
+                            None,
+                            &mut needs_pump,
+                        );
+                        self.bidir_events.push(BidirLifecycleEvent::Activated {
+                            peer_id: active.identity.device_id.clone(),
+                            conn: conn.to_owned(),
+                            transcript: active.identity.transcript,
+                            active_jobs: peer.active_jobs,
+                        });
+                    }
+                    if kind == DeviceKind::OwnerPc
+                        && peer.peer_v2
+                        && let Ok(pending_intros) =
+                            build_pending_outbound_intros(st, cfg, &active.identity.device_id)
+                    {
+                        for intro in pending_intros {
+                            let intro_msg = json!({
+                                "kind": "peer_intro",
+                                "introduction": intro,
+                            });
+                            let mut needs_pump = false;
+                            let _ = push_active_json(
+                                &mut self.out,
+                                self.offload.as_mut(),
+                                conn,
+                                peer.caps,
+                                &mut active,
+                                &intro_msg,
+                                None,
+                                &mut needs_pump,
+                            );
+                        }
+                    }
+                    Phase::Active(active)
                 }
             }
             Phase::Pending(..) => bail!("等待 PC 确认"),
             Phase::Active(..) => bail!("连接已激活"),
         };
         Ok(None)
+    }
+
+    pub(super) fn send_reverse_call(&mut self, st: &State, call: ReverseCall) {
+        let (conn, transcript, id) = match &call {
+            ReverseCall::Json {
+                conn,
+                transcript,
+                id,
+                ..
+            }
+            | ReverseCall::BinaryUpload {
+                conn,
+                transcript,
+                id,
+                ..
+            } => (conn.clone(), *transcript, id.clone()),
+        };
+        let Some(caps) = self.peers.get(&conn).and_then(|peer| match &peer.phase {
+            Phase::Active(active) if peer.bidir && active.identity.transcript == transcript => {
+                Some(peer.caps)
+            }
+            _ => None,
+        }) else {
+            match call {
+                ReverseCall::Json { reply, .. } | ReverseCall::BinaryUpload { reply, .. } => {
+                    let _ = reply.send(Err(anyhow!("远端 PC 当前离线")));
+                }
+            }
+            return;
+        };
+
+        let (priority, encoded_or_offload) = match call {
+            ReverseCall::Json {
+                id,
+                route,
+                body,
+                priority,
+                reply,
+                ..
+            } => {
+                let prio = if priority == PriorityClass::P0Control {
+                    PriorityClass::P0Control
+                } else {
+                    let probe = match body.get("action").and_then(Value::as_str) {
+                        Some(action) => json!({ "route": &route, "body": { "action": action } }),
+                        None => json!({ "route": &route }),
+                    };
+                    classify_json_priority(&probe)
+                };
+                if let Some(Peer {
+                    phase: Phase::Active(active),
+                    ..
+                }) = self.peers.get_mut(&conn)
+                {
+                    active.pending_reverse_calls.insert(id.clone(), reply);
+                }
+                if self.offload.is_some() && chunks::is_large_json(&body) {
+                    let conn_owned = conn.clone();
+                    let conn_err = conn.clone();
+                    let id_owned = id.clone();
+                    let id_err = id;
+                    let offload = self.offload.as_mut().expect("offload enabled");
+                    offload.spawn_blocking_done(
+                        move || {
+                            let rpc = json!({
+                                "kind": "rpc",
+                                "id": &id_owned,
+                                "route": &route,
+                                "body": body,
+                            });
+                            OffloadDoneKind::OutboundReverseCallEncoded {
+                                conn: conn_owned,
+                                transcript,
+                                id: id_owned,
+                                priority: prio,
+                                result: chunks::encode_json_outbound(&rpc, caps),
+                            }
+                        },
+                        move |err| OffloadDoneKind::OutboundReverseCallEncoded {
+                            conn: conn_err,
+                            transcript,
+                            id: id_err,
+                            priority: prio,
+                            result: Err(err),
+                        },
+                    );
+                    return;
+                }
+                let rpc = json!({
+                    "kind": "rpc",
+                    "id": &id,
+                    "route": &route,
+                    "body": body,
+                });
+                (prio, chunks::encode_json_outbound(&rpc, caps))
+            }
+            ReverseCall::BinaryUpload {
+                id,
+                route,
+                meta,
+                bytes,
+                reply,
+                ..
+            } => {
+                if let Some(Peer {
+                    phase: Phase::Active(active),
+                    ..
+                }) = self.peers.get_mut(&conn)
+                {
+                    active.pending_reverse_calls.insert(id.clone(), reply);
+                }
+                if self.offload.is_some()
+                    && (chunks::should_offload_bytes(bytes.len()) || chunks::is_large_json(&meta))
+                {
+                    let conn_owned = conn.clone();
+                    let conn_err = conn.clone();
+                    let id_owned = id.clone();
+                    let id_err = id;
+                    let offload = self.offload.as_mut().expect("offload enabled");
+                    offload.spawn_blocking_done(
+                        move || OffloadDoneKind::OutboundReverseCallEncoded {
+                            conn: conn_owned,
+                            transcript,
+                            id: id_owned.clone(),
+                            priority: PriorityClass::P1Interactive,
+                            result: chunks::encode_client_binary_upload_outbound(
+                                &id_owned, &route, &meta, &bytes, caps,
+                            ),
+                        },
+                        move |err| OffloadDoneKind::OutboundReverseCallEncoded {
+                            conn: conn_err,
+                            transcript,
+                            id: id_err,
+                            priority: PriorityClass::P1Interactive,
+                            result: Err(err),
+                        },
+                    );
+                    return;
+                }
+                (
+                    PriorityClass::P1Interactive,
+                    chunks::encode_client_binary_upload_outbound(&id, &route, &meta, &bytes, caps),
+                )
+            }
+        };
+
+        let encoded = match encoded_or_offload {
+            Ok(encoded) => encoded,
+            Err(err) => {
+                if let Some(Peer {
+                    phase: Phase::Active(active),
+                    ..
+                }) = self.peers.get_mut(&conn)
+                    && let Some(reply) = active.pending_reverse_calls.remove(&id)
+                {
+                    let _ = reply.send(Err(err));
+                }
+                return;
+            }
+        };
+
+        if self.offload.is_none() {
+            let encrypt_res = (|| -> Result<()> {
+                let Some(Peer {
+                    phase: Phase::Active(active),
+                    ..
+                }) = self.peers.get_mut(&conn)
+                else {
+                    bail!("连接已关闭");
+                };
+                let PeerCryptoState::Idle(crypto) = &mut active.crypto else {
+                    bail!("加密通道忙");
+                };
+                match encoded {
+                    EncodedOutbound::Single(single) => {
+                        self.out.push(chunks::encrypt_host_single(
+                            &mut crypto.channel,
+                            &conn,
+                            &single,
+                            HostTextFormat::Value,
+                        )?);
+                    }
+                    EncodedOutbound::Stream(mut stream) => {
+                        while let Some(frame) = stream.next_host_frame(
+                            &mut crypto.channel,
+                            &conn,
+                            HostTextFormat::Value,
+                        )? {
+                            self.out.push(frame);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if encrypt_res.is_err() {
+                self.remove_peer(st, &conn);
+                st.notify("remote");
+            }
+            return;
+        }
+
+        let mut needs_pump = false;
+        let inline_err = {
+            let Some(Peer {
+                phase: Phase::Active(active),
+                ..
+            }) = self.peers.get_mut(&conn)
+            else {
+                return;
+            };
+            if let EncodedOutbound::Single(single) = &encoded
+                && !single.is_large()
+                && active.outbound.is_empty()
+                && let PeerCryptoState::Idle(crypto) = &mut active.crypto
+            {
+                match chunks::encrypt_host_single(
+                    &mut crypto.channel,
+                    &conn,
+                    single,
+                    HostTextFormat::Value,
+                ) {
+                    Ok(frame) => {
+                        self.out.push(frame);
+                        false
+                    }
+                    Err(_) => true,
+                }
+            } else {
+                active.outbound.push_encoded(priority, encoded);
+                if matches!(active.crypto, PeerCryptoState::Idle(_)) {
+                    needs_pump = true;
+                }
+                false
+            }
+        };
+        if inline_err {
+            self.remove_peer(st, &conn);
+            st.notify("remote");
+        } else if needs_pump {
+            let rpcs = self.pump_peer_crypto(st, &conn, self.relay_backpressured);
+            self.ready_rpcs.extend(rpcs);
+        }
+    }
+
+    pub(super) fn sync_active_jobs(&mut self, st: &State, active_jobs: usize) {
+        let payload = json!({
+            "kind": "peer_sync",
+            "active_jobs": active_jobs,
+        });
+        self.retain_peers(st, |out, offload, conn, peer, needs_pump| {
+            let caps = peer.caps;
+            let is_owner_target = peer.bidir
+                || (peer.peer_v2
+                    && matches!(&peer.phase, Phase::Active(active)
+                        if remote_storage::authorize_grant_cached(
+                            st,
+                            &Device {
+                                id: &active.identity.device_id,
+                                public_key: &active.identity.public_key,
+                            },
+                        )
+                        .is_ok_and(|grant| grant.kind == DeviceKind::OwnerPc)));
+            if is_owner_target
+                && let Phase::Active(active) = &mut peer.phase
+            {
+                push_active_json(
+                    out, offload, conn, caps, active, &payload, None, needs_pump,
+                )?;
+            }
+            Ok(())
+        });
     }
 
     pub(super) fn reply(

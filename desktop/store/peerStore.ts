@@ -1,9 +1,8 @@
 import {batch,cleanup,computed,Picker,signal,Storage,untracked} from 'nsh';
 import {
-  ATTACHMENT_MAX_FILE_BYTES,ATTACHMENT_MAX_MEDIA_FILE_BYTES,attachmentQuotaErrorMessage,base64ToBytes,
-  bytesToBase64,canonicalRepoFilePath,checkAttachmentBatchQuota,formatMobileUploadPath,isImageFilename,
-  isReusableRepoFile,mediaKindFor,mediaMimeForFilename,mobileUploadHandle,mobileUploadPrefix,
-  remainingAttachmentSlots,repoFilePrefix,sniffImageFormat
+  ATTACHMENT_MAX_FILE_BYTES,ATTACHMENT_MAX_MEDIA_FILE_BYTES,attachmentQuotaErrorMessage,
+  bytesToBase64,checkAttachmentBatchQuota,formatMobileUploadPath,isImageFilename,
+  mediaKindFor,mediaMimeForFilename,remainingAttachmentSlots,sniffImageFormat
 } from '../../shared/chat';
 import type {
   HandoffTargetOptions,HandoffTransferResponse,PeerLinkMode,PeerRole,PeersListResponse,RemotePeerSummary
@@ -20,9 +19,7 @@ import {
 import type {ChatStreamEvent} from '../../shared/stream';
 import type {TerminalStreamEvent} from '../../shared/terminal';
 import {
-  canonicalAttachmentPath,
   createRepoStore,
-  repoBasename,
   type RepoFederationBindings,
   type RepoStore,
   type StoreConfirmFn,
@@ -55,21 +52,32 @@ export type HandoffDialogState={
   candidate?:string|null;
 };
 
-function normalizePeerItem(raw:Partial<RemotePeerSummary>):RemotePeerSummary|null{
+function mapPeerSummary(raw:Partial<RemotePeerSummary>):RemotePeerSummary|null{
   const pcId=raw.pcId?.trim();
   if(!pcId)return null;
   const online=raw.online??(raw.linkMode!=='offline');
   const linkMode:PeerLinkMode=online?(raw.linkMode==='direct'?'direct':'relay'):'offline';
-  const role:PeerRole='owner';
+  const role:PeerRole=raw.role??'owner';
   return {
     ...raw,
     pcId,
     name:raw.name?.trim() || pcId,
     role,
     linkMode,
+    ...(raw.linkDirection!==undefined?{linkDirection:raw.linkDirection}:{}),
     online,
+    ...(raw.revoked!==undefined?{revoked:raw.revoked}:{}),
+    ...(raw.repoOverrides!==undefined?{repoOverrides:raw.repoOverrides}:{}),
     activeJobs:raw.activeJobs??0
   };
+}
+
+function samePeerField(a:unknown,b:unknown):boolean{
+  if(a===b)return true;
+  if(a && b && typeof a==='object' && typeof b==='object'){
+    return JSON.stringify(a)===JSON.stringify(b);
+  }
+  return false;
 }
 
 function scopedPeerStorage(pcId:string,base:Pick<typeof Storage,'getItem'|'setItem'|'removeItem'>=Storage):Pick<typeof Storage,'getItem'|'setItem'|'removeItem'>{
@@ -84,22 +92,6 @@ function scopedPeerStorage(pcId:string,base:Pick<typeof Storage,'getItem'|'setIt
 const defaultPreviewMaxDimension=240;
 // Matches Rust's 256 KiB thumbnail byte cap (~350 KiB base64 + data URL header).
 const maxInlinePreviewUrlChars=384*1024;
-
-function remoteUploadHandle(filePath:string):string{
-  if(!filePath.startsWith(mobileUploadPrefix))return filePath;
-  const handle=mobileUploadHandle(filePath);
-  if(handle)return handle;
-  throw new RequestRejected('远端附件已失效，请重新选择文件');
-}
-
-function sniffBase64Header(b64:string,fallbackName:string,fallbackMime:string):{name:string;mime:string}{
-  if(!b64)return {name:fallbackName,mime:fallbackMime};
-  try{
-    return sniffImageFormat(base64ToBytes(b64.slice(0,64)),fallbackName);
-  }catch{
-    return {name:fallbackName,mime:fallbackMime};
-  }
-}
 
 function stripTerminalPeerId(event:TerminalStreamEvent):TerminalStreamEvent{
   switch(event.kind){
@@ -170,22 +162,6 @@ export function createScopedPeerRequest(peerId:string,baseRequest:RequestFn):Req
       return baseRequest.peerUpload<T>(peerId,route,meta,bytes,options);
     }
     return baseRequest<T>('/peers/rpc',{peerId,route,body:{...meta,data:bytesToBase64(bytes)}},options);
-  };
-
-  const uploadBase64Attachment=async (
-    data:string,
-    fallbackName:string,
-    fallbackMime:string,
-    options?:RequestOptions
-  )=>{
-    const detected=sniffBase64Header(data,fallbackName,fallbackMime);
-    const uploaded=await baseRequest<{handle:string}>('/peers/rpc',{
-      peerId,
-      route:'/attachments/upload',
-      body:{name:detected.name,mime:detected.mime,data}
-    },options);
-    const path=formatMobileUploadPath(uploaded.handle,Math.floor(data.length*0.75),detected.name);
-    return {path,name:detected.name,mime:detected.mime};
   };
 
   const fn:RequestFn=async <T>(route:string,body:object,options?:RequestOptions)=>{
@@ -261,75 +237,16 @@ export function createScopedPeerRequest(peerId:string,baseRequest:RequestFn):Req
       }
       if(clip.dataUrl?.includes(';base64,')){
         const b64=clip.dataUrl.slice(clip.dataUrl.indexOf(';base64,')+8);
-        const uploaded=await uploadBase64Attachment(b64,clip.name || 'screenshot.png',clip.mime || 'image/png',options);
+        const uploaded=await baseRequest<{path:string;name:string;mime:string}>('/peers/rpc',{
+          peerId,
+          route:'/attachments/paste',
+          body:{name:clip.name || 'screenshot.png',mime:clip.mime || 'image/png',data:b64}
+        },options);
         return {found:true,...uploaded,dataUrl:boundedPreview} as T;
       }
       return {found:false} as T;
     }
-    let nextBody:object=body;
-    if(route==='/attachments/cancel'){
-      const pathValue=(body as {path?:string;handle?:string}).path;
-      if(pathValue?.startsWith(repoFilePrefix))return {} as T;
-      if(pathValue)nextBody={handle:remoteUploadHandle(pathValue)};
-    }else if(route==='/attachments/preview'){
-      const {path:pathValue,maxDimension,binary,root,requirement}=body as {
-        path?:string;maxDimension?:number;binary?:boolean;root?:string;requirement?:string;
-      };
-      const scope={
-        ...(maxDimension!==undefined?{maxDimension}:{}),
-        ...(binary!==undefined?{binary}:{}),
-        ...(root?{root}:{}),
-        ...(requirement?{requirement}:{})
-      };
-      if(pathValue?.startsWith(mobileUploadPrefix)){
-        nextBody={handle:remoteUploadHandle(pathValue),...scope};
-      }else if(pathValue?.startsWith(repoFilePrefix)){
-        nextBody={path:canonicalRepoFilePath(pathValue),...scope};
-      }else if(pathValue){
-        nextBody={path:canonicalAttachmentPath(pathValue),...scope};
-      }
-    }else if(route==='/attachments/media'){
-      const {path:pathValue,handle,binary,root,requirement}=body as {
-        path?:string;handle?:string;binary?:boolean;root?:string;requirement?:string;
-      };
-      const scope={
-        binary:binary??true,
-        ...(root?{root}:{}),
-        ...(requirement?{requirement}:{})
-      };
-      if(handle){
-        nextBody={handle,...scope};
-      }else if(pathValue?.startsWith(mobileUploadPrefix)){
-        nextBody={handle:remoteUploadHandle(pathValue),...scope};
-      }else if(pathValue?.startsWith(repoFilePrefix)){
-        nextBody={path:canonicalRepoFilePath(pathValue),...scope};
-      }else if(pathValue){
-        nextBody={path:canonicalAttachmentPath(pathValue),...scope};
-      }
-    }else if(route==='/coordinator'){
-      const fields=body as {attachments?:string[]};
-      if(fields.attachments?.length){
-        const resolvedHandles:string[]=[];
-        const rawLocalPaths:string[]=[];
-        for(const p of fields.attachments){
-          if(p.startsWith(mobileUploadPrefix))resolvedHandles.push(remoteUploadHandle(p));
-          else if(isReusableRepoFile(p))resolvedHandles.push(canonicalRepoFilePath(p));
-          else if(p.startsWith(repoFilePrefix))throw new RequestRejected('仓库附件标识无效');
-          else rawLocalPaths.push(p);
-        }
-        if(rawLocalPaths.length){
-          const uploaded=await baseRequest<{files:Array<{handle?:string;path:string}>}>('/peers/upload-paths',{peerId,paths:rawLocalPaths},options);
-          for(const item of uploaded?.files??[]){
-            resolvedHandles.push(item.handle || remoteUploadHandle(item.path));
-          }
-        }
-        nextBody={...body,attachments:resolvedHandles};
-      }
-    }else if(route==='/attachments/paste'){
-      const {name='screenshot.png',data='',mime='image/png'}=body as {name?:string;data?:string;mime?:string};
-      return await uploadBase64Attachment(data,name,mime,options) as T;
-    }
-    return baseRequest<T>('/peers/rpc',{peerId,route,body:nextBody},options);
+    return baseRequest<T>('/peers/rpc',{peerId,route,body},options);
   };
   const prefix='peer:'+peerId+':';
   if(baseRequest.subscribe){
@@ -410,7 +327,7 @@ export function createPeerStore(options:{
     return peers().find(p=>p.pcId===pcId)?.name || pcId;
   }
 
-  const onlineOwnerPeers=computed(()=>peers().filter(p=>p.online));
+  const onlineOwnerPeers=computed(()=>peers().filter(p=>p.online && !p.revoked));
   const federated=computed(()=>peers().length>0);
 
   function handoffTargetsFor(sourcePcId:string):Array<{pcId:string;name:string;linkMode:PeerLinkMode}>{
@@ -440,7 +357,7 @@ export function createPeerStore(options:{
         handoffDialog.set({mode,sourcePcId:machineId,root,requirement,candidate});
       },
       onJumpToPeer:(targetPcId:string,root:string,requirementId?:string)=>{
-        const normalized=targetPcId==='local' || !targetPcId?'local':targetPcId;
+        const normalized=!targetPcId || targetPcId==='local' || !peerStores.has(targetPcId)?'local':targetPcId;
         void selectMachineRequirement(normalized,root,requirementId??'');
       },
       onSessionTransferred:()=>{
@@ -466,7 +383,7 @@ export function createPeerStore(options:{
       peerId:peer.pcId,
       offline:()=>{
         const cur=peers().find(x=>x.pcId===peer.pcId);
-        return cur ? (!cur.online || cur.linkMode==='offline') : false;
+        return cur ? (!cur.online || cur.linkMode==='offline' || !!cur.revoked) : false;
       },
       federation:makeBindings(peer.pcId),
       storage:scopedPeerStorage(peer.pcId,baseStorage),
@@ -504,7 +421,7 @@ export function createPeerStore(options:{
           const raw=await request<PeersListResponse>('/peers/list',{});
           if(closed)return;
           const listRaw=Array.isArray(raw)?raw:(Array.isArray(raw?.peers)?raw.peers:[]);
-          const normalized=listRaw.map(normalizePeerItem).filter((x):x is RemotePeerSummary=>x!==null);
+          const normalized=listRaw.map(mapPeerSummary).filter((x):x is RemotePeerSummary=>x!==null);
           const prevPeers=untracked(peers);
           const previous=new Map(prevPeers.map(p=>[p.pcId,p]));
           const nextIds=new Set(normalized.map(p=>p.pcId));
@@ -515,7 +432,7 @@ export function createPeerStore(options:{
             const nextKeys=Object.keys(item) as Array<keyof RemotePeerSummary>;
             if(prevKeys.length!==nextKeys.length)return true;
             for(const key of nextKeys){
-              if(prev[key]!==item[key])return true;
+              if(!samePeerField(prev[key],item[key]))return true;
             }
             return false;
           });
@@ -722,35 +639,31 @@ export function createPeerStore(options:{
     handoffBusy.set(true);
     handoffError.set('');
     try{
-      const payload={
+      const isPatch=input.mode==='patch';
+      const res=await request<HandoffTransferResponse>('/handoff/dispatch',{
+        mode:input.mode,
+        sourcePcId:input.sourcePcId,
+        targetPcId:input.targetPcId,
         root:input.root,
         requirement:input.requirement,
-        targetPcId:input.targetPcId,
         ...(input.remoteRoot?.trim()?{remoteRoot:input.remoteRoot.trim()}:{}),
         ...(input.runVerify?{runVerify:true}:{}),
         ...(input.candidate?{candidate:input.candidate}:{})
-      };
-      const isPatch=input.mode==='patch';
-      const route=isPatch
-        ? '/handoff/send-patch'
-        : input.sourcePcId==='local'
-          ? '/handoff/transfer'
-          : '/handoff/remote-trigger';
-      const res=await (input.sourcePcId==='local'
-        ? request<HandoffTransferResponse>(route,payload)
-        : request<HandoffTransferResponse>('/peers/rpc',{peerId:input.sourcePcId,route,body:payload}));
-      options.notify?.((isPatch?'补丁已投递至 ':'会话已迁移至 ')+resolvePeerName(input.targetPcId),'success');
+      });
+      const targetMachineId=input.targetPcId==='local'
+        ? 'local'
+        : (res?.targetPcId && peerStores.has(res.targetPcId) ? res.targetPcId : input.targetPcId);
+      options.notify?.((isPatch?'补丁已投递至 ':'会话已迁移至 ')+resolvePeerName(targetMachineId),'success');
       handoffDialog.set(null);
       const sourceStore=getStore(input.sourcePcId);
-      const targetStore=getStore(input.targetPcId);
+      const targetStore=getStore(targetMachineId);
       await Promise.allSettled([
         sourceStore.refresh(input.root),
         targetStore.refresh('*'),
         refreshPeers()
       ]);
-      if(input.mode==='transfer'){
-        const destRoot=res?.targetRoot || targetStore.repos().find(r=>repoBasename(r)===repoBasename(input.root)) || input.root;
-        await selectMachineRequirement(input.targetPcId,destRoot,res?.requirement || input.requirement);
+      if(input.mode==='transfer' && res?.targetRoot){
+        await selectMachineRequirement(targetMachineId,res.targetRoot,res.requirement || input.requirement);
       }
       return true;
     }catch(e){

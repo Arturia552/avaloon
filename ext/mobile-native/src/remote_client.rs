@@ -49,6 +49,7 @@ type WsSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const MEDIA_RPC_TIMEOUT: Duration = Duration::from_secs(180);
+const HANDOFF_RPC_TIMEOUT: Duration = Duration::from_secs(300);
 const LAN_PAIR_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const LAN_AUTH_TIMEOUT: Duration = Duration::from_millis(2_500);
 const PAIRING_SILENCE_TIMEOUT: Duration = Duration::from_secs(DISCONNECT_SECS);
@@ -481,7 +482,9 @@ impl Ret for RpcReplyValue {
 }
 
 fn rpc_timeout_for(route: &str, payload_bytes: usize) -> Duration {
-    if route == "/attachments/media"
+    if route.starts_with("/handoff/") {
+        HANDOFF_RPC_TIMEOUT
+    } else if route == "/attachments/media"
         || route == "/attachments/upload"
         || payload_bytes > crate::MAX_ATTACHMENT_BYTES
     {
@@ -703,7 +706,7 @@ fn merge_authorized_binding(
         .filter(|b| b.has_relay())
         .map_or_else(|| dial_url.to_owned(), |b| b.url.clone());
     let mut saved_tk = existing
-        .filter(|b| b.has_relay())
+        .filter(|b| b.has_relay() || !b.tk.is_empty())
         .map_or_else(|| dial_tk.to_owned(), |b| b.tk.clone());
 
     if action.relay_enabled == Some(false) {
@@ -712,12 +715,18 @@ fn merge_authorized_binding(
             .and_then(|eps| eps.first())
             .cloned()
             .unwrap_or_default();
-        saved_tk.clear();
-    } else if let (Some(relay_url), Some(client_ticket)) =
-        (&action.relay_url, &action.client_ticket)
-    {
-        saved_url = relay_url.clone();
-        saved_tk = client_ticket.clone();
+        if let Some(client_ticket) = action.client_ticket.as_deref().filter(|tk| !tk.is_empty()) {
+            saved_tk = client_ticket.to_owned();
+        } else {
+            saved_tk.clear();
+        }
+    } else {
+        if let Some(relay_url) = action.relay_url.as_deref().filter(|u| !u.is_empty()) {
+            saved_url = relay_url.to_owned();
+        }
+        if let Some(client_ticket) = action.client_ticket.as_deref().filter(|tk| !tk.is_empty()) {
+            saved_tk = client_ticket.to_owned();
+        }
     }
 
     let name = action.pc_name.clone().unwrap_or_else(|| {

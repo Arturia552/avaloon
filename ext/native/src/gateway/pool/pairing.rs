@@ -76,21 +76,38 @@ impl PeerPool {
             )?;
             ensure!(peer_rows == 1, "被引荐设备公钥与已有记录冲突");
 
+            let dev_ticket = random_hex(32)?;
             let dev_rows = db.execute(
                 "INSERT INTO remote_devices(
-                    id, name, public_key, created_at, last_seen_at, kind
-                 ) VALUES(?,?,?,?,?,'owner_pc')
+                    id, name, public_key, created_at, last_seen_at, kind, client_ticket
+                 ) VALUES(?,?,?,?,?,'owner_pc',?)
                  ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name,
                     last_seen_at=excluded.last_seen_at,
-                    kind='owner_pc'
+                    kind='owner_pc',
+                    client_ticket=CASE
+                        WHEN remote_devices.client_ticket!='' THEN remote_devices.client_ticket
+                        ELSE excluded.client_ticket
+                    END
                  WHERE remote_devices.public_key=excluded.public_key",
-                params![intro.peer_pc, intro.peer_name, intro.peer_pk, time, time],
+                params![
+                    intro.peer_pc,
+                    intro.peer_name,
+                    intro.peer_pk,
+                    time,
+                    time,
+                    dev_ticket,
+                ],
             )?;
             ensure!(dev_rows == 1, "被引荐设备已绑定其他本地公钥");
+            db.execute(
+                "DELETE FROM pending_peer_intros WHERE peer_pc=?",
+                [&intro.peer_pc],
+            )?;
             Ok(())
         })?;
         self.st.auth_cache.invalidate_device(&intro.peer_pc);
+        let _ = self.tickets.refresh_devices(&self.st);
 
         self.introductions
             .lock()
@@ -99,6 +116,7 @@ impl PeerPool {
         self.st.notify("remote");
         self.st.notify("*");
         self.sync_workers();
+        self.refresh_peer(&intro.peer_pc);
 
         Ok(json!({
             "ok": true,
@@ -177,12 +195,13 @@ impl PeerPool {
 
         let local_caps = client_caps(server_binary);
         let cap_names = merge_cap_names(local_caps, PeerCaps::all());
+        let local_device_ticket = random_hex(32)?;
         let proof = json!({
             "kind": "client_proof",
             "sig": established.client_sig(),
             "device_name": &local.name,
             "caps": cap_names,
-            "peer_info": local.peer_info_json(),
+            "peer_info": local.peer_info_json_with_ticket(&local_device_ticket),
         });
         let proof_wire = established.channel_mut().seal_frame_wire(&conn, &proof)?;
         time::timeout(WRITE_TIMEOUT, socket.send(Message::Text(proof_wire.into()))).await??;
@@ -272,9 +291,11 @@ impl PeerPool {
                         &endpoint,
                         &tk,
                         is_direct,
+                        &local_device_ticket,
                         &pair_ok,
                     )?;
                     pool_blocking.sync_workers();
+                    pool_blocking.refresh_peer(&target_pc);
                     Ok::<(), anyhow::Error>(())
                 })
                 .await
@@ -615,6 +636,7 @@ pub(in crate::gateway) fn persist_outbound_pair_ok(
     dialed_endpoint: &str,
     dialed_ticket: &str,
     is_direct: bool,
+    local_device_ticket: &str,
     pair_ok: &Value,
 ) -> Result<()> {
     let pc_name = pair_ok
@@ -681,8 +703,14 @@ pub(in crate::gateway) fn persist_outbound_pair_ok(
     if is_direct && !direct_endpoints.iter().any(|ep| ep == dialed_endpoint) {
         direct_endpoints.insert(0, dialed_endpoint.to_owned());
     }
+    direct_endpoints.truncate(8);
     let eps_json = serde_json::to_string(&direct_endpoints)?;
     let time = now();
+    let dev_ticket = if decode::<32>(local_device_ticket).is_ok() {
+        local_device_ticket.to_owned()
+    } else {
+        random_hex(32)?
+    };
 
     pool.st.write_silent(|db| {
         let rows = db.execute(
@@ -711,25 +739,66 @@ pub(in crate::gateway) fn persist_outbound_pair_ok(
         )?;
         ensure!(rows == 1, "远端主机公钥与本地已有记录冲突");
 
+        db.execute(
+            "DELETE FROM pending_peer_intros WHERE peer_pc=?",
+            [target_pc],
+        )?;
+
         if let Some(grant) = &mutual {
             let dev_rows = db.execute(
                 "INSERT INTO remote_devices(
-                    id, name, public_key, created_at, last_seen_at, kind
-                 ) VALUES(?,?,?,?,?,'owner_pc')
+                    id, name, public_key, created_at, last_seen_at, kind, client_ticket
+                 ) VALUES(?,?,?,?,?,'owner_pc',?)
                  ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name,
                     last_seen_at=excluded.last_seen_at,
-                    kind='owner_pc'
+                    kind='owner_pc',
+                    client_ticket=excluded.client_ticket
                  WHERE remote_devices.public_key=excluded.public_key",
-                params![grant.host_pc, grant.host_name, grant.host_pk, time, time],
+                params![
+                    grant.host_pc,
+                    grant.host_name,
+                    grant.host_pk,
+                    time,
+                    time,
+                    dev_ticket,
+                ],
             )?;
             ensure!(dev_rows == 1, "自有主机设备公钥冲突");
+
+            let mut stmt = db.prepare(
+                "SELECT pc_id FROM remote_peers WHERE role='owner' AND pc_id != ?",
+            )?;
+            let other_owners = stmt
+                .query_map([target_pc], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for other_pc in &other_owners {
+                db.execute(
+                    "INSERT INTO pending_outbound_intros(target_pc_id, intro_peer_pc, issued_at)
+                     VALUES(?,?,?)
+                     ON CONFLICT(target_pc_id, intro_peer_pc) DO UPDATE SET issued_at=excluded.issued_at",
+                    params![other_pc, target_pc, time],
+                )?;
+                db.execute(
+                    "INSERT INTO pending_outbound_intros(target_pc_id, intro_peer_pc, issued_at)
+                     VALUES(?,?,?)
+                     ON CONFLICT(target_pc_id, intro_peer_pc) DO UPDATE SET issued_at=excluded.issued_at",
+                    params![target_pc, other_pc, time],
+                )?;
+            }
         }
         Ok(())
     })?;
 
+    pool.introductions
+        .lock()
+        .expect("introductions lock poisoned")
+        .remove(target_pc);
+
     if let Some(grant) = &mutual {
         pool.st.auth_cache.invalidate_device(&grant.host_pc);
+        let _ = pool.tickets.refresh_devices(&pool.st);
     }
 
     if mutual.is_some()

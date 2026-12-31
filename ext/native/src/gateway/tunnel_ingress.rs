@@ -1,5 +1,6 @@
 use super::{
     chunks::FRAME,
+    config::IngressTickets,
     crypto::{decode, valid_id},
     direct::{DirectInbound, MAX_DIRECT_PEERS, ct_eq, serve_direct_client_stream},
 };
@@ -187,15 +188,15 @@ impl TunnelPairRegistry {
 
 struct TunnelWsAuth {
     pc: String,
-    client_ticket: String,
+    tickets: IngressTickets,
     active_conns: HashSet<String>,
 }
 
 impl TunnelWsAuth {
-    fn new(pc: String, client_ticket: String) -> Self {
+    fn new(pc: String, tickets: IngressTickets) -> Self {
         Self {
             pc,
-            client_ticket,
+            tickets,
             active_conns: HashSet::new(),
         }
     }
@@ -261,10 +262,7 @@ impl Callback for TunnelHandshakeCallback {
         };
 
         let mut guard = self.auth.lock().expect("tunnel auth lock poisoned");
-        if pc != guard.pc
-            || guard.client_ticket.is_empty()
-            || !ct_eq(&guard.client_ticket, ticket)
-        {
+        if pc != guard.pc || !guard.tickets.valid_client_ticket(ticket) {
             return Err(http_error(StatusCode::UNAUTHORIZED));
         }
         if guard.active_conns.contains(&conn) {
@@ -346,12 +344,11 @@ impl TunnelIngressHost {
     pub(super) async fn bind(
         port: u16,
         pc: String,
-        client_ticket: String,
+        tickets: IngressTickets,
         pair_registry: TunnelPairRegistry,
         inbound_tx: mpsc::Sender<DirectInbound>,
     ) -> Result<Self> {
         ensure!(valid_id(&pc), "无效的 PC 标识");
-        ensure!(!client_ticket.is_empty(), "缺少 Tunnel 客户端票据");
         let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = TcpListener::bind(bind_addr)
             .await
@@ -361,7 +358,7 @@ impl TunnelIngressHost {
         let accept_task = Self::accept(
             listener.clone(),
             pc,
-            client_ticket,
+            tickets,
             pair_registry.clone(),
             inbound_tx,
         );
@@ -388,14 +385,14 @@ impl TunnelIngressHost {
     pub(super) async fn restart(
         &mut self,
         pc: String,
-        client_ticket: String,
+        tickets: IngressTickets,
         inbound_tx: mpsc::Sender<DirectInbound>,
     ) {
         self.stop().await;
         self.accept_task = Self::accept(
             self.listener.clone(),
             pc,
-            client_ticket,
+            tickets,
             self.pair_registry.clone(),
             inbound_tx,
         );
@@ -404,11 +401,11 @@ impl TunnelIngressHost {
     fn accept(
         listener: Arc<TcpListener>,
         pc: String,
-        client_ticket: String,
+        tickets: IngressTickets,
         pair_registry: TunnelPairRegistry,
         inbound_tx: mpsc::Sender<DirectInbound>,
     ) -> JoinHandle<()> {
-        let auth = Arc::new(Mutex::new(TunnelWsAuth::new(pc, client_ticket)));
+        let auth = Arc::new(Mutex::new(TunnelWsAuth::new(pc, tickets)));
         tokio::spawn(async move {
             // Keep HTTP /pair requests and active WS streams scoped to this listener task.
             let mut streams = FuturesUnordered::new();
@@ -885,7 +882,7 @@ async fn serve_tunnel_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{TunnelIngressHost, TunnelPairRegistry};
+    use super::{IngressTickets, TunnelIngressHost, TunnelPairRegistry};
     use anyhow::{Context, Result};
     use std::{net::SocketAddr, time::Duration};
     use tokio::{
@@ -960,8 +957,14 @@ mod tests {
     async fn ws_endpoint_enforces_bearer_auth_and_rejects_unauthenticated_modes() -> Result<()> {
         let reg = TunnelPairRegistry::new();
         let (tx, _rx) = mpsc::channel(8);
-        let mut host =
-            TunnelIngressHost::bind(0, PC_ID.into(), TICKET_1.into(), reg, tx).await?;
+        let mut host = TunnelIngressHost::bind(
+            0,
+            PC_ID.into(),
+            IngressTickets::with_static_client_ticket(TICKET_1.into()),
+            reg,
+            tx,
+        )
+        .await?;
         let addr = host.local_addr();
         let valid_auth = format!("Bearer {TICKET_1}");
         let wrong_auth = format!("Bearer {TICKET_2}");

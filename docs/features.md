@@ -8,8 +8,8 @@ Avaloon 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 
 | 组件 | 入口与形态 | 职责 |
 | :--- | :--- | :--- |
-| Windows 桌面端 | `desktop/` + `ext/native` | 主工作台界面与进程内 Rust 原生扩展，负责本机与个人多 PC 联邦侧栏、代理 CLI 调度、SQLite（Schema 133）持久化、三档工作区与 Git worktree 管理、会话公告板与回环 MCP 服务（`board_mcp/`）、会话画布（`repo/canvas.rs`）、共生猫灵全栈引擎与 Win32 桌面传感器（`repo/pet.rs` / `pet_engine.rs` / `pet_desktop_sensor.rs`）、确定性团队 Watchdog（`repo/watchdog.rs`）、仓库级持久记忆（`repo/memory.rs` / `repo/memory_routes.rs`）、零域名局域网直连（Direct WS）、内置本地 Tunnel 入口（`127.0.0.1:8787`）与托管 `cloudflared`，以及个人多机连接池 `PeerPool` |
-| 手机原生工作台 | `mobile/` + `ext/mobile-native`（NSH 纯 TSX 原生应用） | Android / iOS 独立安装包，复用仓库工作台核心交互，支持单口令/扫码/局域网快速配对（自动识别设备类型）、多台个人 PC 切换、「原生对话」空闲切换、移动端检查器（`任务记录 / 公告板 / 代码改动 / 画布`）、非阻塞视觉证据与「仓库记忆」治理、共生猫灵原生 60fps 物理伴随与 `/pet/state` 离线缓存翻阅、全套个人远程操作（含次级菜单终端与跨机接力）、前台按需拉取（Pull）省电重连与 20 秒后台宽限本地通知、相册与文件分片上传、离线只读缓存 |
+| Windows 桌面端 | `desktop/` + `ext/native` | 主工作台界面（TSX 纯 UI 层）与进程内 Rust 原生扩展，负责本机与个人多 PC 联邦侧栏、代理 CLI 调度、SQLite（Schema 136）持久化、三档工作区与 Git worktree 管理、会话公告板与回环 MCP 服务（`board_mcp/`）、会话画布（`repo/canvas.rs`）、共生猫灵全栈引擎与 Win32 桌面传感器（`repo/pet.rs` / `pet_engine.rs` / `pet_desktop_sensor.rs`）、确定性团队 Watchdog（`repo/watchdog.rs`）、仓库级持久记忆（`repo/memory.rs` / `repo/memory_routes.rs`）、稳定默认端口（`41821`）局域网与可选 `100.64.0.0/10` 虚拟内网直连（Direct WS）、内置本地 Tunnel 入口（`127.0.0.1:8787`）与托管 `cloudflared`、每设备独立入站票据鉴权、单连接双向复用（`CAP_BIDIR`）连接池 `PeerPool`、两阶段幂等防裂脑 Handoff（`/handoff/dispatch`），以及全部口令解析/参数校验/远端附件路径改写等 Rust 核心下沉能力 |
+| 手机原生工作台 | `mobile/` + `ext/mobile-native`（NSH 纯 TSX 原生应用） | Android / iOS 独立安装包，复用仓库工作台核心交互，支持基于 Rust `MobileNative.parsePairToken` 的单口令/扫码/局域网快速配对（自动识别设备类型）、每设备独立 `client_ticket` 自动升级持久化、多台个人 PC 切换、「原生对话」空闲切换、移动端检查器（`任务记录 / 公告板 / 代码改动 / 画布`）、非阻塞视觉证据与「仓库记忆」治理、共生猫灵原生 60fps 物理伴随与 `/pet/state` 离线缓存翻阅、全套个人远程操作（含次级菜单终端与 300 秒超时跨机接力）、前台按需拉取（Pull）省电重连与 20 秒后台宽限本地通知、相册与文件分片上传、离线只读缓存 |
 
 > 说明：旧版独立无状态中继服务目录 `relay/` 已移除；远程连接统一由桌面端零域名局域网直连（Direct WS）与桌面端内置本地 Tunnel 入口（`127.0.0.1:8787` + 托管 `cloudflared`）承载。Rust 原生核心按薄门面拆分职责子模块：`repo/board.rs`（`board/{types,posts,attachments,sleep,tests}.rs`）、`repo/memory.rs` + `repo/memory_routes.rs`、`repo/pet.rs`（`pet/{types,store,forage,brain}.rs`）、`repo/coordinator.rs`（`coordinator/{escalation,native,tests}.rs`）与 `board_mcp.rs`（`board_mcp/{http,tools,tests}.rs`），前端公告板附件、视觉证据、仓库记忆与共生猫灵均由独立组件与 Store 模块承载。
 
@@ -108,22 +108,28 @@ Avaloon 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 
 ## 3. 个人多 PC 联邦联动与会话接力
 
-桌面端内置出站加密连接池 `PeerPool` 与本机直连/隧道宿主，专用于同一开发者在 1 至 N 台个人 Windows PC 之间统一操作、热接力会话与投递补丁（不设跨机子任务算力/额度池卸载，亦无外部协作者接入）。
+桌面端内置全双工加密连接池 `PeerPool` 与本机直连/隧道宿主，专用于同一开发者在 1 至 N 台个人 Windows PC 之间统一操作、热接力会话与投递补丁（不设跨机子任务算力/额度池卸载，亦无外部协作者接入）。全部协议解析、参数校验、远端附件路径改写与 Handoff 路由编排均下沉至 Rust（`ext/protocol`、`ext/native`、`ext/mobile-native`），桌面端与移动端 TSX 仅作纯 UI 展示与路由触发。
 
-### 3.1 零域名局域网直连、内置公网隧道与个人设备自动识别配对
+### 3.1 稳定端口直连、可选虚拟内网直连、单连接双向复用与持久化多机互信
 
-- **零域名局域网直连与内置公网隧道自动切换**：桌面端开启远程访问后默认支持零域名、零外部依赖的局域网加密直连（Direct WS）- 监听本机加密 WebSocket（`/ws`）、通过局域网 UDP 信标发现附近在线设备，且仅通告标准非回环局域网 IPv4 直连地址（不依赖也不枚举 Tailscale 等第三方虚拟组网地址）；需要跨网接入时，由桌面端内置本地 Tunnel 入口（`http://127.0.0.1:8787`）配合托管 `cloudflared` 提供公网 WSS（无需独立 `relay/` 服务器）。已配对个人设备优先在 800 ms 内探测切入端到端加密局域网直连（`Direct WS`），跨网时无感回退至内置公网隧道（`WSS`）。
-- **三级帧优先级调度**：单连接出站队列按 `P0Control`（心跳、停止/取消、流中断、路径切换）> `P1Interactive`（交互 RPC 与事件）> `P2Bulk`（`git bundle` 与大附件分片，单块 256 KiB 后主动让出调度权）严格调度，消除大体积传输的队头阻塞。
-- **单字符串配对口令与 6 位 SAS 个人设备自动识别**：
-  - 支持扫码、局域网 `avaloon1-lan://...` 一键发现，或粘贴 `avaloon1:<host>#<6位短码>` / `avaloon://pair?...` 单字符串口令发起配对。
-  - **自动识别个人设备类型（无角色/范围表单）**：配对仅面向本人自有电脑（`owner_pc`）与本人手机（`mobile`）。6 位 SAS 校验握手时，PC 审批卡片自动识别对端为「自有 PC」或「本人手机」并展示简洁设备徽标，核对 6 位数字一致即可一键授权，无协作者角色选择、仓库白名单或授权有效期限表单。
-  - **个人多 PC 双向互信网格**：自有 PC（`owner_pc`）授权后一次完成双向 `owner` 互信绑定，可完整访问双方已添加的 `listed_projects`；拥有 3 台及以上个人 PC 时，可通过 Ed25519 签名的节点引荐卡片快速建立多机互信网格。
+- **稳定默认直连端口与可选 `100.64.0.0/10` 虚拟内网直连**：桌面端开启远程访问后默认监听稳定直连端口 `41821`（可在「设置 -> 远程访问 -> 高级网络与后台运行」配置 `0..=65535`，填 `0` 表示自动分配，端口占用时自动回退随机端口），并通过局域网 UDP 信标发现附近在线设备。直连地址按 `RFC1918 私有局域网 > 100.64.0.0/10 虚拟内网（如 Tailscale / ZeroTier，受「允许虚拟内网直连」开关 allowCgnatDirect 控制，默认开启）> 其他公网 IPv4` 分级探测，继续禁用 `169.254.0.0/16` 链路本地地址；已配对设备优先在 800 ms 内探测切入端到端加密直连（`Direct WS`），跨网无直连条件时回退至内置公网隧道（`WSS`）。
+- **单连接双向复用（`CAP_BIDIR`，单机配 Tunnel 跨网互通）**：自有 PC（`owner_pc`）间经 `CAP_BIDIR` 能力协商，在单条端到端加密 WebSocket 上全双工双向复用 RPC 请求/响应与 `event` / `terminal` / `stream` / `peer_sync`（含 `activeJobs`）推送；同时建连冲突按较小 `pc_id` 确定性去重并优先保留 `Direct` 链路（次选 `Relay`）。跨网场景仅需其中一台 PC 配置 Cloudflare Tunnel，另一台无 Tunnel 的 PC 主动连入后，双方即可经该条反向复用连接双向远程操作与会话迁移，免除每台 PC 各自部署 Tunnel。
+- **三级帧优先级调度与服务端幂等保护**：单连接出站队列按 `P0Control`（心跳、停止/取消、流中断、路径切换）> `P1Interactive`（交互 RPC 与事件）> `P2Bulk`（`git bundle` 与大附件分片，单块 256 KiB 后主动让出调度权）严格调度；网关层提供 `RpcIdempotencyCache`（按 `(device_id, rpc_id)` 合并并发重复请求并缓存幂等结果，TTL 300 秒 / 上限 512 条），切链时仅白名单只读路由自动重放，写操作绝不静默重放。
+- **Rust 统一口令解析、6 位 SAS 自动识别与持久化 3+ PC 离线引荐**：
+  - 桌面端 `/peers/connect-pair` 与移动端 `MobileNative.parsePairToken` 统一复用 Rust `avaloon_protocol::parse_pair_token` 解析 `avaloon1:<host>#<6位短码>`、`avaloon://pair?...` 与 `avaloon1-lan://...` 口令；端口、域名与表单参数统一由 Rust `/remote/configure` 校验并返回中文错误。
+  - **自动识别个人设备类型（无角色/范围表单）**：配对仅面向本人自有电脑（`owner_pc`）与本人手机（`mobile`）。6 位 SAS 校验握手时，PC 审批卡片自动识别对端为「自有 PC」或「本人手机」，核对 6 位数字一致即可一键授权，无协作者角色选择、仓库白名单或授权期限表单。
+  - **持久化 3+ PC 离线引荐**：自有 PC（`owner_pc`）授权后一次完成双向 `owner` 互信绑定；拥有 3 台及以上个人 PC 时，Ed25519 签名的节点引荐持久化于 `pending_outbound_intros` 与 `pending_peer_intros`，即便目标 PC 当前离线，重连上线后也会自动补发并弹出引荐卡片完成多机互信网格建立。
+- **已配对 PC 纯 UI 管理闭环**：在「设置 -> 远程访问」的「已配对 PC」列表直接消费 Rust `/remote/status` 规范化视图，展示线路与方向标签（`直连` / `隧道` / `反向直连` / `反向隧道` / `授权已吊销` / `离线只读`）及活跃任务数（`activeJobs > 0`），支持二次确认「移除」节点（`/peers/configure { peerId, remove: true }`），并可展开「管理」面板修改显示名称（`/peers/configure { peerId, name }`）及基于 Rust 返回的 `localRepos` 增删本机到远端仓库路径映射（`/handoff/map-repo`）。
 
-### 3.2 统一联邦侧栏、单主会话接力（Handoff）与三方补丁直投
+### 3.2 统一联邦侧栏、两阶段幂等防裂脑会话接力（Handoff）与三方补丁直投
 
-- **统一联邦侧栏**：顶部常驻「跨机待办」收件箱聚合本机与所有已配对个人 PC 上待确认计划、待作答选择题、待审查合并的会话；按机器分组展示连接徽章（`直连` / `隧道` / `离线只读`）与活跃作业数（会话顶栏不展示多人在场胶囊），支持直接远程操作任意在线个人 PC 的仓库会话、跨机全局搜索、跨机粘贴截图/拖拽附件上传、每台远端 PC 本地 SQLite 离线快照缓存，以及共生猫灵按当前活跃主机动态跟随 RPC 与 `pet` 主题订阅。
-- **单主所有权热接力（Handoff）**：按标准化 `remote.origin.url` 与根提交自动识别跨机同源仓库（亦支持手动映射路径）。发起会话迁移时，源 PC 与目标 PC 通过 Have/Want 协商生成最小增量 `git bundle` 点对点传输会话、聊天附件、公告板帖子与附件快照（`board_posts` / `board_post_files`，自动重映射帖子引用关系）、会话画布（`canvases`）、验证记录与可选的共生猫灵快照（`petSnapshot`，向后兼容旧版接力包），并幂等合并目标仓库的生效持久记忆（`merge_handoff_memories`）与无损确定性合并猫灵状态（`merge_pet_snapshot`）；源会话自动锁定为只读 `handed_off` 防止双写撕裂，支持一键「迁回本机」；目标机续跑时自动注入历史结构化上下文。
-- **轻量三方补丁直投**：支持将候选改动生成二进制补丁直接投递至另一台个人 PC，经临时索引 `git apply --cached --3way` 预检通过后安全应用到目标工作区。
+- **统一联邦侧栏**：顶部常驻「跨机待办」收件箱聚合本机与所有已配对个人 PC 上待确认计划、待作答选择题、待审查合并的会话；按机器分组展示连接徽章（`直连` / `隧道` / `反向直连` / `反向隧道` / `授权已吊销` / `离线只读`）与实时同步的活跃任务数（`activeJobs`），支持直接远程操作任意在线个人 PC 的仓库会话、跨机全局搜索、跨机粘贴截图/拖拽附件上传（本地附件路径上传与 `mobile-upload/` 句柄规范化均在 Rust `/peers/rpc` 完成）、每台远端 PC 本地 SQLite 离线快照缓存，以及共生猫灵按当前活跃主机动态跟随 RPC 与 `pet` 主题订阅。
+- **两阶段幂等防裂脑会话热接力（Handoff）与统一 `/handoff/dispatch`**：
+  - 桌面端统一调用单个异步入口 `/handoff/dispatch`，由 Rust 编排本机迁移、跨机遥控迁移、迁回本机与补丁投递并返回权威 `targetPcId` / `targetRoot`（移动端 `/handoff/*` RPC 超时为 300 秒）。
+  - 为规避二进制帧 `meta_len` 的 `u16`（64 KiB）线协议硬上限，会话接力拆分为两阶段二进制上传：先通过 `/handoff/receive-bundle` 上传增量 `git bundle` 原始字节，再通过 `/handoff/receive-session` 以轻量元数据头（`< 512` 字节）携带 raw-deflate 压缩后的 `package` JSON 负载，完整同步对话历史、聊天附件、公告板帖子与附件快照（`board_posts` / `board_post_files`，自动重映射帖子引用关系）、会话画布（`canvases`）、验证记录与可选共生猫灵快照（`petSnapshot`），并幂等合并目标仓库的生效持久记忆（`merge_handoff_memories`）与无损合并猫灵状态（`merge_pet_snapshot`）。
+  - 引入全局唯一 `transferId` 与持久化 `handoff_transfers` 状态账本（`prepared` / `committed` / `rolled_back`），配合 `/handoff/status` 回执查证与 `/handoff/reconcile` 断线重连自动对账，彻底消除弱网丢回执引发的双主裂脑；源会话提交后锁定为只读 `handed_off`，支持一键「迁回本机」。
+  - **严格 `listed_projects` 边界**：`/handoff/*` 与跨机仓库自动匹配（按标准化 `remote.origin.url`、根提交或手动映射 `peer_repo_overrides`）严格限制在目标 PC 已于侧栏登记的 `listed_projects` 范围内，禁止通过 `preferredRoot` / `targetRoot` 读写未登记目录或静默插入受管仓库列表。
+- **轻量三方补丁直投**：经 `/handoff/dispatch`（`mode: "patch"`）或 `/handoff/send-patch` 将候选改动生成二进制补丁直接投递至另一台个人 PC，经临时索引 `git apply --cached --3way` 预检通过后安全应用到目标工作区。
 
 ---
 
@@ -169,10 +175,10 @@ Avaloon 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 
 ### 5.2 端到端加密与纯个人信任边界
 
-- **纯个人设备准入隔离**：仅允许经 6 位 SAS 人工核对绑定的本人设备（`owner_pc` 与 `mobile`）接入，陌生流量在握手阶段直接拒绝；不设外部 `collaborator` / `reviewer` 角色或临时共享口令，手机端亦无需接触桌面端 Tunnel Token 或本地管理凭据。
-- **端到端加密（E2EE）**：使用 `Ed25519` 长期身份公钥绑定（客户端固定校验已配对的 PC 公钥）+ 每次重连独立 `X25519` 临时密钥协商 + `HKDF-SHA256` 双向密钥派生 + `ChaCha20-Poly1305` 认证加密。局域网与公网隧道仅透传端到端密文，通道外节点无法读取对话或代码、也无法伪造指令。
-- **受管仓库边界与本机弹窗隔离**：
-  - PC 端维护受管仓库列表（`listed_projects`），远程通道仅允许操作已添加在 PC 侧栏的仓库，拒绝访问未注册的磁盘路径及路径穿越请求（源码读写限制单文件 2 MiB UTF-8 边界）；
+- **纯个人设备准入隔离与每设备独立入站票据**：仅允许经 6 位 SAS 人工核对绑定的本人设备（`owner_pc` 与 `mobile`）接入，陌生流量在握手阶段直接拒绝；不设外部 `collaborator` / `reviewer` 角色或临时共享口令，手机端亦无需接触桌面端 Tunnel Token 或本地管理凭据。每台新授权设备均在 `remote_devices.client_ticket` 颁发独立的 32 字节随机 hex 票据（老设备在下次 `auth` 时懒生成并经 `auth_ok.client_ticket` 自动升级持久化）；`DirectWsHost` 与 `TunnelIngressHost` 在 HTTP 握手层按活跃设备票据集合与当前一次性邀请票据即时校验，`/remote/revoke` 同步清理对应 `remote_peers` 记录并在握手层立即阻断。
+- **端到端加密（E2EE）**：使用 `Ed25519` 长期身份公钥绑定（客户端固定校验已配对的 PC 公钥）+ 每次重连独立 `X25519` 临时密钥协商 + `HKDF-SHA256` 双向密钥派生 + `ChaCha20-Poly1305` 认证加密。局域网、虚拟内网与公网隧道仅透传端到端密文，通道外节点无法读取对话或代码、也无法伪造指令。
+- **严格 `listed_projects` 边界与本机弹窗隔离**：
+  - PC 端维护受管仓库列表（`listed_projects`），远程 RPC 与跨机 `/handoff/*` 均严格限制在已添加于目标 PC 侧栏的仓库内，拒绝访问未注册磁盘路径、路径穿越请求以及通过 `preferredRoot` / `targetRoot` 读写未登记目录或静默插入受管列表（源码读写限制单文件 2 MiB UTF-8 边界）；
   - 远程通道禁用调用本机 GUI 弹窗的操作（如打开目录选择器、文件选择器与系统资源管理器定位）。
 
 ---
@@ -188,7 +194,7 @@ Avaloon 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 
 ### 数据与环境变量
 
-- 全部仓库会话、聊天与公告板附件快照（`board_post_files`）、子任务记录、会话公告板帖子与读/休眠游标（`board_posts` / `board_cursors`）、会话画布（`session_canvases` / `session_canvas_versions` / `session_canvas_render_cache` / `session_canvases_fts`）、共生猫灵表（`pet_config` / `pet_profile` / `pet_repo_impressions` / `pet_gifts` / `pet_diary`）、仓库级跨会话持久记忆（`repo_memories`）、顾问式 AI 候选审查记录、交付状态、远程配置与个人已授权设备表均持久化于本机 SQLite（Schema 133，默认位于 NSH 应用数据目录，可在启动前设置 `WORKBENCH_STATE` 指定独立目录）。首次启动时自动将版本 `120..=132` 的数据库升级至 `133` 并执行 `PRAGMA foreign_key_check` 外键完整性校验，保留已有仓库、会话、消息、公告板记录与个人设备配对；不兼容版本的数据库将被拒绝打开。
+- 全部仓库会话、聊天与公告板附件快照（`board_post_files`）、子任务记录、会话公告板帖子与读/休眠游标（`board_posts` / `board_cursors`）、会话画布（`session_canvases` / `session_canvas_versions` / `session_canvas_render_cache` / `session_canvases_fts`）、共生猫灵表（`pet_config` / `pet_profile` / `pet_repo_impressions` / `pet_gifts` / `pet_diary`）、仓库级跨会话持久记忆（`repo_memories`）、顾问式 AI 候选审查记录、交付状态、远程配置（含 `direct_port` / `allow_cgnat_direct`）、个人已授权设备（含独立 `client_ticket`）、持久化 3+ PC 离线引荐（`pending_outbound_intros` / `pending_peer_intros`）与 Handoff 状态账本（`handoff_transfers`）均持久化于本机 SQLite（Schema 136，默认位于 NSH 应用数据目录，可在启动前设置 `WORKBENCH_STATE` 指定独立目录）。首次启动时自动将版本 `120..=135` 的数据库幂等升级至 `136` 并执行 `PRAGMA foreign_key_check` 外键完整性校验，保留已有仓库、会话、消息、公告板记录与个人设备配对；不兼容版本的数据库将被拒绝打开。
 - Windows 使用 Job Object 管理进程树。停止 Codex 任务时只向指定线程和轮次发送 `turn/interrupt`，其他轮次继续执行。轮次结束后取消线程订阅，进程保留供相同策略复用，工作台退出时回收进程树。
 
 ### 开发、验证与打包命令

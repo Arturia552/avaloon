@@ -110,14 +110,42 @@ async fn transfer_session_async_rolls_back_state_on_remote_failure() -> Result<(
         })))
         .unwrap();
 
-    let (route, _, _, upload_reply) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-        .await?
-        .context("missing receive-session upload")?;
+    let (route, bundle_meta, bundle_bytes, bundle_reply) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await?
+            .context("missing receive-bundle upload")?;
+    assert_eq!(route, "/handoff/receive-bundle");
+    assert_eq!(bundle_meta["targetRoot"], "/remote/repo");
+    assert!(bundle_bytes.as_ref().is_some_and(|b| !b.is_empty()));
+    bundle_reply
+        .send(Ok(json!({
+            "ok": true,
+            "targetRoot": "/remote/repo",
+            "bundleApplied": true,
+        })))
+        .unwrap();
+
+    let (route, session_meta, session_bytes, upload_reply) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await?
+            .context("missing receive-session upload")?;
     assert_eq!(route, "/handoff/receive-session");
+    assert_eq!(session_meta["payloadFormat"], "package_deflate_v2");
+    assert_eq!(session_meta["bundlePreloaded"], true);
+    assert!(session_bytes.as_ref().is_some_and(|b| !b.is_empty()));
     assert!(st.gate("session", rid).try_lock().is_ok());
     upload_reply
         .send(Err(anyhow::anyhow!("模拟远端连接超时")))
         .unwrap();
+
+    let (route, status_body, _, status_reply) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await?
+            .context("missing handoff status check")?;
+    assert_eq!(route, "/handoff/status");
+    assert_eq!(status_body["requirement"], rid);
+    assert!(status_body["transferId"].as_str().is_some_and(|s| !s.is_empty()));
+    status_reply.send(Ok(json!({ "committed": false }))).unwrap();
 
     let err = tokio::time::timeout(Duration::from_secs(2), transfer)
         .await??

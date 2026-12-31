@@ -834,6 +834,177 @@ pub fn visible_topic(st: &State, device: &Device<'_>, topic: &str) -> Result<boo
     })
 }
 
+fn authorize_optional_handoff_root(
+    db: &Connection,
+    body: &mut Value,
+    key: &str,
+) -> Result<Option<String>> {
+    let raw = match body.get(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .with_context(|| format!("字段 {key} 无效"))?
+                .trim();
+            if s.is_empty() {
+                return Ok(None);
+            }
+            s.to_owned()
+        }
+    };
+    let canonical = crate::handoff::ensure_listed_repo_in_db(db, &raw)?;
+    body[key] = json!(canonical);
+    Ok(Some(canonical))
+}
+
+fn local_pc_id_in_db(db: &Connection) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT pc_id FROM remote_config WHERE id=1", [], |r| r.get(0))
+        .optional()?)
+}
+
+fn authorize_handoff_in_db(
+    db: &Connection,
+    grant: &DeviceGrant,
+    route: &str,
+    body: &mut Value,
+) -> Result<()> {
+    let require_listed_session_if_no_root = |db: &Connection, body: &Value| -> Result<()> {
+        if let Some(rid) = body
+            .get("requirement")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _: String = db
+                .query_row(
+                    "SELECT s.root FROM sessions s
+                     JOIN listed_projects lp ON lp.root = s.root
+                     WHERE s.id = ?",
+                    [rid],
+                    |r| r.get(0),
+                )
+                .context("会话不在桌面仓库列表中")?;
+        }
+        Ok(())
+    };
+
+    match route {
+        "/handoff/dispatch" => {
+            let local_pc = local_pc_id_in_db(db)?;
+            let raw_source = body
+                .get("sourcePcId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("local");
+            let source_is_local = raw_source.is_empty()
+                || raw_source == "local"
+                || local_pc.as_deref() == Some(raw_source);
+            let raw_target = body
+                .get("targetPcId")
+                .or_else(|| body.get("peerPcId"))
+                .or_else(|| body.get("peerId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let target_is_local =
+                raw_target == "local" || local_pc.as_deref() == Some(raw_target);
+
+            if grant.kind != DeviceKind::OwnerPc {
+                ensure!(source_is_local, "移动端仅允许从当前主机发起跨机接力");
+            }
+            if source_is_local {
+                let canonical = crate::handoff::ensure_listed_repo_in_db(db, field(body, "root")?)?;
+                body["root"] = json!(canonical);
+                if let Some(rid) = body
+                    .get("requirement")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    authorize_session(db, &canonical, rid)?;
+                }
+            }
+            if target_is_local {
+                let _ = authorize_optional_handoff_root(db, body, "targetRoot")?;
+                let _ = authorize_optional_handoff_root(db, body, "remoteRoot")?;
+            }
+            let _ = authorize_optional_handoff_root(db, body, "preferredRoot")?;
+        }
+        "/handoff/remote-trigger" | "/handoff/transfer" | "/handoff/send-patch" => {
+            if route == "/handoff/transfer" {
+                ensure!(
+                    grant.kind == DeviceKind::OwnerPc,
+                    "此跨机内部接口仅限自有对等电脑"
+                );
+            }
+            if let Some(canonical) = authorize_optional_handoff_root(db, body, "root")? {
+                if let Some(rid) = body
+                    .get("requirement")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    authorize_session(db, &canonical, rid)?;
+                }
+            } else {
+                require_listed_session_if_no_root(db, body)?;
+            }
+            let _ = authorize_optional_handoff_root(db, body, "preferredRoot")?;
+        }
+        "/handoff/reclaim" => {
+            if let Some(canonical) = authorize_optional_handoff_root(db, body, "root")? {
+                if let Some(rid) = body
+                    .get("requirement")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    authorize_session(db, &canonical, rid)?;
+                }
+            } else {
+                require_listed_session_if_no_root(db, body)?;
+            }
+            let _ = authorize_optional_handoff_root(db, body, "targetRoot")?;
+            let _ = authorize_optional_handoff_root(db, body, "preferredRoot")?;
+        }
+        "/handoff/negotiate"
+        | "/handoff/receive-bundle"
+        | "/handoff/receive-media"
+        | "/handoff/receive-session"
+        | "/handoff/receive-patch"
+        | "/handoff/status"
+        | "/handoff/reconcile" => {
+            ensure!(
+                grant.kind == DeviceKind::OwnerPc,
+                "此跨机内部接口仅限自有对等电脑"
+            );
+            let _ = authorize_optional_handoff_root(db, body, "root")?;
+            let target_root = authorize_optional_handoff_root(db, body, "targetRoot")?;
+            let _ = authorize_optional_handoff_root(db, body, "preferredRoot")?;
+            if matches!(
+                route,
+                "/handoff/receive-bundle" | "/handoff/receive-session" | "/handoff/receive-patch"
+            ) {
+                ensure!(target_root.is_some(), "缺少字段 targetRoot");
+            }
+        }
+        "/handoff/map-repo" => {
+            ensure!(
+                grant.kind == DeviceKind::OwnerPc,
+                "此跨机内部接口仅限自有对等电脑"
+            );
+            let canonical =
+                crate::handoff::ensure_listed_repo_in_db(db, field(body, "localRoot")?)?;
+            body["localRoot"] = json!(canonical);
+            let _ = authorize_optional_handoff_root(db, body, "root")?;
+            let _ = authorize_optional_handoff_root(db, body, "preferredRoot")?;
+        }
+        _ => bail!("此操作仅限桌面"),
+    }
+    Ok(())
+}
+
 /// Decrypted RPC reply payload ready for JSON or raw binary framing.
 pub enum Response {
     Json(Value),
@@ -1035,22 +1206,8 @@ pub fn request_response_with_conn(
                 authorize_session(db, &canonical, rid)?;
             }
             "/peers/overview" => {}
-            "/handoff/remote-trigger" | "/handoff/send-patch" | "/handoff/reclaim" => {
-                if grant.kind != DeviceKind::OwnerPc
-                    && let Some(root) = body["root"].as_str().filter(|s| !s.is_empty())
-                {
-                    let canonical = authorized_root(db, root)?;
-                    if let Some(rid) = body["requirement"].as_str().filter(|s| !s.is_empty()) {
-                        authorize_session(db, &canonical, rid)?;
-                    }
-                    body["root"] = json!(canonical);
-                }
-            }
             r if r.starts_with("/handoff/") => {
-                ensure!(
-                    grant.kind == DeviceKind::OwnerPc,
-                    "此跨机内部接口仅限自有对等电脑"
-                );
+                authorize_handoff_in_db(db, &grant, r, &mut body)?;
             }
             "/retrospective" => {
                 match field(&body, "kind")? {
@@ -1274,6 +1431,44 @@ pub fn request_response_with_conn(
     Ok(Response::Json(dispatched))
 }
 
+/// Dispatches an async handoff RPC after enforcing remote device and `listed_projects` authorization.
+#[allow(dead_code)]
+pub(crate) async fn request_handoff_async(
+    st: &Arc<State>,
+    device: &Device<'_>,
+    route: &str,
+    mut body: Value,
+) -> Result<Response> {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("_conn");
+    }
+    let st_auth = Arc::clone(st);
+    let dev_id = device.id.to_owned();
+    let dev_pk = device.public_key.to_owned();
+    let route_owned = route.to_owned();
+    let (grant, mut body) = tokio::task::spawn_blocking(move || {
+        let dev = Device {
+            id: &dev_id,
+            public_key: &dev_pk,
+        };
+        let grant = st_auth.read_snapshot(|db| {
+            let grant = authorize_grant(db, &dev)?;
+            ensure!(body.is_object(), "请求格式无效");
+            authorize_handoff_in_db(db, &grant, &route_owned, &mut body)?;
+            Ok(grant)
+        })?;
+        Ok::<_, anyhow::Error>((grant, body))
+    })
+    .await
+    .context("跨机接力鉴权任务异常退出")??;
+    body["_device"] = json!(device.id);
+    body["_deviceName"] = json!(&grant.name);
+    body["_deviceKind"] = json!(grant.kind.as_str());
+    let dispatched =
+        crate::handoff::dispatch_handoff_async(st, route, body, Some(device.id)).await?;
+    Ok(Response::Json(dispatched))
+}
+
 /// Dispatches a binary-framed upload RPC after transport authentication.
 pub fn request_binary_upload(
     st: &Arc<State>,
@@ -1282,24 +1477,32 @@ pub fn request_binary_upload(
     meta: &Value,
     bytes: Vec<u8>,
 ) -> Result<Response> {
+    let mut body = meta.clone();
     let grant = st.read_snapshot(|db| {
         let grant = authorize_grant(db, device)?;
-        ensure!(meta.is_object(), "请求格式无效");
+        ensure!(body.is_object(), "请求格式无效");
         if route == "/attachments/upload" {
             // Allowed for all authorized personal devices.
-        } else if route.starts_with("/handoff/") {
+        } else if matches!(
+            route,
+            "/handoff/receive-bundle"
+                | "/handoff/receive-media"
+                | "/handoff/receive-session"
+                | "/handoff/receive-patch"
+        ) {
             ensure!(
                 grant.kind == DeviceKind::OwnerPc,
                 "此跨机内部接口仅限自有对等电脑"
             );
+            authorize_handoff_in_db(db, &grant, route, &mut body)?;
         } else {
             bail!("此操作仅限桌面");
         }
         Ok(grant)
     })?;
     if route == "/attachments/upload" {
-        let name = field(meta, "name")?;
-        let mime = match meta.get("mime") {
+        let name = field(&body, "name")?;
+        let mime = match body.get("mime") {
             None | Some(Value::Null) => "",
             Some(v) => v.as_str().context("附件类型无效")?,
         };
@@ -1307,7 +1510,6 @@ pub fn request_binary_upload(
             st, device.id, name, mime, bytes,
         )?));
     }
-    let mut body = meta.clone();
     body["_device"] = json!(device.id);
     body["_deviceName"] = json!(grant.name);
     body["_deviceKind"] = json!(grant.kind.as_str());

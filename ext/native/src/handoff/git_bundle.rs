@@ -2,8 +2,8 @@ use crate::{
     project::git,
     state::{State, id},
 };
-use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, params};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -328,6 +328,39 @@ pub(crate) fn unbundle_into_repo(
     Ok(())
 }
 
+pub(crate) fn ensure_listed_repo_in_db(db: &Connection, raw_root: &str) -> Result<String> {
+    let trimmed = raw_root.trim();
+    ensure!(!trimmed.is_empty(), "仓库路径不能为空");
+    if let Some(exact) = db
+        .query_row(
+            "SELECT root FROM listed_projects WHERE root = ?1",
+            [trimmed],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(exact);
+    }
+    if let Ok(target_canon) = crate::files::canonicalize_local_path(Path::new(trimmed)) {
+        let mut stmt = db.prepare_cached("SELECT root FROM listed_projects ORDER BY root")?;
+        let roots = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for listed_root in roots {
+            if let Ok(listed_canon) = crate::files::canonicalize_local_path(Path::new(&listed_root))
+                && listed_canon == target_canon
+            {
+                return Ok(listed_root);
+            }
+        }
+    }
+    bail!("仓库不在桌面列表中")
+}
+
+pub(crate) fn ensure_listed_repo(st: &State, raw_root: &str) -> Result<String> {
+    st.read_snapshot(|db| ensure_listed_repo_in_db(db, raw_root))
+}
+
 pub(crate) fn find_target_repo(
     st: &State,
     fingerprint: &str,
@@ -335,29 +368,21 @@ pub(crate) fn find_target_repo(
     preferred_root: Option<&str>,
 ) -> Result<PathBuf> {
     if let Some(pref) = preferred_root.map(str::trim).filter(|p| !p.is_empty()) {
-        let path = Path::new(pref);
-        if path.is_dir()
-            && let Ok(ident) = refresh_repo_identity(st, path)
-        {
-            st.read(|db| {
-                db.execute(
-                    "INSERT OR IGNORE INTO listed_projects(root) VALUES(?)",
-                    [&ident.root],
-                )?;
-                Ok(())
-            })?;
-            st.auth_cache.invalidate_listed_projects();
-            return Ok(PathBuf::from(ident.root));
-        }
+        let listed_root = ensure_listed_repo(st, pref)
+            .with_context(|| format!("目标仓库未在桌面仓库列表中登记: {pref}"))?;
+        let path = PathBuf::from(&listed_root);
+        ensure!(path.is_dir(), "目标仓库路径不存在: {listed_root}");
+        let _ = refresh_repo_identity(st, &path);
+        return Ok(path);
     }
 
     let known_roots: Vec<(String, Option<String>, Option<String>)> =
         st.read_snapshot(|db| {
             let mut stmt = db.prepare_cached(
-                "SELECT r.root, ri.fingerprint, ri.root_commit
-                 FROM (SELECT root FROM listed_projects UNION SELECT root FROM projects) r
-                 LEFT JOIN repo_identities ri ON ri.root = r.root
-                 ORDER BY r.root",
+                "SELECT lp.root, ri.fingerprint, ri.root_commit
+                 FROM listed_projects lp
+                 LEFT JOIN repo_identities ri ON ri.root = lp.root
+                 ORDER BY lp.root",
             )?;
             let list = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -386,7 +411,7 @@ pub(crate) fn find_target_repo(
                 && !ident.root_commit.is_empty()
                 && ident.root_commit == root_commit)
         {
-            return Ok(PathBuf::from(ident.root));
+            return Ok(PathBuf::from(candidate_root));
         }
     }
 

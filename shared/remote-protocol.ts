@@ -1,6 +1,6 @@
 export const PAIR_TTL_SECONDS = 300;
 export const CHUNK_BYTES = 256 * 1024;
-export const STREAM_BYTES = 12 * 1024 * 1024;
+export const STREAM_BYTES = 56 * 1024 * 1024;
 export const HEARTBEAT_MS = 30_000;
 export const DISCONNECT_MS = 45_000;
 
@@ -45,7 +45,9 @@ export type RemotePeerSummary = {
   directEndpoints?: string[];
   role: PeerRole;
   linkMode: PeerLinkMode;
+  linkDirection?: 'outbound' | 'inbound';
   online: boolean;
+  revoked?: boolean;
   connectionId?: string | null;
   activeEndpoint?: string | null;
   rttMs?: number | null;
@@ -54,6 +56,7 @@ export type RemotePeerSummary = {
   createdAt?: number;
   lastSeenAt?: number;
   repoRoots?: string[];
+  repoOverrides?: PeerRepoOverride[];
 };
 
 export type PeerRepoOverride = {
@@ -67,7 +70,9 @@ export type PeerOverviewItem = {
   hostPublicKey?: string;
   role: PeerRole;
   online: boolean;
+  revoked?: boolean;
   linkMode: PeerLinkMode;
+  linkDirection?: 'outbound' | 'inbound';
   rttMs?: number | null;
   directEndpoints?: string[];
   relayUrl?: string;
@@ -124,24 +129,3 @@ export type HandoffTargetOptions = {
   remoteRoot?: string;
   runVerify?: boolean;
 };
-
-export type ParsedPairTokenInput =
-  | { kind: 'relay-short'; host: string; code: string; raw: string }
-  | { kind: 'pair-link'; raw: string }
-  | { kind: 'lan-link'; raw: string };
-
-export function parsePairTokenInput(input: string): ParsedPairTokenInput | null {
-  const raw = input.trim();
-  if (!raw) return null;
-  if (/^avaloon:\/\/pair\?/i.test(raw)) {
-    return { kind: 'pair-link', raw };
-  }
-  if (/^avaloon1-lan:\/\//i.test(raw)) {
-    return { kind: 'lan-link', raw };
-  }
-  const match = /^avaloon1:([^#\s]+)#([A-Za-z0-9]{6})$/.exec(raw);
-  if (match) {
-    return { kind: 'relay-short', host: match[1], code: match[2].toUpperCase(), raw };
-  }
-  return null;
-}

@@ -26,15 +26,17 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
 use nsh_core::element::{JsHost, JsIn, JsOwned, PropError, TsTypes};
 use nsh_core::prelude::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 use session::js_err;
+use std::borrow::Cow;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use avaloon_protocol::{
-    PairLink, RemoteLink, base64_encode, build_client_ws_url, parse_pair_link, parse_remote_link,
-    random_hex, valid_short_code, validate_redeem_bundle, validate_relay_host,
+    PairLink, PairToken, RemoteLink, base64_encode, build_client_ws_url, parse_pair_link,
+    parse_pair_token, parse_remote_link, random_hex, valid_short_code, validate_redeem_bundle,
+    validate_relay_host,
 };
 
 /// A picker object URL resolved in its originating VM. Cloning ImageData shares its bytes.
@@ -402,6 +404,43 @@ fn read_android_share(cache: &Path, path: &Path) -> anyhow::Result<String> {
     Ok(text)
 }
 
+fn normalize_pair_token_input(input: &str) -> Cow<'_, str> {
+    let trimmed = input.trim();
+    if let Some(prefix) = trimmed.get(..9)
+        && prefix.eq_ignore_ascii_case("avaloon1:")
+        && let Some((host, code)) = trimmed[9..].split_once('#')
+    {
+        return Cow::Owned(format!("avaloon1:{host}#{}", code.to_ascii_uppercase()));
+    }
+    if trimmed
+        .get(..14)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("avaloon://pair"))
+        && matches!(trimmed.as_bytes().get(14), None | Some(b'?'))
+    {
+        return Cow::Owned(format!("avaloon://pair{}", &trimmed[14..]));
+    }
+    if trimmed
+        .get(..15)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("avaloon1-lan://"))
+    {
+        return Cow::Owned(format!("avaloon1-lan://{}", &trimmed[15..]));
+    }
+    Cow::Borrowed(trimmed)
+}
+
+fn url_host_with_port(raw: &str) -> String {
+    let Ok(url) = url::Url::parse(raw) else {
+        return String::new();
+    };
+    let Some(host) = url.host_str() else {
+        return String::new();
+    };
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
 /// Native mobile helpers for CSPRNG, base64, link parsing, relay URLs, and QR decoding.
 #[module]
 pub struct MobileNative;
@@ -517,6 +556,49 @@ impl MobileNative {
         parse_pair_link(&input)
             .map(PairLinkObj::from)
             .map_err(|e| session::js_err_code("ERR_INVALID_ARGUMENT", e))
+    }
+
+    /// Parses and validates a unified pairing token (`avaloon1:<host>#<code>`,
+    /// `avaloon://pair?...`, or `avaloon1-lan://...`).
+    pub fn parse_pair_token(input: String) -> Result<Value, JsError> {
+        let normalized = normalize_pair_token_input(&input);
+        let token = parse_pair_token(&normalized)
+            .map_err(|e| session::js_err_code("ERR_INVALID_ARGUMENT", e))?;
+        Ok(match token {
+            PairToken::ShortCode { host, code } => json!({
+                "kind": "short_code",
+                "host": host,
+                "code": code,
+            }),
+            PairToken::Link(link) => {
+                let host = url_host_with_port(&link.url);
+                json!({
+                    "kind": "pair_link",
+                    "host": host,
+                    "link": {
+                        "pc": link.pc,
+                        "url": link.url,
+                        "tk": link.tk,
+                        "invite": link.invite,
+                    },
+                })
+            }
+            PairToken::Lan {
+                host,
+                port,
+                pc,
+                tk,
+                invite,
+            } => json!({
+                "kind": "lan",
+                "host": host,
+                "port": port,
+                "pc": pc,
+                "tk": tk,
+                "invite": invite,
+                "endpoint": format!("ws://{host}:{port}/ws"),
+            }),
+        })
     }
 
     /// Formats and validates a `PairLink` or `NotificationLink` into an `avaloon://` URI.

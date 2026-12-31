@@ -1,6 +1,8 @@
 //! Client-side authorization state machine and transport capability negotiation.
 
-use crate::{CAP_BINARY, CAP_DEFLATE, CAP_MULTIPATH, CAP_MUX, CAP_NOTICE, CAP_PEER_V2};
+use crate::{
+    CAP_BIDIR, CAP_BINARY, CAP_DEFLATE, CAP_MULTIPATH, CAP_MUX, CAP_NOTICE, CAP_PEER_V2,
+};
 use anyhow::{Result, bail};
 use serde_json::Value;
 
@@ -109,7 +111,7 @@ pub const fn intersect_caps(local: TransportCaps, remote: TransportCaps) -> Tran
     local.intersect(remote)
 }
 
-/// Negotiated `avaloon/2` peer-to-peer capabilities (`mp`, `mux`, `pv2`).
+/// Negotiated `avaloon/2` peer-to-peer capabilities (`mp`, `mux`, `pv2`, `bidir`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct PeerCaps {
@@ -119,6 +121,8 @@ pub struct PeerCaps {
     pub mux: bool,
     /// Multi-PC peer collaboration v2 support (`pv2`).
     pub peer_v2: bool,
+    /// Single-connection bidirectional RPC and event multiplexing support (`bidir`).
+    pub bidir: bool,
 }
 
 impl PeerCaps {
@@ -129,16 +133,18 @@ impl PeerCaps {
             multipath: false,
             mux: false,
             peer_v2: false,
+            bidir: false,
         }
     }
 
-    /// Returns a `avaloon/2` capability set with multipath, mux, and peer_v2 enabled.
+    /// Returns an `avaloon/2` capability set with multipath, mux, peer_v2, and bidir enabled.
     #[must_use]
     pub const fn all() -> Self {
         Self {
             multipath: true,
             mux: true,
             peer_v2: true,
+            bidir: true,
         }
     }
 
@@ -149,6 +155,7 @@ impl PeerCaps {
             multipath: self.multipath && other.multipath,
             mux: self.mux && other.mux,
             peer_v2: self.peer_v2 && other.peer_v2,
+            bidir: self.bidir && other.bidir,
         }
     }
 
@@ -179,6 +186,7 @@ impl PeerCaps {
                 CAP_MULTIPATH => caps.multipath = true,
                 CAP_MUX => caps.mux = true,
                 CAP_PEER_V2 => caps.peer_v2 = true,
+                CAP_BIDIR => caps.bidir = true,
                 _ => {}
             }
         }
@@ -188,7 +196,7 @@ impl PeerCaps {
     /// Serializes enabled `avaloon/2` peer capabilities into canonical protocol token names.
     #[must_use]
     pub fn to_cap_names(self) -> Vec<&'static str> {
-        let mut names = Vec::with_capacity(3);
+        let mut names = Vec::with_capacity(4);
         if self.multipath {
             names.push(CAP_MULTIPATH);
         }
@@ -198,13 +206,16 @@ impl PeerCaps {
         if self.peer_v2 {
             names.push(CAP_PEER_V2);
         }
+        if self.bidir {
+            names.push(CAP_BIDIR);
+        }
         names
     }
 
     /// Returns `true` when no `avaloon/2` peer capabilities are enabled.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        !self.multipath && !self.mux && !self.peer_v2
+        !self.multipath && !self.mux && !self.peer_v2 && !self.bidir
     }
 }
 
@@ -217,7 +228,7 @@ pub const fn intersect_peer_caps(local: PeerCaps, remote: PeerCaps) -> PeerCaps 
 /// Merges `avaloon/1` transport capabilities and `avaloon/2` peer capabilities into one wire `"caps"` array.
 #[must_use]
 pub fn merge_cap_names(transport: TransportCaps, peer: PeerCaps) -> Vec<&'static str> {
-    let mut names = Vec::with_capacity(6);
+    let mut names = Vec::with_capacity(7);
     names.extend(transport.to_cap_names());
     names.extend(peer.to_cap_names());
     names
@@ -248,6 +259,7 @@ where
             CAP_MULTIPATH => peer.multipath = true,
             CAP_MUX => peer.mux = true,
             CAP_PEER_V2 => peer.peer_v2 = true,
+            CAP_BIDIR => peer.bidir = true,
             _ => {}
         }
     }

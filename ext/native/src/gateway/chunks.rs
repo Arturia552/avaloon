@@ -38,6 +38,7 @@ pub(super) enum HostTextFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextDecodeScope {
     Host,
+    HostBidir,
     Client,
 }
 
@@ -288,7 +289,7 @@ pub(crate) fn encode_json_outbound(value: &Value, caps: TransportCaps) -> Result
     }
 }
 
-pub(super) fn encode_host_reply_outbound(
+pub(crate) fn encode_host_reply_outbound(
     id: Value,
     result: Result<crate::remote_storage::Response>,
     caps: TransportCaps,
@@ -339,6 +340,7 @@ pub(crate) fn encode_client_binary_upload_outbound(
         let mut body = meta.clone();
         body["data"] = json!(base64_encode(bytes));
         let rpc = json!({
+            "kind": "rpc",
             "id": id,
             "route": route,
             "body": body,

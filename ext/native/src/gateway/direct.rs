@@ -1,7 +1,7 @@
 use super::{
     chunks::{FRAME, PriorityClass, PriorityQueue, classify_json_priority},
-    config::Config,
-    crypto::{decode, valid_id},
+    config::{Config, IngressTickets},
+    crypto::{decode, is_cgnat_ipv4, valid_id},
 };
 use crate::state::now;
 use anyhow::{Context, Result};
@@ -206,18 +206,16 @@ impl DirectPeerSender {
 
 struct DirectAuth {
     pc: String,
-    direct_client_ticket: String,
-    direct_host_ticket: String,
+    tickets: IngressTickets,
     active_conns: HashSet<String>,
     lan_pair_conn: Option<String>,
 }
 
 impl DirectAuth {
-    fn from_config(cfg: &Config) -> Self {
+    fn new(pc: String, tickets: IngressTickets) -> Self {
         Self {
-            pc: cfg.pc.clone(),
-            direct_client_ticket: cfg.direct_only_ticket("client"),
-            direct_host_ticket: cfg.direct_only_ticket("host"),
+            pc,
+            tickets,
             active_conns: HashSet::new(),
             lan_pair_conn: None,
         }
@@ -225,8 +223,8 @@ impl DirectAuth {
 
     fn valid_ticket(&self, role: &str, candidate: &str) -> bool {
         match role {
-            "client" => ct_eq(&self.direct_client_ticket, candidate),
-            "host" => ct_eq(&self.direct_host_ticket, candidate),
+            "client" => self.tickets.valid_client_ticket(candidate),
+            "host" => self.tickets.valid_host_ticket(candidate),
             _ => false,
         }
     }
@@ -385,16 +383,20 @@ impl DirectWsHost {
     pub(super) async fn bind(
         bind_addr: SocketAddr,
         cfg: &Config,
+        tickets: IngressTickets,
         inbound_tx: mpsc::Sender<DirectInbound>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(bind_addr)
             .await
             .with_context(|| format!("无法绑定直连端口 {bind_addr}"))?;
         let local_addr = listener.local_addr()?;
-        let endpoints =
-            tokio::task::spawn_blocking(move || advertise_endpoints(local_addr)).await?;
+        let allow_cgnat = cfg.allow_cgnat_direct;
+        let endpoints = tokio::task::spawn_blocking(move || {
+            advertise_endpoints_with_options(local_addr, allow_cgnat)
+        })
+        .await?;
         let listener = Arc::new(listener);
-        let accept_task = Self::accept(listener.clone(), cfg, inbound_tx);
+        let accept_task = Self::accept(listener.clone(), cfg.pc.clone(), tickets, inbound_tx);
         Ok(Self {
             listener,
             local_addr,
@@ -413,10 +415,11 @@ impl DirectWsHost {
 
     fn accept(
         listener: Arc<TcpListener>,
-        cfg: &Config,
+        pc: String,
+        tickets: IngressTickets,
         inbound_tx: mpsc::Sender<DirectInbound>,
     ) -> JoinHandle<()> {
-        let auth = Arc::new(Mutex::new(DirectAuth::from_config(cfg)));
+        let auth = Arc::new(Mutex::new(DirectAuth::new(pc, tickets)));
         tokio::spawn(async move {
             // Keep handshakes and open sockets scoped to this listener task.
             let mut streams = FuturesUnordered::new();
@@ -441,9 +444,23 @@ impl DirectWsHost {
         let _ = (&mut self.accept_task).await;
     }
 
-    pub(super) async fn restart(&mut self, cfg: &Config, tx: mpsc::Sender<DirectInbound>) {
+    pub(super) async fn restart(
+        &mut self,
+        cfg: &Config,
+        tickets: IngressTickets,
+        tx: mpsc::Sender<DirectInbound>,
+    ) {
         self.stop().await;
-        self.accept_task = Self::accept(self.listener.clone(), cfg, tx);
+        let local_addr = self.local_addr;
+        let allow_cgnat = cfg.allow_cgnat_direct;
+        if let Ok(endpoints) = tokio::task::spawn_blocking(move || {
+            advertise_endpoints_with_options(local_addr, allow_cgnat)
+        })
+        .await
+        {
+            self.endpoints = endpoints;
+        }
+        self.accept_task = Self::accept(self.listener.clone(), cfg.pc.clone(), tickets, tx);
     }
 }
 
@@ -686,21 +703,31 @@ pub(crate) fn ipv4_tier(ip: Ipv4Addr) -> Option<u8> {
         return None;
     }
     let octets = ip.octets();
-    // Exclude IPv4 link-local 169.254.0.0/16 and CGNAT 100.64.0.0/10.
-    if (octets[0] == 169 && octets[1] == 254)
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-    {
+    // Exclude IPv4 link-local 169.254.0.0/16.
+    if octets[0] == 169 && octets[1] == 254 {
         return None;
     }
     // RFC1918 private LAN ranges get top priority (0).
     if ip.is_private() {
         return Some(0);
     }
-    Some(1)
+    // CGNAT / mesh VPN 100.64.0.0/10 gets tier 1.
+    if is_cgnat_ipv4(ip) {
+        return Some(1);
+    }
+    Some(2)
 }
 
 /// Enumerates local non-loopback LAN IPv4 `ws://<ip>:<port>/ws` endpoints.
+#[allow(dead_code)]
 pub(crate) fn advertise_endpoints(local_addr: SocketAddr) -> Vec<String> {
+    advertise_endpoints_with_options(local_addr, true)
+}
+
+pub(crate) fn advertise_endpoints_with_options(
+    local_addr: SocketAddr,
+    allow_cgnat_direct: bool,
+) -> Vec<String> {
     let port = local_addr.port();
     if local_addr.ip().is_loopback() {
         return vec![format!("ws://127.0.0.1:{port}/ws")];
@@ -710,6 +737,7 @@ pub(crate) fn advertise_endpoints(local_addr: SocketAddr) -> Vec<String> {
     let mut push_ip = |ip: IpAddr| {
         if let IpAddr::V4(v4) = ip
             && let Some(tier) = ipv4_tier(v4)
+            && (allow_cgnat_direct || !is_cgnat_ipv4(v4))
         {
             candidates.push((tier, v4));
         }
@@ -717,12 +745,16 @@ pub(crate) fn advertise_endpoints(local_addr: SocketAddr) -> Vec<String> {
 
     push_ip(local_addr.ip());
 
-    for probe_dst in [
+    let mut probe_targets = vec![
         "192.168.1.1:80",
         "10.0.0.1:80",
         "172.16.0.1:80",
         "8.8.8.8:80",
-    ] {
+    ];
+    if allow_cgnat_direct {
+        probe_targets.push("100.64.0.1:80");
+    }
+    for probe_dst in probe_targets {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
             && sock.connect(probe_dst).is_ok()
             && let Ok(addr) = sock.local_addr()

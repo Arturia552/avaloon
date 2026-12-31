@@ -15,12 +15,12 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use chunks::PriorityClass;
-use config::Config;
+use config::{Config, IngressTickets};
 use direct::{DirectInbound, DirectPeerSender, DirectWsHost};
 use lan_discovery::{BeaconIdentity, LanDiscovery};
-use pool::{LocalPeerIdentity, PeerPool};
+use pool::{LocalPeerIdentity, PeerLinkMode, PeerPool};
 use power::PowerGuard;
-use room::{Outbound, PreparedPair, RepoNotice, Room, Rpc};
+use room::{BidirLifecycleEvent, Outbound, PreparedPair, RepoNotice, ReverseCall, Room, Rpc};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::{
@@ -249,7 +249,7 @@ impl GatewayManager {
                 return;
             }
         }
-        let bind = default_direct_bind();
+        let bind = direct_bind_override();
         let res = launch_instance(st, bind, true).map_err(|e| e.to_string());
         let mut reg = self
             .registry
@@ -405,6 +405,7 @@ fn format_notice_body(status: &str, excerpt: Option<&str>) -> String {
 
 fn handle_notice(
     room: &mut Room,
+    pool: Option<&Arc<PeerPool>>,
     st: &State,
     cfg: &Config,
     root: String,
@@ -412,22 +413,28 @@ fn handle_notice(
     status: &'static str,
     excerpt: Option<String>,
 ) {
-    if !room.has_active_peers() {
+    let has_outbound = pool.is_some_and(|p| p.has_online_outbound_peers());
+    if !room.has_active_peers() && !has_outbound {
         return;
     }
     let goal = session_goal(st, &requirement);
     let title = format_notice_title(&root, goal.as_deref());
     let body = format_notice_body(status, excerpt.as_deref());
-    room.notice(
-        st,
-        &cfg.pc,
-        RepoNotice {
-            root,
-            req: requirement,
-            title,
-            body,
-        },
-    );
+    let notice = RepoNotice {
+        root,
+        req: requirement,
+        title,
+        body,
+    };
+    if room.has_active_peers() {
+        room.notice(st, &cfg.pc, notice.clone());
+    }
+    if has_outbound
+        && let Some(pool) = pool
+    {
+        let nid = format!("notice-{}", crate::state::now());
+        pool.broadcast_notice(&nid, &cfg.pc, &notice);
+    }
 }
 
 pub(crate) fn start(st: Arc<State>) {
@@ -438,17 +445,17 @@ pub(crate) fn shutdown() {
     GLOBAL_GATEWAY.shutdown();
 }
 
-fn default_direct_bind() -> SocketAddr {
+fn direct_bind_override() -> Option<SocketAddr> {
     std::env::var("WORKBENCH_DIRECT_BIND")
         .ok()
         .and_then(|s| s.parse::<SocketAddr>().ok())
-        .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
 }
 
 struct LanServices {
-    bind: SocketAddr,
+    bind_override: Option<SocketAddr>,
     enable_udp: bool,
     discovery: Arc<LanDiscovery>,
+    tickets: IngressTickets,
     host: Option<(DirectWsHost, mpsc::Receiver<DirectInbound>)>,
 }
 
@@ -466,17 +473,44 @@ impl LanServices {
             return;
         }
 
+        let desired_bind = self
+            .bind_override
+            .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.direct_port)));
+        let reuse = self.host.as_ref().is_some_and(|(host, _)| {
+            let addr = host.local_addr();
+            addr.ip() == desired_bind.ip()
+                && (desired_bind.port() == 0 || addr.port() == desired_bind.port())
+        });
+
         // Room resets on configure. Discard events queued by the previous connections.
         let (tx, rx) = mpsc::channel(64);
-        let host = if let Some((mut host, _)) = self.host.take() {
-            host.restart(cfg, tx).await;
+        let host = if reuse {
+            let (mut host, _) = self.host.take().expect("checked host exists");
+            host.restart(cfg, self.tickets.clone(), tx).await;
             host
         } else {
-            match DirectWsHost::bind(self.bind, cfg, tx).await {
+            if let Some((mut prev, _)) = self.host.take() {
+                prev.stop().await;
+            }
+            match DirectWsHost::bind(desired_bind, cfg, self.tickets.clone(), tx.clone()).await {
                 Ok(host) => host,
-                Err(e) => {
-                    log::warn!("直连监听绑定失败: {e}");
-                    return;
+                Err(err) => {
+                    let fallback = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+                    if desired_bind != fallback {
+                        log::warn!(
+                            "直连监听绑定 {desired_bind} 失败，已自动降级为随机端口 {fallback}: {err:#}"
+                        );
+                        match DirectWsHost::bind(fallback, cfg, self.tickets.clone(), tx).await {
+                            Ok(host) => host,
+                            Err(fb_err) => {
+                                log::warn!("直连监听降级绑定失败: {fb_err:#}");
+                                return;
+                            }
+                        }
+                    } else {
+                        log::warn!("直连监听绑定失败: {err:#}");
+                        return;
+                    }
                 }
             }
         };
@@ -518,6 +552,7 @@ enum InboundSource {
 struct TunnelServices {
     state_dir: PathBuf,
     pair_registry: TunnelPairRegistry,
+    tickets: IngressTickets,
     installer: CloudflaredInstaller,
     supervisor: CloudflaredSupervisor,
     supervisor_rx: watch::Receiver<TunnelRuntimeSnapshot>,
@@ -531,7 +566,11 @@ struct TunnelServices {
 }
 
 impl TunnelServices {
-    fn new(state_dir: PathBuf, installer: CloudflaredInstaller) -> Self {
+    fn new(
+        state_dir: PathBuf,
+        installer: CloudflaredInstaller,
+        tickets: IngressTickets,
+    ) -> Self {
         let pair_registry = TunnelPairRegistry::new();
         let supervisor = CloudflaredSupervisor::new();
         let supervisor_rx = supervisor.subscribe();
@@ -539,6 +578,7 @@ impl TunnelServices {
         Self {
             state_dir,
             pair_registry,
+            tickets,
             installer,
             supervisor,
             supervisor_rx,
@@ -613,14 +653,13 @@ impl TunnelServices {
 
         // Room resets on configure. Discard events queued by previous Tunnel connections.
         let (tx, rx) = mpsc::channel(64);
-        let ticket = cfg.direct_only_ticket("client");
         let same_port = self
             .ingress
             .as_ref()
             .is_some_and(|(host, _)| host.local_addr().port() == cfg.tunnel_port);
         if same_port {
             if let Some((mut host, _)) = self.ingress.take() {
-                host.restart(cfg.pc.clone(), ticket, tx).await;
+                host.restart(cfg.pc.clone(), self.tickets.clone(), tx).await;
                 self.ingress = Some((host, rx));
             }
         } else {
@@ -628,7 +667,7 @@ impl TunnelServices {
             match TunnelIngressHost::bind(
                 cfg.tunnel_port,
                 cfg.pc.clone(),
-                ticket,
+                self.tickets.clone(),
                 self.pair_registry.clone(),
                 tx,
             )
@@ -757,7 +796,7 @@ impl TunnelServices {
 
 fn launch_instance(
     st: Arc<State>,
-    direct_bind: SocketAddr,
+    direct_bind: Option<SocketAddr>,
     enable_udp_lan: bool,
 ) -> Result<GatewayInstance> {
     let installer = CloudflaredInstaller::new(st.dir.clone());
@@ -766,11 +805,12 @@ fn launch_instance(
 
 fn launch_instance_with_tunnel(
     st: Arc<State>,
-    direct_bind: SocketAddr,
+    direct_bind: Option<SocketAddr>,
     enable_udp_lan: bool,
     installer: CloudflaredInstaller,
 ) -> Result<GatewayInstance> {
     let cfg = Config::load(&st)?;
+    let tickets = IngressTickets::load(&st, &cfg)?;
     let rt = crate::process::runtime()?;
     let handle = rt.clone();
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<GatewayInstance>>(1);
@@ -786,20 +826,34 @@ fn launch_instance_with_tunnel(
             endpoint_hint: None,
         };
         let mut lan = LanServices {
-            bind: direct_bind,
+            bind_override: direct_bind,
             enable_udp: enable_udp_lan,
             discovery: Arc::new(LanDiscovery::disabled(beacon_id)),
+            tickets: tickets.clone(),
             host: None,
         };
         lan.configure(&cfg, &st).await;
-        let mut tunnel = TunnelServices::new(st.dir.clone(), installer);
+        let mut tunnel = TunnelServices::new(st.dir.clone(), installer, tickets.clone());
         tunnel.configure(&cfg).await;
         let local_id = LocalPeerIdentity::from_config(&cfg, lan.endpoints());
+        let limits = RpcLimits::new();
+        let idempotency = RpcIdempotencyCache::new();
         let pool_st = st.clone();
         let pool_rt = handle.clone();
         let pool_lan = lan.discovery.clone();
+        let pool_tickets = tickets.clone();
+        let pool_limits = limits.clone();
+        let pool_idempotency = idempotency.clone();
         let pool = match tokio::task::spawn_blocking(move || {
-            PeerPool::new(pool_st, pool_rt, local_id, pool_lan)
+            PeerPool::new(
+                pool_st,
+                pool_rt,
+                local_id,
+                pool_lan,
+                pool_tickets,
+                pool_limits,
+                pool_idempotency,
+            )
         })
         .await
         {
@@ -823,7 +877,7 @@ fn launch_instance_with_tunnel(
             drop(pool);
             return;
         }
-        run_gateway(st, cfg, rx, lan, tunnel, pool).await;
+        run_gateway(st, cfg, rx, lan, tunnel, pool, tickets, limits, idempotency).await;
     });
 
     wait_blocking(move || init_rx.recv().context("网关初始化任务异常退出")?)
@@ -1039,8 +1093,11 @@ async fn local_with_services(
     lan: Option<&mut LanServices>,
     tunnel: Option<&mut TunnelServices>,
     pool: Option<&Arc<PeerPool>>,
+    conn_sources: Option<&HashMap<String, InboundSource>>,
+    reverse_tx: Option<&mpsc::Sender<ReverseCall>>,
     pair_tx: Option<&mpsc::Sender<PairCompletion>>,
     power: &PowerGuard,
+    idempotency: &RpcIdempotencyCache,
 ) -> CommandOutcome {
     match cmd {
         Command::Shutdown { reply } => CommandOutcome::Shutdown(reply),
@@ -1050,7 +1107,7 @@ async fn local_with_services(
             status,
             excerpt,
         } => {
-            handle_notice(room, st, cfg, root, requirement, status, excerpt);
+            handle_notice(room, pool, st, cfg, root, requirement, status, excerpt);
             CommandOutcome::Continue
         }
         Command::Route { route, body, reply } => {
@@ -1060,8 +1117,8 @@ async fn local_with_services(
             if route == "/remote/pair"
                 && let Some(pair_tx) = pair_tx
             {
-                let (token, url) = match room.prepare_pair_url(cfg) {
-                    Ok(pair) => pair,
+                let (token, ticket, url) = match room.prepare_pair_url(cfg) {
+                    Ok(triple) => triple,
                     Err(err) => {
                         let _ = reply.send(Err(err));
                         return CommandOutcome::Continue;
@@ -1071,7 +1128,12 @@ async fn local_with_services(
                 tokio::spawn(async move {
                     let prepared = tokio::task::spawn_blocking(move || {
                         let qr = room::encode_pair_qr(&url)?;
-                        Ok(PreparedPair { token, url, qr })
+                        Ok(PreparedPair {
+                            token,
+                            ticket,
+                            url,
+                            qr,
+                        })
                     })
                     .await
                     .context("二维码生成任务异常退出")
@@ -1086,9 +1148,22 @@ async fn local_with_services(
                 });
                 return CommandOutcome::Continue;
             }
-            let res =
-                exec_local_route(&route, &body, None, room, st, cfg, lan, tunnel, pool, power)
-                    .await;
+            let res = exec_local_route(
+                &route,
+                &body,
+                None,
+                room,
+                st,
+                cfg,
+                lan,
+                tunnel,
+                pool,
+                conn_sources,
+                reverse_tx,
+                power,
+                idempotency,
+            )
+            .await;
             let _ = reply.send(res);
             CommandOutcome::Continue
         }
@@ -1104,7 +1179,10 @@ async fn complete_pair(
     lan: Option<&mut LanServices>,
     tunnel: Option<&mut TunnelServices>,
     pool: Option<&Arc<PeerPool>>,
+    conn_sources: Option<&HashMap<String, InboundSource>>,
+    reverse_tx: Option<&mpsc::Sender<ReverseCall>>,
     power: &PowerGuard,
+    idempotency: &RpcIdempotencyCache,
 ) {
     let res = match done.prepared {
         Ok(prepared) => {
@@ -1118,7 +1196,10 @@ async fn complete_pair(
                 lan,
                 tunnel,
                 pool,
+                conn_sources,
+                reverse_tx,
                 power,
+                idempotency,
             )
             .await
         }
@@ -1138,7 +1219,10 @@ async fn exec_local_route(
     mut lan: Option<&mut LanServices>,
     mut tunnel: Option<&mut TunnelServices>,
     pool: Option<&Arc<PeerPool>>,
+    conn_sources: Option<&HashMap<String, InboundSource>>,
+    reverse_tx: Option<&mpsc::Sender<ReverseCall>>,
     power: &PowerGuard,
+    idempotency: &RpcIdempotencyCache,
 ) -> Result<Value> {
     if let Some(pool) = pool
         && is_sync_pool_route(route)
@@ -1167,10 +1251,15 @@ async fn exec_local_route(
     }
 
     if route == "/remote/pair" && prepared_pair.is_none() {
-        let (token, url) = room.prepare_pair_url(cfg)?;
+        let (token, ticket, url) = room.prepare_pair_url(cfg)?;
         let qr = tokio::task::spawn_blocking(move || {
             let qr = room::encode_pair_qr(&url)?;
-            Ok::<PreparedPair, anyhow::Error>(PreparedPair { token, url, qr })
+            Ok::<PreparedPair, anyhow::Error>(PreparedPair {
+                token,
+                ticket,
+                url,
+                qr,
+            })
         })
         .await
         .context("二维码生成任务异常退出")??;
@@ -1188,6 +1277,12 @@ async fn exec_local_route(
     let mut status = room.local(st, cfg, route, body, prepared_pair);
     if required.is_some() && status.is_err() {
         power.set(cfg.enabled && cfg.prevent_sleep)?;
+    }
+    if route == "/remote/revoke"
+        && status.is_ok()
+        && let Some(dev_id) = body.get("deviceId").and_then(Value::as_str)
+    {
+        idempotency.invalidate_device(dev_id);
     }
     if route == "/remote/configure" && room.reconnect {
         if let Some(lan) = lan.as_mut() {
@@ -1211,10 +1306,14 @@ async fn exec_local_route(
             ));
         }
     }
+    if let (Some(pool), Some(reverse_tx)) = (pool, reverse_tx) {
+        sync_room_bidir_events(room, conn_sources, pool, reverse_tx);
+    }
     if room.mutual_peer_updated {
         room.mutual_peer_updated = false;
         if let Some(pool) = pool {
             pool.sync_workers_async().await;
+            pool.refresh_all_workers();
         }
     }
     Ok(enrich_remote_status(
@@ -1227,6 +1326,7 @@ async fn exec_local_route(
     .await)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_gateway(
     st: Arc<State>,
     mut cfg: Config,
@@ -1234,34 +1334,35 @@ async fn run_gateway(
     mut lan: LanServices,
     mut tunnel: TunnelServices,
     pool: Arc<PeerPool>,
+    tickets: IngressTickets,
+    limits: RpcLimits,
+    idempotency: RpcIdempotencyCache,
 ) {
     let power = PowerGuard::new();
     if let Err(e) = power.set(cfg.enabled && cfg.prevent_sleep) {
         log::warn!("恢复防睡眠设置失败: {e}");
     }
-    let limits = RpcLimits {
-        requests: Arc::new(Semaphore::new(32)),
-        controls: Arc::new(Semaphore::new(8)),
-    };
-    let mut room = Room::with_pair_registry(tunnel.pair_registry());
+    let mut room = Room::with_services(tunnel.pair_registry(), tickets);
     room.enable_offload();
     room.set_direct_endpoints(lan.endpoints());
     room.online = tunnel.is_online();
     let mut direct_senders: HashMap<String, DirectPeerSender> = HashMap::new();
     let mut conn_sources: HashMap<String, InboundSource> = HashMap::new();
     let (replies, mut completed) = mpsc::channel::<Reply>(32);
+    let (reverse_tx, mut reverse_rx) = mpsc::channel::<ReverseCall>(64);
     let (pair_tx, mut pair_rx) = mpsc::channel::<PairCompletion>(16);
     let mut feed = st.events.subscribe();
     let mut terminal_feed = st.terminal_events.subscribe();
     let mut stream_feed = st.stream_events.subscribe();
     let mut coalescer = EventCoalescer::default();
+    let mut last_active_jobs = st.active();
     let mut tick = time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     let shutdown_reply = loop {
         room.reconnect = false;
         for rpc in room.pump_all_peers(&st, false) {
-            let _ = dispatch(rpc, &mut room, &st, &limits, &replies);
+            let _ = dispatch(rpc, &mut room, &st, &limits, &idempotency, &replies);
         }
         drain_direct_only(
             &mut room,
@@ -1269,6 +1370,7 @@ async fn run_gateway(
             &mut direct_senders,
             Some(&mut conn_sources),
             &pool,
+            &reverse_tx,
         );
         let has_offload = room.has_pending_offload();
         let direct_inbound_paused = room.is_direct_inbound_backpressured();
@@ -1290,8 +1392,11 @@ async fn run_gateway(
                     Some(&mut lan),
                     Some(&mut tunnel),
                     Some(&pool),
+                    Some(&conn_sources),
+                    Some(&reverse_tx),
                     Some(&pair_tx),
                     &power,
+                    &idempotency,
                 )
                 .await
                 {
@@ -1307,9 +1412,15 @@ async fn run_gateway(
                     Some(&mut lan),
                     Some(&mut tunnel),
                     Some(&pool),
+                    Some(&conn_sources),
+                    Some(&reverse_tx),
                     &power,
+                    &idempotency,
                 )
                 .await;
+            }
+            Some(call) = reverse_rx.recv() => {
+                room.send_reverse_call(&st, call);
             }
             Ok(()) = tunnel.supervisor_rx.changed() => {
                 sync_tunnel_online(&mut room, &tunnel);
@@ -1321,10 +1432,15 @@ async fn run_gateway(
             }
             _ = tick.tick() => {
                 let _ = room.expire(&st, std::time::Instant::now());
+                let cur_active = st.active();
+                if cur_active != last_active_jobs {
+                    last_active_jobs = cur_active;
+                    room.sync_active_jobs(&st, cur_active);
+                }
             }
             Some(done) = room.recv_offload(), if has_offload => {
                 for rpc in room.finish_offload(&st, done, false) {
-                    let _ = dispatch(rpc, &mut room, &st, &limits, &replies);
+                    let _ = dispatch(rpc, &mut room, &st, &limits, &idempotency, &replies);
                 }
             }
             Some(d_evt) = lan.recv(), if !direct_inbound_paused && lan_running => {
@@ -1337,6 +1453,7 @@ async fn run_gateway(
                     &st,
                     &cfg,
                     &limits,
+                    &idempotency,
                     &replies,
                 );
             }
@@ -1355,6 +1472,7 @@ async fn run_gateway(
                     &st,
                     &cfg,
                     &limits,
+                    &idempotency,
                     &replies,
                 );
             }
@@ -1391,16 +1509,31 @@ async fn run_gateway(
                 for topic in coalescer.flush(Instant::now()) {
                     let _ = room.event(&st, &topic);
                 }
+                let cur_active = st.active();
+                if cur_active != last_active_jobs {
+                    last_active_jobs = cur_active;
+                    room.sync_active_jobs(&st, cur_active);
+                }
             }
             event = feed.recv() => match event {
                 Ok(topic) => {
                     if let Some(immediate) = coalescer.push(&topic, Instant::now()) {
                         let _ = room.event(&st, &immediate);
+                        let cur_active = st.active();
+                        if cur_active != last_active_jobs {
+                            last_active_jobs = cur_active;
+                            room.sync_active_jobs(&st, cur_active);
+                        }
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     if let Some(immediate) = coalescer.push("*", Instant::now()) {
                         let _ = room.event(&st, &immediate);
+                        let cur_active = st.active();
+                        if cur_active != last_active_jobs {
+                            last_active_jobs = cur_active;
+                            room.sync_active_jobs(&st, cur_active);
+                        }
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => break None,
@@ -1432,6 +1565,7 @@ fn handle_direct_event_from(
     st: &Arc<State>,
     cfg: &Config,
     limits: &RpcLimits,
+    idempotency: &RpcIdempotencyCache,
     replies: &mpsc::Sender<Reply>,
 ) {
     match evt {
@@ -1474,7 +1608,7 @@ fn handle_direct_event_from(
                 conn_sources.get(id) == Some(&source) && direct_senders.contains_key(id)
             }) && let Ok(Some(rpc)) = room.incoming(st, cfg, &value)
             {
-                let _ = dispatch(rpc, room, st, limits, replies);
+                let _ = dispatch(rpc, room, st, limits, idempotency, replies);
             }
         }
         DirectInbound::Binary { bytes } => {
@@ -1483,7 +1617,48 @@ fn handle_direct_event_from(
                 conn_sources.get(&conn) == Some(&source) && direct_senders.contains_key(&conn)
             }) && let Ok(Some(rpc)) = room.incoming_binary(st, cfg, bytes)
             {
-                let _ = dispatch(rpc, room, st, limits, replies);
+                let _ = dispatch(rpc, room, st, limits, idempotency, replies);
+            }
+        }
+    }
+}
+
+fn sync_room_bidir_events(
+    room: &mut Room,
+    conn_sources: Option<&HashMap<String, InboundSource>>,
+    pool: &Arc<PeerPool>,
+    reverse_tx: &mpsc::Sender<ReverseCall>,
+) {
+    for evt in room.drain_bidir_events() {
+        match evt {
+            BidirLifecycleEvent::Activated {
+                peer_id,
+                conn,
+                transcript,
+                active_jobs,
+            } => {
+                let link_mode = match conn_sources.and_then(|sources| sources.get(&conn)) {
+                    Some(InboundSource::Lan) => PeerLinkMode::Direct,
+                    Some(InboundSource::Tunnel) | None => PeerLinkMode::Relay,
+                };
+                pool.register_inbound_bidir(
+                    peer_id,
+                    conn,
+                    transcript,
+                    link_mode,
+                    active_jobs,
+                    reverse_tx.clone(),
+                );
+            }
+            BidirLifecycleEvent::Deactivated { peer_id, conn } => {
+                pool.unregister_inbound_bidir(&peer_id, &conn);
+            }
+            BidirLifecycleEvent::ActiveJobsUpdated {
+                peer_id,
+                conn,
+                active_jobs,
+            } => {
+                pool.update_inbound_active_jobs(&peer_id, &conn, active_jobs);
             }
         }
     }
@@ -1495,7 +1670,9 @@ fn sync_room_direct_state(
     direct_senders: &mut HashMap<String, DirectPeerSender>,
     mut conn_sources: Option<&mut HashMap<String, InboundSource>>,
     pool: &Arc<PeerPool>,
+    reverse_tx: &mpsc::Sender<ReverseCall>,
 ) {
+    sync_room_bidir_events(room, conn_sources.as_deref(), pool, reverse_tx);
     for evicted in room.evicted_direct_conns.drain(..) {
         if let Some(sources) = conn_sources.as_deref_mut() {
             sources.remove(&evicted);
@@ -1515,6 +1692,7 @@ fn sync_room_direct_state(
         direct_senders.remove(&conn);
         room.disconnect_direct_peer(st, &conn);
     }
+    sync_room_bidir_events(room, conn_sources.as_deref(), pool, reverse_tx);
     if room.mutual_peer_updated {
         room.mutual_peer_updated = false;
         pool.spawn_sync_workers();
@@ -1563,24 +1741,25 @@ fn drain_direct_only(
     direct_senders: &mut HashMap<String, DirectPeerSender>,
     conn_sources: Option<&mut HashMap<String, InboundSource>>,
     pool: &Arc<PeerPool>,
+    reverse_tx: &mpsc::Sender<ReverseCall>,
 ) {
     for msg in room.out.drain(..) {
         let _ = try_route_direct_outbound(msg, direct_senders);
     }
-    sync_room_direct_state(room, st, direct_senders, conn_sources, pool);
+    sync_room_direct_state(room, st, direct_senders, conn_sources, pool, reverse_tx);
 }
 
 /// Trailing-edge coalescing window for outbound change notifications.
 const EVENT_COALESCE_WINDOW: Duration = Duration::from_millis(350);
 
 #[derive(Default)]
-struct EventCoalescer {
+pub(super) struct EventCoalescer {
     window_until: Option<Instant>,
     pending: BTreeSet<String>,
 }
 
 impl EventCoalescer {
-    fn push(&mut self, topic: &str, now: Instant) -> Option<String> {
+    pub(super) fn push(&mut self, topic: &str, now: Instant) -> Option<String> {
         if topic == "remote" || topic.starts_with("peer:") {
             return None;
         }
@@ -1599,11 +1778,11 @@ impl EventCoalescer {
         None
     }
 
-    fn deadline(&self) -> Option<Instant> {
+    pub(super) fn deadline(&self) -> Option<Instant> {
         (!self.pending.is_empty()).then_some(self.window_until?)
     }
 
-    fn flush(&mut self, now: Instant) -> Vec<String> {
+    pub(super) fn flush(&mut self, now: Instant) -> Vec<String> {
         if self.pending.is_empty() {
             return Vec::new();
         }
@@ -1614,9 +1793,438 @@ impl EventCoalescer {
 
 type Reply = (String, [u8; 32], Value, Result<remote_storage::Response>);
 
-struct RpcLimits {
-    requests: Arc<Semaphore>,
-    controls: Arc<Semaphore>,
+const RPC_IDEMPOTENCY_TTL: Duration = Duration::from_secs(300);
+const RPC_IDEMPOTENCY_MAX_ENTRIES: usize = 512;
+const RPC_IDEMPOTENCY_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+type RpcIdempotencyKey = (String, String);
+type RpcWaiter = oneshot::Sender<std::result::Result<remote_storage::Response, String>>;
+
+#[derive(Clone)]
+pub(crate) enum CachedRpcOutcome {
+    Json(Value),
+    Binary(Vec<u8>),
+    Err(String),
+}
+
+impl CachedRpcOutcome {
+    pub(crate) fn to_response(&self) -> Result<remote_storage::Response> {
+        match self {
+            Self::Json(v) => Ok(remote_storage::Response::Json(v.clone())),
+            Self::Binary(b) => Ok(remote_storage::Response::Binary(b.clone())),
+            Self::Err(msg) => Err(anyhow!("{msg}")),
+        }
+    }
+
+    fn from_result(res: &Result<remote_storage::Response>) -> Self {
+        match res {
+            Ok(remote_storage::Response::Json(v)) => Self::Json(v.clone()),
+            Ok(remote_storage::Response::Binary(b)) => Self::Binary(b.clone()),
+            Err(e) => Self::Err(e.to_string()),
+        }
+    }
+}
+
+fn clone_rpc_result_for_waiter(
+    res: &Result<remote_storage::Response>,
+) -> std::result::Result<remote_storage::Response, String> {
+    match res {
+        Ok(remote_storage::Response::Json(v)) => Ok(remote_storage::Response::Json(v.clone())),
+        Ok(remote_storage::Response::Binary(b)) => Ok(remote_storage::Response::Binary(b.clone())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn json_exceeds_bytes(value: &Value, limit: usize) -> bool {
+    let mut stack = vec![value];
+    let mut total = 0usize;
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Null => total = total.saturating_add(4),
+            Value::Bool(true) => total = total.saturating_add(4),
+            Value::Bool(false) => total = total.saturating_add(5),
+            Value::Number(_) => total = total.saturating_add(16),
+            Value::String(s) => total = total.saturating_add(s.len()).saturating_add(2),
+            Value::Array(arr) => {
+                total = total.saturating_add(2).saturating_add(arr.len());
+                for item in arr {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                total = total.saturating_add(2).saturating_add(map.len() * 4);
+                for (k, v) in map {
+                    total = total.saturating_add(k.len());
+                    stack.push(v);
+                }
+            }
+        }
+        if total > limit {
+            return true;
+        }
+    }
+    false
+}
+
+fn response_exceeds_cache_limit(res: &Result<remote_storage::Response>) -> bool {
+    match res {
+        Ok(remote_storage::Response::Binary(b)) => b.len() > RPC_IDEMPOTENCY_MAX_BODY_BYTES,
+        Ok(remote_storage::Response::Json(v)) => {
+            json_exceeds_bytes(v, RPC_IDEMPOTENCY_MAX_BODY_BYTES)
+        }
+        Err(e) => e.to_string().len() > RPC_IDEMPOTENCY_MAX_BODY_BYTES,
+    }
+}
+
+fn rpc_idempotency_key(device_id: &str, rpc_id: &Value) -> Option<RpcIdempotencyKey> {
+    if device_id.is_empty() {
+        return None;
+    }
+    let id_str = match rpc_id {
+        Value::String(s) if !s.is_empty() => s.clone(),
+        Value::Number(n) => n
+            .as_u64()
+            .map(|v| v.to_string())
+            .or_else(|| n.as_i64().map(|v| v.to_string()))?,
+        _ => return None,
+    };
+    Some((device_id.to_owned(), id_str))
+}
+
+enum IdempotencyEntry {
+    InFlight {
+        seq: u64,
+        waiters: Vec<RpcWaiter>,
+    },
+    Completed {
+        seq: u64,
+        expires_at: Instant,
+        response: CachedRpcOutcome,
+    },
+}
+
+#[derive(Default)]
+struct RpcIdempotencyState {
+    next_seq: u64,
+    entries: HashMap<RpcIdempotencyKey, IdempotencyEntry>,
+}
+
+impl RpcIdempotencyState {
+    fn purge_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| match entry {
+            IdempotencyEntry::InFlight { .. } => true,
+            IdempotencyEntry::Completed { expires_at, .. } => *expires_at > now,
+        });
+    }
+
+    fn enforce_limit(&mut self) {
+        while self.entries.len() > RPC_IDEMPOTENCY_MAX_ENTRIES {
+            let oldest_completed = self
+                .entries
+                .iter()
+                .filter_map(|(k, entry)| match entry {
+                    IdempotencyEntry::Completed { seq, .. } => Some((k.clone(), *seq)),
+                    IdempotencyEntry::InFlight { .. } => None,
+                })
+                .min_by_key(|(_, seq)| *seq);
+            let Some((key, _)) = oldest_completed else {
+                break;
+            };
+            self.entries.remove(&key);
+        }
+    }
+}
+
+pub(crate) enum IdempotencyDecision {
+    Bypass,
+    Hit(CachedRpcOutcome),
+    Wait(oneshot::Receiver<std::result::Result<remote_storage::Response, String>>),
+    Execute(RpcIdempotencyGuard),
+}
+
+pub(crate) struct RpcIdempotencyGuard {
+    cache: RpcIdempotencyCache,
+    key: Option<RpcIdempotencyKey>,
+    seq: u64,
+}
+
+impl RpcIdempotencyGuard {
+    pub(crate) fn complete(mut self, result: &Result<remote_storage::Response>) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let cacheable = !response_exceeds_cache_limit(result);
+        let waiters = {
+            let mut state = self
+                .cache
+                .inner
+                .lock()
+                .expect("rpc idempotency cache lock poisoned");
+            state.purge_expired(now);
+            let matches_seq = matches!(
+                state.entries.get(&key),
+                Some(IdempotencyEntry::InFlight { seq, .. }) if *seq == self.seq
+            );
+            if !matches_seq {
+                return;
+            }
+            let waiters = match state.entries.remove(&key) {
+                Some(IdempotencyEntry::InFlight { waiters, .. }) => waiters,
+                _ => Vec::new(),
+            };
+            if cacheable {
+                state.entries.insert(
+                    key,
+                    IdempotencyEntry::Completed {
+                        seq: self.seq,
+                        expires_at: now + RPC_IDEMPOTENCY_TTL,
+                        response: CachedRpcOutcome::from_result(result),
+                    },
+                );
+                state.enforce_limit();
+            }
+            waiters
+        };
+        for waiter in waiters {
+            let _ = waiter.send(clone_rpc_result_for_waiter(result));
+        }
+    }
+
+    pub(crate) fn abort(mut self) {
+        self.abort_inner();
+    }
+
+    fn abort_inner(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let waiters = {
+            let mut state = self
+                .cache
+                .inner
+                .lock()
+                .expect("rpc idempotency cache lock poisoned");
+            let matches_seq = matches!(
+                state.entries.get(&key),
+                Some(IdempotencyEntry::InFlight { seq, .. }) if *seq == self.seq
+            );
+            if !matches_seq {
+                return;
+            }
+            match state.entries.remove(&key) {
+                Some(IdempotencyEntry::InFlight { waiters, .. }) => waiters,
+                _ => Vec::new(),
+            }
+        };
+        drop(waiters);
+    }
+}
+
+impl Drop for RpcIdempotencyGuard {
+    fn drop(&mut self) {
+        self.abort_inner();
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RpcIdempotencyCache {
+    inner: Arc<Mutex<RpcIdempotencyState>>,
+}
+
+impl RpcIdempotencyCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn begin(&self, device_id: &str, rpc_id: &Value) -> IdempotencyDecision {
+        let Some(key) = rpc_idempotency_key(device_id, rpc_id) else {
+            return IdempotencyDecision::Bypass;
+        };
+        let now = Instant::now();
+        let mut state = self
+            .inner
+            .lock()
+            .expect("rpc idempotency cache lock poisoned");
+        state.purge_expired(now);
+        if let Some(entry) = state.entries.get_mut(&key) {
+            match entry {
+                IdempotencyEntry::Completed { response, .. } => {
+                    return IdempotencyDecision::Hit(response.clone());
+                }
+                IdempotencyEntry::InFlight { waiters, .. } => {
+                    let (tx, rx) = oneshot::channel();
+                    waiters.push(tx);
+                    return IdempotencyDecision::Wait(rx);
+                }
+            }
+        }
+        state.next_seq = state.next_seq.wrapping_add(1);
+        let seq = state.next_seq;
+        state.entries.insert(
+            key.clone(),
+            IdempotencyEntry::InFlight {
+                seq,
+                waiters: Vec::new(),
+            },
+        );
+        IdempotencyDecision::Execute(RpcIdempotencyGuard {
+            cache: self.clone(),
+            key: Some(key),
+            seq,
+        })
+    }
+
+    pub(crate) fn invalidate_device(&self, device_id: &str) {
+        let mut state = self
+            .inner
+            .lock()
+            .expect("rpc idempotency cache lock poisoned");
+        state.entries.retain(|(dev, _), _| dev != device_id);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RpcLimits {
+    pub(crate) requests: Arc<Semaphore>,
+    pub(crate) controls: Arc<Semaphore>,
+    pub(crate) handoff: Arc<Semaphore>,
+}
+
+impl RpcLimits {
+    pub(crate) fn new() -> Self {
+        Self {
+            requests: Arc::new(Semaphore::new(32)),
+            controls: Arc::new(Semaphore::new(8)),
+            handoff: Arc::new(Semaphore::new(4)),
+        }
+    }
+
+    pub(crate) fn is_control_route(route: &str, body: &Value) -> bool {
+        route == crate::auth::CANCEL_ROUTE
+            || route == crate::repo::predict::CANCEL_ROUTE
+            || (route == "/coordinator"
+                && matches!(
+                    body["action"].as_str(),
+                    Some("stop" | "stop-analysis" | "stop-candidate" | "stop-task" | "pause")
+                ))
+    }
+}
+
+pub(super) struct InboundRpcWork {
+    pub(super) device: String,
+    pub(super) key: String,
+    pub(super) conn: String,
+    pub(super) id: Value,
+    pub(super) route: String,
+    pub(super) body: Value,
+    pub(super) binary_payload: Option<Vec<u8>>,
+    pub(super) binary: bool,
+}
+
+pub(super) fn dispatch_inbound_rpc<F, Fut>(
+    work: InboundRpcWork,
+    st: &Arc<State>,
+    limits: &RpcLimits,
+    idempotency: &RpcIdempotencyCache,
+    send_async: F,
+) -> Option<(Value, Result<remote_storage::Response>)>
+where
+    F: FnOnce(Value, Result<remote_storage::Response>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let guard = match idempotency.begin(&work.device, &work.id) {
+        IdempotencyDecision::Hit(cached) => {
+            return Some((work.id, cached.to_response()));
+        }
+        IdempotencyDecision::Wait(rx) => {
+            let id = work.id;
+            tokio::spawn(async move {
+                let result = match rx.await {
+                    Ok(Ok(resp)) => Ok(resp),
+                    Ok(Err(msg)) => Err(anyhow!("{msg}")),
+                    Err(_) => Err(anyhow!("网关阻塞任务异常退出")),
+                };
+                send_async(id, result).await;
+            });
+            return None;
+        }
+        IdempotencyDecision::Execute(guard) => Some(guard),
+        IdempotencyDecision::Bypass => None,
+    };
+
+    let is_async_handoff =
+        work.binary_payload.is_none() && crate::handoff::is_async_handoff_route(&work.route);
+    let pool = if is_async_handoff {
+        &limits.handoff
+    } else if RpcLimits::is_control_route(&work.route, &work.body) {
+        &limits.controls
+    } else {
+        &limits.requests
+    };
+    let Ok(permit) = pool.clone().try_acquire_owned() else {
+        if let Some(guard) = guard {
+            guard.abort();
+        }
+        return Some((work.id, Err(anyhow!("请求过多"))));
+    };
+    let st = Arc::clone(st);
+    if is_async_handoff {
+        tokio::spawn(async move {
+            let id = work.id;
+            let device = Device {
+                id: &work.device,
+                public_key: &work.key,
+            };
+            let result =
+                remote_storage::request_handoff_async(&st, &device, &work.route, work.body).await;
+            drop(permit);
+            if let Some(guard) = guard {
+                guard.complete(&result);
+            }
+            send_async(id, result).await;
+        });
+    } else {
+        tokio::spawn(async move {
+            let id = work.id;
+            let work_conn = work.conn;
+            let binary = work.binary;
+            // Release both the blocking thread and semaphore permit before awaiting reply delivery
+            // so outbound backpressure cannot pin either resource.
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let device = Device {
+                    id: &work.device,
+                    public_key: &work.key,
+                };
+                if let Some(payload) = work.binary_payload {
+                    remote_storage::request_binary_upload(
+                        &st,
+                        &device,
+                        &work.route,
+                        &work.body,
+                        payload,
+                    )
+                } else {
+                    remote_storage::request_response_with_conn(
+                        &st,
+                        &device,
+                        &work.route,
+                        work.body,
+                        binary,
+                        Some(&work_conn),
+                    )
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow!("网关阻塞任务异常退出: {e}")));
+            if let Some(guard) = guard {
+                guard.complete(&result);
+            }
+            send_async(id, result).await;
+        });
+    }
+    None
 }
 
 fn dispatch(
@@ -1624,62 +2232,35 @@ fn dispatch(
     room: &mut Room,
     st: &Arc<State>,
     limits: &RpcLimits,
+    idempotency: &RpcIdempotencyCache,
     replies: &mpsc::Sender<Reply>,
 ) -> Result<()> {
-    let control = rpc.route == crate::auth::CANCEL_ROUTE
-        || rpc.route == crate::repo::predict::CANCEL_ROUTE
-        || (rpc.route == "/coordinator"
-            && matches!(
-                rpc.body["action"].as_str(),
-                Some("stop" | "stop-analysis" | "stop-candidate" | "stop-task" | "pause")
-            ));
-    let pool = if control {
-        &limits.controls
-    } else {
-        &limits.requests
-    };
-    let Ok(permit) = pool.clone().try_acquire_owned() else {
-        return room.reply(
-            st,
-            &rpc.conn,
-            rpc.transcript,
-            rpc.id,
-            Err(anyhow::anyhow!("请求过多")),
-        );
-    };
-    let st = st.clone();
+    let conn = rpc.conn;
+    let transcript = rpc.transcript;
+    let binary = room.peer_binary(&conn);
     let tx = replies.clone();
-    let binary = room.peer_binary(&rpc.conn);
-    tokio::spawn(async move {
-        let conn = rpc.conn;
-        let transcript = rpc.transcript;
-        let id = rpc.id;
-        let work_conn = conn.clone();
-        // Release both the blocking thread and semaphore permit before awaiting reply delivery
-        // so outbound backpressure cannot pin either resource.
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let device = Device {
-                id: &rpc.device,
-                public_key: &rpc.key,
-            };
-            if let Some(payload) = rpc.binary_payload {
-                remote_storage::request_binary_upload(&st, &device, &rpc.route, &rpc.body, payload)
-            } else {
-                remote_storage::request_response_with_conn(
-                    &st,
-                    &device,
-                    &rpc.route,
-                    rpc.body,
-                    binary,
-                    Some(&work_conn),
-                )
-            }
-        })
-        .await
-        .unwrap_or_else(|e| Err(anyhow!("网关阻塞任务异常退出: {e}")));
-        let _ = tx.send((conn, transcript, id, result)).await;
-    });
+    let conn_async = conn.clone();
+    let immediate = dispatch_inbound_rpc(
+        InboundRpcWork {
+            device: rpc.device,
+            key: rpc.key,
+            conn: conn.clone(),
+            id: rpc.id,
+            route: rpc.route,
+            body: rpc.body,
+            binary_payload: rpc.binary_payload,
+            binary,
+        },
+        st,
+        limits,
+        idempotency,
+        move |id, result| async move {
+            let _ = tx.send((conn_async, transcript, id, result)).await;
+        },
+    );
+    if let Some((id, result)) = immediate {
+        return room.reply(st, &conn, transcript, id, result);
+    }
     Ok(())
 }
 

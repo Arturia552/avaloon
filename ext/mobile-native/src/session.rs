@@ -203,7 +203,6 @@ impl IncomingAction {
             client_ticket: Option<String>,
         }
         let invalid = || js_err_code("ERR_INVALID_ARGUMENT", "无效的授权连接信息");
-        let pairing = msg["kind"] == "pair_ok";
         let routes: Routes = serde_json::from_value(msg).map_err(|_| invalid())?;
         if routes.host_pc.as_deref().is_some_and(|id| id != pc)
             || routes.host_pk.is_some() && routes.host_pk != host_pk
@@ -224,9 +223,9 @@ impl IncomingAction {
             routes.client_ticket,
         ) {
             (None | Some(false), None, None) => None,
-            // LAN-only pairing grants carry a direct-only ticket without a relay URL.
-            (None, None, Some(ticket)) if pairing && decode_lower_hex::<32>(&ticket).is_ok() => {
-                None
+            // Direct/LAN auth or pairing grants may carry a per-device client_ticket without a relay URL.
+            (None | Some(false), None, Some(ticket)) if decode_lower_hex::<32>(&ticket).is_ok() => {
+                Some(ticket)
             }
             (None | Some(true), Some(url), Some(ticket))
                 if validate_relay_url(url).is_ok() && decode_lower_hex::<32>(&ticket).is_ok() =>

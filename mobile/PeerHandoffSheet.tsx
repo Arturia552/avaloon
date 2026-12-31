@@ -6,52 +6,22 @@ import {
   pushToast,typeClass
 } from '../shared/ui';
 import {isRequirementHandedOff,type RepoStore,type Requirement} from '../desktop/store/repoStore';
-import type {HandoffTransferResponse,PeerLinkMode} from '../shared/remote-protocol';
+import type {HandoffTransferResponse,PeerOverviewItem,PeersOverviewResponse} from '../shared/remote-protocol';
 import {formatAccessError,isAbortError,type RequestFn} from '../shared/request';
 import {MobileActivity} from './MobileActivity';
 import {PillBadge} from './PillBadge';
 import type {Binding} from './session';
 
+export type {PeerOverviewItem};
 export type HandoffSheetMode='handoff'|'patch';
-
-export type PeerOverviewItem={
-  pcId:string;
-  name:string;
-  role:'owner';
-  online:boolean;
-  linkMode:PeerLinkMode;
-  matchedRoot?:string;
-  repoMatched:boolean;
-  activeJobs?:number;
-};
 
 export function normalizePeersOverview(raw:unknown,currentPcId:string):PeerOverviewItem[]{
   const list=Array.isArray(raw)
-    ? raw
-    : (raw && typeof raw==='object' && Array.isArray((raw as {peers?:unknown[]}).peers)
-      ? (raw as {peers:unknown[]}).peers
+    ? (raw as PeerOverviewItem[])
+    : (raw && typeof raw==='object' && Array.isArray((raw as PeersOverviewResponse).peers)
+      ? (raw as PeersOverviewResponse).peers
       : []);
-  const out:PeerOverviewItem[]=[];
-  const seen=new Set<string>();
-  for(const item of list){
-    if(!item || typeof item!=='object')continue;
-    const peer=item as Partial<PeerOverviewItem>;
-    const pcId=typeof peer.pcId==='string'?peer.pcId.trim():'';
-    if(!pcId || pcId===currentPcId || seen.has(pcId))continue;
-    seen.add(pcId);
-    const online=typeof peer.online==='boolean'?peer.online:peer.linkMode!=='offline';
-    const linkMode:PeerLinkMode=!online
-      ? 'offline'
-      : peer.linkMode==='direct'
-        ? 'direct'
-        : 'relay';
-    const name=(typeof peer.name==='string'?peer.name.trim():'') || pcId;
-    const matchedRoot=(typeof peer.matchedRoot==='string'?peer.matchedRoot.trim():'') || undefined;
-    const repoMatched=typeof peer.repoMatched==='boolean'?peer.repoMatched:Boolean(matchedRoot);
-    const activeJobs=typeof peer.activeJobs==='number'?peer.activeJobs:undefined;
-    out.push({pcId,name,role:'owner',online,linkMode,matchedRoot,repoMatched,activeJobs});
-  }
-  return out;
+  return list.filter(peer=>Boolean(peer?.pcId) && peer.pcId!==currentPcId && !peer.revoked);
 }
 
 export function readRequirementHandoff(req:Requirement|undefined):{handoffToPc:string;handoffFromPc:string;isHandedOff:boolean}{
@@ -123,7 +93,7 @@ export function PeerHandoffSheet(p:{
   cleanup(()=>{closed=true;lifetime.abort();});
 
   const activeMode=computed<HandoffSheetMode>(()=>submittingMode()??p.mode());
-  const availablePeers=computed(()=>p.peers().filter(peer=>peer.online));
+  const availablePeers=computed(()=>p.peers().filter(peer=>peer.online && !peer.revoked));
   type SelectionState={pcId:string;wentOffline:boolean};
   let sawAvailablePeers=false;
   let lastOpenSeq=0;

@@ -1,8 +1,527 @@
 use super::*;
 
 const MAX_PEER_CACHE_BYTES: i64 = 32 * 1024 * 1024;
+const HANDOFF_RPC_TIMEOUT: Duration = Duration::from_secs(300);
+
+enum SelectedTransport {
+    Outbound {
+        tx: mpsc::Sender<WorkerCall>,
+        known_offline: bool,
+    },
+    Inbound(InboundBidirEntry),
+    None,
+}
+
+pub(super) async fn decode_binary_rpc_reply(
+    st: &Arc<State>,
+    is_media: bool,
+    payload: Vec<u8>,
+) -> Result<Value> {
+    if is_media {
+        let st = Arc::clone(st);
+        tokio::task::spawn_blocking(move || -> Result<Value> {
+            let (mime, raw_bytes) = crate::files::unpack_binary_media(&payload)?;
+            let (_, url) = crate::files::cache_media_preview_bytes(&st, mime, raw_bytes)?;
+            Ok(json!({
+                "mime": mime,
+                "bytes": i64::try_from(raw_bytes.len())?,
+                "url": url,
+            }))
+        })
+        .await
+        .map_err(|e| anyhow!("写入媒体预览缓存任务异常: {e}"))?
+    } else if super::super::chunks::should_offload_bytes(payload.len()) {
+        tokio::task::spawn_blocking(move || json!({ "binaryBase64": base64_encode(&payload) }))
+            .await
+            .map_err(|e| anyhow!("编码二进制响应任务异常: {e}"))
+    } else {
+        Ok(json!({ "binaryBase64": base64_encode(&payload) }))
+    }
+}
+
+enum RewrittenPeerRpc {
+    Immediate(Value),
+    Forward { route: String, body: Value },
+}
+
+fn parse_mobile_upload_handle(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(crate::uploads::MOBILE_UPLOAD_PREFIX)?;
+    let (handle, after_handle) = rest.split_once('/')?;
+    if handle.is_empty() {
+        return None;
+    }
+    let (size_token, name) = after_handle.split_once('/')?;
+    if size_token.is_empty()
+        || !size_token.bytes().all(|b| b.is_ascii_digit())
+        || size_token.parse::<u64>().is_err()
+        || name.is_empty()
+    {
+        return None;
+    }
+    Some(handle)
+}
+
+fn extract_remote_upload_handle(path: &str) -> Result<String> {
+    if path.starts_with(crate::uploads::MOBILE_UPLOAD_PREFIX) {
+        let handle =
+            parse_mobile_upload_handle(path).context("远端附件已失效，请重新选择文件")?;
+        Ok(handle.to_owned())
+    } else {
+        Ok(path.to_owned())
+    }
+}
+
+fn parse_repo_file_canonical(path: &str) -> Option<(String, bool)> {
+    let rest = path.strip_prefix(crate::uploads::REPO_FILE_PREFIX)?;
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with("legacy/") || rest.starts_with("legacy:") {
+        return Some((path.to_owned(), true));
+    }
+    let id = rest.split('/').next()?;
+    if id.is_empty() {
+        return None;
+    }
+    Some((format!("{}{id}", crate::uploads::REPO_FILE_PREFIX), false))
+}
+
+fn canonical_board_file_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(crate::repo::board::BOARD_FILE_PREFIX)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let id = rest.split('/').next()?;
+    if id.is_empty() {
+        return None;
+    }
+    Some(format!("{}{id}", crate::repo::board::BOARD_FILE_PREFIX))
+}
+
+fn canonical_attachment_path(path: &str) -> String {
+    if path.starts_with(crate::repo::board::BOARD_FILE_PREFIX) {
+        canonical_board_file_path(path).unwrap_or_else(|| path.to_owned())
+    } else if path.starts_with(crate::uploads::REPO_FILE_PREFIX) {
+        parse_repo_file_canonical(path)
+            .map(|(canonical, _)| canonical)
+            .unwrap_or_else(|| path.to_owned())
+    } else {
+        path.to_owned()
+    }
+}
+
+fn looks_like_local_file_path(raw: &str) -> bool {
+    let path = std::path::Path::new(raw);
+    path.is_absolute() || raw.contains(['/', '\\']) || path.is_file()
+}
+
+fn sniff_pasted_image_name_and_mime(
+    bytes: &[u8],
+    fallback_name: &str,
+    fallback_mime: &str,
+) -> (String, String) {
+    let base_name = fallback_name.trim();
+    let base_name = if base_name.is_empty() {
+        "screenshot.png"
+    } else {
+        base_name
+    };
+    let sniffed = match image::guess_format(bytes).ok() {
+        Some(image::ImageFormat::Png) => Some(("png", "image/png")),
+        Some(image::ImageFormat::Jpeg) => Some(("jpg", "image/jpeg")),
+        Some(image::ImageFormat::Gif) => Some(("gif", "image/gif")),
+        Some(image::ImageFormat::Bmp) => Some(("bmp", "image/bmp")),
+        Some(image::ImageFormat::WebP) => Some(("webp", "image/webp")),
+        _ => None,
+    };
+    let Some((ext, mime)) = sniffed else {
+        let mime = if fallback_mime.trim().is_empty() {
+            "image/png"
+        } else {
+            fallback_mime.trim()
+        };
+        return (base_name.to_owned(), mime.to_owned());
+    };
+    let leaf = base_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(base_name)
+        .trim();
+    let leaf = if leaf.is_empty() {
+        "screenshot"
+    } else {
+        leaf
+    };
+    let final_name = if crate::files::image_mime(std::path::Path::new(leaf)) == Some(mime) {
+        leaf.to_owned()
+    } else {
+        let stem = match leaf.rsplit_once('.') {
+            Some((s, _)) if !s.is_empty() => s,
+            _ => leaf,
+        };
+        format!("{stem}.{ext}")
+    };
+    (final_name, mime.to_owned())
+}
 
 impl PeerPool {
+    async fn rewrite_peer_rpc(
+        self: &Arc<Self>,
+        peer_id: &str,
+        route: &str,
+        mut body: Value,
+    ) -> Result<RewrittenPeerRpc> {
+        match route {
+            "/attachments/cancel" => {
+                if let Some(path_val) = body
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if path_val.starts_with(crate::uploads::REPO_FILE_PREFIX)
+                        || path_val.starts_with(crate::repo::board::BOARD_FILE_PREFIX)
+                    {
+                        return Ok(RewrittenPeerRpc::Immediate(json!({})));
+                    }
+                    let handle = extract_remote_upload_handle(path_val)?;
+                    return Ok(RewrittenPeerRpc::Forward {
+                        route: route.to_owned(),
+                        body: json!({ "handle": handle }),
+                    });
+                }
+                if let Some(handle_val) = body
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with(crate::uploads::MOBILE_UPLOAD_PREFIX))
+                {
+                    let handle = extract_remote_upload_handle(handle_val)?;
+                    body["handle"] = json!(handle);
+                }
+                Ok(RewrittenPeerRpc::Forward {
+                    route: route.to_owned(),
+                    body,
+                })
+            }
+            "/attachments/preview" => {
+                let Some(obj) = body.as_object() else {
+                    return Ok(RewrittenPeerRpc::Forward {
+                        route: route.to_owned(),
+                        body,
+                    });
+                };
+                let mut next = serde_json::Map::new();
+                if let Some(v) = obj.get("maxDimension").filter(|v| !v.is_null()) {
+                    next.insert("maxDimension".to_owned(), v.clone());
+                }
+                if let Some(v) = obj.get("binary").filter(|v| !v.is_null()) {
+                    next.insert("binary".to_owned(), v.clone());
+                }
+                if let Some(v) = obj
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    next.insert("root".to_owned(), json!(v));
+                }
+                if let Some(v) = obj
+                    .get("requirement")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    next.insert("requirement".to_owned(), json!(v));
+                }
+                if let Some(handle_val) = obj
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let handle = extract_remote_upload_handle(handle_val)?;
+                    next.insert("handle".to_owned(), json!(handle));
+                } else if let Some(path_val) = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if path_val.starts_with(crate::uploads::MOBILE_UPLOAD_PREFIX) {
+                        let handle = extract_remote_upload_handle(path_val)?;
+                        next.insert("handle".to_owned(), json!(handle));
+                    } else {
+                        next.insert("path".to_owned(), json!(canonical_attachment_path(path_val)));
+                    }
+                } else {
+                    return Ok(RewrittenPeerRpc::Forward {
+                        route: route.to_owned(),
+                        body,
+                    });
+                }
+                Ok(RewrittenPeerRpc::Forward {
+                    route: route.to_owned(),
+                    body: Value::Object(next),
+                })
+            }
+            "/attachments/media" => {
+                let Some(obj) = body.as_object() else {
+                    return Ok(RewrittenPeerRpc::Forward {
+                        route: route.to_owned(),
+                        body,
+                    });
+                };
+                let mut next = serde_json::Map::new();
+                let binary = obj
+                    .get("binary")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                next.insert("binary".to_owned(), json!(binary));
+                if let Some(v) = obj
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    next.insert("root".to_owned(), json!(v));
+                }
+                if let Some(v) = obj
+                    .get("requirement")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    next.insert("requirement".to_owned(), json!(v));
+                }
+                if let Some(handle_val) = obj
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let handle = extract_remote_upload_handle(handle_val)?;
+                    next.insert("handle".to_owned(), json!(handle));
+                } else if let Some(path_val) = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if path_val.starts_with(crate::uploads::MOBILE_UPLOAD_PREFIX) {
+                        let handle = extract_remote_upload_handle(path_val)?;
+                        next.insert("handle".to_owned(), json!(handle));
+                    } else {
+                        next.insert("path".to_owned(), json!(canonical_attachment_path(path_val)));
+                    }
+                } else {
+                    return Ok(RewrittenPeerRpc::Forward {
+                        route: route.to_owned(),
+                        body,
+                    });
+                }
+                Ok(RewrittenPeerRpc::Forward {
+                    route: route.to_owned(),
+                    body: Value::Object(next),
+                })
+            }
+            "/attachments/paste" => {
+                let raw_name = body
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("screenshot.png")
+                    .to_owned();
+                let raw_mime = body
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png")
+                    .to_owned();
+                let raw_data = body
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .context("缺少粘贴图片数据")?
+                    .to_owned();
+                let max_dim = body
+                    .get("maxDimension")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+
+                let (bytes, name, mime, data_url) = tokio::task::spawn_blocking(
+                    move || -> Result<(Vec<u8>, String, String, Option<String>)> {
+                        use base64::Engine as _;
+                        let trimmed = raw_data.trim();
+                        let b64 = trimmed
+                            .split_once(";base64,")
+                            .map_or(trimmed, |(_, rest)| rest);
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .context("粘贴图片 Base64 解码失败")?;
+                        ensure!(!bytes.is_empty(), "粘贴图片内容为空");
+                        ensure!(
+                            bytes.len() <= crate::uploads::MAX_FILE_BYTES,
+                            "粘贴图片超过 8 MB 上限，请压缩后重试"
+                        );
+                        let (name, mime) =
+                            sniff_pasted_image_name_and_mime(&bytes, &raw_name, &raw_mime);
+                        let data_url = (max_dim > 0)
+                            .then(|| {
+                                crate::files::image_thumbnail(&bytes, max_dim)
+                                    .map(|thumb| thumb.data_url)
+                            })
+                            .flatten();
+                        Ok((bytes, name, mime, data_url))
+                    },
+                )
+                .await
+                .context("解码粘贴图片任务异常退出")??;
+
+                let len = bytes.len();
+                let uploaded = self
+                    .upload_binary(
+                        peer_id,
+                        "/attachments/upload",
+                        json!({ "name": &name, "mime": &mime }),
+                        bytes,
+                    )
+                    .await?;
+                let handle = field(&uploaded, "handle")?.to_owned();
+                let path = crate::uploads::format_mobile_upload_path(
+                    &handle,
+                    i64::try_from(len).unwrap_or(0),
+                    &name,
+                );
+                let mut result = json!({
+                    "handle": handle,
+                    "path": path,
+                    "name": name,
+                    "mime": mime,
+                    "bytes": len,
+                });
+                if let Some(url) = data_url {
+                    result["dataUrl"] = json!(url);
+                }
+                Ok(RewrittenPeerRpc::Immediate(result))
+            }
+            "/coordinator" => {
+                let raw_items: Option<Vec<String>> = match body.get("attachments") {
+                    Some(Value::Array(arr)) if !arr.is_empty() => {
+                        let mut items = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            items.push(item.as_str().context("附件路径须为字符串")?.to_owned());
+                        }
+                        Some(items)
+                    }
+                    _ => None,
+                };
+                if let Some(items) = raw_items {
+                    let mut slots: Vec<Option<String>> = vec![None; items.len()];
+                    let mut local_indices = Vec::new();
+                    let mut local_paths = Vec::new();
+                    for (idx, item) in items.iter().enumerate() {
+                        if item.starts_with(crate::uploads::MOBILE_UPLOAD_PREFIX) {
+                            slots[idx] = Some(extract_remote_upload_handle(item)?);
+                        } else if item.starts_with(crate::uploads::REPO_FILE_PREFIX) {
+                            let Some((canonical, is_legacy)) = parse_repo_file_canonical(item)
+                            else {
+                                bail!("仓库附件标识无效");
+                            };
+                            ensure!(!is_legacy, "仓库附件标识无效");
+                            slots[idx] = Some(canonical);
+                        } else if looks_like_local_file_path(item) {
+                            local_indices.push(idx);
+                            local_paths.push(json!(item));
+                        } else {
+                            slots[idx] = Some(item.clone());
+                        }
+                    }
+                    if !local_paths.is_empty() {
+                        let uploaded = self
+                            .upload_local_paths(&json!({
+                                "peerId": peer_id,
+                                "paths": local_paths,
+                            }))
+                            .await?;
+                        let files = uploaded
+                            .get("files")
+                            .and_then(Value::as_array)
+                            .context("远端上传返回格式无效")?;
+                        ensure!(
+                            files.len() == local_indices.len(),
+                            "远端上传附件数量与输入不一致"
+                        );
+                        for (slot_idx, file_entry) in local_indices.into_iter().zip(files.iter()) {
+                            let handle = if let Some(h) =
+                                file_entry.get("handle").and_then(Value::as_str)
+                            {
+                                h.to_owned()
+                            } else {
+                                let p = field(file_entry, "path")?;
+                                extract_remote_upload_handle(p)?
+                            };
+                            slots[slot_idx] = Some(handle);
+                        }
+                    }
+                    let resolved: Vec<String> = slots.into_iter().flatten().collect();
+                    body["attachments"] = json!(resolved);
+                }
+                Ok(RewrittenPeerRpc::Forward {
+                    route: route.to_owned(),
+                    body,
+                })
+            }
+            _ => Ok(RewrittenPeerRpc::Forward {
+                route: route.to_owned(),
+                body,
+            }),
+        }
+    }
+
+    fn select_peer_transport(&self, peer_id: &str) -> SelectedTransport {
+        let local_pc_id = self
+            .local
+            .lock()
+            .expect("local identity lock poisoned")
+            .pc_id
+            .clone();
+        let inbound = self
+            .inbound_bidir
+            .lock()
+            .expect("inbound bidir lock poisoned")
+            .get(peer_id)
+            .cloned();
+        let outbound = self
+            .workers
+            .lock()
+            .expect("peer workers lock poisoned")
+            .get(peer_id)
+            .map(|w| {
+                let st = w.status.lock().expect("worker status lock poisoned");
+                (w.tx.clone(), st.link_mode, st.attempted)
+            });
+
+        let in_mode = inbound
+            .as_ref()
+            .map_or(PeerLinkMode::Offline, |e| e.link_mode);
+        let out_mode = outbound
+            .as_ref()
+            .map_or(PeerLinkMode::Offline, |(_, mode, _)| *mode);
+
+        let prefer_inbound = in_mode != PeerLinkMode::Offline
+            && (in_mode.rank() > out_mode.rank()
+                || (in_mode.rank() == out_mode.rank() && local_pc_id.as_str() > peer_id));
+        if prefer_inbound {
+            return SelectedTransport::Inbound(inbound.expect("inbound exists"));
+        }
+        if out_mode != PeerLinkMode::Offline {
+            let (tx, _, _) = outbound.expect("outbound exists");
+            return SelectedTransport::Outbound {
+                tx,
+                known_offline: false,
+            };
+        }
+        if let Some(entry) = inbound {
+            return SelectedTransport::Inbound(entry);
+        }
+        if let Some((tx, _, attempted)) = outbound {
+            return SelectedTransport::Outbound {
+                tx,
+                known_offline: attempted,
+            };
+        }
+        SelectedTransport::None
+    }
+
     pub(crate) async fn rpc(
         self: &Arc<Self>,
         peer_id: &str,
@@ -11,38 +530,20 @@ impl PeerPool {
     ) -> Result<Value> {
         ensure!(!self.is_shutdown(), "连接池已关闭");
         ensure!(valid_id(peer_id), "无效的远端节点 ID");
-        self.ensure_worker_for(peer_id).await?;
-        let cache_key = cache_key_for_read(route, &body);
-
-        let worker_info = self
-            .workers
-            .lock()
-            .expect("peer workers lock poisoned")
-            .get(peer_id)
-            .map(|w| {
-                let st = w.status.lock().expect("worker status lock poisoned");
-                (
-                    w.tx.clone(),
-                    st.attempted && st.link_mode == PeerLinkMode::Offline,
-                )
-            });
-        let Some((tx, known_offline)) = worker_info else {
-            ensure!(!self.is_shutdown(), "连接池已关闭");
-            if let Some(key) = &cache_key
-                && let Some(cached) = read_cached_offline_async(&self.st, peer_id, key).await
-            {
-                return Ok(cached);
-            }
-            bail!("未找到已配对的远端 PC: {peer_id}");
+        let (route, body) = match self.rewrite_peer_rpc(peer_id, route, body).await? {
+            RewrittenPeerRpc::Immediate(val) => return Ok(val),
+            RewrittenPeerRpc::Forward { route, body } => (route, body),
         };
-
-        if known_offline
-            && let Some(key) = &cache_key
-            && let Some(cached) = read_cached_offline_async(&self.st, peer_id, key).await
-        {
-            let _ = tx.try_send(WorkerCall::RefreshConfig);
-            return Ok(cached);
+        let route = route.as_str();
+        let has_inbound = self
+            .inbound_bidir
+            .lock()
+            .expect("inbound bidir lock poisoned")
+            .contains_key(peer_id);
+        if !has_inbound {
+            self.ensure_worker_for(peer_id).await?;
         }
+        let cache_key = cache_key_for_read(route, &body);
 
         let priority = if route == "/coordinator"
             && matches!(
@@ -54,35 +555,114 @@ impl PeerPool {
             PriorityClass::P1Interactive
         };
 
-        let call_id = random_hex(16)?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if tx
-            .send(WorkerCall::Json {
-                id: call_id,
-                route: route.to_owned(),
-                body,
-                priority,
-                reply: reply_tx,
-            })
-            .await
-            .is_err()
-        {
-            ensure!(!self.is_shutdown(), "连接池已关闭");
-            if let Some(key) = &cache_key
-                && let Some(cached) = read_cached_offline_async(&self.st, peer_id, key).await
-            {
-                return Ok(cached);
-            }
-            bail!("远端 PC 当前离线");
-        }
-
-        let rpc_timeout = if route == "/attachments/media" {
+        let rpc_timeout = if route.starts_with("/handoff/") {
+            HANDOFF_RPC_TIMEOUT
+        } else if route == "/attachments/media" {
             MEDIA_RPC_TIMEOUT
         } else {
             RPC_TIMEOUT
         };
-        match time::timeout(rpc_timeout, reply_rx).await {
-            Ok(Ok(Ok(val))) => {
+
+        let call_outcome = match self.select_peer_transport(peer_id) {
+            SelectedTransport::None => {
+                ensure!(!self.is_shutdown(), "连接池已关闭");
+                if let Some(key) = &cache_key
+                    && let Some(cached) = read_cached_offline_async(&self.st, peer_id, key).await
+                {
+                    return Ok(cached);
+                }
+                bail!("未找到已配对的远端 PC: {peer_id}");
+            }
+            SelectedTransport::Inbound(entry) => {
+                let call_id = random_hex(16)?;
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if entry
+                    .tx
+                    .send(ReverseCall::Json {
+                        conn: entry.conn,
+                        transcript: entry.transcript,
+                        id: call_id,
+                        route: route.to_owned(),
+                        body,
+                        priority,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    ensure!(!self.is_shutdown(), "连接池已关闭");
+                    if let Some(key) = &cache_key
+                        && let Some(cached) =
+                            read_cached_offline_async(&self.st, peer_id, key).await
+                    {
+                        return Ok(cached);
+                    }
+                    bail!("远端 PC 当前离线");
+                }
+                match time::timeout(rpc_timeout, reply_rx).await {
+                    Ok(Ok(Ok(ReverseReply::Json(val)))) => Ok(val),
+                    Ok(Ok(Ok(ReverseReply::Binary(payload)))) => {
+                        decode_binary_rpc_reply(&self.st, route == "/attachments/media", payload)
+                            .await
+                    }
+                    Ok(Ok(Err(err))) => Err(err),
+                    Ok(Err(_)) => {
+                        if self.is_shutdown() {
+                            Err(anyhow!("连接池已关闭"))
+                        } else {
+                            Err(anyhow!("远端 PC 连接已关闭"))
+                        }
+                    }
+                    Err(_) => Err(anyhow!("远端 PC 响应超时")),
+                }
+            }
+            SelectedTransport::Outbound { tx, known_offline } => {
+                if known_offline
+                    && let Some(key) = &cache_key
+                    && let Some(cached) = read_cached_offline_async(&self.st, peer_id, key).await
+                {
+                    let _ = tx.try_send(WorkerCall::RefreshConfig);
+                    return Ok(cached);
+                }
+                let call_id = random_hex(16)?;
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if tx
+                    .send(WorkerCall::Json {
+                        id: call_id,
+                        route: route.to_owned(),
+                        body,
+                        priority,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    ensure!(!self.is_shutdown(), "连接池已关闭");
+                    if let Some(key) = &cache_key
+                        && let Some(cached) =
+                            read_cached_offline_async(&self.st, peer_id, key).await
+                    {
+                        return Ok(cached);
+                    }
+                    bail!("远端 PC 当前离线");
+                }
+                match time::timeout(rpc_timeout, reply_rx).await {
+                    Ok(Ok(Ok(val))) => Ok(val),
+                    Ok(Ok(Err(err))) => Err(err),
+                    Ok(Err(_)) => {
+                        if self.is_shutdown() {
+                            Err(anyhow!("连接池已关闭"))
+                        } else {
+                            Err(anyhow!("远端 PC 连接已关闭"))
+                        }
+                    }
+                    Err(_) => Err(anyhow!("远端 PC 响应超时")),
+                }
+            }
+        };
+
+        match call_outcome {
+            Ok(val) => {
                 if !self.is_shutdown()
                     && let Some(key) = cache_key
                     && should_store_in_cache(route, &val)
@@ -97,7 +677,7 @@ impl PeerPool {
                 }
                 Ok(val)
             }
-            Ok(Ok(Err(err))) => {
+            Err(err) => {
                 if !self.is_shutdown()
                     && is_offline_transport_error(&err)
                     && let Some(key) = &cache_key
@@ -106,25 +686,6 @@ impl PeerPool {
                     return Ok(cached);
                 }
                 Err(err)
-            }
-            Ok(Err(_)) => {
-                if self.is_shutdown() {
-                    bail!("连接池已关闭");
-                }
-                if let Some(key) = &cache_key
-                    && let Some(cached) = read_cached_offline_async(&self.st, peer_id, key).await
-                {
-                    return Ok(cached);
-                }
-                bail!("远端 PC 连接已关闭")
-            }
-            Err(_) => {
-                if let Some(key) = &cache_key
-                    && let Some(cached) = read_cached_offline_async(&self.st, peer_id, key).await
-                {
-                    return Ok(cached);
-                }
-                bail!("远端 PC 响应超时")
             }
         }
     }
@@ -139,38 +700,67 @@ impl PeerPool {
         ensure!(!self.is_shutdown(), "连接池已关闭");
         ensure!(valid_id(peer_id), "无效的远端节点 ID");
         ensure!(meta.is_object(), "上传元数据格式无效");
-        self.ensure_worker_for(peer_id).await?;
-        let sender = self
-            .workers
+        let has_inbound = self
+            .inbound_bidir
             .lock()
-            .expect("peer workers lock poisoned")
-            .get(peer_id)
-            .map(|w| w.tx.clone())
-            .context("未找到已配对的远端 PC")?;
+            .expect("inbound bidir lock poisoned")
+            .contains_key(peer_id);
+        if !has_inbound {
+            self.ensure_worker_for(peer_id).await?;
+        }
         let call_id = random_hex(16)?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let upload_timeout = if bytes.len() > crate::uploads::MAX_FILE_BYTES
-            || route == "/attachments/upload"
-            || route.starts_with("/handoff/")
-        {
+        let upload_timeout = if route.starts_with("/handoff/") {
+            HANDOFF_RPC_TIMEOUT
+        } else if bytes.len() > crate::uploads::MAX_FILE_BYTES || route == "/attachments/upload" {
             MEDIA_RPC_TIMEOUT
         } else {
             RPC_TIMEOUT
         };
-        sender
-            .send(WorkerCall::BinaryUpload {
-                id: call_id,
-                route: route.to_owned(),
-                meta,
-                bytes,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| anyhow!("远端 PC 当前离线"))?;
-        time::timeout(upload_timeout, reply_rx)
-            .await
-            .context("远端 PC 上传超时")?
-            .context("远端 PC 连接已关闭")?
+        match self.select_peer_transport(peer_id) {
+            SelectedTransport::Inbound(entry) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                entry
+                    .tx
+                    .send(ReverseCall::BinaryUpload {
+                        conn: entry.conn,
+                        transcript: entry.transcript,
+                        id: call_id,
+                        route: route.to_owned(),
+                        meta,
+                        bytes,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| anyhow!("远端 PC 当前离线"))?;
+                let reply = time::timeout(upload_timeout, reply_rx)
+                    .await
+                    .context("远端 PC 上传超时")?
+                    .context("远端 PC 连接已关闭")??;
+                match reply {
+                    ReverseReply::Json(val) => Ok(val),
+                    ReverseReply::Binary(payload) => {
+                        decode_binary_rpc_reply(&self.st, false, payload).await
+                    }
+                }
+            }
+            SelectedTransport::Outbound { tx, .. } => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                tx.send(WorkerCall::BinaryUpload {
+                    id: call_id,
+                    route: route.to_owned(),
+                    meta,
+                    bytes,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| anyhow!("远端 PC 当前离线"))?;
+                time::timeout(upload_timeout, reply_rx)
+                    .await
+                    .context("远端 PC 上传超时")?
+                    .context("远端 PC 连接已关闭")?
+            }
+            SelectedTransport::None => bail!("未找到已配对的远端 PC"),
+        }
     }
 
     pub(crate) async fn upload_local_paths(self: &Arc<Self>, body: &Value) -> Result<Value> {
@@ -334,6 +924,7 @@ impl PeerPool {
 fn is_offline_transport_error(err: &anyhow::Error) -> bool {
     let text = err.to_string();
     text.contains("远端 PC 当前离线")
+        || text.contains("远端 PC 连接已关闭")
         || text.contains("远端 PC 响应超时")
         || text.contains("连接池已关闭")
 }

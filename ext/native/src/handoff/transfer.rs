@@ -1,27 +1,32 @@
 use super::{
-    git_bundle::{
-        RepoIdentity, create_incremental_bundle, ensure_repo_identity, find_target_repo,
-        list_local_tips, refresh_repo_identity, repo_has_commit, unbundle_into_repo,
+    export::{
+        ExportedSessionPackage, PACKAGE_DEFLATE_V2, PreparedMediaUpload, apply_uploaded_media_refs,
+        encode_session_package_payload, export_session_package, parse_receive_media_response,
+        read_prepared_media_bytes,
     },
-    hydration::truncate_exact_chars,
-    remap::{
-        remap_capsule_inline_refs, remap_inline_refs, remap_observation_source_ref, remap_sources,
-        remap_watermark,
+    git_bundle::{
+        RepoIdentity, create_incremental_bundle, ensure_listed_repo, ensure_listed_repo_in_db,
+        find_target_repo, list_local_tips, refresh_repo_identity, repo_has_commit,
+    },
+    import::{receive_bundle, receive_media, receive_session},
+    patch::{receive_patch, send_patch, send_patch_async},
+    reconcile::{
+        InFlightTransferGuard, extract_committed_receipt, finalize_outbound_transfer,
+        handoff_status, reconcile_transfers_async, reconcile_transfers_sync,
+        record_prepared_outbound_in_tx, rollback_outbound_transfer,
     },
 };
 use crate::{
-    project::{self, git},
     repo,
-    state::{State, field, id, now, rows},
+    state::{State, field, id, rows},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    fs,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -151,7 +156,7 @@ impl PeerTransport for OfflinePeerTransport {
     }
 }
 
-fn target_peer_id(b: &Value) -> Result<&str> {
+pub(super) fn target_peer_id(b: &Value) -> Result<&str> {
     b.get("targetPcId")
         .and_then(Value::as_str)
         .or_else(|| b.get("peerPcId").and_then(Value::as_str))
@@ -230,765 +235,6 @@ fn negotiate(st: &State, b: &Value) -> Result<Value> {
     )
 }
 
-struct HandoffMediaBlobGuard<'a> {
-    st: &'a State,
-    blobs: Vec<String>,
-    disarmed: bool,
-}
-
-impl<'a> HandoffMediaBlobGuard<'a> {
-    fn new(st: &'a State) -> Self {
-        Self {
-            st,
-            blobs: Vec::new(),
-            disarmed: false,
-        }
-    }
-
-    fn track(&mut self, pointer: String) {
-        if crate::uploads::parse_disk_blob_name(&pointer).is_some()
-            && !self.blobs.contains(&pointer)
-        {
-            self.blobs.push(pointer);
-        }
-    }
-
-    fn track_package_refs(&mut self, pkg: &Value) {
-        for key in ["messageFiles", "nativeQueuedFiles"] {
-            for entry in pkg.get(key).and_then(Value::as_array).into_iter().flatten() {
-                if entry["storage"].as_str() == Some("disk-blob-ref")
-                    && let Some(pointer) = entry["blob"].as_str()
-                {
-                    self.track(pointer.to_owned());
-                }
-            }
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.disarmed = true;
-    }
-}
-
-impl Drop for HandoffMediaBlobGuard<'_> {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            for blob in &self.blobs {
-                let referenced = self
-                    .st
-                    .read_snapshot(|db| {
-                        Ok(db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM message_files WHERE content = ?1)
-                             OR EXISTS(SELECT 1 FROM native_queued_files WHERE content = ?1)",
-                            [blob],
-                            |r| r.get::<_, bool>(0),
-                        )?)
-                    })
-                    .unwrap_or(true);
-                if !referenced {
-                    crate::uploads::remove_disk_blob(self.st, blob);
-                }
-            }
-        }
-    }
-}
-
-pub(super) struct PreparedMediaUpload {
-    pub token: String,
-    pub name: String,
-    pub mime: String,
-    pub source_path: PathBuf,
-}
-
-pub(super) struct ExportedSessionPackage {
-    pub package: Value,
-    pub wants: Vec<String>,
-    pub prev_state: String,
-    pub media_uploads: Vec<PreparedMediaUpload>,
-}
-
-#[derive(Default)]
-struct MediaUploadCollector {
-    uploads: Vec<PreparedMediaUpload>,
-    token_by_source: HashMap<PathBuf, String>,
-}
-
-impl MediaUploadCollector {
-    fn register(&mut self, source_path: PathBuf, name: String, mime: String) -> String {
-        let dedup_key = crate::files::canonicalize_local_path(&source_path)
-            .unwrap_or_else(|_| source_path.clone());
-        if let Some(existing) = self.token_by_source.get(&dedup_key) {
-            return existing.clone();
-        }
-        let token = format!("media-{}", self.uploads.len() + 1);
-        self.token_by_source.insert(dedup_key, token.clone());
-        self.uploads.push(PreparedMediaUpload {
-            token: token.clone(),
-            name,
-            mime,
-            source_path,
-        });
-        token
-    }
-}
-
-fn export_stored_file_entry(
-    st: &State,
-    file_id: &Value,
-    index_key: &str,
-    idx: usize,
-    name: &str,
-    mime: &str,
-    content: &str,
-    media_uploads: &mut MediaUploadCollector,
-) -> Option<Value> {
-    if crate::uploads::parse_disk_blob_name(content).is_some() {
-        let path = crate::uploads::disk_blob_path(st, content).ok()?;
-        let meta = fs::metadata(&path).ok()?;
-        if !meta.is_file()
-            || meta.len() == 0
-            || meta.len() > crate::uploads::MAX_MEDIA_FILE_BYTES as u64
-        {
-            return None;
-        }
-        let verified_mime = crate::files::validate_media_file(&path, Path::new(name))
-            .or_else(|_| crate::files::validate_media_file(&path, &path))
-            .ok()?;
-        let upload_name = if crate::files::media_mime(Path::new(name)) == Some(verified_mime) {
-            name.to_owned()
-        } else {
-            let ext = crate::files::canonical_media_ext(&path, verified_mime);
-            format!("media.{ext}")
-        };
-        let token = media_uploads.register(path, upload_name, verified_mime.to_owned());
-        let entry_mime = if crate::uploads::is_media_mime(mime) {
-            mime
-        } else {
-            verified_mime
-        };
-        return Some(json!({
-            "id": file_id,
-            index_key: idx,
-            "name": name,
-            "mime": entry_mime,
-            "storage": "handoff-media",
-            "mediaToken": token,
-        }));
-    }
-    Some(json!({
-        "id": file_id,
-        index_key: idx,
-        "name": name,
-        "mime": mime,
-        "content": content,
-    }))
-}
-
-fn prepare_local_media_file(path_obj: &Path) -> Option<(String, i64)> {
-    let meta = fs::metadata(path_obj).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > crate::uploads::MAX_MEDIA_FILE_BYTES as u64
-    {
-        return None;
-    }
-    let verified_mime = crate::files::validate_media_file(path_obj, path_obj).ok()?;
-    let byte_len = i64::try_from(meta.len()).ok()?;
-    Some((verified_mime.to_owned(), byte_len))
-}
-
-fn read_prepared_media_bytes(item: &PreparedMediaUpload) -> Result<Vec<u8>> {
-    let meta = fs::metadata(&item.source_path)
-        .with_context(|| format!("无法读取待迁移媒体文件 {}", item.name))?;
-    ensure!(meta.is_file(), "待迁移媒体不是普通文件: {}", item.name);
-    ensure!(
-        meta.len() > 0 && meta.len() <= crate::uploads::MAX_MEDIA_FILE_BYTES as u64,
-        "待迁移媒体大小超出限制: {}",
-        item.name
-    );
-    let bytes = fs::read(&item.source_path)
-        .with_context(|| format!("读取待迁移媒体失败 {}", item.name))?;
-    ensure!(
-        !bytes.is_empty() && bytes.len() <= crate::uploads::MAX_MEDIA_FILE_BYTES,
-        "待迁移媒体大小超出限制: {}",
-        item.name
-    );
-    Ok(bytes)
-}
-
-fn parse_receive_media_response(resp: &Value, name: &str) -> Result<String> {
-    ensure!(resp["ok"] == true, "目标电脑未确认接收媒体附件: {name}");
-    let blob = field(resp, "blob")?;
-    ensure!(
-        crate::uploads::parse_disk_blob_name(blob).is_some(),
-        "目标电脑返回的媒体存储标识无效: {name}"
-    );
-    Ok(blob.to_owned())
-}
-
-fn apply_uploaded_media_refs(
-    package: &mut Value,
-    uploaded: &HashMap<String, String>,
-) -> Result<()> {
-    for key in ["messageFiles", "nativeQueuedFiles"] {
-        let Some(entries) = package.get_mut(key).and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for entry in entries {
-            if entry["storage"].as_str() != Some("handoff-media") {
-                continue;
-            }
-            let token = entry["mediaToken"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .context("迁移媒体条目缺少 mediaToken")?;
-            let blob = uploaded
-                .get(token)
-                .with_context(|| format!("缺少已上传媒体映射: {token}"))?;
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert("storage".into(), json!("disk-blob-ref"));
-                obj.insert("blob".into(), json!(blob));
-                obj.remove("mediaToken");
-                obj.remove("content");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn materialize_imported_file_content(
-    st: &State,
-    entry: &Value,
-    name: &str,
-    mime: &str,
-    blob_guard: &mut HandoffMediaBlobGuard<'_>,
-) -> Result<Option<String>> {
-    match entry["storage"].as_str() {
-        Some("disk-blob-ref") => {
-            let pointer = entry["blob"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .context("迁移媒体附件缺少 blob 引用")?;
-            ensure!(
-                crate::uploads::parse_disk_blob_name(pointer).is_some(),
-                "迁移媒体附件存储标识无效"
-            );
-            let _ = crate::uploads::disk_blob_path(st, pointer)
-                .with_context(|| format!("迁移媒体附件不存在: {name}"))?;
-            blob_guard.track(pointer.to_owned());
-            return Ok(Some(pointer.to_owned()));
-        }
-        Some("handoff-media") => {
-            bail!("迁移媒体附件尚未完成上传: {name}");
-        }
-        Some("disk-blob") => {
-            let raw_content = entry["content"].as_str().unwrap_or("");
-            let bytes = STANDARD
-                .decode(raw_content)
-                .context("迁移媒体附件解码失败")?;
-            let (pointer, _, _) =
-                crate::uploads::persist_media_bytes(st, &bytes, Path::new(name))?;
-            blob_guard.track(pointer.clone());
-            return Ok(Some(pointer));
-        }
-        _ => {}
-    }
-    let raw_content = entry["content"].as_str().unwrap_or("");
-    if crate::uploads::parse_disk_blob_name(raw_content).is_some() {
-        return Ok(crate::uploads::disk_blob_path(st, raw_content)
-            .ok()
-            .map(|_| raw_content.to_owned()));
-    }
-    if crate::uploads::is_media_mime(mime) && !raw_content.is_empty() {
-        let bytes = STANDARD
-            .decode(raw_content)
-            .context("迁移媒体附件解码失败")?;
-        let (pointer, _, _) = crate::uploads::persist_media_bytes(st, &bytes, Path::new(name))?;
-        blob_guard.track(pointer.clone());
-        return Ok(Some(pointer));
-    }
-    Ok(Some(raw_content.to_owned()))
-}
-
-fn backfill_worker_metering_event(
-    parsed: &mut Value,
-    run_provider: Option<&str>,
-    run_model: Option<&str>,
-) -> bool {
-    let mut changed = false;
-    let has_provider = parsed
-        .get("provider")
-        .and_then(Value::as_str)
-        .is_some_and(|p| !p.trim().is_empty());
-    if !has_provider && let Some(provider) = run_provider {
-        parsed["provider"] = json!(provider);
-        changed = true;
-    }
-    let provider = parsed
-        .get("provider")
-        .and_then(Value::as_str)
-        .filter(|p| !p.trim().is_empty())
-        .or(run_provider);
-    let default_field = match (parsed["kind"].as_str(), provider) {
-        (Some("usage"), Some("codex")) if parsed["tokenSource"].is_null() => Some((
-            "tokenSource",
-            if parsed["usageSnapshot"] == true {
-                "thread_delta_snapshot"
-            } else {
-                "thread_delta"
-            },
-        )),
-        (Some("usage"), Some("antigravity")) if parsed["tokenSource"].is_null() => {
-            Some(("tokenSource", "response"))
-        }
-        (Some("context_usage"), Some("codex"))
-            if parsed
-                .get("source")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty()) =>
-        {
-            Some(("source", "estimated"))
-        }
-        (Some("context_usage"), Some("antigravity"))
-            if parsed
-                .get("source")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty()) =>
-        {
-            Some(("source", "reported"))
-        }
-        _ => None,
-    };
-    if let Some((key, value)) = default_field {
-        parsed[key] = json!(value);
-        changed = true;
-    }
-    if let Some(model) = crate::process::trim_explicit_model(run_model)
-        && crate::process::trim_explicit_model(parsed.get("model").and_then(Value::as_str))
-            .is_none()
-    {
-        parsed["model"] = json!(model);
-        changed = true;
-    }
-    changed
-}
-
-pub(super) fn export_session_package(
-    st: &State,
-    root: &str,
-    requirement: &str,
-) -> Result<ExportedSessionPackage> {
-    st.read(|db| {
-        let r = repo::session(db, requirement)?;
-        ensure!(r["root"] == root, "会话不属于此仓库");
-        let prev_state = field(&r, "state")?.to_owned();
-        ensure!(
-            !matches!(
-                prev_state.as_str(),
-                "deleting" | "delivering" | "handing_off" | "handed_off"
-            ),
-            "当前会话状态 ({prev_state}) 不可迁移"
-        );
-        let mut wants = Vec::new();
-        if let Some(base) = r["base"].as_str().filter(|s| !s.is_empty()) {
-            wants.push(base.to_owned());
-        }
-        if let Some(cand) = r["candidate"].as_str().filter(|s| !s.is_empty()) {
-            wants.push(cand.to_owned());
-        }
-        let mut messages = rows(
-            db,
-            "SELECT id,role,content,attachments,discussion,author_device,author_name,target_task_id,delivery_status,task_instruction,created_at,analysis_duration_ms,
-                    analysis_steps AS 'analysis_steps:json',delivery_attempt,correction AS 'correction:json',interrupted
-             FROM messages WHERE requirement=? ORDER BY id ASC",
-            [requirement],
-        )?;
-        let mut msg_id_to_idx: HashMap<i64, usize> = HashMap::with_capacity(messages.len());
-        for (msg_idx, msg) in messages.iter().enumerate() {
-            let msg_id = msg["id"].as_i64().context("缺少消息 ID")?;
-            msg_id_to_idx.insert(msg_id, msg_idx);
-        }
-        let all_files = rows(
-            db,
-            "SELECT mf.id,mf.message,mf.name,mf.mime,mf.content
-             FROM message_files mf JOIN messages m ON m.id=mf.message
-             WHERE m.requirement=? ORDER BY m.id ASC, mf.rowid ASC",
-            [requirement],
-        )?;
-        let mut media_uploads = MediaUploadCollector::default();
-        let mut message_files = Vec::with_capacity(all_files.len());
-        for f in all_files {
-            if let Some(mid) = f["message"].as_i64()
-                && let Some(&msg_idx) = msg_id_to_idx.get(&mid)
-                && let Some(entry) = export_stored_file_entry(
-                    st,
-                    &f["id"],
-                    "messageIndex",
-                    msg_idx,
-                    f["name"].as_str().unwrap_or("attachment"),
-                    f["mime"].as_str().unwrap_or(""),
-                    f["content"].as_str().unwrap_or(""),
-                    &mut media_uploads,
-                )
-            {
-                message_files.push(entry);
-            }
-        }
-        for (msg_idx, msg) in messages.iter_mut().enumerate() {
-            // Convert any local-path attachments into portable message_files entries.
-            if let Some(raw_att) = msg["attachments"].as_str()
-                && let Ok(mut parsed) = serde_json::from_str::<Vec<Value>>(raw_att)
-            {
-                let mut rewritten = false;
-                for item in &mut parsed {
-                    let Some(p) = item["path"].as_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    if p.starts_with("repo-file:") {
-                        continue;
-                    }
-                    let path_obj = Path::new(&p);
-                    if !path_obj.is_absolute() || !path_obj.is_file() {
-                        continue;
-                    }
-                    if crate::files::media_mime(path_obj).is_some() {
-                        if let Some((mime, byte_len)) = prepare_local_media_file(path_obj) {
-                            let fid = id();
-                            let name = item["name"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    path_obj
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .map(str::to_owned)
-                                })
-                                .unwrap_or_else(|| "attachment".into());
-                            let upload_name = if crate::files::media_mime(Path::new(&name))
-                                == Some(mime.as_str())
-                            {
-                                name.clone()
-                            } else {
-                                let ext = crate::files::canonical_media_ext(path_obj, &mime);
-                                format!("media.{ext}")
-                            };
-                            let token = media_uploads.register(
-                                path_obj.to_path_buf(),
-                                upload_name,
-                                mime.clone(),
-                            );
-                            message_files.push(json!({
-                                "id": fid,
-                                "messageIndex": msg_idx,
-                                "name": name,
-                                "mime": mime,
-                                "storage": "handoff-media",
-                                "mediaToken": token,
-                            }));
-                            item["path"] = json!(format!("repo-file:{fid}"));
-                            item["mime"] = json!(mime);
-                            item["bytes"] = json!(byte_len);
-                            rewritten = true;
-                        }
-                    } else if let Ok((encoded, mime, _)) = crate::files::content(path_obj) {
-                        let fid = id();
-                        let name = item["name"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| "attachment".into());
-                        message_files.push(json!({
-                            "id": fid,
-                            "messageIndex": msg_idx,
-                            "name": name,
-                            "mime": mime,
-                            "content": encoded,
-                        }));
-                        item["path"] = json!(format!("repo-file:{fid}"));
-                        rewritten = true;
-                    }
-                }
-                if rewritten {
-                    msg["attachments"] = json!(serde_json::to_string(&parsed)?);
-                }
-            }
-        }
-        let mut native_queued_messages = rows(
-            db,
-            "SELECT id,content,attachments,author_device,author_name,target_task_id,created_at
-             FROM native_queued_messages WHERE requirement=? ORDER BY id ASC",
-            [requirement],
-        )?;
-        let mut queue_id_to_idx: HashMap<i64, usize> =
-            HashMap::with_capacity(native_queued_messages.len());
-        for (queue_idx, queued) in native_queued_messages.iter().enumerate() {
-            let queue_id = queued["id"].as_i64().context("缺少排队消息 ID")?;
-            queue_id_to_idx.insert(queue_id, queue_idx);
-        }
-        let all_queued_files = rows(
-            db,
-            "SELECT qf.id,qf.queue_id,qf.name,qf.mime,qf.content
-             FROM native_queued_files qf JOIN native_queued_messages q ON q.id=qf.queue_id
-             WHERE q.requirement=? ORDER BY q.id ASC, qf.rowid ASC",
-            [requirement],
-        )?;
-        let mut native_queued_files = Vec::with_capacity(all_queued_files.len());
-        for f in all_queued_files {
-            if let Some(qid) = f["queue_id"].as_i64()
-                && let Some(&queue_idx) = queue_id_to_idx.get(&qid)
-                && let Some(entry) = export_stored_file_entry(
-                    st,
-                    &f["id"],
-                    "queueIndex",
-                    queue_idx,
-                    f["name"].as_str().unwrap_or("attachment"),
-                    f["mime"].as_str().unwrap_or(""),
-                    f["content"].as_str().unwrap_or(""),
-                    &mut media_uploads,
-                )
-            {
-                native_queued_files.push(entry);
-            }
-        }
-        for (queue_idx, queued) in native_queued_messages.iter_mut().enumerate() {
-            // Convert any local-path attachments into portable native_queued_files entries.
-            if let Some(raw_att) = queued["attachments"].as_str()
-                && let Ok(mut parsed) = serde_json::from_str::<Vec<Value>>(raw_att)
-            {
-                let mut rewritten = false;
-                for item in &mut parsed {
-                    let Some(p) = item["path"].as_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    if p.starts_with("repo-file:") {
-                        continue;
-                    }
-                    let path_obj = Path::new(&p);
-                    if !path_obj.is_absolute() || !path_obj.is_file() {
-                        continue;
-                    }
-                    if crate::files::media_mime(path_obj).is_some() {
-                        if let Some((stored_mime, byte_len)) = prepare_local_media_file(path_obj) {
-                            let fid = id();
-                            let name = item["name"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    path_obj
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .map(str::to_owned)
-                                })
-                                .unwrap_or_else(|| "attachment".into());
-                            let upload_name = if crate::files::media_mime(Path::new(&name))
-                                == Some(stored_mime.as_str())
-                            {
-                                name.clone()
-                            } else {
-                                let ext =
-                                    crate::files::canonical_media_ext(path_obj, &stored_mime);
-                                format!("media.{ext}")
-                            };
-                            let token = media_uploads.register(
-                                path_obj.to_path_buf(),
-                                upload_name,
-                                stored_mime.clone(),
-                            );
-                            native_queued_files.push(json!({
-                                "id": fid,
-                                "queueIndex": queue_idx,
-                                "name": name,
-                                "mime": stored_mime,
-                                "storage": "handoff-media",
-                                "mediaToken": token,
-                            }));
-                            item["path"] = json!(format!("repo-file:{fid}"));
-                            item["mime"] = json!(stored_mime);
-                            item["bytes"] = json!(byte_len);
-                            rewritten = true;
-                        }
-                    } else if let Ok((encoded, mime, _)) = crate::files::content(path_obj) {
-                        let fid = id();
-                        let name = item["name"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                path_obj
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .map(str::to_owned)
-                            })
-                            .unwrap_or_else(|| "attachment".into());
-                        let stored_mime = if !mime.is_empty() {
-                            mime
-                        } else {
-                            item["mime"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("text/plain")
-                                .to_owned()
-                        };
-                        native_queued_files.push(json!({
-                            "id": fid,
-                            "queueIndex": queue_idx,
-                            "name": name,
-                            "mime": stored_mime,
-                            "content": encoded,
-                        }));
-                        item["path"] = json!(format!("repo-file:{fid}"));
-                        item["mime"] = json!(stored_mime);
-                        if item.get("bytes").is_none_or(Value::is_null)
-                            && let Ok(bytes) =
-                                crate::uploads::message_file_bytes(&stored_mime, &encoded)
-                        {
-                            item["bytes"] = json!(bytes);
-                        }
-                        rewritten = true;
-                    }
-                }
-                if rewritten {
-                    queued["attachments"] = json!(serde_json::to_string(&parsed)?);
-                }
-            }
-        }
-        let tasks = rows(
-            db,
-            "SELECT id,source,plan_key,definition,ordinal,state,enabled,stage,artifact,error,created_at,fresh_session
-             FROM tasks WHERE requirement=? ORDER BY rowid ASC",
-            [requirement],
-        )?;
-        for t in &tasks {
-            if t["enabled"] == 1
-                && let Some(art) = t["artifact"].as_str().filter(|s| !s.is_empty())
-            {
-                wants.push(art.to_owned());
-            }
-        }
-        let timeline: Vec<Value> = {
-            let mut stmt = db.prepare_cached(
-                "SELECT e.id,e.task,e.attempt,e.at,
-                        CASE WHEN e.task IS NULL AND e.event->>'$.kind' IN ('coordinator_call','turn_status')
-                             THEN json_remove(e.event,'$.thread','$.turnId')
-                             ELSE e.event END AS event,
-                        (e.task IS NOT NULL AND e.event->>'$.kind' IN ('usage','context_usage')) AS is_metering,
-                        r.provider AS run_provider,
-                        r.session_model AS run_model
-                 FROM timeline e
-                 LEFT JOIN task_runs r
-                        ON e.task IS NOT NULL
-                       AND e.event->>'$.kind' IN ('usage','context_usage')
-                       AND r.attempt=e.attempt
-                       AND r.task=e.task
-                 WHERE e.requirement=? AND coalesce(json_extract(e.event,'$.kind'),'') NOT IN ('acp','thread')
-                 ORDER BY e.id ASC",
-            )?;
-            let mut query = stmt.query([requirement])?;
-            let mut out = Vec::new();
-            while let Some(row) = query.next()? {
-                let id: i64 = row.get(0)?;
-                let task: Option<String> = row.get(1)?;
-                let attempt: Option<String> = row.get(2)?;
-                let at: i64 = row.get(3)?;
-                let mut event: Option<String> = row.get(4)?;
-                let is_metering: bool = row.get(5)?;
-                if is_metering
-                    && let Some(raw_event) = event.as_deref()
-                    && let Ok(mut parsed) = serde_json::from_str::<Value>(raw_event)
-                {
-                    let run_provider: Option<String> = row.get(6)?;
-                    let run_model: Option<String> = row.get(7)?;
-                    if backfill_worker_metering_event(
-                        &mut parsed,
-                        run_provider.as_deref(),
-                        run_model.as_deref(),
-                    ) && let Ok(encoded) = serde_json::to_string(&parsed)
-                    {
-                        event = Some(encoded);
-                    }
-                }
-                out.push(json!({
-                    "id": id,
-                    "task": task,
-                    "attempt": attempt,
-                    "at": at,
-                    "event": event,
-                }));
-            }
-            out
-        };
-        let candidate_reviews = rows(
-            db,
-            "SELECT version,rev,base,candidate,status,summary,findings,error,step,started_at,finished_at,submission
-             FROM candidate_reviews WHERE requirement=?",
-            [requirement],
-        )?;
-        let board_posts = repo::board::list_all_posts(db, requirement)?;
-        let board_post_files = repo::board::attachments::load_session_files(db, requirement)?;
-        let repo_memories = repo::memory::list(
-            db,
-            root,
-            &repo::memory::RepoMemoryQuery {
-                statuses: vec![repo::memory::RepoMemoryStatus::Active],
-                limit: Some(repo::memory::MAX_LIST_LIMIT),
-                ..Default::default()
-            },
-        )?;
-        let session_capsule = repo::capsule::load_capsule(db, requirement)?;
-        let session_observations = repo::capsule::load_active_observations(db, requirement)?;
-        let canvases = repo::canvas::export_session_canvases(db, requirement)?;
-        let pet_snapshot = repo::pet::export_pet_snapshot(db, root)?;
-
-        // Map task.source old message ID to messageIndex so foreign keys remap cleanly.
-        let mapped_tasks: Vec<Value> = tasks
-            .into_iter()
-            .map(|mut t| {
-                let source_idx = t["source"]
-                    .as_i64()
-                    .and_then(|sid| msg_id_to_idx.get(&sid).copied());
-                t["sourceIndex"] = json!(source_idx);
-                t
-            })
-            .collect();
-
-        let normalized_state = match prev_state.as_str() {
-            "running" | "building" | "handing_off" => {
-                if r["candidate"].is_string() {
-                    "artifact_ready"
-                } else {
-                    "stopped"
-                }
-            }
-            other => other,
-        };
-        let mut exported_session = r.clone();
-        exported_session["state"] = json!(normalized_state);
-
-        let pkg = json!({
-            "session": exported_session,
-            "messages": messages,
-            "messageFiles": message_files,
-            "nativeQueuedMessages": native_queued_messages,
-            "nativeQueuedFiles": native_queued_files,
-            "tasks": mapped_tasks,
-            "timeline": timeline,
-            "candidateReviews": candidate_reviews,
-            "boardPosts": board_posts,
-            "boardPostFiles": board_post_files,
-            "repoMemories": repo_memories,
-            "sessionCapsule": session_capsule,
-            "sessionObservations": session_observations,
-            "canvases": canvases,
-            "petSnapshot": pet_snapshot,
-        });
-        Ok(ExportedSessionPackage {
-            package: pkg,
-            wants,
-            prev_state,
-            media_uploads: media_uploads.uploads,
-        })
-    })
-}
-
 struct TransferRequest {
     requirement: String,
     target_pc_id: String,
@@ -1007,18 +253,21 @@ impl TransferRequest {
                 .get("targetRoot")
                 .or_else(|| b.get("remoteRoot"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             explicit_root: b
                 .get("root")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned),
         })
     }
 }
 
 struct PreparedTransfer {
+    transfer_id: String,
     requirement: String,
     target_pc_id: String,
     run_verify: bool,
@@ -1033,7 +282,11 @@ struct PreparedTransfer {
     preferred_root: Option<String>,
 }
 
-fn prepare_transfer_session(st: &Arc<State>, req: TransferRequest) -> Result<PreparedTransfer> {
+fn prepare_transfer_session(
+    st: &Arc<State>,
+    req: TransferRequest,
+    transfer_id: String,
+) -> Result<PreparedTransfer> {
     let root = match req.explicit_root {
         Some(r) => r,
         None => st.read(|db| {
@@ -1077,11 +330,20 @@ fn prepare_transfer_session(st: &Arc<State>, req: TransferRequest) -> Result<Pre
             "UPDATE sessions SET state='handing_off',analyzing=0,analysis=NULL,analysis_started_at=NULL WHERE id=?",
             [&req.requirement],
         )?;
+        record_prepared_outbound_in_tx(
+            db,
+            &transfer_id,
+            &req.requirement,
+            &root,
+            &req.target_pc_id,
+            &prev_state,
+        )?;
         Ok(())
     })?;
 
     // Drop session gate immediately; DB state `handing_off` enforces single-writer exclusion across network I/O.
     Ok(PreparedTransfer {
+        transfer_id,
         requirement: req.requirement,
         target_pc_id: req.target_pc_id,
         run_verify: req.run_verify,
@@ -1123,115 +385,82 @@ fn parse_negotiate_response(neg: &Value) -> Result<(String, Vec<String>)> {
     Ok((target_root, peer_haves))
 }
 
-fn receive_session_meta(prepared: &mut PreparedTransfer, target_root: &str) -> Value {
-    let package = std::mem::take(&mut prepared.package);
+fn receive_bundle_meta(prepared: &PreparedTransfer, target_root: &str) -> Value {
+    let branch = prepared.package["session"]["branch"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    let base = prepared.package["session"]["base"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    let mut meta = json!({
+        "transferId": prepared.transfer_id,
+        "targetRoot": target_root,
+    });
+    if let Some(b) = branch {
+        meta["branch"] = json!(b);
+    }
+    if let Some(b) = base {
+        meta["base"] = json!(b);
+    }
+    meta
+}
+
+fn receive_session_v2_meta(
+    prepared: &PreparedTransfer,
+    target_root: &str,
+    package_compressed: bool,
+) -> Value {
     json!({
+        "transferId": prepared.transfer_id,
         "sourcePcId": prepared.local_pc_id,
         "sourcePcName": prepared.local_pc_name,
         "targetRoot": target_root,
         "runVerify": prepared.run_verify,
-        "package": package,
+        "payloadFormat": PACKAGE_DEFLATE_V2,
+        "packageCompressed": package_compressed,
+        "bundlePreloaded": true,
     })
 }
 
-fn finalize_transfer_session(
-    st: &Arc<State>,
-    prepared: &PreparedTransfer,
-    receipt: Value,
-) -> Result<Value> {
-    let gate = st.gate("session", &prepared.requirement);
-    let _guard = gate.lock().expect("session lock poisoned");
-    let current_state = st.read(|db| {
-        Ok(db
-            .query_row(
-                "SELECT state FROM sessions WHERE id=?",
-                [&prepared.requirement],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?)
-    })?;
-    ensure!(
-        current_state.as_deref() == Some("handing_off"),
-        "会话迁移终态提交失败：当前状态已变为 {}",
-        current_state.as_deref().unwrap_or("已删除")
-    );
-    let target_root = receipt["targetRoot"].as_str().unwrap_or("").to_owned();
-    let removed = st.write(&prepared.root, |db| {
-        let changed = db.execute(
-            "UPDATE sessions SET state='handed_off',handoff_to_pc=?,analyzing=0,analysis=NULL,analysis_started_at=NULL,candidate_run=NULL,dir=NULL WHERE id=? AND state='handing_off'",
-            params![prepared.target_pc_id, prepared.requirement],
-        )?;
-        ensure!(
-            changed == 1,
-            "会话迁移终态提交失败：会话状态不再为 handing_off"
-        );
-        repo::log(
-            db,
-            &prepared.requirement,
-            None,
-            None,
-            &json!({
-                "kind": "handoff",
-                "direction": "outbound",
-                "targetPcId": prepared.target_pc_id,
-                "targetRoot": target_root,
-            }),
-        )?;
-        db.execute(
-            "DELETE FROM board_cursors WHERE requirement=?",
-            [&prepared.requirement],
-        )?;
-        db.execute(
-            "DELETE FROM native_queued_messages WHERE requirement=?",
-            [&prepared.requirement],
-        )?;
-        repo::coordinator::storage::reset_for_handoff(db, &prepared.requirement)
-    })?;
-    let _ = repo::cleanup_delivery(st, &prepared.root, &prepared.requirement, None);
-    drop(_guard);
-    repo::coordinator::cleanup(st, removed);
-    st.notify("attention");
-    Ok(json!({
-        "ok": true,
-        "requirement": prepared.requirement,
-        "targetPcId": prepared.target_pc_id,
-        "targetRoot": target_root,
-        "state": "handed_off",
-        "receipt": receipt,
-    }))
-}
-
-fn rollback_transfer_session(st: &State, prepared: &PreparedTransfer) {
-    let gate = st.gate("session", &prepared.requirement);
-    let _guard = gate.lock().expect("session lock poisoned");
-    let _ = st.write(&prepared.root, |db| {
-        db.execute(
-            "UPDATE sessions SET state=? WHERE id=? AND state='handing_off'",
-            params![prepared.prev_state, prepared.requirement],
-        )?;
-        Ok(())
-    });
+enum TransferStageOutcome {
+    Committed(Value),
+    FailedBeforeSubmit(anyhow::Error),
+    UncertainAfterSubmit {
+        target_root: String,
+        send_err: anyhow::Error,
+    },
 }
 
 pub(crate) async fn transfer_session_async(st: &Arc<State>, b: &Value) -> Result<Value> {
     let req = TransferRequest::parse(b)?;
+    let transfer_id = id();
+    let _in_flight = InFlightTransferGuard::acquire(&transfer_id);
+
     let st_prepare = Arc::clone(st);
+    let tid_prepare = transfer_id.clone();
     let mut prepared =
-        tokio::task::spawn_blocking(move || prepare_transfer_session(&st_prepare, req))
+        tokio::task::spawn_blocking(move || prepare_transfer_session(&st_prepare, req, tid_prepare))
             .await
             .context("准备会话迁移线程异常退出")??;
 
     let transport = st.peer_transport();
-    let result: Result<Value> = async {
-        let neg = transport
+    let stage = async {
+        let neg = match transport
             .peer_rpc_async(
                 st,
                 &prepared.target_pc_id,
                 "/handoff/negotiate",
                 negotiate_body(&prepared),
             )
-            .await?;
-        let (target_root, peer_haves) = parse_negotiate_response(&neg)?;
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+        };
+        let (target_root, peer_haves) = match parse_negotiate_response(&neg) {
+            Ok(v) => v,
+            Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+        };
 
         let media_uploads = std::mem::take(&mut prepared.media_uploads);
         if !media_uploads.is_empty() {
@@ -1243,11 +472,17 @@ pub(crate) async fn transfer_session_async(st: &Arc<State>, b: &Value) -> Result
                 });
                 let media_name = item.name.clone();
                 let token = item.token.clone();
-                let raw_bytes =
-                    tokio::task::spawn_blocking(move || read_prepared_media_bytes(&item))
-                        .await
-                        .context("读取待迁移媒体线程异常退出")??;
-                let resp = transport
+                let raw_bytes = match tokio::task::spawn_blocking(move || {
+                    read_prepared_media_bytes(&item)
+                })
+                .await
+                .context("读取待迁移媒体线程异常退出")
+                .and_then(|res| res)
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+                };
+                let resp = match transport
                     .peer_upload_async(
                         st,
                         &prepared.target_pc_id,
@@ -1255,69 +490,202 @@ pub(crate) async fn transfer_session_async(st: &Arc<State>, b: &Value) -> Result
                         media_meta,
                         raw_bytes,
                     )
-                    .await?;
-                let blob = parse_receive_media_response(&resp, &media_name)?;
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+                };
+                let blob = match parse_receive_media_response(&resp, &media_name) {
+                    Ok(b) => b,
+                    Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+                };
                 uploaded_blobs.insert(token, blob);
             }
-            apply_uploaded_media_refs(&mut prepared.package, &uploaded_blobs)?;
+            if let Err(err) = apply_uploaded_media_refs(&mut prepared.package, &uploaded_blobs) {
+                return TransferStageOutcome::FailedBeforeSubmit(err);
+            }
         }
 
         let bundle_root = PathBuf::from(&prepared.root);
         let bundle_wants = prepared.wants.clone();
-        let bundle_bytes = tokio::task::spawn_blocking(move || {
+        let bundle_bytes = match tokio::task::spawn_blocking(move || {
             create_incremental_bundle(&bundle_root, &bundle_wants, &peer_haves)
         })
         .await
-        .context("生成会话迁移增量包线程异常退出")??;
+        .context("生成会话迁移增量包线程异常退出")
+        .and_then(|res| res)
+        {
+            Ok(bytes) => bytes,
+            Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+        };
 
-        let meta = receive_session_meta(&mut prepared, &target_root);
-        let receipt = transport
+        if !bundle_bytes.is_empty() {
+            let bundle_meta = receive_bundle_meta(&prepared, &target_root);
+            match transport
+                .peer_upload_async(
+                    st,
+                    &prepared.target_pc_id,
+                    "/handoff/receive-bundle",
+                    bundle_meta,
+                    bundle_bytes,
+                )
+                .await
+            {
+                Ok(resp) if resp["ok"] == true => {}
+                Ok(_) => {
+                    return TransferStageOutcome::FailedBeforeSubmit(anyhow!(
+                        "目标电脑未确认接收增量仓库包"
+                    ));
+                }
+                Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+            }
+        }
+
+        let package = std::mem::take(&mut prepared.package);
+        let (package_bytes, package_compressed) = match tokio::task::spawn_blocking(move || {
+            encode_session_package_payload(&package)
+        })
+        .await
+        .context("编码会话数据包线程异常退出")
+        .and_then(|res| res)
+        {
+            Ok(encoded) => encoded,
+            Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+        };
+
+        let meta = receive_session_v2_meta(&prepared, &target_root, package_compressed);
+        match transport
             .peer_upload_async(
                 st,
                 &prepared.target_pc_id,
                 "/handoff/receive-session",
                 meta,
-                bundle_bytes,
+                package_bytes,
             )
-            .await?;
-        ensure!(receipt["ok"] == true, "目标电脑未确认接收会话");
-        Ok(receipt)
+            .await
+        {
+            Ok(receipt) if receipt["ok"] == true => TransferStageOutcome::Committed(receipt),
+            Ok(_) => TransferStageOutcome::UncertainAfterSubmit {
+                target_root,
+                send_err: anyhow!("目标电脑未确认接收会话"),
+            },
+            Err(send_err) => TransferStageOutcome::UncertainAfterSubmit {
+                target_root,
+                send_err,
+            },
+        }
     }
     .await;
 
-    match result {
-        Ok(receipt) => {
+    match stage {
+        TransferStageOutcome::Committed(receipt) => {
             let st_done = Arc::clone(st);
             tokio::task::spawn_blocking(move || {
-                finalize_transfer_session(&st_done, &prepared, receipt)
+                finalize_outbound_transfer(
+                    &st_done,
+                    &prepared.transfer_id,
+                    &prepared.requirement,
+                    &prepared.root,
+                    &prepared.target_pc_id,
+                    receipt,
+                )
             })
             .await
             .context("提交会话迁移终态线程异常退出")?
         }
-        Err(err) => {
+        TransferStageOutcome::FailedBeforeSubmit(err) => {
             let st_rollback = Arc::clone(st);
             let _ = tokio::task::spawn_blocking(move || {
-                rollback_transfer_session(&st_rollback, &prepared);
+                rollback_outbound_transfer(
+                    &st_rollback,
+                    &prepared.transfer_id,
+                    &prepared.requirement,
+                    &prepared.root,
+                    &prepared.prev_state,
+                );
             })
             .await;
             Err(err)
+        }
+        TransferStageOutcome::UncertainAfterSubmit {
+            target_root,
+            send_err,
+        } => {
+            let status_body = json!({
+                "transferId": prepared.transfer_id,
+                "requirement": prepared.requirement,
+            });
+            match transport
+                .peer_rpc_async(st, &prepared.target_pc_id, "/handoff/status", status_body)
+                .await
+            {
+                Ok(status_resp) if status_resp.get("committed") == Some(&Value::Bool(true)) => {
+                    let receipt = extract_committed_receipt(
+                        &status_resp,
+                        &prepared.transfer_id,
+                        &prepared.requirement,
+                        Some(&target_root),
+                    );
+                    let st_done = Arc::clone(st);
+                    tokio::task::spawn_blocking(move || {
+                        finalize_outbound_transfer(
+                            &st_done,
+                            &prepared.transfer_id,
+                            &prepared.requirement,
+                            &prepared.root,
+                            &prepared.target_pc_id,
+                            receipt,
+                        )
+                    })
+                    .await
+                    .context("提交会话迁移终态线程异常退出")?
+                }
+                Ok(status_resp) if status_resp.get("committed") == Some(&Value::Bool(false)) => {
+                    let st_rollback = Arc::clone(st);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        rollback_outbound_transfer(
+                            &st_rollback,
+                            &prepared.transfer_id,
+                            &prepared.requirement,
+                            &prepared.root,
+                            &prepared.prev_state,
+                        );
+                    })
+                    .await;
+                    Err(send_err)
+                }
+                Ok(_) => Err(anyhow!(
+                    "向目标电脑提交会话后状态响应异常，已保留迁移中状态等待对账: {send_err}"
+                )),
+                Err(status_err) => Err(anyhow!(
+                    "向目标电脑提交会话后状态未确认，已保留迁移中状态等待自动对账或手动对账: {send_err}（状态查询失败: {status_err}）"
+                )),
+            }
         }
     }
 }
 
 fn transfer_session(st: &Arc<State>, b: &Value) -> Result<Value> {
     let req = TransferRequest::parse(b)?;
-    let mut prepared = prepare_transfer_session(st, req)?;
+    let transfer_id = id();
+    let _in_flight = InFlightTransferGuard::acquire(&transfer_id);
+    let mut prepared = prepare_transfer_session(st, req, transfer_id)?;
 
     let transport = st.peer_transport();
-    let result = (|| -> Result<Value> {
-        let neg = transport.peer_rpc(
+    let stage = (|| -> TransferStageOutcome {
+        let neg = match transport.peer_rpc(
             st,
             &prepared.target_pc_id,
             "/handoff/negotiate",
             negotiate_body(&prepared),
-        )?;
-        let (target_root, peer_haves) = parse_negotiate_response(&neg)?;
+        ) {
+            Ok(v) => v,
+            Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+        };
+        let (target_root, peer_haves) = match parse_negotiate_response(&neg) {
+            Ok(v) => v,
+            Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+        };
         let media_uploads = std::mem::take(&mut prepared.media_uploads);
         if !media_uploads.is_empty() {
             let mut uploaded_blobs = HashMap::with_capacity(media_uploads.len());
@@ -1326,814 +694,165 @@ fn transfer_session(st: &Arc<State>, b: &Value) -> Result<Value> {
                     "name": item.name,
                     "mime": item.mime,
                 });
-                let raw_bytes = read_prepared_media_bytes(&item)?;
-                let resp = transport.peer_upload(
+                let raw_bytes = match read_prepared_media_bytes(&item) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+                };
+                let resp = match transport.peer_upload(
                     st,
                     &prepared.target_pc_id,
                     "/handoff/receive-media",
                     media_meta,
                     raw_bytes,
-                )?;
-                let blob = parse_receive_media_response(&resp, &item.name)?;
+                ) {
+                    Ok(v) => v,
+                    Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+                };
+                let blob = match parse_receive_media_response(&resp, &item.name) {
+                    Ok(b) => b,
+                    Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+                };
                 uploaded_blobs.insert(item.token, blob);
             }
-            apply_uploaded_media_refs(&mut prepared.package, &uploaded_blobs)?;
+            if let Err(err) = apply_uploaded_media_refs(&mut prepared.package, &uploaded_blobs) {
+                return TransferStageOutcome::FailedBeforeSubmit(err);
+            }
         }
-        let bundle_bytes =
-            create_incremental_bundle(Path::new(&prepared.root), &prepared.wants, &peer_haves)?;
-        let meta = receive_session_meta(&mut prepared, &target_root);
-        let receipt = transport.peer_upload(
+        let bundle_bytes = match create_incremental_bundle(
+            Path::new(&prepared.root),
+            &prepared.wants,
+            &peer_haves,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+        };
+        if !bundle_bytes.is_empty() {
+            let bundle_meta = receive_bundle_meta(&prepared, &target_root);
+            match transport.peer_upload(
+                st,
+                &prepared.target_pc_id,
+                "/handoff/receive-bundle",
+                bundle_meta,
+                bundle_bytes,
+            ) {
+                Ok(resp) if resp["ok"] == true => {}
+                Ok(_) => {
+                    return TransferStageOutcome::FailedBeforeSubmit(anyhow!(
+                        "目标电脑未确认接收增量仓库包"
+                    ));
+                }
+                Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+            }
+        }
+        let package = std::mem::take(&mut prepared.package);
+        let (package_bytes, package_compressed) = match encode_session_package_payload(&package) {
+            Ok(encoded) => encoded,
+            Err(err) => return TransferStageOutcome::FailedBeforeSubmit(err),
+        };
+        let meta = receive_session_v2_meta(&prepared, &target_root, package_compressed);
+        match transport.peer_upload(
             st,
             &prepared.target_pc_id,
             "/handoff/receive-session",
             meta,
-            bundle_bytes,
-        )?;
-        ensure!(receipt["ok"] == true, "目标电脑未确认接收会话");
-        Ok(receipt)
+            package_bytes,
+        ) {
+            Ok(receipt) if receipt["ok"] == true => TransferStageOutcome::Committed(receipt),
+            Ok(_) => TransferStageOutcome::UncertainAfterSubmit {
+                target_root,
+                send_err: anyhow!("目标电脑未确认接收会话"),
+            },
+            Err(send_err) => TransferStageOutcome::UncertainAfterSubmit {
+                target_root,
+                send_err,
+            },
+        }
     })();
 
-    match result {
-        Ok(receipt) => finalize_transfer_session(st, &prepared, receipt),
-        Err(err) => {
-            rollback_transfer_session(st, &prepared);
+    match stage {
+        TransferStageOutcome::Committed(receipt) => finalize_outbound_transfer(
+            st,
+            &prepared.transfer_id,
+            &prepared.requirement,
+            &prepared.root,
+            &prepared.target_pc_id,
+            receipt,
+        ),
+        TransferStageOutcome::FailedBeforeSubmit(err) => {
+            rollback_outbound_transfer(
+                st,
+                &prepared.transfer_id,
+                &prepared.requirement,
+                &prepared.root,
+                &prepared.prev_state,
+            );
             Err(err)
         }
-    }
-}
-
-pub(crate) fn receive_media(
-    st: &Arc<State>,
-    meta: &Value,
-    raw_media: Option<Vec<u8>>,
-) -> Result<Value> {
-    let name = field(meta, "name")?.trim();
-    ensure!(
-        !name.is_empty() && name.len() <= 255 && !name.chars().any(char::is_control),
-        "媒体文件名无效"
-    );
-    let declared_mime = match meta.get("mime") {
-        None | Some(Value::Null) => "",
-        Some(v) => v.as_str().context("媒体类型无效")?.trim(),
-    };
-    ensure!(
-        declared_mime.len() <= 255 && !declared_mime.chars().any(char::is_control),
-        "媒体类型无效"
-    );
-    if !declared_mime.is_empty() {
-        ensure!(
-            crate::uploads::is_media_mime(declared_mime),
-            "不支持的媒体类型: {declared_mime}"
-        );
-    }
-    let media_bytes = decode_payload_bytes(meta, raw_media, "mediaBase64")?;
-    ensure!(!media_bytes.is_empty(), "媒体附件内容为空");
-    ensure!(
-        media_bytes.len() <= crate::uploads::MAX_MEDIA_FILE_BYTES,
-        "媒体附件超过 50 MiB"
-    );
-    let validation_name = if crate::files::media_mime(Path::new(name)).is_some() {
-        PathBuf::from(name)
-    } else if let Some(ext) = crate::files::media_ext_for_mime(declared_mime) {
-        PathBuf::from(format!("media.{ext}"))
-    } else {
-        bail!("不支持的媒体文件扩展名: {name}");
-    };
-    let verified_mime = crate::files::validate_media_header(&media_bytes, &validation_name)?;
-    ensure!(
-        declared_mime.is_empty() || declared_mime == verified_mime,
-        "媒体类型与内容不符"
-    );
-    let (pointer, stored_mime, bytes) =
-        crate::uploads::persist_media_bytes(st, &media_bytes, &validation_name)?;
-    Ok(json!({
-        "ok": true,
-        "blob": pointer,
-        "mime": stored_mime,
-        "bytes": bytes,
-    }))
-}
-
-pub(crate) fn receive_session(
-    st: &Arc<State>,
-    meta: &Value,
-    raw_bundle: Option<Vec<u8>>,
-) -> Result<Value> {
-    let source_pc_id = field(meta, "sourcePcId")?;
-    let target_root = field(meta, "targetRoot")?;
-    let run_verify = meta
-        .get("runVerify")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let pkg = meta.get("package").context("缺少迁移会话数据包")?;
-    let mut media_blob_guard = HandoffMediaBlobGuard::new(st);
-    media_blob_guard.track_package_refs(pkg);
-    let sess = pkg.get("session").context("缺少迁移会话记录")?;
-    let requirement = field(sess, "id")?;
-    let branch = sess["branch"].as_str().unwrap_or("main");
-    let base = sess["base"].as_str().unwrap_or("");
-    let candidate = sess["candidate"].as_str().filter(|s| !s.is_empty());
-
-    let bundle_bytes = decode_payload_bytes(meta, raw_bundle, "bundleBase64")?;
-    let root_path = Path::new(target_root);
-    ensure!(root_path.is_dir(), "目标仓库路径不存在: {target_root}");
-
-    let gate = st.gate("session", requirement);
-    let _guard = gate.lock().expect("session lock poisoned");
-
-    unbundle_into_repo(root_path, &bundle_bytes, Some(branch), Some(base))?;
-    if !base.is_empty() {
-        ensure!(
-            repo_has_commit(root_path, base),
-            "导入增量 bundle 后仍缺少基线提交 {base}"
-        );
-    }
-    let _ = repo::cleanup_delivery(st, target_root, requirement, None);
-
-    let mut cand_worktree: Option<(String, PathBuf)> = None;
-    if let Some(cand_sha) = candidate {
-        ensure!(
-            repo_has_commit(root_path, cand_sha),
-            "导入增量 bundle 后仍缺少候选提交 {cand_sha}"
-        );
-        let wid = id();
-        let dir = repo::worktree_dir(st, root_path, "handoff", "candidate", &wid);
-        fs::create_dir_all(dir.parent().context("缺少工作区父目录")?)?;
-        let dir_str = dir.to_str().context("候选工作区路径无效")?;
-        git(
-            root_path,
-            &["worktree", "add", "--detach", dir_str, cand_sha],
-        )?;
-        cand_worktree = Some((wid, dir));
-    }
-
-    let rev = sess["rev"].as_i64().unwrap_or(0);
-    let goal = sess["goal"].as_str().unwrap_or("新仓库会话");
-    let state = sess["state"].as_str().unwrap_or("draft");
-    let plan = sess.get("plan").and_then(Value::as_str);
-    let question_str = match sess.get("question") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(other) => Some(serde_json::to_string(other)?),
-    };
-    let error = sess.get("error").and_then(Value::as_str);
-    let read_flag = |key: &str| {
-        sess.get(key).and_then(|v| {
-            v.as_i64()
-                .map(|n| i64::from(n != 0))
-                .or_else(|| v.as_bool().map(i64::from))
-        })
-    };
-    let legacy_skip = read_flag("skip_verification").unwrap_or(0);
-    let skip_module_verification = read_flag("skip_module_verification").unwrap_or(legacy_skip);
-    let skip_full_verification = read_flag("skip_full_verification").unwrap_or(legacy_skip);
-    let reviewer_enabled = sess["reviewer_enabled"].as_i64().unwrap_or(0);
-    let lead_config = sess["lead_config"]
-        .as_str()
-        .unwrap_or(r#"{"provider":"codex","model":null,"effort":null}"#);
-    let worker_config = sess["worker_config"]
-        .as_str()
-        .unwrap_or(r#"{"provider":"codex","model":null,"effort":null}"#);
-    let reviewer_config = match sess.get("reviewer_config") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.trim().is_empty() => None,
-        Some(Value::String(s)) => {
-            let parsed: crate::AgentConfig =
-                serde_json::from_str(s).context("迁移会话中的 reviewer_config 格式无效")?;
-            Some(serde_json::to_string(&parsed)?)
-        }
-        Some(other) => {
-            let parsed: crate::AgentConfig = serde_json::from_value(other.clone())
-                .context("迁移会话中的 reviewer_config 格式无效")?;
-            Some(serde_json::to_string(&parsed)?)
-        }
-    };
-    let dir_str = cand_worktree
-        .as_ref()
-        .and_then(|(_, d)| d.to_str().map(str::to_owned));
-
-    let _ = ensure_repo_identity(st, root_path);
-    let removed = st.write(target_root, |db| {
-        db.execute(
-            "INSERT OR IGNORE INTO projects(root) VALUES(?)",
-            [target_root],
-        )?;
-        db.execute(
-            "INSERT OR IGNORE INTO listed_projects(root) VALUES(?)",
-            [target_root],
-        )?;
-        db.execute(
-            "INSERT INTO sessions(
-               id,root,goal,state,rev,analyzing,analysis,plan,question,error,branch,base,candidate,dir,
-               skip_module_verification,skip_full_verification,reviewer_enabled,lead_config,worker_config,reviewer_config,
-               handoff_to_pc,handoff_from_pc
-             ) VALUES(?,?,?,?,?,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?)
-             ON CONFLICT(id) DO UPDATE SET
-               root=excluded.root,
-               goal=excluded.goal,
-               state=excluded.state,
-               rev=excluded.rev,
-               analyzing=0,
-               analysis=NULL,
-               analysis_started_at=NULL,
-               plan=excluded.plan,
-               question=excluded.question,
-               error=excluded.error,
-               branch=excluded.branch,
-               base=excluded.base,
-               candidate=excluded.candidate,
-               dir=excluded.dir,
-               skip_module_verification=excluded.skip_module_verification,
-               skip_full_verification=excluded.skip_full_verification,
-               reviewer_enabled=excluded.reviewer_enabled,
-               lead_config=excluded.lead_config,
-               worker_config=excluded.worker_config,
-               reviewer_config=excluded.reviewer_config,
-               handoff_to_pc=NULL,
-               handoff_from_pc=excluded.handoff_from_pc",
-            params![
-                requirement,
-                target_root,
-                goal,
-                state,
-                rev,
-                plan,
-                question_str,
-                error,
-                branch,
-                base,
-                candidate,
-                dir_str,
-                skip_module_verification,
-                skip_full_verification,
-                reviewer_enabled,
-                lead_config,
-                worker_config,
-                reviewer_config,
-                source_pc_id,
-            ],
-        )?;
-
-        db.execute(
-            "DELETE FROM session_canvases WHERE requirement=?",
-            [requirement],
-        )?;
-        db.execute(
-            "DELETE FROM session_capsules WHERE requirement=?",
-            [requirement],
-        )?;
-        db.execute(
-            "DELETE FROM session_observations WHERE requirement=?",
-            [requirement],
-        )?;
-        db.execute("DELETE FROM board_cursors WHERE requirement=?", [requirement])?;
-        db.execute("DELETE FROM board_posts WHERE requirement=?", [requirement])?;
-        db.execute("DELETE FROM worktrees WHERE requirement=?", [requirement])?;
-        db.execute("DELETE FROM tasks WHERE requirement=?", [requirement])?;
-        db.execute(
-            "DELETE FROM native_queued_messages WHERE requirement=?",
-            [requirement],
-        )?;
-        db.execute("DELETE FROM messages WHERE requirement=?", [requirement])?;
-        db.execute("DELETE FROM timeline WHERE requirement=?", [requirement])?;
-        db.execute(
-            "DELETE FROM candidate_reviews WHERE requirement=?",
-            [requirement],
-        )?;
-
-        let mut inserted_msg_ids = Vec::new();
-        let mut message_ids = HashMap::new();
-        {
-            let mut stmt = db.prepare_cached(
-                "INSERT INTO messages(requirement,role,content,attachments,discussion,author_device,author_name,target_task_id,delivery_status,task_instruction,created_at,analysis_duration_ms,analysis_steps,delivery_attempt,correction,interrupted)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            )?;
-            for m in pkg["messages"].as_array().into_iter().flatten() {
-                let disc_str = match m.get("discussion") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => Some(s.clone()),
-                    Some(other) => Some(serde_json::to_string(other)?),
-                };
-                let mut correction = m.get("correction").filter(|c| c.is_object()).cloned();
-                if let Some(record) = &mut correction {
-                    remap_sources(record, &message_ids)?;
-                }
-                let status = match m["delivery_status"].as_str() {
-                    Some("agentReceived") if correction.as_ref().is_some_and(|c| c["result"].is_null()) => {
-                        Some("queuedForNextRun")
-                    }
-                    status => status,
-                };
-                let interrupted = m
-                    .get("interrupted")
-                    .and_then(|v| {
-                        v.as_i64()
-                            .map(|n| i64::from(n != 0))
-                            .or_else(|| v.as_bool().map(i64::from))
-                    })
-                    .unwrap_or(0);
-                stmt.execute(params![
-                    requirement,
-                    m["role"].as_str().unwrap_or("user"),
-                    m["content"].as_str().unwrap_or(""),
-                    m["attachments"].as_str().unwrap_or("[]"),
-                    disc_str,
-                    m.get("author_device").and_then(Value::as_str),
-                    m.get("author_name").and_then(Value::as_str),
-                    m["target_task_id"].as_str(),
-                    status,
-                    m["task_instruction"].as_str(),
-                    m.get("created_at").and_then(Value::as_i64),
-                    m.get("analysis_duration_ms").and_then(Value::as_i64),
-                    m.get("analysis_steps").filter(|steps| steps.is_array()),
-                    m["delivery_attempt"].as_str(),
-                    correction,
-                    interrupted,
-                ])?;
-                let new_id = db.last_insert_rowid();
-                inserted_msg_ids.push(new_id);
-                if let Some(old) = m["id"].as_i64() {
-                    message_ids.insert(old, new_id);
-                }
-            }
-        }
-        if let Some(raw) = question_str.as_deref()
-            && let Ok(mut question) = serde_json::from_str::<Value>(raw)
-            && question["sourceMessages"].is_array()
-        {
-            remap_sources(&mut question, &message_ids)?;
-            db.execute("UPDATE sessions SET question=? WHERE id=?", params![question, requirement])?;
-        }
-
-        {
-            let mut stmt = db.prepare_cached(
-                "INSERT OR REPLACE INTO message_files(id,message,name,mime,content) VALUES(?,?,?,?,?)",
-            )?;
-            for mf in pkg["messageFiles"].as_array().into_iter().flatten() {
-                if let Some(idx) = mf["messageIndex"].as_u64().map(|n| n as usize)
-                    && let Some(&new_mid) = inserted_msg_ids.get(idx)
-                {
-                    let name = mf["name"].as_str().unwrap_or("file");
-                    let mime = mf["mime"].as_str().unwrap_or("");
-                    if let Some(stored_content) = materialize_imported_file_content(
+        TransferStageOutcome::UncertainAfterSubmit {
+            target_root,
+            send_err,
+        } => {
+            let status_body = json!({
+                "transferId": prepared.transfer_id,
+                "requirement": prepared.requirement,
+            });
+            match transport.peer_rpc(st, &prepared.target_pc_id, "/handoff/status", status_body) {
+                Ok(status_resp) if status_resp.get("committed") == Some(&Value::Bool(true)) => {
+                    let receipt = extract_committed_receipt(
+                        &status_resp,
+                        &prepared.transfer_id,
+                        &prepared.requirement,
+                        Some(&target_root),
+                    );
+                    finalize_outbound_transfer(
                         st,
-                        mf,
-                        name,
-                        mime,
-                        &mut media_blob_guard,
-                    )? {
-                        stmt.execute(params![
-                            field(mf, "id")?,
-                            new_mid,
-                            name,
-                            mime,
-                            stored_content,
-                        ])?;
-                    }
+                        &prepared.transfer_id,
+                        &prepared.requirement,
+                        &prepared.root,
+                        &prepared.target_pc_id,
+                        receipt,
+                    )
                 }
-            }
-        }
-
-        let mut inserted_queue_ids = Vec::new();
-        {
-            let mut stmt = db.prepare_cached(
-                "INSERT INTO native_queued_messages(requirement,content,attachments,author_device,author_name,target_task_id,created_at)
-                 VALUES(?,?,?,?,?,?,?)",
-            )?;
-            for q in pkg
-                .get("nativeQueuedMessages")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                stmt.execute(params![
-                    requirement,
-                    q["content"].as_str().unwrap_or(""),
-                    q["attachments"].as_str().unwrap_or("[]"),
-                    q.get("author_device")
-                        .or_else(|| q.get("authorDevice"))
-                        .and_then(Value::as_str),
-                    q.get("author_name")
-                        .or_else(|| q.get("authorName"))
-                        .and_then(Value::as_str),
-                    q.get("target_task_id")
-                        .or_else(|| q.get("targetTaskId"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty()),
-                    q.get("created_at")
-                        .or_else(|| q.get("createdAt"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or_else(now),
-                ])?;
-                inserted_queue_ids.push(db.last_insert_rowid());
-            }
-        }
-        {
-            let mut stmt = db.prepare_cached(
-                "INSERT OR REPLACE INTO native_queued_files(id,queue_id,requirement,name,mime,content)
-                 VALUES(?,?,?,?,?,?)",
-            )?;
-            for qf in pkg
-                .get("nativeQueuedFiles")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(idx) = qf["queueIndex"].as_u64().map(|n| n as usize)
-                    && let Some(&new_qid) = inserted_queue_ids.get(idx)
-                {
-                    let name = qf["name"].as_str().unwrap_or("file");
-                    let mime = qf["mime"].as_str().unwrap_or("");
-                    if let Some(stored_content) = materialize_imported_file_content(
+                Ok(status_resp) if status_resp.get("committed") == Some(&Value::Bool(false)) => {
+                    rollback_outbound_transfer(
                         st,
-                        qf,
-                        name,
-                        mime,
-                        &mut media_blob_guard,
-                    )? {
-                        stmt.execute(params![
-                            field(qf, "id")?,
-                            new_qid,
-                            requirement,
-                            name,
-                            mime,
-                            stored_content,
-                        ])?;
-                    }
+                        &prepared.transfer_id,
+                        &prepared.requirement,
+                        &prepared.root,
+                        &prepared.prev_state,
+                    );
+                    Err(send_err)
                 }
+                Ok(_) => Err(anyhow!(
+                    "向目标电脑提交会话后状态响应异常，已保留迁移中状态等待对账: {send_err}"
+                )),
+                Err(status_err) => Err(anyhow!(
+                    "向目标电脑提交会话后状态未确认，已保留迁移中状态等待自动对账或手动对账: {send_err}（状态查询失败: {status_err}）"
+                )),
             }
         }
-
-        let mut imported_task_ids = HashSet::new();
-        {
-            let mut stmt = db.prepare_cached(
-                "INSERT INTO tasks(
-                   id,requirement,source,plan_key,definition,ordinal,state,enabled,stage,
-                   current_attempt,artifact,dir,error,created_at,fresh_session
-                 ) VALUES(?,?,?,?,?,?,?,?,?,NULL,?,NULL,?,?,1)",
-            )?;
-            for t in pkg["tasks"].as_array().into_iter().flatten() {
-                let task_id = field(t, "id")?;
-                let mapped_source = t["sourceIndex"]
-                    .as_u64()
-                    .and_then(|idx| inserted_msg_ids.get(idx as usize).copied());
-                let task_state = match t["state"].as_str().unwrap_or("stopped") {
-                    "running" | "waiting" | "sleeping" => "stopped",
-                    other => other,
-                };
-                stmt.execute(params![
-                    task_id,
-                    requirement,
-                    mapped_source,
-                    field(t, "plan_key")?,
-                    field(t, "definition")?,
-                    t["ordinal"].as_i64().unwrap_or(0),
-                    task_state,
-                    t["enabled"].as_i64().unwrap_or(1),
-                    t["stage"].as_str().unwrap_or("已迁入"),
-                    t.get("artifact").and_then(Value::as_str),
-                    t.get("error").and_then(Value::as_str),
-                    t["created_at"].as_i64().unwrap_or_else(now),
-                ])?;
-                imported_task_ids.insert(task_id.to_owned());
-            }
-        }
-
-        let mut board_post_ids: HashMap<i64, i64> = HashMap::new();
-        if let Some(raw_posts) = pkg.get("boardPosts").filter(|v| !v.is_null()) {
-            let mut posts: Vec<repo::board::BoardPost> =
-                serde_json::from_value(raw_posts.clone())
-                    .context("迁移会话中的 boardPosts 格式无效")?;
-            posts.sort_by_key(|post| post.id);
-            board_post_ids.reserve(posts.len());
-            let mut pending_links: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
-            {
-                let mut stmt = db.prepare_cached(
-                    "INSERT INTO board_posts(
-                        requirement, rev, author_kind, author_task_id, author_key, author_attempt,
-                        kind, body, mentions, reply_to, supersedes, pinned, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                     RETURNING id",
-                )?;
-                for post in posts {
-                    let author_key = post.author_key.trim();
-                    ensure!(!author_key.is_empty(), "迁移公告板帖子缺少 authorKey");
-                    let body = post.body.trim();
-                    ensure!(!body.is_empty(), "迁移公告板帖子内容不能为空");
-                    let author_task_id = post
-                        .author_task_id
-                        .as_deref()
-                        .filter(|tid| imported_task_ids.contains(*tid));
-                    let mapped_reply = post
-                        .reply_to
-                        .and_then(|old| board_post_ids.get(&old).copied());
-                    let mapped_supersedes = post
-                        .supersedes
-                        .and_then(|old| board_post_ids.get(&old).copied());
-                    let mentions_json = serde_json::to_string(&post.mentions)?;
-                    let new_id: i64 = stmt.query_row(
-                        params![
-                            requirement,
-                            post.rev.max(0),
-                            post.author_kind.as_str(),
-                            author_task_id,
-                            author_key,
-                            post.author_attempt.as_deref(),
-                            post.kind.as_str(),
-                            body,
-                            mentions_json,
-                            mapped_reply,
-                            mapped_supersedes,
-                            i64::from(post.pinned),
-                            post.created_at,
-                        ],
-                        |r| r.get(0),
-                    )?;
-                    board_post_ids.insert(post.id, new_id);
-                    let needs_reply_fixup = post.reply_to.is_some() && mapped_reply.is_none();
-                    let needs_sup_fixup =
-                        post.supersedes.is_some() && mapped_supersedes.is_none();
-                    if needs_reply_fixup || needs_sup_fixup {
-                        pending_links.push((new_id, post.reply_to, post.supersedes));
-                    }
-                }
-            }
-            if !pending_links.is_empty() {
-                let mut update_stmt = db.prepare_cached(
-                    "UPDATE board_posts SET reply_to = ?1, supersedes = ?2 WHERE id = ?3",
-                )?;
-                for (new_id, old_reply, old_sup) in pending_links {
-                    let mapped_reply = old_reply
-                        .and_then(|old| board_post_ids.get(&old).copied())
-                        .filter(|&mapped| mapped != new_id);
-                    let mapped_sup = old_sup
-                        .and_then(|old| board_post_ids.get(&old).copied())
-                        .filter(|&mapped| mapped != new_id);
-                    update_stmt.execute(params![mapped_reply, mapped_sup, new_id])?;
-                }
-            }
-        }
-
-        if let Some(raw_files) = pkg.get("boardPostFiles").filter(|v| !v.is_null()) {
-            let files: Vec<repo::board::BoardPostFile> =
-                serde_json::from_value(raw_files.clone())
-                    .context("迁移会话中的 boardPostFiles 格式无效")?;
-            let mut files_by_post: HashMap<i64, Vec<repo::board::BoardPostFile>> = HashMap::new();
-            for file in files {
-                if let Some(&new_post_id) = board_post_ids.get(&file.post_id) {
-                    files_by_post.entry(new_post_id).or_default().push(file);
-                }
-            }
-            let mut post_ids: Vec<i64> = files_by_post.keys().copied().collect();
-            post_ids.sort_unstable();
-            for new_post_id in post_ids {
-                if let Some(post_files) = files_by_post.remove(&new_post_id) {
-                    repo::board::attachments::import_post_files(db, new_post_id, &post_files)?;
-                }
-            }
-        }
-
-        if let Some(raw_canvases) = pkg.get("canvases").filter(|v| !v.is_null()) {
-            let canvases: Vec<repo::canvas::ExportedCanvas> =
-                serde_json::from_value(raw_canvases.clone())
-                    .context("迁移会话中的 canvases 格式无效")?;
-            repo::canvas::import_session_canvases(
-                db,
-                target_root,
-                requirement,
-                &canvases,
-                &message_ids,
-            )?;
-        }
-
-        if let Some(raw_pet) = pkg.get("petSnapshot").filter(|v| !v.is_null()) {
-            let pet_snapshot: repo::pet::ExportedPetSnapshot =
-                serde_json::from_value(raw_pet.clone())
-                    .context("迁移会话中的 petSnapshot 格式无效")?;
-            repo::pet::merge_pet_snapshot(db, target_root, &pet_snapshot)?;
-        }
-
-        if let Some(raw_memories) = pkg.get("repoMemories").filter(|v| !v.is_null()) {
-            let mut memories: Vec<repo::memory::RepoMemory> =
-                serde_json::from_value(raw_memories.clone())
-                    .context("迁移会话中的 repoMemories 格式无效")?;
-            memories.retain(|mem| mem.status == repo::memory::RepoMemoryStatus::Active);
-            for mem in &mut memories {
-                if mem.source_session_id.as_deref() == Some(requirement) {
-                    mem.source_post_id = mem
-                        .source_post_id
-                        .and_then(|old_pid| board_post_ids.get(&old_pid).copied());
-                } else {
-                    mem.source_post_id = None;
-                }
-            }
-            let _ = repo::memory::merge_handoff_memories(db, target_root, &memories)?;
-        }
-
-        if let Some((ref wid, ref dir)) = cand_worktree {
-            db.execute(
-                "INSERT INTO worktrees(id,requirement,dir,base,artifact) VALUES(?,?,?,?,?)",
-                params![wid, requirement, dir.to_str(), base, candidate],
-            )?;
-        }
-
-        let mut timeline_ids: HashMap<i64, i64> = HashMap::new();
-        {
-            let mut stmt = db.prepare_cached(
-                "INSERT INTO timeline(requirement,task,attempt,at,event) VALUES(?,?,?,?,?)",
-            )?;
-            for ev in pkg["timeline"].as_array().into_iter().flatten() {
-                let event_raw = match ev.get("event") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(other) => serde_json::to_string(other)?,
-                    None => continue,
-                };
-                stmt.execute(params![
-                    requirement,
-                    ev.get("task").and_then(Value::as_str),
-                    ev.get("attempt").and_then(Value::as_str),
-                    ev["at"].as_i64().unwrap_or_else(now),
-                    event_raw,
-                ])?;
-                let new_id = db.last_insert_rowid();
-                if let Some(old_id) = ev.get("id").and_then(Value::as_i64) {
-                    timeline_ids.insert(old_id, new_id);
-                }
-            }
-        }
-
-        if let Some(raw_capsule) = pkg.get("sessionCapsule").filter(|v| !v.is_null()) {
-            let mut record: repo::capsule::SessionCapsuleRecord =
-                serde_json::from_value(raw_capsule.clone())
-                    .context("迁移会话中的 sessionCapsule 格式无效")?;
-            let source_wm = record.watermarks.max_with(record.capsule.watermarks);
-            let remapped_wm = repo::capsule::CapsuleWatermarks {
-                message_id: remap_watermark(source_wm.message_id, &message_ids),
-                post_id: remap_watermark(source_wm.post_id, &board_post_ids),
-                timeline_id: remap_watermark(source_wm.timeline_id, &timeline_ids),
-            };
-            record.watermarks = remapped_wm;
-            record.capsule.watermarks = remapped_wm;
-            remap_capsule_inline_refs(
-                &mut record.capsule,
-                &message_ids,
-                &board_post_ids,
-                &timeline_ids,
-            );
-            let capsule_json = serde_json::to_string(&record.capsule)?;
-            db.execute(
-                "INSERT INTO session_capsules(
-                    requirement, version, watermark_message_id, watermark_post_id,
-                    watermark_timeline_id, source, capsule, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    requirement,
-                    record.version.max(1),
-                    remapped_wm.message_id,
-                    remapped_wm.post_id,
-                    remapped_wm.timeline_id,
-                    record.source.as_str(),
-                    capsule_json,
-                    record.updated_at.max(0),
-                ],
-            )?;
-        }
-
-        if let Some(raw_observations) = pkg.get("sessionObservations").filter(|v| !v.is_null()) {
-            let mut observations: Vec<repo::capsule::SessionObservation> =
-                serde_json::from_value(raw_observations.clone())
-                    .context("迁移会话中的 sessionObservations 格式无效")?;
-            observations.retain(|obs| obs.superseded_by_capsule_version.is_none());
-            observations.sort_by_key(|obs| obs.id);
-            let mut stmt = db.prepare_cached(
-                "INSERT INTO session_observations(
-                    requirement, kind, priority, source_type, source_ref, content,
-                    superseded_by_capsule_version, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
-            )?;
-            let mut seen_refs: HashSet<(repo::capsule::ObservationSourceType, String)> =
-                HashSet::new();
-            let mut seen_unkeyed: HashSet<(
-                repo::capsule::ObservationKind,
-                repo::capsule::ObservationSourceType,
-                String,
-            )> = HashSet::new();
-            for obs in observations {
-                let remapped_ref = remap_observation_source_ref(
-                    obs.source_type,
-                    obs.source_ref.as_deref(),
-                    &message_ids,
-                    &board_post_ids,
-                    &timeline_ids,
-                );
-                let remapped_content = remap_inline_refs(
-                    &obs.content,
-                    &message_ids,
-                    &board_post_ids,
-                    &timeline_ids,
-                );
-                let normalized = remapped_content.replace("\r\n", "\n").replace('\r', "\n");
-                let trimmed = normalized.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let content = truncate_exact_chars(trimmed, repo::capsule::MAX_OBSERVATION_CHARS);
-                if let Some(ref sref) = remapped_ref {
-                    if !seen_refs.insert((obs.source_type, sref.clone())) {
-                        continue;
-                    }
-                } else if !seen_unkeyed.insert((obs.kind, obs.source_type, content.clone())) {
-                    continue;
-                }
-                stmt.execute(params![
-                    requirement,
-                    obs.kind.as_str(),
-                    obs.priority.as_str(),
-                    obs.source_type.as_str(),
-                    remapped_ref.as_deref(),
-                    content,
-                    obs.created_at.max(0),
-                ])?;
-            }
-        }
-
-        {
-            let mut stmt = db.prepare_cached(
-                "INSERT INTO candidate_reviews(
-                   version,requirement,rev,base,candidate,status,summary,findings,error,step,started_at,finished_at,submission
-                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            )?;
-            for cr in pkg["candidateReviews"].as_array().into_iter().flatten() {
-                stmt.execute(params![
-                    field(cr, "version")?,
-                    requirement,
-                    cr["rev"].as_i64().unwrap_or(rev),
-                    cr["base"].as_str().unwrap_or(base),
-                    cr["candidate"].as_str().unwrap_or(""),
-                    cr["status"].as_str().unwrap_or("succeeded"),
-                    cr.get("summary").and_then(Value::as_str),
-                    cr["findings"].as_str().unwrap_or("[]"),
-                    cr.get("error").and_then(Value::as_str),
-                    cr.get("step").and_then(Value::as_str),
-                    cr.get("started_at").and_then(Value::as_i64),
-                    cr.get("finished_at").and_then(Value::as_i64),
-                    cr.get("submission").and_then(Value::as_str),
-                ])?;
-            }
-        }
-
-        repo::log(
-            db,
-            requirement,
-            None,
-            None,
-            &json!({
-                "kind": "handoff",
-                "direction": "inbound",
-                "sourcePcId": source_pc_id,
-            }),
-        )?;
-        repo::coordinator::storage::reset_for_handoff(db, requirement)
-    })?;
-    media_blob_guard.disarm();
-    repo::coordinator::cleanup(st, removed);
-    st.auth_cache.invalidate_listed_projects();
-
-    let _ = repo::refresh_meta(st, target_root);
-    st.notify("*");
-    st.notify("attention");
-    drop(_guard);
-
-    if run_verify && candidate.is_some() {
-        repo::trigger_verify(st, target_root, requirement)?;
     }
-
-    let checksum = crate::state::json_hash(&json!({
-        "requirement": requirement,
-        "rev": rev,
-        "candidate": candidate,
-        "targetRoot": target_root,
-    }))?;
-    Ok(json!({
-        "ok": true,
-        "targetRoot": target_root,
-        "requirement": requirement,
-        "rev": rev,
-        "candidate": candidate,
-        "checksum": checksum,
-    }))
 }
 
-fn reclaim_session(st: &Arc<State>, b: &Value, remote: bool) -> Result<Value> {
-    let requirement = field(b, "requirement")?;
+struct PreparedReclaim {
+    requirement: String,
+    local_root: String,
+    remote_pc_id: String,
+    local_pc_id: String,
+    run_verify: bool,
+}
+
+fn prepare_reclaim(st: &State, b: &Value) -> Result<PreparedReclaim> {
+    let requirement = field(b, "requirement")?.to_owned();
     let run_verify = b.get("runVerify").and_then(Value::as_bool).unwrap_or(false);
+    let given_root = b
+        .get("root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let (local_root, remote_pc_id) = st.read(|db| {
-        let r = repo::session(db, requirement)?;
-        if let Some(given_root) = b
-            .get("root")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        let r = repo::session(db, &requirement)?;
+        if let Some(given_root) = given_root.as_deref() {
             ensure!(r["root"] == given_root, "会话不属于此仓库");
         }
         ensure!(
@@ -2147,185 +866,355 @@ fn reclaim_session(st: &Arc<State>, b: &Value, remote: bool) -> Result<Value> {
             .to_owned();
         Ok((field(&r, "root")?.to_owned(), remote_pc))
     })?;
-
     let (local_pc_id, _, _) = st.ensure_local_identity()?;
+    Ok(PreparedReclaim {
+        requirement,
+        local_root,
+        remote_pc_id,
+        local_pc_id,
+        run_verify,
+    })
+}
+
+pub(crate) async fn reclaim_session_async(
+    st: &Arc<State>,
+    b: &Value,
+    remote: bool,
+) -> Result<Value> {
+    let st_prep = Arc::clone(st);
+    let body = b.clone();
+    let prepared = tokio::task::spawn_blocking(move || prepare_reclaim(&st_prep, &body))
+        .await
+        .context("准备会话迁回线程异常退出")??;
+
     let transport = st.peer_transport();
-    let trigger = transport.peer_rpc(
-        st,
-        &remote_pc_id,
-        "/handoff/remote-trigger",
-        json!({
-            "requirement": requirement,
-            "targetPcId": local_pc_id,
-            "targetRoot": local_root,
-            "runVerify": run_verify,
-        }),
-    )?;
+    let trigger = transport
+        .peer_rpc_async(
+            st,
+            &prepared.remote_pc_id,
+            "/handoff/remote-trigger",
+            json!({
+                "requirement": prepared.requirement,
+                "targetPcId": prepared.local_pc_id,
+                "targetRoot": prepared.local_root,
+                "runVerify": prepared.run_verify,
+            }),
+        )
+        .await?;
     ensure!(trigger["ok"] == true, "从远端电脑迁回会话失败");
-    let snap = repo::snapshot_response(st, &local_root, &json!({}), remote)?;
+
+    let st_snap = Arc::clone(st);
+    let local_root_snap = prepared.local_root.clone();
+    let snap = tokio::task::spawn_blocking(move || {
+        repo::snapshot_response(&st_snap, &local_root_snap, &json!({}), remote)
+    })
+    .await
+    .context("刷新迁回会话快照线程异常退出")??;
+
     Ok(json!({
         "ok": true,
-        "requirement": requirement,
-        "reclaimedFromPcId": remote_pc_id,
-        "root": local_root,
+        "requirement": prepared.requirement,
+        "reclaimedFromPcId": prepared.remote_pc_id,
+        "root": prepared.local_root,
         "snapshot": snap,
     }))
 }
 
-fn send_patch(st: &Arc<State>, b: &Value) -> Result<Value> {
-    let root = field(b, "root")?;
-    let target_pc_id = target_peer_id(b)?;
+fn reclaim_session(st: &Arc<State>, b: &Value, remote: bool) -> Result<Value> {
+    let prepared = prepare_reclaim(st, b)?;
+    let transport = st.peer_transport();
+    let trigger = transport.peer_rpc(
+        st,
+        &prepared.remote_pc_id,
+        "/handoff/remote-trigger",
+        json!({
+            "requirement": prepared.requirement,
+            "targetPcId": prepared.local_pc_id,
+            "targetRoot": prepared.local_root,
+            "runVerify": prepared.run_verify,
+        }),
+    )?;
+    ensure!(trigger["ok"] == true, "从远端电脑迁回会话失败");
+    let snap = repo::snapshot_response(st, &prepared.local_root, &json!({}), remote)?;
+    Ok(json!({
+        "ok": true,
+        "requirement": prepared.requirement,
+        "reclaimedFromPcId": prepared.remote_pc_id,
+        "root": prepared.local_root,
+        "snapshot": snap,
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DispatchMode {
+    Transfer,
+    Patch,
+}
+
+impl DispatchMode {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "transfer" => Ok(Self::Transfer),
+            "patch" => Ok(Self::Patch),
+            other => bail!("不支持的接力模式: {other}"),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Transfer => "transfer",
+            Self::Patch => "patch",
+        }
+    }
+}
+
+struct PreparedDispatch {
+    mode: DispatchMode,
+    source_is_local: bool,
+    source_pc_id: String,
+    target_pc_id: String,
+    root: String,
+    requirement: String,
+    candidate: Option<String>,
+    base: Option<String>,
+    effective_target_root: Option<String>,
+    run_verify: bool,
+    preview_only: bool,
+}
+
+fn prepare_dispatch(st: &State, b: &Value) -> Result<PreparedDispatch> {
+    let mode = DispatchMode::parse(field(b, "mode")?)?;
+    let root = field(b, "root")?.trim().to_owned();
+    ensure!(!root.is_empty(), "缺少字段 root");
+    let requirement = b
+        .get("requirement")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let candidate = b
+        .get("candidate")
+        .or_else(|| b.get("sha"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let base = b
+        .get("base")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let requirement_str = match mode {
+        DispatchMode::Transfer => requirement.context("缺少字段 requirement")?,
+        DispatchMode::Patch => match requirement {
+            Some(req) => req,
+            None if base.is_some() && candidate.is_some() => String::new(),
+            None => bail!("缺少字段 requirement"),
+        },
+    };
+
+    let raw_source = b
+        .get("sourcePcId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("local");
+    let raw_target = target_peer_id(b)?;
+    let explicit_target_root = b
+        .get("remoteRoot")
+        .or_else(|| b.get("targetRoot"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let run_verify = b.get("runVerify").and_then(Value::as_bool).unwrap_or(false);
     let preview_only = b
         .get("previewOnly")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let explicit_target_root = b
-        .get("targetRoot")
-        .or_else(|| b.get("remoteRoot"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
 
-    let (base, sha) = match (
-        b.get("base")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty()),
-        b.get("candidate")
-            .and_then(Value::as_str)
-            .or_else(|| b.get("sha").and_then(Value::as_str))
-            .filter(|s| !s.is_empty()),
-    ) {
-        (Some(base), Some(sha)) => (base.to_owned(), sha.to_owned()),
-        _ => {
-            let requirement = field(b, "requirement")?;
-            st.read(|db| {
-                let r = repo::session(db, requirement)?;
-                ensure!(r["root"] == root, "会话不属于此仓库");
-                Ok((
-                    field(&r, "base")?.to_owned(),
-                    r["candidate"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .context("当前会话没有可投递的候选补丁")?
-                        .to_owned(),
-                ))
-            })?
-        }
+    let (local_pc_id, _, _) = st.ensure_local_identity()?;
+    let source_is_local =
+        raw_source.is_empty() || raw_source == "local" || raw_source == local_pc_id;
+    let target_is_local = raw_target == "local" || raw_target == local_pc_id;
+    let source_pc_id = if source_is_local {
+        local_pc_id.clone()
+    } else {
+        raw_source.to_owned()
     };
+    let target_pc_id = if target_is_local {
+        local_pc_id
+    } else {
+        raw_target.to_owned()
+    };
+    ensure!(source_pc_id != target_pc_id, "源电脑和目标电脑不能是同一台设备");
 
-    let (patch_bytes, files) = project::export_binary_patch(Path::new(root), &base, &sha)?;
-    ensure!(!patch_bytes.is_empty(), "所选提交范围没有可投递的代码改动");
-
-    let transport = st.peer_transport();
-    let target_root = match explicit_target_root {
-        Some(tr) => tr,
-        None => {
-            let override_root: Option<String> = st.read(|db| {
+    let effective_target_root = if target_is_local {
+        if let Some(tr) = explicit_target_root {
+            Some(ensure_listed_repo(st, &tr)?)
+        } else if !requirement_str.is_empty() {
+            st.read_snapshot(|db| {
                 Ok(db
                     .query_row(
-                        "SELECT remote_root FROM peer_repo_overrides WHERE peer_pc_id=? AND local_root=?",
-                        params![target_pc_id, root],
-                        |r| r.get(0),
+                        "SELECT s.root FROM sessions s
+                         JOIN listed_projects lp ON lp.root = s.root
+                         WHERE s.id = ?1",
+                        [&requirement_str],
+                        |r| r.get::<_, String>(0),
                     )
                     .optional()?)
-            })?;
-            if let Some(oroot) = override_root {
-                oroot
-            } else {
-                let ident = refresh_repo_identity(st, Path::new(root))?;
-                let neg = transport.peer_rpc(
-                    st,
-                    target_pc_id,
-                    "/handoff/negotiate",
-                    json!({
-                        "fingerprint": ident.fingerprint,
-                        "originUrl": ident.origin_url,
-                        "rootCommit": ident.root_commit,
-                        "wants": [],
-                        "allowManagedInit": false,
-                    }),
-                )?;
-                field(&neg, "targetRoot")?.to_owned()
-            }
+            })?
+        } else {
+            None
         }
+    } else {
+        explicit_target_root
     };
 
-    let (local_pc_id, local_pc_name, _) = st.ensure_local_identity()?;
-    let meta = json!({
-        "sourcePcId": local_pc_id,
-        "sourcePcName": local_pc_name,
-        "targetRoot": target_root,
-        "base": base,
-        "candidate": sha,
-        "files": files,
-        "previewOnly": preview_only,
-    });
-    transport.peer_upload(
-        st,
+    Ok(PreparedDispatch {
+        mode,
+        source_is_local,
+        source_pc_id,
         target_pc_id,
-        "/handoff/receive-patch",
-        meta,
-        patch_bytes,
-    )
+        root,
+        requirement: requirement_str,
+        candidate,
+        base,
+        effective_target_root,
+        run_verify,
+        preview_only,
+    })
 }
 
-pub(crate) fn receive_patch(
-    st: &Arc<State>,
-    meta: &Value,
-    raw_patch: Option<Vec<u8>>,
-) -> Result<Value> {
-    let target_root = field(meta, "targetRoot")?;
-    let preview_only = meta
-        .get("previewOnly")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let patch_bytes = decode_payload_bytes(meta, raw_patch, "patchBase64")?;
-    let files: Vec<String> = meta["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    let root_path = Path::new(target_root);
-    ensure!(root_path.is_dir(), "目标仓库路径不存在: {target_root}");
-    if preview_only {
-        return Ok(json!({
-            "ok": true,
-            "preview": true,
-            "targetRoot": target_root,
-            "files": files,
-        }));
+fn build_dispatch_payload(prep: &PreparedDispatch) -> Value {
+    let mut payload = json!({
+        "root": prep.root,
+        "targetPcId": prep.target_pc_id,
+    });
+    if !prep.requirement.is_empty() {
+        payload["requirement"] = json!(prep.requirement);
     }
-    let applied = project::apply_patch(root_path, &patch_bytes, Some(&files))?;
-    let _ = repo::refresh_meta(st, target_root);
-    st.notify(target_root);
-    Ok(json!({
+    if let Some(ref target_root) = prep.effective_target_root {
+        payload["targetRoot"] = json!(target_root);
+    }
+    match prep.mode {
+        DispatchMode::Transfer => {
+            payload["runVerify"] = json!(prep.run_verify);
+        }
+        DispatchMode::Patch => {
+            if let Some(ref candidate) = prep.candidate {
+                payload["candidate"] = json!(candidate);
+            }
+            if let Some(ref base) = prep.base {
+                payload["base"] = json!(base);
+            }
+            if prep.preview_only {
+                payload["previewOnly"] = json!(true);
+            }
+        }
+    }
+    payload
+}
+
+fn format_dispatch_response(prep: &PreparedDispatch, res: Value) -> Result<Value> {
+    ensure!(res["ok"] == true, "跨机接力执行失败");
+    let target_root = res
+        .get("targetRoot")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            res.get("receipt")
+                .and_then(|r| r.get("targetRoot"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("目标电脑未返回权威目标仓库路径")?
+        .to_owned();
+    let requirement = res
+        .get("requirement")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| prep.requirement.clone());
+    let mut out = json!({
         "ok": true,
+        "mode": prep.mode.as_str(),
+        "requirement": requirement,
+        "targetPcId": prep.target_pc_id,
         "targetRoot": target_root,
-        "appliedFiles": applied,
-    }))
+    });
+    for key in ["state", "transferId", "receipt", "appliedFiles", "preview", "files"] {
+        if let Some(val) = res.get(key)
+            && !val.is_null()
+        {
+            out[key] = val.clone();
+        }
+    }
+    Ok(out)
+}
+
+async fn dispatch_handoff_route_async(st: &Arc<State>, b: &Value) -> Result<Value> {
+    let st_prep = Arc::clone(st);
+    let body = b.clone();
+    let prep = tokio::task::spawn_blocking(move || prepare_dispatch(&st_prep, &body))
+        .await
+        .context("准备跨机接力分发线程异常退出")??;
+    let payload = build_dispatch_payload(&prep);
+    let res = match (prep.mode, prep.source_is_local) {
+        (DispatchMode::Transfer, true) => transfer_session_async(st, &payload).await?,
+        (DispatchMode::Transfer, false) => {
+            st.peer_transport()
+                .peer_rpc_async(st, &prep.source_pc_id, "/handoff/remote-trigger", payload)
+                .await?
+        }
+        (DispatchMode::Patch, true) => send_patch_async(st, &payload).await?,
+        (DispatchMode::Patch, false) => {
+            st.peer_transport()
+                .peer_rpc_async(st, &prep.source_pc_id, "/handoff/send-patch", payload)
+                .await?
+        }
+    };
+    format_dispatch_response(&prep, res)
+}
+
+fn dispatch_handoff_route_sync(st: &Arc<State>, b: &Value) -> Result<Value> {
+    let prep = prepare_dispatch(st, b)?;
+    let payload = build_dispatch_payload(&prep);
+    let res = match (prep.mode, prep.source_is_local) {
+        (DispatchMode::Transfer, true) => transfer_session(st, &payload)?,
+        (DispatchMode::Transfer, false) => st.peer_transport().peer_rpc(
+            st,
+            &prep.source_pc_id,
+            "/handoff/remote-trigger",
+            payload,
+        )?,
+        (DispatchMode::Patch, true) => send_patch(st, &payload)?,
+        (DispatchMode::Patch, false) => {
+            st.peer_transport()
+                .peer_rpc(st, &prep.source_pc_id, "/handoff/send-patch", payload)?
+        }
+    };
+    format_dispatch_response(&prep, res)
 }
 
 fn map_repo(st: &State, b: &Value) -> Result<Value> {
     let peer_pc_id = target_peer_id(b)?;
-    let local_root = field(b, "localRoot")?;
+    let raw_local_root = field(b, "localRoot")?;
+    let local_root = ensure_listed_repo(st, raw_local_root)?;
     let remote_root = b
         .get("remoteRoot")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
     st.write("*", |db| {
+        ensure_listed_repo_in_db(db, &local_root)?;
         if remote_root.is_empty() {
             db.execute(
                 "DELETE FROM peer_repo_overrides WHERE peer_pc_id=? AND local_root=?",
                 params![peer_pc_id, local_root],
             )?;
         } else {
-            db.execute(
-                "INSERT OR IGNORE INTO projects(root) VALUES(?)",
-                [local_root],
-            )?;
             db.execute(
                 "INSERT INTO peer_repo_overrides(peer_pc_id,local_root,remote_root) VALUES(?,?,?)
                  ON CONFLICT(peer_pc_id,local_root) DO UPDATE SET remote_root=excluded.remote_root",
@@ -2342,6 +1231,43 @@ fn map_repo(st: &State, b: &Value) -> Result<Value> {
     }))
 }
 
+pub(crate) fn is_async_handoff_route(route: &str) -> bool {
+    matches!(
+        route,
+        "/handoff/dispatch"
+            | "/handoff/transfer"
+            | "/handoff/remote-trigger"
+            | "/handoff/reclaim"
+            | "/handoff/send-patch"
+            | "/handoff/reconcile"
+    )
+}
+
+pub(crate) async fn dispatch_handoff_async(
+    st: &Arc<State>,
+    route: &str,
+    body: Value,
+    device: Option<&str>,
+) -> Result<Value> {
+    match route {
+        "/handoff/dispatch" => dispatch_handoff_route_async(st, &body).await,
+        "/handoff/transfer" | "/handoff/remote-trigger" => transfer_session_async(st, &body).await,
+        "/handoff/reclaim" => reclaim_session_async(st, &body, device.is_some()).await,
+        "/handoff/send-patch" => send_patch_async(st, &body).await,
+        "/handoff/reconcile" => reconcile_transfers_async(st, &body).await,
+        _ => {
+            let st_sync = Arc::clone(st);
+            let route_owned = route.to_owned();
+            let device_owned = device.map(str::to_owned);
+            tokio::task::spawn_blocking(move || {
+                handle_route(&st_sync, &route_owned, &body, device_owned.as_deref())
+            })
+            .await
+            .context("跨机接力处理线程异常退出")?
+        }
+    }
+}
+
 pub(crate) fn handle_route(
     st: &Arc<State>,
     route: &str,
@@ -2351,9 +1277,13 @@ pub(crate) fn handle_route(
     match route {
         "/handoff/map-repo" => map_repo(st, b),
         "/handoff/negotiate" => negotiate(st, b),
+        "/handoff/dispatch" => dispatch_handoff_route_sync(st, b),
         "/handoff/transfer" | "/handoff/remote-trigger" => transfer_session(st, b),
+        "/handoff/receive-bundle" => receive_bundle(st, b, None),
         "/handoff/receive-media" => receive_media(st, b, None),
         "/handoff/receive-session" => receive_session(st, b, None),
+        "/handoff/status" => handoff_status(st, b),
+        "/handoff/reconcile" => reconcile_transfers_sync(st, b),
         "/handoff/reclaim" => reclaim_session(st, b, device.is_some()),
         "/handoff/send-patch" => send_patch(st, b),
         "/handoff/receive-patch" => receive_patch(st, b, None),
@@ -2368,6 +1298,7 @@ pub(crate) fn handle_binary_upload(
     bytes: Vec<u8>,
 ) -> Result<Value> {
     match route {
+        "/handoff/receive-bundle" => receive_bundle(st, meta, Some(bytes)),
         "/handoff/receive-media" => receive_media(st, meta, Some(bytes)),
         "/handoff/receive-session" => receive_session(st, meta, Some(bytes)),
         "/handoff/receive-patch" => receive_patch(st, meta, Some(bytes)),

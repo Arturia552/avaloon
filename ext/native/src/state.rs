@@ -16,7 +16,7 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const SCHEMA: i64 = 135;
+pub const SCHEMA: i64 = 136;
 
 /// Default process-wide worker concurrency limit.
 /// Stays at least single-session `MAX_CONCURRENCY` (6) so a single session is not
@@ -538,6 +538,38 @@ const CANVAS_TABLES_133: &[&str] = &[
     "session_canvases_fts",
 ];
 
+const REMOTE_TABLES_136: &[&str] = &[
+    "pending_outbound_intros",
+    "pending_peer_intros",
+    "handoff_transfers",
+];
+
+const REMOTE_SCHEMA_136_SQL: &str = r#"CREATE TABLE IF NOT EXISTS pending_outbound_intros(
+    target_pc_id TEXT NOT NULL,
+    intro_peer_pc TEXT NOT NULL,
+    issued_at INTEGER NOT NULL,
+    PRIMARY KEY(target_pc_id, intro_peer_pc)
+) STRICT;
+CREATE TABLE IF NOT EXISTS pending_peer_intros(
+    peer_pc TEXT PRIMARY KEY,
+    introducer_pc TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    issued_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS handoff_transfers(
+    transfer_id TEXT PRIMARY KEY,
+    direction TEXT NOT NULL CHECK(direction IN ('outbound','inbound')),
+    requirement TEXT NOT NULL,
+    root TEXT NOT NULL,
+    peer_pc_id TEXT NOT NULL,
+    prev_state TEXT,
+    status TEXT NOT NULL CHECK(status IN ('prepared','committed','rolled_back')),
+    receipt TEXT,
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS handoff_transfers_req ON handoff_transfers(requirement, direction);
+CREATE INDEX IF NOT EXISTS handoff_transfers_pending ON handoff_transfers(direction, status, peer_pc_id);"#;
+
 const PET_SCHEMA_133_SQL: &str = r#"CREATE TABLE IF NOT EXISTS pet_config(
     id INTEGER PRIMARY KEY CHECK(id=1),
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
@@ -810,7 +842,7 @@ impl State {
                 tx.execute_batch(include_str!("coordinator_schema.sql"))?;
             } else {
                 ensure!(
-                    matches!(version, 120..=134)
+                    matches!(version, 120..=135)
                         && tx.column_exists(None, "sessions", "analysis_started_at")?
                         && tx.column_exists(None, "messages", "analysis_duration_ms")?,
                     "数据库版本不兼容，当前版本 {version}，需要版本 {SCHEMA}，请使用匹配的应用或空数据目录"
@@ -1338,6 +1370,24 @@ impl State {
                         tx.execute_batch(CANVAS_MIGRATE_135_SQL)?;
                     }
                 }
+                if version < 136 {
+                    if !tx.column_exists(None, "remote_config", "direct_port")? {
+                        tx.execute_batch(
+                            "ALTER TABLE remote_config ADD COLUMN direct_port INTEGER NOT NULL DEFAULT 41821",
+                        )?;
+                    }
+                    if !tx.column_exists(None, "remote_config", "allow_cgnat_direct")? {
+                        tx.execute_batch(
+                            "ALTER TABLE remote_config ADD COLUMN allow_cgnat_direct INTEGER NOT NULL DEFAULT 1",
+                        )?;
+                    }
+                    if !tx.column_exists(None, "remote_devices", "client_ticket")? {
+                        tx.execute_batch(
+                            "ALTER TABLE remote_devices ADD COLUMN client_ticket TEXT NOT NULL DEFAULT ''",
+                        )?;
+                    }
+                    tx.execute_batch(REMOTE_SCHEMA_136_SQL)?;
+                }
                 ensure!(
                     !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
                     "数据库迁移外键完整性校验失败"
@@ -1350,6 +1400,9 @@ impl State {
             }
             if missing_any_table(&tx, CANVAS_TABLES_133)? {
                 tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
+            }
+            if missing_any_table(&tx, REMOTE_TABLES_136)? {
+                tx.execute_batch(REMOTE_SCHEMA_136_SQL)?;
             }
         }
         if !tx.column_exists(None, "board_cursors", "last_delivered_post_id")? {
@@ -2704,7 +2757,7 @@ mod tests {
             st.read(|db| {
                 let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 assert_eq!(ver, SCHEMA);
-                assert_eq!(SCHEMA, 135);
+                assert_eq!(SCHEMA, 136);
 
                 let pr_exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reviews')",
@@ -2765,6 +2818,9 @@ mod tests {
                         "remote_config",
                         "remote_devices",
                         "remote_peers",
+                        "pending_outbound_intros",
+                        "pending_peer_intros",
+                        "handoff_transfers",
                         "board_posts",
                         "board_post_files",
                         "board_cursors",

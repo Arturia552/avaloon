@@ -602,8 +602,8 @@ async fn value_request(st: Arc<State>, path: String, mut body: Value) -> Result<
         };
         return value.map_err(anyhow_error);
     }
-    if path == "/handoff/transfer" {
-        return crate::handoff::transfer_session_async(&st, &body)
+    if crate::handoff::is_async_handoff_route(&path) {
+        return crate::handoff::dispatch_handoff_async(&st, &path, body, None)
             .await
             .map_err(anyhow_error);
     }
@@ -632,7 +632,7 @@ async fn json_request(st: Arc<State>, path: String, payload: String) -> Result<S
         let value = value_request(st, path, body).await?;
         return serde_json::to_string(&value).map_err(error);
     }
-    if path == "/handoff/transfer" {
+    if crate::handoff::is_async_handoff_route(&path) {
         let body =
             serde_json::from_str(&payload).map_err(|e| error_code("ERR_INVALID_ARGUMENT", e))?;
         drop(payload);
