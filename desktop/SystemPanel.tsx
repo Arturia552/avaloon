@@ -13,7 +13,7 @@ import {
 } from '../shared/auth';
 import {formatRelativeAge,type QuotaProviderId} from '../shared/quota';
 import {
-  Action,AppMenu,AppMenuItem,AppMenuSeparator,AppProgress,AppScroll,AppSelect,AppTab,AppTabs,IconButton,
+  Action,AppProgress,AppScroll,AppSelect,AppTab,AppTabs,
   StatusDot,StatusHint,captionClass,codeFont,color,confirmAlert,dialogStyles,hapticNotify,hapticSelection,
   layoutSpace,mobileMinimalCardSurface,pushToast,radius,tabular,typeClass,typeScale
 } from '../shared/ui';
@@ -161,7 +161,6 @@ function CliEngineRow(p:{
   onCancelLogin?:()=>void;
   onLogout?:()=>void;
 }){
-  const menuOpen=signal(false);
   const tone=():BadgeTone=>p.status?.ready?'success':p.status?.version?'warning':'muted';
   const statusLabel=()=>p.status?.unavailable?'状态未知':p.status?.ready?'已就绪':p.status?.version?'需登录':'未安装';
   const isReady=()=>!!p.status?.ready;
@@ -182,13 +181,12 @@ function CliEngineRow(p:{
   });
   const canLogin=()=>p.authSupported && (p.auth?p.auth.canLogin:!isNotInstalled()) && !!p.onLogin;
   const canLogout=()=>p.authSupported && isReady() && (p.auth?p.auth.canLogout:true) && !!p.onLogout;
-  const canShowMenu=()=>isReady() && p.authSupported && (canLogin() || canLogout());
+  const showAccountActions=()=>canLogin() || canLogout();
   const accountInfo=computed(()=>isReady()
     ? resolveAccountDisplay(p.auth?.account??p.status?.account,p.auth?.authMode??p.status?.authMode)
     : {primary:'',tag:'',tooltip:''});
-  const showAccountRow=()=>isReady() && (!!accountInfo().primary || canShowMenu());
+  const showAccountRow=()=>isReady() && (!!accountInfo().primary || showAccountActions());
   const logoutBusyBlocked=()=>p.activeTasks>0;
-  const menuDisabled=()=>p.authOffline || p.busyAction==='logout';
   const switchDisabled=()=>p.authOffline || !!p.busyAction || isAuthLoginActive(p.activeLogin);
   const logoutDisabled=()=>p.authOffline || !!p.busyAction || logoutBusyBlocked();
 
@@ -196,10 +194,10 @@ function CliEngineRow(p:{
     <EngineRow label={p.status?.version || p.missing} status={statusLabel()} tone={tone()} remote={p.remote}/>
 
     <If when={showAccountRow()}>
-      <View testID={'runtime-auth-row-'+p.id} class={p.remote?'':'pl-4'}>
-        <View class="flex-row items-center justify-between gap-2" style={{minHeight:p.remote?28:24}}>
-          <View class="flex-1 flex-row items-center gap-2"
-            style={{minWidth:0}}>
+      <View testID={'runtime-auth-row-'+p.id} class={p.remote?'gap-1':'pl-4 gap-1'}>
+        <View class={p.remote?'gap-2':'flex-row flex-wrap items-center justify-end gap-2'} style={{minHeight:p.remote?28:24}}>
+          <View class="flex-row items-center gap-2"
+            style={p.remote?{minWidth:0}:{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:280}}>
             <Text class={`${typeClass.caption} ${accountInfo().primary?'text-foreground':'text-muted-foreground'}`}
               style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
               {accountInfo().primary || '已登录账号'}
@@ -213,55 +211,33 @@ function CliEngineRow(p:{
               </View>}
             </If>
           </View>
-          <If when={canShowMenu()}>
-            <View style={{flexShrink:0}}>
-              <AppMenu open={menuOpen()} placement="bottom" align="end" minWidth={200}
-                onOpenChange={e=>{
-                  if(e.open && menuDisabled())return;
-                  menuOpen.set(e.open);
-                  if(e.open && canLogout() && logoutBusyBlocked()){
-                    hapticNotify('warning');
-                  }
-                }}
-                trigger={
-                  <IconButton
-                    size="sm"
-                    compact
-                    touch={p.remote}
-                    icon="more"
-                    label={authProviderFullLabel(p.id)+' 账号操作'}
-                    hint={p.authOffline?'离线时无法管理账号':authProviderFullLabel(p.id)+' 账号操作'}
-                    expanded={menuOpen()}
-                    busy={p.busyAction==='logout'}
-                    disabled={menuDisabled()}
-                  />
-                }>
-                <>
-                  <If when={canLogin()}>
-                    <AppMenuItem size="sm" icon="refresh" label="切换账号"
-                      disabled={switchDisabled()}
-                      onSelect={()=>{menuOpen.set(false);p.onLogin?.(true);}}/>
-                  </If>
-                  <If when={canLogin() && canLogout()}>
-                    <AppMenuSeparator/>
-                  </If>
-                  <If when={canLogout()}>
-                    <AppMenuItem size="sm" icon="close" label="退出登录" danger
-                      disabled={logoutDisabled()}
-                      onSelect={()=>{menuOpen.set(false);p.onLogout?.();}}/>
-                  </If>
-                  <If when={canLogout() && logoutBusyBlocked()}>
-                    <View testID={'runtime-logout-busy-hint-'+p.id} class="px-3 py-1.5" style={{maxWidth:220}}>
-                      <Text class={`${typeClass.micro} text-warning`}>
-                        {`当前有 ${p.activeTasks} 项活动任务，请等待完成或先停止后再退出`}
-                      </Text>
-                    </View>
-                  </If>
-                </>
-              </AppMenu>
+          <If when={showAccountActions()}>
+            <View class="flex-row flex-wrap items-center gap-2" style={{flexShrink:0,maxWidth:'100%'}}>
+              <If when={canLogin()}>
+                <Action variant="tonal" size="sm" compact={!p.remote} touch={p.remote} centered
+                  label="切换账号"
+                  hint={p.authOffline?'离线时无法管理账号':`切换 ${authProviderFullLabel(p.id)} 账号`}
+                  disabled={switchDisabled()}
+                  onPress={()=>p.onLogin?.(true)}/>
+              </If>
+              <If when={canLogout()}>
+                <Action variant="danger" size="sm" compact={!p.remote} touch={p.remote} centered
+                  label="退出登录"
+                  hint={p.authOffline?'离线时无法管理账号':`退出 ${authProviderFullLabel(p.id)} 登录`}
+                  busy={p.busyAction==='logout'} busyLabel="退出中"
+                  disabled={logoutDisabled()}
+                  onPress={()=>p.onLogout?.()}/>
+              </If>
             </View>
           </If>
         </View>
+        <If when={canLogout() && logoutBusyBlocked()}>
+          <View testID={'runtime-logout-busy-hint-'+p.id}>
+            <Text class={`${typeClass.micro} text-warning`} style={{textAlign:p.remote?'left':'right'}}>
+              {`当前有 ${p.activeTasks} 项活动任务，请等待完成或先停止后再退出`}
+            </Text>
+          </View>
+        </If>
       </View>
     </If>
 
