@@ -2,7 +2,7 @@ import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame
 import {Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,Button} from 'nsh/base';
 import {
   Action,AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,AppSelect,AppTab,AppTabs,EmptyState,Glyph,IconButton,MotionScope,Spinner,StatusDot,
-  captionClass,chatLayout,chatType,color,createDelayedReveal,discussionBadgeSurface,discussionPillSurface,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
+  captionClass,chatLayout,chatType,color,controlMetrics,createDelayedReveal,discussionBadgeSurface,discussionPillSurface,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,mobileGlassBottomOffset,
   mobileGlassBottomPadBottom,mobileGlassBottomPadTop,mobileGlassEdgeMask,mobileGlassIslandSurface,
   mobileGlassTopFadeTail,mobileGlassTopOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,radius,space,spring,tabular,textScale,toneTextClass,tooltip,typeClass,typeScale,type SemanticTone,type StatusDotProps
@@ -836,7 +836,6 @@ export function RepoSidebar(p:{
   }
   const query=computed(()=>searchOpen() && p.visible()?filter().trim().toLowerCase():'');
   const searchTokens=computed(()=>query().split(/\s+/).filter(Boolean));
-  const focusedReqId=signal<string|null>(null);
   const mobileIslandSize=()=>mobileTouchSize()??44;
   const mobileWidth=signal(0);
   const narrowMobile=computed(()=>mobileWidth()<304*textScale());
@@ -1596,8 +1595,6 @@ export function RepoSidebar(p:{
       <View class="flex-row items-center rounded-[14px]" style={{minWidth:0}}
         classList={{'bg-accent':r().activeRepo()===root() && r().requirement()===rid()}}>
         {row}
-        <IconButton touch round icon="more" hasPopup expanded={menuOpen()} disabled={!sessionsActive()}
-          label={sessionButtonLabel(title()+'，更多操作')} onPress={()=>setMenuOpen(true)}/>
       </View>
     }>
       <>
@@ -1832,8 +1829,12 @@ export function RepoSidebar(p:{
     const store=()=>machine().store;
     const rid=()=>item().id;
     const rowKey=()=>root()+'\0'+rid();
-    const focusKey=()=>machine().id+'\0'+rowKey();
-    const focused=()=>focusedReqId()===focusKey();
+    const sessionKey=computed(()=>machine().id+'\0'+rowKey());
+    const resetOnReuse=()=>{void sessionKey();return false;};
+    const hovered=linkedSignal(resetOnReuse);
+    const focused=linkedSignal(resetOnReuse);
+    const menuOpen=linkedSignal(resetOnReuse);
+    const showMore=()=>hovered() || focused() || menuOpen();
     const cross=()=>!!location && machine().id!==activeMachineId();
     const selected=()=>activeMachineId()===machine().id && store().activeRepo()===root() && store().requirement()===rid();
     const title=()=>item().goal?.trim() || '未命名会话';
@@ -1854,7 +1855,7 @@ export function RepoSidebar(p:{
         att && att.badge!==fullStatus() && att.badge!=='待审查合并'?attentionTooltipText(att):att?.detail].filter(Boolean).join('，');
     });
     const status=()=>{
-      if(busy() || focused())return fullStatus();
+      if(busy())return fullStatus();
       const badge=attention()?.badge;
       if(badge && badge!=='需处理' && badge!=='待审查合并')return badge;
       return requirementInlineStatus(item()) || fullStatus();
@@ -1867,16 +1868,14 @@ export function RepoSidebar(p:{
       else void target.selectRequirement(path,req,terms);
     };
     const canPatch=()=>!!item().candidate || readPatchableReqs(store(),root()).has(rid());
-    return <AppContextMenu minWidth={196} trigger={
+    const row=()=>
       <Button testID={federated()?(cross()?'inbox-item-':'fed-req-')+machine().id+'-'+rid():undefined}
         accessibilityLabel={label()} tooltip={tooltip(label())} selected={selected()} onPress={open}
-        onFocusIn={()=>focusedReqId.set(focusKey())}
-        onFocusOut={()=>{if(focused())focusedReqId.set(null);}}
         class={sidebarListRowClass('session',desktopRowOptions)}
         activeStyle={pressScale()}
         style={{minWidth:0,minHeight:location?48:desktopRowHeight,paddingLeft:location?space.sm:desktopRepoTextStart,...pressTransition()}}>
-        <View class="flex-1 gap-1" style={{minWidth:0}}>
-          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+        <View class="flex-1" style={{minWidth:0}}>
+          <View class="flex-row items-center gap-2" style={{minWidth:0,minHeight:controlMetrics.sm.iconSize}}>
             <View testID={'sidebar-req-dot-'+rid()+'-'+tone()} class="shrink-0">
               <StatusDot tone={tone()} activity={desktopSessionDotActivity(item(),attention())}/>
             </View>
@@ -1884,14 +1883,15 @@ export function RepoSidebar(p:{
               style={{...typeScale.label,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:selected()?600:500}}>
               {title()}
             </Text>
-            <If when={!busy() && !focused() && !!pendingTone()} else={
-              <Text class={captionClass} style={{maxWidth:'60%',flexShrink:0}}>{status()}</Text>
-            }>
-              <View testID={'sidebar-attention-pill-'+rid()} class="shrink-0 rounded-lg px-1"
-                style={{...discussionPillSurface({tone:tone(),interactive:false}),maxWidth:'60%'}}>
-                <Text class={typeClass.micro+' font-semibold '+toneTextClass(tone())}>{status()}</Text>
-              </View>
-            </If>
+            <View class="shrink-0 items-end" accessibilityElementsHidden={showMore()}
+              style={{minWidth:controlMetrics.sm.iconSize,maxWidth:'60%',visibility:showMore()?'hidden':'visible'}}>
+              <If when={!busy() && !!pendingTone()} else={<Text class={captionClass}>{status()}</Text>}>
+                <View testID={'sidebar-attention-pill-'+rid()} class="rounded-lg px-1"
+                  style={discussionPillSurface({tone:tone(),interactive:false})}>
+                  <Text class={typeClass.micro+' font-semibold '+toneTextClass(tone())}>{status()}</Text>
+                </View>
+              </If>
+            </View>
           </View>
           <If when={!!location}>
             <Text class={'pl-4 '+captionClass} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -1902,7 +1902,18 @@ export function RepoSidebar(p:{
             {h=><SidebarSearchSnippet hit={h()} tokens={searchTokens()} indent/>}
           </If>
         </View>
-      </Button>
+      </Button>;
+    return <AppContextMenu minWidth={196} open={menuOpen()} onOpenChange={e=>menuOpen.set(e.open)} trigger={
+      <View class="relative w-full" onMouseEnter={()=>hovered.set(true)} onMouseLeave={()=>hovered.set(false)}
+        onFocusIn={()=>focused.set(true)} onFocusOut={()=>focused.set(false)}>
+        {row()}
+        <If when={showMore()}>
+          <View class="absolute right-2 top-1">
+            <IconButton size="sm" icon="more" hasPopup expanded={menuOpen()} label={title()+'，更多操作'}
+              onPress={()=>menuOpen.set(true)}/>
+          </View>
+        </If>
+      </View>
     }>
       <AppMenuItem size="sm" icon="chat" label="打开会话" onSelect={open}/>
       <If when={online() && !handedOff() && ps?.handoffTargetsFor(machine().id).length?ps:undefined}>
