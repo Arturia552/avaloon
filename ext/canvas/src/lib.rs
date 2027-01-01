@@ -409,8 +409,16 @@ macro_rules! define_nsh_canvas_engine {
             }
 
             /// Wraps raw HTML with strict offline CSP and the rate-limited monitor bridge.
-            pub fn wrap_html_sandbox(raw: String, theme: CanvasTheme) -> WrappedHtmlSandbox {
-                WrappedHtmlSandbox::from(canvas_engine::wrap_html_sandbox(&raw, theme.into()))
+            pub fn wrap_html_sandbox(
+                raw: String,
+                theme: CanvasTheme,
+                mobile_stage: Option<bool>,
+            ) -> WrappedHtmlSandbox {
+                WrappedHtmlSandbox::from(canvas_engine::sandbox::wrap_html_sandbox_for_view(
+                    &raw,
+                    theme.into(),
+                    mobile_stage.unwrap_or(false),
+                ))
             }
 
             /// Wraps Mermaid source inside a CDN-backed HTML shell emitting `mermaid_svg`.

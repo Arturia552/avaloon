@@ -97,19 +97,20 @@ function emitErr(msg,line,col){{{emit_err_body}if(typeof line==='number'&&isFini
     )
 }
 
-fn html_sandbox_preamble(theme: CanvasTheme) -> String {
+fn html_sandbox_preamble(theme: CanvasTheme, mobile_stage: bool) -> String {
     let (scheme, bg, fg, muted, border) = match theme {
         CanvasTheme::Light => ("light", "#f6f5f1", "#1e201f", "#5a605d", "#e3e2db"),
         CanvasTheme::Dark => ("dark", "#141514", "#ecebe6", "#9a9e9a", "#2c302e"),
     };
     let isolation = sandbox_storage_isolation_script();
     let bridge = sandbox_monitor_bridge_script(BridgeSandboxKind::Html, theme);
+    let padding = if mobile_stage { "" } else { "padding:16px;" };
     format!(
         "<meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{CANVAS_SANDBOX_CSP}\">\
 {isolation}\
-<style>:where(html,body){{color-scheme:{scheme};background:{bg};color:{fg};margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;}}:where(*,*::before,*::after){{box-sizing:inherit;}}:where(hr){{border:0;border-top:1px solid {border};}}:where(small){{color:{muted};}}</style>\
+<style>:where(html,body){{color-scheme:{scheme};background:{bg};color:{fg};margin:0;{padding}font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;}}:where(*,*::before,*::after){{box-sizing:inherit;}}:where(hr){{border:0;border-top:1px solid {border};}}:where(small){{color:{muted};}}</style>\
 {bridge}"
     )
 }
@@ -135,10 +136,11 @@ fn is_blocked_meta_http_equiv(tag: &ParsedTag<'_>) -> bool {
 fn assemble_wrapped_html(
     cleaned: &str,
     theme: CanvasTheme,
+    mobile_stage: bool,
     head_insert_at: Option<usize>,
     html_insert_at: Option<usize>,
 ) -> String {
-    let preamble = html_sandbox_preamble(theme);
+    let preamble = html_sandbox_preamble(theme, mobile_stage);
     if let Some(pos) = head_insert_at {
         let mut out = String::with_capacity(cleaned.len() + preamble.len());
         out.push_str(&cleaned[..pos]);
@@ -165,6 +167,15 @@ fn assemble_wrapped_html(
 /// strict CSP (`connect-src 'none'`) and rate-limited `window.nsh.postMessage` monitor bridge.
 #[must_use]
 pub fn wrap_html_sandbox(raw: &str, theme: CanvasTheme) -> WrappedHtmlSandbox {
+    wrap_html_sandbox_for_view(raw, theme, false)
+}
+
+#[must_use]
+pub fn wrap_html_sandbox_for_view(
+    raw: &str,
+    theme: CanvasTheme,
+    mobile_stage: bool,
+) -> WrappedHtmlSandbox {
     let bytes = raw.as_bytes();
     let mut cleaned = String::with_capacity(raw.len());
     let mut warnings = Vec::new();
@@ -233,7 +244,7 @@ pub fn wrap_html_sandbox(raw: &str, theme: CanvasTheme) -> WrappedHtmlSandbox {
     }
 
     WrappedHtmlSandbox {
-        html: assemble_wrapped_html(&cleaned, theme, head_insert_at, html_insert_at),
+        html: assemble_wrapped_html(&cleaned, theme, mobile_stage, head_insert_at, html_insert_at),
         warnings,
     }
 }

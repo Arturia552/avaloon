@@ -738,7 +738,7 @@ export type NativeComposedInlineDiffReview={
 
 export interface NativeCanvasEngine{
   sanitizeSvg(raw:string):NativeSanitizedSvg;
-  wrapHtmlSandbox(raw:string,theme:NativeCanvasTheme):NativeWrappedHtmlSandbox;
+  wrapHtmlSandbox(raw:string,theme:NativeCanvasTheme,mobileStage?:boolean|null):NativeWrappedHtmlSandbox;
   wrapMermaidSandbox(source:string,theme:NativeCanvasTheme):NativeWrappedMermaidSandbox;
   wrapReactSandbox?(source:string,theme:NativeCanvasTheme):NativeWrappedAppSandbox;
   wrapVueSandbox?(source:string,theme:NativeCanvasTheme):NativeWrappedAppSandbox;

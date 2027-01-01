@@ -376,6 +376,11 @@ export function RepoComposer(p:{
   });
   const showSkillPicker=computed(()=>!!skillToken() && (editing() || composerFocused()));
   const pickerOpen=computed(()=>!!workflowSkill() || showSkillPicker());
+  const mobileCollapsed=computed(()=>r.mobile && !editing() && !composerFocused() && !composing()
+    && !addMenuOpen() && !settingsPopupOpen() && !pickerOpen());
+  const separateMobileSend=()=>r.mobile && nativeDualSend() && !mobileCollapsed();
+  const mobilePlaceholder=()=>nativeLive()?'输入下一条消息（默认排队）':inactive()?'说说你想做什么':'继续补充或调整';
+  const mobileDraftSummary=computed(()=>parsedLeading().body.trim().replace(/\s+/g,' '));
 
   function applyPrediction(text:string){
     workflowSkill.set(null);
@@ -615,7 +620,7 @@ export function RepoComposer(p:{
       }}
       accessibilityLabel="输入消息或补充说明"
       placeholder={r.mobile
-        ? nativeLive()?'输入下一条消息（默认排队）':inactive()?'说说你想做什么':'继续补充或调整'
+        ? mobilePlaceholder()
         : nativeLive()?'输入消息：Enter 排队，'+interruptShortcutLabel()+' 打断并发送':inactive()?'输入消息或问题':'继续补充或调整后，会重新评估相关任务'}
       prediction={desktopPrediction}
       predictionActive={()=>!r.mobile && editing() && !pickerOpen()}
@@ -644,10 +649,14 @@ export function RepoComposer(p:{
   function SettingsBar(){
     return <ComposerSettingsBar
       repo={r}
-      hidden={reviewIdle}
+      hidden={r.mobile?mobileCollapsed:reviewIdle}
       agentSheetOpen={p.agentSheetOpen}
       optionsSheetOpen={p.optionsSheetOpen}
       onPopupOpenChange={open=>settingsPopupOpen.set(open)}/>;
+  }
+
+  function UploadStatus(){
+    return <ComposerUploadStatus active={r.picking} status={r.pickStatus} touch={()=>r.mobile || p.compact()} onCancel={r.cancelPick}/>;
   }
 
   const touchSize=mobileTouchSize()??44;
@@ -686,9 +695,9 @@ export function RepoComposer(p:{
         </View>
       }>
         <View testID="composer-native-send-controls" class="flex-row items-center shrink-0"
-          classList={{'flex-wrap justify-end w-full gap-3':r.mobile,'gap-2':!r.mobile}}>
+          classList={{'flex-wrap justify-end w-full gap-3':separateMobileSend(),'gap-1':mobileCollapsed(),'gap-2':!r.mobile}}>
           <Action variant="tonal" size={r.mobile?'md':p.compact()?'sm':'md'} shape={r.mobile?'default':'composer'} centered touch={r.mobile}
-            leadingIcon="send"
+            leadingIcon={mobileCollapsed()?undefined:'send'}
             disabled={sendDisabled()}
             busy={interruptSending()} busyLabel="打断中"
             label="打断并发送"
@@ -696,7 +705,7 @@ export function RepoComposer(p:{
             onPress={()=>void sendMessage('interrupt')}/>
           <View style={reduceMotion()?undefined:{transform:[{scale:sendScale}]}}>
             <Action variant="primary" size={r.mobile?'md':p.compact()?'sm':'md'} shape={r.mobile?'default':'composer'} centered touch={r.mobile}
-              leadingIcon="plus"
+              leadingIcon={mobileCollapsed()?undefined:'plus'}
               disabled={sendDisabled()}
               busy={queueSending()} busyLabel="入队中"
               label="排队"
@@ -785,6 +794,9 @@ export function RepoComposer(p:{
         </View>}
       </If>
       <NativeQueueTray repo={r} compact={p.compact} onPromote={p.onSending}/>
+      <If when={r.mobile && r.picking()}>
+        <View class="mb-2"><UploadStatus/></View>
+      </If>
       <PrismComposerShell active={editing()} busy={composerBusy()} dragOver={isDragOver()} floating={isFloating()} mobilePill={r.mobile}>
       <View testID={editing()?'repo-composer-focused':'repo-composer'}
         ref={v=>{
@@ -802,7 +814,7 @@ export function RepoComposer(p:{
         }}
         style={{
           borderRadius:r.mobile?radius.composerPill:radius.composer,
-          ...(r.mobile?{paddingTop:5,paddingHorizontal:6,paddingBottom:6}:{}),
+          ...(mobileCollapsed()?{paddingHorizontal:space.xs}:r.mobile?{paddingTop:5,paddingHorizontal:6,paddingBottom:6}:{}),
           ...(useGlass()
             ? floatingComposerSurface({active:editing(),busy:composerBusy(),dragOver:isDragOver(),mobile:r.mobile})
             : (!reduceMotion()?{transitionProperty:'border-color, background-color',transitionDuration:motion.fast,transitionTimingFunction:easeOutCurve}:{}))
@@ -810,6 +822,7 @@ export function RepoComposer(p:{
         <If when={isDragOver()}>
           <Text class={`${typeClass.label} text-ring px-2`}>{dragOverLabel()}</Text>
         </If>
+        <If when={!mobileCollapsed()}>
         <If when={mobileTrayCollapsed()} else={(()=>{
           const trayBody=()=><>
             <If when={mobileKeyboardOpen() && mobileTrayCount()>0}>
@@ -988,8 +1001,9 @@ export function RepoComposer(p:{
             </View>
           </Button>
         </If>
-        <ComposerUploadStatus active={r.picking} status={r.pickStatus} touch={()=>r.mobile || p.compact()} onCancel={r.cancelPick}/>
+        </If>
         <If when={r.mobile} else={<>
+          <UploadStatus/>
           <Input/>
           <View class="flex-row items-center gap-1" style={{display:reviewIdle()?'none':'flex'}}>
             <Action variant="ghost" centered touch={p.compact()} shape="composer" icon="attach"
@@ -1022,21 +1036,31 @@ export function RepoComposer(p:{
           </View>
         </>}>
           <View focusable={false} hitSlop={space.xs} onPress={()=>{if(!editing())composerInput?.focus();}}
-            style={{paddingHorizontal:space.xs,paddingTop:11,paddingBottom:space.xs,minHeight:touchSize-2*space.xs}}>
+            accessibilityElementsHidden={mobileCollapsed()}
+            importantForAccessibility={mobileCollapsed()?'no-hide-descendants':'auto'}
+            style={mobileCollapsed()
+              ? {position:'absolute',left:space.xs,right:space.xs,top:0,opacity:0,pointerEvents:'none'}
+              : {paddingHorizontal:space.xs,paddingTop:11,paddingBottom:space.xs,minHeight:touchSize-2*space.xs}}>
             <Input/>
           </View>
-          <View class="flex-row items-center">
+          <View class="flex-row items-center" classList={{'flex-wrap':separateMobileSend()}}>
             <AppMenu open={addMenuOpen()} onOpenChange={e=>{
               if(e.open && !canOpenAddMenu())return;
-              if(e.open)composerInput?.blur();
               addMenuOpen.set(e.open);
+              if(e.open)composerInput?.blur();
             }}
               placement="top" align="start" minWidth={200} trigger={
                 <Button accessibilityLabel="添加内容" disabled={!canOpenAddMenu()}
-                  class={'items-center justify-center rounded-full active:bg-accent disabled:opacity-45 '+focusRingClass}
+                  class={'relative items-center justify-center rounded-full active:bg-accent disabled:opacity-45 '+focusRingClass}
                   activeStyle={pressScale(true)}
                   style={{width:touchSize,height:touchSize,flexShrink:0,...pressTransition(true)}}>
                   <Glyph name="plus" size={22} tone="muted"/>
+                  <If when={mobileCollapsed() && mobileTrayCount()>0}>
+                    <View class="absolute top-0 right-0 items-center rounded-full bg-lead-avatar px-1"
+                      style={{minWidth:space.lg,pointerEvents:'none'}}>
+                      <Text class={`${typeClass.micro} text-lead-ink`} style={tabular}>{mobileTrayCount()}</Text>
+                    </View>
+                  </If>
                 </Button>
               }>
               <>
@@ -1047,14 +1071,24 @@ export function RepoComposer(p:{
                 </If>
               </>
             </AppMenu>
-            <View class="flex-1" style={{minWidth:0}}><SettingsBar/></View>
-            <If when={!nativeDualSend()}><SendControls/></If>
-          </View>
-          <If when={nativeDualSend()}>
-            <View class="flex-row items-center justify-end gap-2 pt-1 pr-1">
+            <View class="flex-1" style={{minWidth:0}}>
+              <If when={mobileCollapsed()}>
+                <Button testID="mobile-composer-summary" focusable={false}
+                  accessibilityLabel={['输入消息或补充说明',mobileTraySummary(),mobileDraftSummary()].filter(Boolean).join('，')}
+                  onPress={()=>composerInput?.focus()}
+                  class="flex-row items-center px-1" style={{minHeight:touchSize,minWidth:0}}>
+                  <Text class={mobileDraftSummary() || mobileTrayCount()?'text-foreground':'text-muted-foreground'}
+                    style={{...inputMetric,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                    {mobileDraftSummary() || mobileTraySummary() || mobilePlaceholder()}
+                  </Text>
+                </Button>
+              </If>
+              <SettingsBar/>
+            </View>
+            <View class={separateMobileSend()?'w-full flex-row items-center justify-end pt-2 pr-1':'shrink-0'}>
               <SendControls/>
             </View>
-          </If>
+          </View>
         </If>
       </View>
     </PrismComposerShell>

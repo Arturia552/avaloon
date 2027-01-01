@@ -150,6 +150,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   const viewSurface=():CanvasViewSurface=>isStage()?'stage':'inspector';
   const isCompact=()=>!!p.compact || r.mobile;
   const isPhone=()=>r.mobile;
+  const isMobileStage=()=>isPhone() && isStage();
   const effectiveViewport=computed<CanvasViewportMode>(()=>isPhone()?'desktop':viewport());
   const touch=mobileTouchSize();
   const controlHeight=touch?34:28;
@@ -820,7 +821,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
 
   const compactCanvasTrigger=()=><View class="flex-1 flex-row items-center gap-1.5 overflow-hidden"
     style={{minWidth:0,height:controlHeight}}>
-    <If when={selectedSummary()?.pinned}>
+    <If when={!isMobileStage() && selectedSummary()?.pinned}>
       <View class="shrink-0 px-1 rounded bg-accent/80">
         <Text class={`${typeClass.micro} font-medium text-foreground`}>顶</Text>
       </View>
@@ -829,7 +830,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
       style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
       {selectedSummary()?.title??'选择画布'}
     </Text>
-    <If when={selectedSummary()}>
+    <If when={isMobileStage()?null:selectedSummary()}>
       {s=><Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`}>{canvasKindLabel(s().kind)}</Text>}
     </If>
     <View class="shrink-0">
@@ -849,6 +850,14 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   </View>;
 
   function renderViewControls(summary:()=>CanvasSummary){
+    if(isMobileStage()){
+      return <AppSelect compact accessibilityLabel="画布视图模式"
+        items={[{value:'preview',title:'预览'},{value:'source',title:'源码'},{value:'diff',title:'对比'}]}
+        value={mode()}
+        class={selectClass('shrink-0')}
+        style={{paddingVertical:0,...selectSurfaceStyle()}}
+        onChange={e=>{hapticSelection();mode.set(e.value as CanvasViewMode);}}/>;
+    }
     return <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
       <AppTabs variant="segmented" compact accessibilityLabel="画布视图模式">
         <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{hapticSelection();mode.set('preview');}}/>
@@ -868,11 +877,25 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   function renderMoreMenu(){
     return <AppMenu open={moreMenuOpen()} onOpenChange={e=>moreMenuOpen.set(e.open)}
       placement="bottom" align="end" minWidth={200}
-      trigger={<IconButton size="sm" compact touch={isCompact()} icon="more" label="更多画布操作"
+      trigger={<IconButton size="sm" compact={!isMobileStage()} touch={isCompact()} icon="more" label="更多画布操作"
         expanded={moreMenuOpen()} selected={includeArchived()}/>}>
       <>
         <If when={selectedSummary()}>
           {s=><>
+            <If when={isMobileStage()}>
+              <AppMenuItem size="sm" icon="refresh" label="刷新画布"
+                disabled={r.canvas.listLoading() || detailLoading()}
+                onSelect={()=>{moreMenuOpen.set(false);refreshActiveCanvas();}}/>
+              <If when={!r.readOnly()}>
+                <AppMenuItem size="sm" icon="quote" label="引用到对话" disabled={!detail()}
+                  onSelect={()=>{moreMenuOpen.set(false);quoteCanvasToChat();}}/>
+                <If when={!!detail() && detail()!.version!==s().currentVersion}>
+                  <AppMenuItem size="sm" icon="reuse" label={`恢复 v${selectedVersion()}`}
+                    disabled={r.canvas.acting()}
+                    onSelect={()=>{moreMenuOpen.set(false);void restoreViewingVersion();}}/>
+                </If>
+              </If>
+            </If>
             <AppMenuItem size="sm" icon="copy" label="复制内容" disabled={!detail()}
               onSelect={()=>{moreMenuOpen.set(false);void copyContent();}}/>
             <If when={canExportFile()}>
@@ -918,6 +941,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   }
 
   function renderCanvasActions(summary:()=>CanvasSummary){
+    if(isMobileStage())return renderMoreMenu();
     return <View class="flex-row flex-wrap items-center gap-1.5" style={{minWidth:0}}>
       <If when={!isStage() && !summary().archived}>
         <Action size="sm" compact variant="tonal" leadingIcon="expand" label="主区直面交互"
@@ -1032,11 +1056,14 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
       </View>
     }>
       <View testID="canvas-stage-toolbar"
-        class={isCompact()
-          ? 'border-b border-border/60 bg-background/95 px-3 py-1.5 gap-1.5'
-          : 'border-b border-border/60 bg-background/95 px-3 py-1.5 flex-row flex-wrap items-center justify-between gap-2'}
+        class={isMobileStage()
+          ? 'border-b border-border/60 bg-background flex-row items-center pl-3 pr-1 gap-1'
+          : isCompact()
+            ? 'border-b border-border/60 bg-background/95 px-3 py-1.5 gap-1.5'
+            : 'border-b border-border/60 bg-background/95 px-3 py-1.5 flex-row flex-wrap items-center justify-between gap-2'}
         style={{minWidth:0}}>
-        <View class="flex-row items-center gap-2" style={{minWidth:0,flexGrow:1,flexShrink:1}}>
+        <View class={isMobileStage()?'flex-1 flex-row items-center gap-1':'flex-row items-center gap-2'}
+          style={{minWidth:0,flexGrow:1,flexShrink:1}}>
           <If when={canvasSelectItems().length>0} else={
             <Text class={captionClass}>暂无画布产物</Text>
           }>
@@ -1058,14 +1085,16 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
               value={String(selectedVersion())}
               minWidth={isCompact()?120:96} maxWidth={240}
               class={selectClass('shrink-0')}
-              style={isCompact()
-                ? {minWidth:0,paddingVertical:0,...selectSurfaceStyle()}
-                : {maxWidth:124,...selectSurfaceStyle()}}
+              style={isMobileStage()
+                ? {minWidth:touch,maxWidth:80,paddingVertical:0,...selectSurfaceStyle()}
+                : isCompact()
+                  ? {minWidth:0,paddingVertical:0,...selectSurfaceStyle()}
+                  : {maxWidth:124,...selectSurfaceStyle()}}
               trigger={isCompact()?compactVersionTrigger():undefined}
               onChange={handleVersionChange}/>
           </If>
 
-          <If when={isCompact()}>
+          <If when={isCompact() && (!isMobileStage() || !selectedSummary())}>
             <View class="shrink-0 flex-row items-center gap-1">
               <IconButton size="sm" compact touch icon="refresh" label="刷新画布"
                 busy={r.canvas.listLoading() || detailLoading()}
@@ -1087,7 +1116,8 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
             </View>
           </If>
         }>
-          {summary=><View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0,flexShrink:isCompact()?1:0}}>
+          {summary=><View class={isMobileStage()?'flex-row items-center gap-1':'flex-row flex-wrap items-center justify-between gap-2'}
+            style={{minWidth:0,flexShrink:isCompact() && !isMobileStage()?1:0}}>
             {renderViewControls(summary)}
             <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
               <If when={!isCompact()}>
@@ -1201,6 +1231,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                       bridgeContext={buildBridgeContext(loaded(),viewSurface())}
                       theme={theme()}
                       viewport={effectiveViewport()}
+                      mobileStage={isPhone() && isStage()}
                       reloadKey={reloadKey()}
                       bottomInset={bottomPad()}
                       hideToolbar={supportsViewportSwitch(loaded().kind)}

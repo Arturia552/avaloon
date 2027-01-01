@@ -856,6 +856,13 @@ export function RepositoryWorkbench(p:{
         dot={mobileMoreDot()} dotTestID="mobile-header-more-dot"/>}>
       <AppScroll style={{minHeight:0,maxHeight:maxHeight(),flexShrink:1}}>
         <View testID="mobile-more-menu" class="p-2">
+          <If when={inCanvasStage()}>
+            <View class="px-3 py-2 gap-1">
+              <Text class={`${typeClass.label} font-semibold text-foreground`}
+                style={{numberOfLines:2,textOverflow:'ellipsis'}}>{mobileHeaderTitle()}</Text>
+              <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
+            </View>
+          </If>
           <If when={topbar.showMobileRepoMemory()}>
             <MobileMenuItem icon="skill" label="仓库记忆"
               detail={pendingMemoryCount()>0?`${pendingMemoryCount()} 条待审`:undefined}
@@ -943,6 +950,7 @@ export function RepositoryWorkbench(p:{
   }
 
   function MainViewSwitcher(opt:{glass?:boolean}){
+    const tabStyle=()=>opt.glass && inCanvasStage()?{minWidth:mobileIslandSize(),paddingHorizontal:space.sm}:undefined;
     return <AppTabs
       testID={opt.glass?'mobile-main-view-switcher':'desktop-main-view-switcher'}
       variant="segmented"
@@ -954,6 +962,7 @@ export function RepositoryWorkbench(p:{
       <AppTab
         testID="main-view-tab-chat"
         label="对话"
+        style={tabStyle()}
         selected={r.mainView()!=='canvas'}
         dot={chatTabDot()?.tone}
         dotActivity={chatTabDot()?.activity}
@@ -964,6 +973,7 @@ export function RepositoryWorkbench(p:{
       <AppTab
         testID="main-view-tab-canvas"
         label="画布"
+        style={tabStyle()}
         selected={r.mainView()==='canvas'}
         onPress={()=>{
           hapticSelection();
@@ -1006,6 +1016,28 @@ export function RepositoryWorkbench(p:{
     const clearStageOptions=()=>{stagePicked.set({key:'',options:[]});};
     const stageBottomInset=computed(()=>r.mobile && keyboardFrame().height<=0?safeArea().bottom:0);
 
+    const renderFooter=()=><View class="border-t border-border/50 bg-background" style={{minWidth:0}}>
+      <CanvasStageStatusBar
+        repo={r}
+        compact={p.compact}
+        gutter={gutter}
+        selected={stageSelected}
+        onToggleOption={toggleStageOption}
+        onBackToChat={()=>r.exitCanvasStage(true)}/>
+      <View ref={v=>{canvasComposerRef=v;}} onLayout={bumpPetGeometry} {...drop.refs}>
+        <RepoComposer review repo={r} compact={p.compact} gutter={gutter}
+          bottomInset={stageBottomInset}
+          agentSheetOpen={mobileAgentSheetOpen}
+          optionsSheetOpen={mobileOptionsSheetOpen}
+          onPreview={openPreview}
+          dragOver={drop.dragOver}
+          selectedOptions={stageSelectedOptions}
+          onRemoveOption={removeStageOption}
+          onClearOptions={clearStageOptions}
+          autoFocusBlocked={()=>!!previewRequest() || !!p.autoFocusBlocked?.()}/>
+      </View>
+    </View>;
+
     return <View testID="canvas-stage-panel" class="flex-1 bg-background"
       style={{minWidth:0,minHeight:0,flexDirection:'column',paddingTop:headerHeight()}}
       {...drop.files}>
@@ -1014,27 +1046,11 @@ export function RepositoryWorkbench(p:{
           class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
           <RepoInspectorCanvas repo={r} variant="stage" compact={p.compact() || r.mobile}/>
         </View>
-        <View class="border-t border-border/50 bg-background" style={{minWidth:0}}>
-          <CanvasStageStatusBar
-            repo={r}
-            compact={p.compact}
-            gutter={gutter}
-            selected={stageSelected}
-            onToggleOption={toggleStageOption}
-            onBackToChat={()=>r.exitCanvasStage(true)}/>
-          <View ref={v=>{canvasComposerRef=v;}} onLayout={bumpPetGeometry} {...drop.refs}>
-            <RepoComposer review repo={r} compact={p.compact} gutter={gutter}
-              bottomInset={stageBottomInset}
-              agentSheetOpen={mobileAgentSheetOpen}
-              optionsSheetOpen={mobileOptionsSheetOpen}
-              onPreview={openPreview}
-              dragOver={drop.dragOver}
-              selectedOptions={stageSelectedOptions}
-              onRemoveOption={removeStageOption}
-              onClearOptions={clearStageOptions}
-              autoFocusBlocked={()=>!!previewRequest() || !!p.autoFocusBlocked?.()}/>
-          </View>
-        </View>
+        <If when={r.mobile} else={renderFooter()}>
+          <AppScroll style={{flexGrow:0,flexShrink:1,minHeight:0,maxHeight:'65%'}} keyboardShouldPersistTaps="handled">
+            {renderFooter()}
+          </AppScroll>
+        </If>
       </MotionScope>
     </View>;
   }
@@ -1130,7 +1146,7 @@ export function RepositoryWorkbench(p:{
               top:0,
               left:0,
               right:0,
-              bottom:-mobileFloatingHeaderFadeTail,
+              bottom:inCanvasStage()?0:-mobileFloatingHeaderFadeTail,
               pointerEvents:'none',
               ...mobileHeaderBackdropSurface()
             }}/>
@@ -1151,45 +1167,47 @@ export function RepositoryWorkbench(p:{
               </View>
             </If>
 
-            <View class="flex-1 justify-center" style={{minWidth:0,paddingLeft:space.xs,pointerEvents:'box-none'}}>
-              <Text testID="mobile-header-title" role="header" accessibilityLevel={1} class={`${typeClass.heading} text-foreground`}
-                style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-                {mobileHeaderTitle()}
-              </Text>
-              <If when={hasMobileSessionMeta()}>
-                <View testID="mobile-header-session-meta" class="justify-center" style={{minWidth:0,pointerEvents:'box-none'}}>
-                  <View testID="mobile-header-status" class="flex-row items-center gap-1" style={{minWidth:0}}>
-                    {renderSessionStatus()}
-                    <If when={req()?.handoffFromPc}>
-                      {fromPc=><View testID="mobile-header-handoff" class="flex-row items-center px-2 rounded-full bg-muted/80 border border-border/60 overflow-hidden" style={{flexShrink:2,minWidth:0}}>
-                        <Text class={`${typeClass.micro} font-medium text-muted-foreground`}
-                          style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                          {'迁移自 '+r.resolvePeerName(fromPc())}
-                        </Text>
-                      </View>}
-                    </If>
-                    <If when={mobileRemoteVisible()}>
-                      <If when={!!p.onRemoteSettings} else={renderMobileRemoteStatus()}>
-                        <Button
-                          accessibilityLabel={(mobileRemoteInfo()?.name?mobileRemoteInfo()!.name+' · ':'')+(mobileRemoteInfo()?.status??'')}
-                          accessibilityHint="打开远程访问设置"
-                          hitSlop={{top:8,bottom:8,left:1,right:8}}
-                          onPress={p.onRemoteSettings}
-                          class={'flex-row items-center rounded-full hover:opacity-85 active:opacity-75 '+focusRingClass}
-                          activeStyle={pressScale()}
-                          style={{flexShrink:1,minWidth:0,...pressTransition()}}>
-                          {renderMobileRemoteStatus()}
-                        </Button>
+            <View class="flex-1 justify-center" style={{minWidth:0,paddingLeft:inCanvasStage()?0:space.xs,pointerEvents:'box-none'}}>
+              <If when={!inCanvasStage()} else={<MainViewSwitcher glass/>}>
+                <Text testID="mobile-header-title" role="header" accessibilityLevel={1} class={`${typeClass.heading} text-foreground`}
+                  style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  {mobileHeaderTitle()}
+                </Text>
+                <If when={hasMobileSessionMeta()}>
+                  <View testID="mobile-header-session-meta" class="justify-center" style={{minWidth:0,pointerEvents:'box-none'}}>
+                    <View testID="mobile-header-status" class="flex-row items-center gap-1" style={{minWidth:0}}>
+                      {renderSessionStatus()}
+                      <If when={req()?.handoffFromPc}>
+                        {fromPc=><View testID="mobile-header-handoff" class="flex-row items-center px-2 rounded-full bg-muted/80 border border-border/60 overflow-hidden" style={{flexShrink:2,minWidth:0}}>
+                          <Text class={`${typeClass.micro} font-medium text-muted-foreground`}
+                            style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                            {'迁移自 '+r.resolvePeerName(fromPc())}
+                          </Text>
+                        </View>}
                       </If>
-                    </If>
+                      <If when={mobileRemoteVisible()}>
+                        <If when={!!p.onRemoteSettings} else={renderMobileRemoteStatus()}>
+                          <Button
+                            accessibilityLabel={(mobileRemoteInfo()?.name?mobileRemoteInfo()!.name+' · ':'')+(mobileRemoteInfo()?.status??'')}
+                            accessibilityHint="打开远程访问设置"
+                            hitSlop={{top:8,bottom:8,left:1,right:8}}
+                            onPress={p.onRemoteSettings}
+                            class={'flex-row items-center rounded-full hover:opacity-85 active:opacity-75 '+focusRingClass}
+                            activeStyle={pressScale()}
+                            style={{flexShrink:1,minWidth:0,...pressTransition()}}>
+                            {renderMobileRemoteStatus()}
+                          </Button>
+                        </If>
+                      </If>
+                    </View>
                   </View>
-                </View>
+                </If>
               </If>
             </View>
 
             <If when={isWideDiff()} else={
               <Toolbar axis="horizontal" accessibilityLabel="仓库操作" class="flex-row items-center gap-2" style={{flexShrink:0,pointerEvents:'box-none'}}>
-                <If when={!hasMobileSessionMeta()}>
+                <If when={!inCanvasStage() && !hasMobileSessionMeta()}>
                   <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
                 </If>
                 <If when={topbar.showMobileActionsIsland()}>
@@ -1219,7 +1237,7 @@ export function RepositoryWorkbench(p:{
               </View>
             </If>
           </View>
-          <If when={!isWideDiff() && topbar.showMainViewSwitch()}>
+          <If when={!inCanvasStage() && !isWideDiff() && topbar.showMainViewSwitch()}>
             <View class="items-center justify-center"
               style={{
                 paddingBottom:mobileFloatingHeaderPadBottom,

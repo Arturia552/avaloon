@@ -17,6 +17,7 @@ import {
 
 export type SandboxWebCanvasViewProps=SandboxCanvasProps & {
   bottomInset?:number;
+  mobileStage?:boolean;
   contextJson?:string|null;
   stateSyncJson?:string|null;
   onEvaluateBridgeMessage?:(raw:string)=>BridgeDispatchPlan;
@@ -250,7 +251,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     void effectiveReload();
     if(p.kind==='html'){
       lastDocTheme=p.theme;
-      const wrapped=wrapHtmlSandbox(p.content,p.theme);
+      const wrapped=wrapHtmlSandbox(p.content,p.theme,p.mobileStage);
       return {ok:true,html:wrapped.html,error:null,warnings:wrapped.warnings};
     }
     if(p.kind==='mermaid'){

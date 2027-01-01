@@ -1,4 +1,4 @@
-import {computed,linkedSignal,Text,untracked,View} from 'nsh';
+import {computed,keyboardFrame,linkedSignal,Text,untracked,View} from 'nsh';
 import {
   Action,AppScroll,Glyph,IconButton,StatusDot,
   color,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,
@@ -131,6 +131,15 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
   });
 
   const model=computed<CanvasStageStatusModel>(()=>r.deriveCanvasStageStatus(statusInput()));
+  const mobileRunning=()=>r.mobile && model().kind==='running';
+  const showStop=computed(()=>{
+    if(model().kind!=='running' || !model().canStop)return false;
+    if(!r.mobile)return true;
+    // RepoComposer replaces stop with send controls for drafts and disables it while busy.
+    return (req()?.state!=='planning' && !r.interrupting())
+      || !!r.draftValue().trim() || r.draftAttachments().length>0 || r.draftRefs().length>0
+      || !!p.selected?.().length || r.discussing() || r.busy() || r.pasting() || r.picking() || r.composerComposing();
+  });
   const activeChoiceQuestion=computed(()=>{
     const q=r.activeQuestion();
     return q && !q.mergeCandidate && q.options.length>0?q:null;
@@ -181,18 +190,20 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
     };
   };
 
-  return <If when={model().kind!=='hidden'}>
+  return <If when={model().kind!=='hidden' && (!mobileRunning() || showStop() || keyboardFrame().height<=0)}>
     <View testID="canvas-stage-status-bar"
       accessibilityLiveRegion="polite"
       style={{
         paddingHorizontal:isCompact()?space.md:p.gutter(),
-        paddingTop:space.sm,
+        paddingTop:mobileRunning()?space.xs:space.sm,
         minWidth:0
       }}>
       <If when={model().kind==='question' && !!activeChoiceQuestion() && !!p.selected && !!p.onToggleOption} else={
         <View testID={'canvas-stage-status-'+model().kind}
-          class={'flex-row items-center gap-2 '+(isCompact()?'px-3 py-2':'px-3 py-1.5')+(r.mobile || model().kind==='error'?'':' bg-card border border-border')}
-          style={{minWidth:0,minHeight:isCompact()?40:36,...surfaceStyle(model().kind)}}>
+          class={mobileRunning()?'flex-row items-center gap-2 px-1'
+            :'flex-row items-center gap-2 '+(isCompact()?'px-3 py-2':'px-3 py-1.5')+(r.mobile || model().kind==='error'?'':' bg-card border border-border')}
+          style={mobileRunning()?{minWidth:0,minHeight:showStop()?36:24}
+            :{minWidth:0,minHeight:isCompact()?40:36,...surfaceStyle(model().kind)}}>
           <View class="shrink-0 flex-row items-center gap-1.5">
             <If when={model().kind==='reply'} else={
               <StatusDot
@@ -225,13 +236,14 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
           </If>
 
           <View class="shrink-0 flex-row items-center gap-1">
-            <If when={model().kind==='running' && model().canStop}>
-              <Action size="sm" compact touch={isCompact()} variant="danger-chip" leadingIcon="stop"
+            <If when={showStop()}>
+              <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={isCompact()}
+                variant={r.mobile?'danger-text':'danger-chip'} leadingIcon="stop"
                 label="停止" busy={stopping()} busyLabel="停止中"
                 disabled={!stopAction() || stopping()}
                 onPress={handleStop}/>
             </If>
-            <If when={!!model().actionLabel}>
+            <If when={!mobileRunning() && !!model().actionLabel}>
               <Action size="sm" compact touch={isCompact()}
                 variant={model().kind==='discussion' || model().kind==='candidate'?'tonal':model().kind==='running'?'ghost':'secondary'}
                 label={model().actionLabel!}
