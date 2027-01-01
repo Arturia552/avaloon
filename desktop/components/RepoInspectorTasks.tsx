@@ -105,7 +105,9 @@ function OperationRawDetail(p:{item:()=>NormalizedTaskOperation;indentClass:stri
     return review && !review.escalated?review:null;
   };
   return <View testID={'operation-detail-'+p.item().key}
-    class={p.indentClass+' rounded-md bg-background/60 border border-border/50 px-2 py-1 gap-1'}
+    class={p.indentClass+(platform.desktop
+      ?' rounded-md bg-secondary/75 px-2 py-1 gap-1'
+      :' rounded-md bg-background/60 border border-border/50 px-2 py-1 gap-1')}
     style={{minWidth:0}}>
     <Text class={`${typeClass.caption} text-muted-foreground`} style={{...codeFont,minWidth:0,userSelect:'text'}}>
       {p.item().raw}
@@ -266,7 +268,7 @@ function DetailedOperationRow(p:{
       <OperationRawDetail item={p.item} indentClass="ml-4"/>
     </If>
     <If when={outputOpen() && p.item().command.output}>
-      {output=><View class="ml-4 rounded-md bg-background/60 border border-border/50 px-2 py-2" style={{minWidth:0}}>
+      {output=><View class={platform.desktop?'ml-4 rounded-md bg-secondary/75 px-2 py-2':'ml-4 rounded-md bg-background/60 border border-border/50 px-2 py-2'} style={{minWidth:0}}>
         <Text class={`${typeClass.caption} text-foreground`} style={codeFont}>{output()}</Text>
       </View>}
     </If>
@@ -419,29 +421,43 @@ export interface StructuredDeliverySummary{
   segments:DeliverySummarySegment[];
 }
 
+type DeliveryMarkdownVariant='body'|'compact';
 const DELIVERY_CAVEAT_PATTERN=/未验证|风险|限制|注意/;
-const deliveryBody=typeScale.body;
+const inspectorCompactBody=platform.desktop
+  ? {fontSize:typeScale.label.fontSize,lineHeight:typeScale.label.lineHeight,fontWeight:400 as const}
+  : typeScale.body;
+const inspectorCompactHeading=platform.desktop
+  ? {fontSize:typeScale.label.fontSize,lineHeight:typeScale.label.lineHeight,fontWeight:600 as const}
+  : typeScale.heading;
+const inspectorCodeType=platform.desktop
+  ? typeScale.caption
+  : {fontSize:typeScale.label.fontSize,lineHeight:typeScale.label.lineHeight,fontWeight:400 as const};
+const inspectorCompactBodyClass=platform.desktop?'text-[13px] leading-[18px]':typeClass.body;
+const inspectorCodeClass=platform.desktop?typeClass.caption:'text-sm leading-5';
 const deliveryMarkdownStyleCache=new Map<string,TextViewStyles>();
 
-function deliveryMarkdownStyles():TextViewStyles{
+function deliveryMarkdownStyles(variant:DeliveryMarkdownVariant='body'):TextViewStyles{
   const ink=color.ink;
   const muted=color.muted;
   const codeBg=color.source;
   const border=color.line;
-  const key=ink+'\0'+muted+'\0'+codeBg+'\0'+border;
+  const key=variant+'\0'+ink+'\0'+muted+'\0'+codeBg+'\0'+border;
   const cached=deliveryMarkdownStyleCache.get(key);
   if(cached)return cached;
   if(deliveryMarkdownStyleCache.size>=16)deliveryMarkdownStyleCache.clear();
-  const monoStyle={...codeFont,...typeScale.label,color:ink};
+  const isCompact=variant==='compact' && platform.desktop;
+  const bodyStyle=isCompact?inspectorCompactBody:typeScale.body;
+  const headingStyle=isCompact?inspectorCompactHeading:typeScale.heading;
+  const monoStyle={...codeFont,...inspectorCodeType,color:ink};
   const built:TextViewStyles={
-    root:{...deliveryBody,color:ink},
-    paragraph:{...deliveryBody,color:ink,marginTop:0,marginBottom:0},
-    heading:{...deliveryBody,fontWeight:600,color:ink,marginTop:space.sm,marginBottom:0},
-    heading1:{...typeScale.title,color:ink},
-    heading2:{...typeScale.heading,color:ink},
-    heading3:{...typeScale.heading,color:ink},
+    root:{...bodyStyle,color:ink},
+    paragraph:{...bodyStyle,color:ink,marginTop:0,marginBottom:0},
+    heading:{...headingStyle,color:ink,marginTop:space.sm,marginBottom:0},
+    heading1:{...headingStyle,color:ink},
+    heading2:{...headingStyle,color:ink},
+    heading3:{...headingStyle,color:ink},
     blockquote:{borderColor:border,color:muted},
-    codeBlock:{backgroundColor:codeBg,borderRadius:radius.control,borderWidth:1,borderColor:border,padding:space.md},
+    codeBlock:{backgroundColor:codeBg,borderRadius:radius.control,borderWidth:1,borderColor:border,padding:platform.desktop?space.sm:space.md},
     codeBlockCode:monoStyle,
     code:{...monoStyle,backgroundColor:codeBg,borderRadius:space.xs,paddingHorizontal:space.xs},
     rule:{borderColor:border}
@@ -680,7 +696,6 @@ function TaskDeliverySummary(p:{repo:RepoStore;onPreview?:OpenPreviewFn;raw:()=>
   const width=signal(p.reading.deliveryWidth??0);
   const narrow=computed(()=>width()>0?width()<28*typeScale.body.fontSize*textScale():p.compact);
   const structured=computed(()=>parseDeliverySummary(finalText(),narrow()));
-  const hasTopSummary=computed(()=>!!structured().leadDocument || !!structured().caveatDocument);
   async function copyRaw(){
     const text=p.raw();
     if(!text)return;
@@ -691,7 +706,7 @@ function TaskDeliverySummary(p:{repo:RepoStore;onPreview?:OpenPreviewFn;raw:()=>
       pushToast('复制失败：'+formatAccessError(e),'danger');
     }
   }
-  return <View testID="task-delivery-summary" class="gap-2" style={{minWidth:0}}
+  return <View testID="task-delivery-summary" class={platform.desktop?'gap-1':'gap-2'} style={{minWidth:0}}
     onLayout={e=>{
       const next=e.bounds.size.width;
       if(next>0 && Math.abs(next-width())>0.5){
@@ -704,39 +719,41 @@ function TaskDeliverySummary(p:{repo:RepoStore;onPreview?:OpenPreviewFn;raw:()=>
       <Action variant="ghost" size={p.repo.mobile?'lg':'sm'} compact={!p.repo.mobile} touch={p.repo.mobile} leadingIcon="copy" label="复制原文"
         onPress={()=>void copyRaw()}/>
     </View>
-    <View class="gap-3 border-t border-border/70 pt-3" style={{minWidth:0}}>
+    <View class={platform.desktop?'gap-2':'gap-3'} style={{minWidth:0}}>
       <If when={p.streaming}>
-        <ReportBody body={p.raw()} streaming horizontalScrollbars styles={deliveryMarkdownStyles()} repo={p.repo} onPreview={p.onPreview}/>
+        <ReportBody body={p.raw()} streaming horizontalScrollbars styles={deliveryMarkdownStyles('body')} repo={p.repo} onPreview={p.onPreview}/>
       </If>
       <If when={structured().leadDocument}>{doc=>
         <View testID="task-delivery-lead" style={{minWidth:0}}>
-          <ReportBody document={doc()} horizontalScrollbars styles={deliveryMarkdownStyles()} repo={p.repo} onPreview={p.onPreview}/>
+          <ReportBody document={doc()} horizontalScrollbars styles={deliveryMarkdownStyles(structured().segments.length===0?'compact':'body')} repo={p.repo} onPreview={p.onPreview}/>
         </View>
       }</If>
       <If when={structured().caveatDocument}>{doc=>
-        <View testID="task-delivery-caveats" class="gap-2 pl-3 border-l-[2px] border-warning/70" style={{minWidth:0}}>
+        <View testID="task-delivery-caveats" class="gap-1 pl-3 border-l-[2px] border-warning/70" style={{minWidth:0}}>
           <If when={doc().blocks[0]?.type!=='heading'}>
             <View class="flex-row items-center gap-2">
               <StatusDot tone="warning"/>
               <Text role="header" accessibilityLevel={4} class={`${typeClass.label} font-semibold text-warning`}>未验证与注意事项</Text>
             </View>
           </If>
-          <ReportBody document={doc()} horizontalScrollbars styles={deliveryMarkdownStyles()} repo={p.repo} onPreview={p.onPreview}/>
+          <ReportBody document={doc()} horizontalScrollbars styles={deliveryMarkdownStyles('compact')} repo={p.repo} onPreview={p.onPreview}/>
         </View>
       }</If>
       <If when={structured().segments.length>0}>
-        <View class={hasTopSummary()?'gap-3 border-t border-border/70 pt-3':'gap-3'} style={{minWidth:0}}>
+        <View class={platform.desktop?'gap-2':'gap-3'} style={{minWidth:0}}>
           <Each of={structured().segments} key={(item,index)=>item.kind+':'+index}>{seg=>{
             const markdownDoc=()=>{const s=seg();return s.kind==='markdown'?s.document:null;};
             const tableRecords=()=>{const s=seg();return s.kind==='records'?s.records:null;};
             return <If when={markdownDoc()} else={
               <If when={tableRecords()}>{records=><View testID="task-delivery-records" style={{minWidth:0}}>
                 <Each of={records()} key="index">{(record,idx)=><View
-                  class={idx()>0?'border-t border-border/60 py-2 gap-1':'pb-2 gap-1'} style={{minWidth:0}}>
-                  <ReportBody document={{blocks:[recordParagraph(record())]}} horizontalScrollbars styles={deliveryMarkdownStyles()} repo={p.repo} onPreview={p.onPreview}/>
+                  class={idx()>0
+                    ? (platform.desktop?'border-t border-border/60 py-1 gap-1':'border-t border-border/60 py-2 gap-1')
+                    : (platform.desktop?'pb-1 gap-1':'pb-2 gap-1')} style={{minWidth:0}}>
+                  <ReportBody document={{blocks:[recordParagraph(record())]}} horizontalScrollbars styles={deliveryMarkdownStyles('compact')} repo={p.repo} onPreview={p.onPreview}/>
                 </View>}</Each>
               </View>}</If>
-            }>{doc=><ReportBody document={doc()} horizontalScrollbars styles={deliveryMarkdownStyles()} repo={p.repo} onPreview={p.onPreview}/>}</If>;
+            }>{doc=><ReportBody document={doc()} horizontalScrollbars styles={deliveryMarkdownStyles('body')} repo={p.repo} onPreview={p.onPreview}/>}</If>;
           }}</Each>
         </View>
       </If>
@@ -1239,14 +1256,14 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
       if(s.name==='error')state.error=open()?undefined:failure()??undefined;
       batch(()=>{userToggled.set(true);open.set(!open());});
     }
-    return <Collapsible open={open()} reveal={!reduceMotion() && userToggled()} revealSpring={spring.fluid} content={s.children}>
+    return <View class="gap-1" style={{minWidth:0}}>
       <Button testID={'task-detail-'+s.name+'-toggle'} expanded={open()} accessibilityLabel={(open()?'收起':'展开')+s.title}
-        onPress={toggle} class={'flex-row items-center justify-between gap-2 p-2 rounded-lg hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
-        activeStyle={pressScale()} style={{marginHorizontal:-space.sm,minHeight:mobileTouchSize()??32,...pressTransition()}}>
+        onPress={toggle} class={'flex-row items-center justify-between gap-2 '+(platform.desktop?'px-2 py-1':'p-2')+' rounded-lg hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
+        activeStyle={pressScale()} style={{marginHorizontal:-space.sm,minHeight:mobileTouchSize()??28,...pressTransition()}}>
         <View class="flex-1 gap-1" style={{minWidth:0}}>
           <Text class={`${typeClass.label} text-foreground`}>{s.title}</Text>
           <If when={!open() && !!s.preview}>
-            <Text class={`${typeClass.body} text-foreground`} style={{numberOfLines:2,textOverflow:'ellipsis'}}>{s.preview}</Text>
+            <Text class={`${inspectorCompactBodyClass} text-foreground`} style={{numberOfLines:2,textOverflow:'ellipsis'}}>{s.preview}</Text>
           </If>
         </View>
         <View class="shrink-0" style={{transform:[{rotate:open()?'180deg':'0deg'}],transitionProperty:'transform',
@@ -1254,7 +1271,8 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           <Glyph name="chevronDown" size={12} tone="muted"/>
         </View>
       </Button>
-    </Collapsible>;
+      <Collapsible open={open()} reveal={!reduceMotion() && userToggled()} revealSpring={spring.fluid} content={s.children}/>
+    </View>;
   }
   const detailOpacity=createAnimatedValue(1);
   const detailShift=createAnimatedValue(0);
@@ -1575,7 +1593,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
       ref={node=>{detailScroll=node;}} contentOffset={{y:state().offset}}
       onScroll={e=>rememberOffset(state(),e.offset.y)}>
       <View class={`${layoutSpace.cardPad} ${layoutSpace.sectionGap}`} style={mobileGlassScrollStyle(p)}>
-        <View class="gap-2">
+        <View class={platform.desktop?'gap-1':'gap-2'}>
           <Text role="header" accessibilityLevel={2} class={`${typeClass.title} text-foreground`}
             style={{userSelect:'text'}}>
             {spec().title}
@@ -1646,7 +1664,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           <View class={`${layoutSpace.rowPad} gap-1 `+(mobileSurface()?'':'rounded-[10px] bg-destructive/10')}
             style={mobileSurface()?mobileMinimalCardSurface({tone:'danger',radius:16}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
             <Text role="header" accessibilityLevel={3} class={`${typeClass.label} font-semibold text-destructive`}>未解决阻塞</Text>
-            <Text class={`${typeClass.body} text-foreground`} style={{userSelect:'text'}}>
+            <Text class={`${inspectorCompactBodyClass} text-foreground`} style={{userSelect:'text'}}>
               {item().excerpt?.trim() || '请查看公告板原帖了解阻塞原因。'}
             </Text>
             <Action variant="subtle" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
@@ -1663,10 +1681,10 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           <If when={showLastStage()}>
             <Text class={captionClass} style={{userSelect:'text'}}>{'最后执行阶段：'+lastStage()}</Text>
           </If>
-          <Text accessibilityLiveRegion="polite" class={`${typeClass.body} text-foreground`} style={{userSelect:'text'}}>{failureSummary()}</Text>
+          <Text accessibilityLiveRegion="polite" class={`${inspectorCompactBodyClass} text-foreground`} style={{userSelect:'text'}}>{failureSummary()}</Text>
           <If when={e().trim()!==failureSummary()}>
             <DetailDisclosure name="error" title="错误原文">
-              <Text class={`${typeClass.body} text-foreground`} style={{...codeFont,userSelect:'text'}}>{e()}</Text>
+              <Text class={`${inspectorCodeClass} text-foreground`} style={{...codeFont,userSelect:'text'}}>{e()}</Text>
             </DetailDisclosure>
           </If>
         </View>}</If>
@@ -1676,9 +1694,9 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
         <If when={!!currentProgress()}>
           <DetailDisclosure name="progress" title="当前进展" preview={currentActivity()?.label}>
             <View class="gap-2">
-              <Text class={`${typeClass.body} text-foreground`} style={{userSelect:'text'}}>{currentProgress()}</Text>
+              <Text class={`${inspectorCompactBodyClass} text-foreground`} style={{userSelect:'text'}}>{currentProgress()}</Text>
               <If when={!!latestReasoning() && latestReasoning()!==currentProgress()}>
-                <Text class={`${typeClass.body} text-foreground`} style={{userSelect:'text'}}>{latestReasoning()}</Text>
+                <Text class={`${inspectorCompactBodyClass} text-foreground`} style={{userSelect:'text'}}>{latestReasoning()}</Text>
               </If>
             </View>
           </DetailDisclosure>
@@ -1696,7 +1714,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
         </If>
 
         <If when={workspaceMode()==='direct'}><View testID="task-direct-safety-card"
-          class={`${layoutSpace.rowPad} gap-2 `+(mobileSurface()?'':'rounded-[10px] bg-sidebar/55 border border-border/70')}
+          class={`${layoutSpace.rowPad} ${platform.desktop?'gap-1':'gap-2'} `+(mobileSurface()?'':'rounded-[10px] bg-sidebar/55 border border-border/70')}
           style={mobileSurface()?mobileMinimalCardSurface({tone:'muted',radius:16}):undefined}>
           <View testID="task-workspace-hint" class="flex-row items-center flex-wrap gap-2" style={{minWidth:0}}>
             <Text class={`${typeClass.label} font-semibold text-foreground`} style={{minWidth:0}}>{directResult()}</Text>
@@ -1771,7 +1789,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
 
         <If when={sleeping()}>
           <View testID="task-sleep-card"
-            class={`${layoutSpace.rowPad} gap-2 `+(mobileSurface()
+            class={`${layoutSpace.rowPad} ${platform.desktop?'gap-1':'gap-2'} `+(mobileSurface()
               ? ''
               : waitingOnUser()
                 ? 'rounded-[10px] bg-warning/10'
@@ -1800,7 +1818,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 </View>
               </If>
             </View>
-            <Text testID="task-sleep-reason" class={`${typeClass.body} text-foreground`} style={{userSelect:'text'}}>
+            <Text testID="task-sleep-reason" class={`${inspectorCompactBodyClass} text-foreground`} style={{userSelect:'text'}}>
               {sleepInfo()?.reason?.trim() || '任务已释放执行槽位，等待公告板协作消息或人工唤醒。'}
             </Text>
             <If when={(sleepInfo()?.waitFor.length??0)>0 || (sleepInfo()?.sincePostId??0)>0}>
@@ -1851,9 +1869,9 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
 
         <If when={previousStages().length>0 || history().length>0}>
           <DetailDisclosure name="history" title={historyLabel()}>
-            <View class="gap-3" style={{minWidth:0}}>
+            <View class={platform.desktop?'gap-2':'gap-3'} style={{minWidth:0}}>
               <If when={previousStages().length>0}>
-                <View testID="task-stages" class="gap-2">
+                <View testID="task-stages" class={platform.desktop?'gap-1':'gap-2'}>
                   <Text role="header" accessibilityLevel={3} class={`${typeClass.label} text-muted-foreground`}>执行阶段</Text>
                   <Each of={previousStages()} key="index">{st=><ProgressLine text={st()}/>}</Each>
                 </View>
@@ -1862,7 +1880,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 <Text class={`${typeClass.label} `+(row().kind==='warning'?'text-destructive':'text-muted-foreground')}>
                   {activityTitle(row().kind)}
                 </Text>
-                <Text class={`${typeClass.body} text-foreground`} style={{userSelect:'text'}}>{row().label}</Text>
+                <Text class={`${inspectorCompactBodyClass} text-foreground`} style={{userSelect:'text'}}>{row().label}</Text>
               </View>}</Each>
             </View>
           </DetailDisclosure>
@@ -1879,9 +1897,9 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 return <Button accessibilityLabel={(canViewDiff()?'查看文件改动，':'')+meta().label+'，'+targetFile()}
                   disabled={!canViewDiff()}
                   onPress={()=>openDiff(targetFile())}
-                  class={'flex-row items-center gap-2 p-2 rounded-lg bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
+                  class={'flex-row items-center gap-2 '+(platform.desktop?'px-2 py-1':'p-2')+' rounded-lg bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
                   activeStyle={pressScale()}
-                  style={{minWidth:0,minHeight:mobileTouchSize()??32,...pressTransition()}}>
+                  style={{minWidth:0,minHeight:mobileTouchSize()??28,...pressTransition()}}>
                   <View class="shrink-0"><Glyph name="file" size={12} tone="muted"/></View>
                   <If when={compact()} else={
                     <>
@@ -1893,7 +1911,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                     </>
                   }>
                     <View class="flex-1 gap-1" style={{minWidth:0}}>
-                      <Text class={`${typeClass.label} text-foreground`} style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{parts().name}</Text>
+                      <Text class={`${platform.desktop?typeClass.caption:typeClass.label} text-foreground`} style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{parts().name}</Text>
                       <If when={!!parts().dir}>
                         <Text class={`${typeClass.micro} text-muted-foreground`} style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{parts().dir}</Text>
                       </If>
@@ -1907,14 +1925,14 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
         </If>
 
         <If when={operationSummary().totalCount>0}>
-          <View class="gap-2" onLayout={e=>trackOperations(state(),e.bounds.origin.y,e.bounds.size.height)}>
+          <View class={platform.desktop?'gap-1':'gap-2'} onLayout={e=>trackOperations(state(),e.bounds.origin.y,e.bounds.size.height)}>
             <Button testID="task-operations-toggle" accessibilityLabel={cmdsHeaderLabel()} expanded={showCmds()}
               onPress={()=>{hapticImpact('light');batch(()=>{cmdPanelToggled.set(true);saveOperationReading({open:!showCmds()});});}}
-              class={'flex-row items-center justify-between gap-2 p-2 rounded-lg hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
+              class={'flex-row items-center justify-between gap-2 '+(platform.desktop?'px-2 py-1':'p-2')+' rounded-lg hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
               activeStyle={pressScale()}
-              style={{marginHorizontal:-space.sm,minHeight:mobileTouchSize()??32,...pressTransition()}}>
+              style={{marginHorizontal:-space.sm,minHeight:mobileTouchSize()??28,...pressTransition()}}>
               <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,flexShrink:1}}>
-                <Text class={captionClass} style={tabular}>{'操作记录 '+operationSummary().totalCount+' 项'}</Text>
+                <Text class={`${typeClass.label} text-foreground`} style={tabular}>{'操作记录 '+operationSummary().totalCount+' 项'}</Text>
                 <If when={operationSummary().issueCount>0}>
                   <Text class={`${typeClass.caption} text-destructive font-medium`} style={tabular}>
                     {operationSummary().issueCount+' 项异常'}
@@ -1937,10 +1955,10 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
             <Collapsible open={showCmds()} reveal={!reduceMotion() && cmdPanelToggled()} revealSpring={spring.fluid} content={
               <View style={{minWidth:0}}>
                 <View testID="task-operations-panel"
-                  class={(mobileSurface()?'p-3':'rounded-[10px] bg-sidebar/55 border border-border/70 p-2')+' gap-2'}
+                  class={(mobileSurface()?'p-3':'rounded-lg bg-sidebar/60 p-2')+' gap-2'}
                   style={mobileSurface()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
                   <If when={!!operationSummary().breakdownText || operationSummary().hasFilterToggle}>
-                    <View class="gap-2 pb-2 border-b border-border/60" style={{minWidth:0}}>
+                    <View class={platform.desktop?'gap-1':'gap-2 pb-2 border-b border-border/60'} style={{minWidth:0}}>
                       <Text testID="task-operations-breakdown" class={`${typeClass.micro} text-muted-foreground`}
                         style={{...tabular,minWidth:0,flexShrink:1}}>
                         {operationSummary().breakdownText}
@@ -1969,9 +1987,11 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                   <If when={cmdFilter()==='all' && operationWindow().truncated}>
                     <Button testID="task-operations-show-more" expanded={operationReading().showAll}
                       accessibilityLabel={showMoreLabel()}
-                      class={'flex-row items-center justify-center gap-1 px-3 py-1 rounded-lg border border-border/60 bg-background/50 hover:bg-muted/70 active:bg-accent/70 '+focusRingClass}
+                      class={'flex-row items-center justify-center gap-1 px-3 py-1 '+(platform.desktop
+                        ?'rounded-md bg-secondary/60 hover:bg-muted/80 active:bg-accent/70 '
+                        :'rounded-lg border border-border/60 bg-background/50 hover:bg-muted/70 active:bg-accent/70 ')+focusRingClass}
                       activeStyle={pressScale()}
-                      style={{minHeight:mobileTouchSize()??30,...pressTransition()}}
+                      style={{minHeight:mobileTouchSize()??28,...pressTransition()}}
                       onPress={()=>{hapticImpact('light');saveOperationReading({showAll:!operationReading().showAll});}}>
                       <Text class={`${typeClass.caption} font-medium text-muted-foreground`} style={{...tabular,minWidth:0,flexShrink:1}}>
                         {showMoreLabel()}
