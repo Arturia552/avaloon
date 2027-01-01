@@ -8,7 +8,7 @@ import {
 import {type TaskWorkspace} from '../../shared/tasks';
 import {TokenCost,hasCachedWriteTokens,hasThoughtTokens,type TokenPrices,type TotalSource} from './TokenCost';
 
-export type TokenRole='lead'|'worker'|'build'|'review'|'predict'|'pet'|'router';
+export type TokenRole='lead'|'worker'|'build'|'review'|'predict'|'router';
 export type {TotalSource};
 export type CacheInclusion='included'|'excluded'|'unknown';
 export type ThreadTotal={
@@ -109,7 +109,6 @@ export function roleLabel(role:TokenRole){
   if(role==='build')return '候选整合';
   if(role==='review')return '候选审查';
   if(role==='predict')return '输入预测';
-  if(role==='pet')return '共生猫灵';
   if(role==='router')return '意图路由';
   return '子任务';
 }

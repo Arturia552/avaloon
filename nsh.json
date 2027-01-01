@@ -6,9 +6,7 @@
   "theme": "shared/theme.json",
   "capabilities": {
     "application": true,
-    "windows": {
-      "overlay": true
-    },
+    "windows": true,
     "openUrl": {
       "schemes": [
         "http",

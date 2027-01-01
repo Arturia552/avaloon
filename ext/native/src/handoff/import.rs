@@ -266,13 +266,6 @@ fn import_repo_extensions(
     pkg: &Value,
     board_post_ids: &HashMap<i64, i64>,
 ) -> Result<()> {
-    if let Some(raw_pet) = pkg.get("petSnapshot").filter(|v| !v.is_null()) {
-        let pet_snapshot: repo::pet::ExportedPetSnapshot =
-            serde_json::from_value(raw_pet.clone())
-                .context("迁移会话中的 petSnapshot 格式无效")?;
-        repo::pet::merge_pet_snapshot(db, target_root, &pet_snapshot)?;
-    }
-
     if let Some(raw_memories) = pkg.get("repoMemories").filter(|v| !v.is_null()) {
         let mut memories: Vec<repo::memory::RepoMemory> =
             serde_json::from_value(raw_memories.clone())

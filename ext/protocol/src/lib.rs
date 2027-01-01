@@ -5,8 +5,6 @@ pub mod chunks;
 pub mod crypto;
 pub mod diff;
 pub mod link;
-pub mod pet;
-mod pet_nsh;
 pub mod search;
 pub mod skills;
 pub mod snapshot;

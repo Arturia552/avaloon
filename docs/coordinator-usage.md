@@ -69,14 +69,14 @@ Codex 统一按 5 计数器（`input`/`cached`/`output`/`thought`/`total`）对�
 | 字段 | 内容 |
 | --- | --- |
 | summary | 会话汇总，附 `cancelledNoUsageRecords` |
-| byRole[] | 按 role 分组，取值为 `lead`、`worker`、`build`、`review`（候选审查，`review:<version>`）、`predict`（输入预测，`predict:<request_id>`）、`pet`（共生猫灵，`pet:<id>`）、`router`（意图路由，`router:<token>`） |
+| byRole[] | 按 role 分组，取值为 `lead`、`worker`、`build`、`review`（候选审查，`review:<version>`）、`predict`（输入预测，`predict:<request_id>`）、`router`（意图路由，`router:<token>`） |
 | byTask[] | 仅含有 `taskId` 的记录，附 `taskTitle` 与 `workspace` |
 | byWorkspace[] | 按 `readonly`、`direct`、`worktree` 分组的任务汇总 |
 | byAttempt[] | 按 `role`、`taskId`、`attempt` 分组，附最近一次有效的 `contextUsage` 与只读 `threadTotal` |
 | byModel[] | 按 `provider`、`model` 分组，历史记录缺失的标识为 `null` |
 | timeline[] | 按 `at` 和事件 ID 排序，`at` 为 Unix 毫秒，`offsetMs` 相对复盘起点。每条包含 `role`、`taskId`、`attempt`、`provider`、`model`、`source`、`tokenSource`、`totalSource`、`cacheInclusion`、`thoughtInOutput`、`cachedWriteInInput`、`legacyCompat`、`unrecoverableRaw`、`contextUsage` 与可选 `threadTotal` |
 
-候选审查（`review:<version>`）、输入框预测（`predict:<request_id>`）、共生猫灵（`pet:<id>`）与意图路由（`router:<token>`）产生的计量事件计入会话总 Token、`byRole`、`byAttempt`、`byModel` 与 `timeline`，并在执行时间轴跨度生成中与协调员 `lead` 隔离，不归入协调员分析轮次或 `leadMs`。
+候选审查（`review:<version>`）、输入框预测（`predict:<request_id>`）与意图路由（`router:<token>`）产生的计量事件计入会话总 Token、`byRole`、`byAttempt`、`byModel` 与 `timeline`，并在执行时间轴跨度生成中与协调员 `lead` 隔离，不归入协调员分析轮次或 `leadMs`。
 
 汇总和各行均含严格完整性字段与已知子集字段：
 - 覆盖与兼容计数：`records`、`recorded`、`recordedRecords`、`missingRecords`、`snapshotRecords`、`legacyRecords`、`unrecoverableRawRecords`、`ambiguousCacheRecords`、`inputRecords`、`cachedRecords`、`uncachedRecords`、`outputRecords`、`totalRecords`、`thoughtRecords`、`cachedWriteRecords` 与 `totalSource`（`"reported"` | `"legacy_derived"` | `"mixed"` | `null`）。

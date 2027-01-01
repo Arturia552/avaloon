@@ -29,7 +29,6 @@ pub(super) struct ExportedSessionPackage {
 
 struct RepoExportExtensions {
     repo_memories: Vec<repo::memory::RepoMemory>,
-    pet_snapshot: repo::pet::ExportedPetSnapshot,
 }
 
 #[derive(Default)]
@@ -264,11 +263,7 @@ fn export_repo_extensions(db: &Connection, root: &str) -> Result<RepoExportExten
             ..Default::default()
         },
     )?;
-    let pet_snapshot = repo::pet::export_pet_snapshot(db, root)?;
-    Ok(RepoExportExtensions {
-        repo_memories,
-        pet_snapshot,
-    })
+    Ok(RepoExportExtensions { repo_memories })
 }
 
 pub(super) fn export_session_package(
@@ -669,7 +664,6 @@ pub(super) fn export_session_package(
             "sessionCapsule": session_capsule,
             "sessionObservations": session_observations,
             "canvases": canvases,
-            "petSnapshot": extensions.pet_snapshot,
         });
         Ok(ExportedSessionPackage {
             package: pkg,

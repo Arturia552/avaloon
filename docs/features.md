@@ -8,10 +8,10 @@ Avaloon 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 
 | 组件 | 入口与形态 | 职责 |
 | :--- | :--- | :--- |
-| Windows 桌面端 | `desktop/` + `ext/native` | 主工作台界面（TSX 纯 UI 层）与进程内 Rust 原生扩展，负责本机与个人多 PC 联邦侧栏、代理 CLI 调度、SQLite（Schema 136）持久化、三档工作区与 Git worktree 管理、会话公告板与回环 MCP 服务（`board_mcp/`）、会话画布（`repo/canvas.rs`）、共生猫灵全栈引擎与 Win32 桌面传感器（`repo/pet.rs` / `pet_engine.rs` / `pet_desktop_sensor.rs`）、确定性团队 Watchdog（`repo/watchdog.rs`）、仓库级持久记忆（`repo/memory.rs` / `repo/memory_routes.rs`）、稳定默认端口（`41821`）局域网与可选 `100.64.0.0/10` 虚拟内网直连（Direct WS）、内置本地 Tunnel 入口（`127.0.0.1:8787`）与托管 `cloudflared`、每设备独立入站票据鉴权、单连接双向复用（`CAP_BIDIR`）连接池 `PeerPool`、两阶段幂等防裂脑 Handoff（`/handoff/dispatch`），以及全部口令解析/参数校验/远端附件路径改写等 Rust 核心下沉能力 |
-| 手机原生工作台 | `mobile/` + `ext/mobile-native`（NSH 纯 TSX 原生应用） | Android / iOS 独立安装包，复用仓库工作台核心交互，支持基于 Rust `MobileNative.parsePairToken` 的单口令/扫码/局域网快速配对（自动识别设备类型）、每设备独立 `client_ticket` 自动升级持久化、多台个人 PC 切换、「原生对话」空闲切换、移动端检查器（`任务记录 / 公告板 / 代码改动 / 画布`）、非阻塞视觉证据与「仓库记忆」治理、共生猫灵原生 60fps 物理伴随与 `/pet/state` 离线缓存翻阅、全套个人远程操作（含次级菜单终端与 300 秒超时跨机接力）、前台按需拉取（Pull）省电重连与 20 秒后台宽限本地通知、相册与文件分片上传、离线只读缓存 |
+| Windows 桌面端 | `desktop/` + `ext/native` | 主工作台界面（TSX 纯 UI 层）与进程内 Rust 原生扩展，负责本机与个人多 PC 联邦侧栏、代理 CLI 调度、SQLite（Schema 136）持久化、三档工作区与 Git worktree 管理、会话公告板与回环 MCP 服务（`board_mcp/`）、会话画布（`repo/canvas.rs`）、确定性团队 Watchdog（`repo/watchdog.rs`）、仓库级持久记忆（`repo/memory.rs` / `repo/memory_routes.rs`）、稳定默认端口（`41821`）局域网与可选 `100.64.0.0/10` 虚拟内网直连（Direct WS）、内置本地 Tunnel 入口（`127.0.0.1:8787`）与托管 `cloudflared`、每设备独立入站票据鉴权、单连接双向复用（`CAP_BIDIR`）连接池 `PeerPool`、两阶段幂等防裂脑 Handoff（`/handoff/dispatch`），以及全部口令解析/参数校验/远端附件路径改写等 Rust 核心下沉能力 |
+| 手机原生工作台 | `mobile/` + `ext/mobile-native`（NSH 纯 TSX 原生应用） | Android / iOS 独立安装包，复用仓库工作台核心交互，支持基于 Rust `MobileNative.parsePairToken` 的单口令/扫码/局域网快速配对（自动识别设备类型）、每设备独立 `client_ticket` 自动升级持久化、多台个人 PC 切换、「原生对话」空闲切换、移动端检查器（`任务记录 / 公告板 / 代码改动 / 画布`）、非阻塞视觉证据与「仓库记忆」治理、全套个人远程操作（含次级菜单终端与 300 秒超时跨机接力）、前台按需拉取（Pull）省电重连与 20 秒后台宽限本地通知、相册与文件分片上传、离线只读缓存 |
 
-> 说明：旧版独立无状态中继服务目录 `relay/` 已移除；远程连接统一由桌面端零域名局域网直连（Direct WS）与桌面端内置本地 Tunnel 入口（`127.0.0.1:8787` + 托管 `cloudflared`）承载。Rust 原生核心按薄门面拆分职责子模块：`repo/board.rs`（`board/{types,posts,attachments,sleep,tests}.rs`）、`repo/memory.rs` + `repo/memory_routes.rs`、`repo/pet.rs`（`pet/{types,store,forage,brain}.rs`）、`repo/coordinator.rs`（`coordinator/{escalation,native,tests}.rs`）与 `board_mcp.rs`（`board_mcp/{http,tools,tests}.rs`），前端公告板附件、视觉证据、仓库记忆与共生猫灵均由独立组件与 Store 模块承载。
+> 说明：旧版独立无状态中继服务目录 `relay/` 已移除；远程连接统一由桌面端零域名局域网直连（Direct WS）与桌面端内置本地 Tunnel 入口（`127.0.0.1:8787` + 托管 `cloudflared`）承载。Rust 原生核心按薄门面拆分职责子模块：`repo/board.rs`（`board/{types,posts,attachments,sleep,tests}.rs`）、`repo/memory.rs` + `repo/memory_routes.rs`、`repo/coordinator.rs`（`coordinator/{escalation,native,tests}.rs`）与 `board_mcp.rs`（`board_mcp/{http,tools,tests}.rs`），前端公告板附件、视觉证据与仓库记忆均由独立组件与 Store 模块承载。
 
 ### 支持的本机代理 CLI
 
@@ -123,10 +123,10 @@ Avaloon 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 
 ### 3.2 统一联邦侧栏、两阶段幂等防裂脑会话接力（Handoff）与三方补丁直投
 
-- **统一联邦侧栏**：顶部常驻「跨机待办」收件箱聚合本机与所有已配对个人 PC 上待确认计划、待作答选择题、待审查合并的会话；按机器分组展示连接徽章（`直连` / `隧道` / `反向直连` / `反向隧道` / `授权已吊销` / `离线只读`）与实时同步的活跃任务数（`activeJobs`），支持直接远程操作任意在线个人 PC 的仓库会话、跨机全局搜索、跨机粘贴截图/拖拽附件上传（本地附件路径上传与 `mobile-upload/` 句柄规范化均在 Rust `/peers/rpc` 完成）、每台远端 PC 本地 SQLite 离线快照缓存，以及共生猫灵按当前活跃主机动态跟随 RPC 与 `pet` 主题订阅。
+- **统一联邦侧栏**：顶部常驻「跨机待办」收件箱聚合本机与所有已配对个人 PC 上待确认计划、待作答选择题、待审查合并的会话；按机器分组展示连接徽章（`直连` / `隧道` / `反向直连` / `反向隧道` / `授权已吊销` / `离线只读`）与实时同步的活跃任务数（`activeJobs`），支持直接远程操作任意在线个人 PC 的仓库会话、跨机全局搜索、跨机粘贴截图/拖拽附件上传（本地附件路径上传与 `mobile-upload/` 句柄规范化均在 Rust `/peers/rpc` 完成）与每台远端 PC 本地 SQLite 离线快照缓存。
 - **两阶段幂等防裂脑会话热接力（Handoff）与统一 `/handoff/dispatch`**：
   - 桌面端统一调用单个异步入口 `/handoff/dispatch`，由 Rust 编排本机迁移、跨机遥控迁移、迁回本机与补丁投递并返回权威 `targetPcId` / `targetRoot`（移动端 `/handoff/*` RPC 超时为 300 秒）。
-  - 为规避二进制帧 `meta_len` 的 `u16`（64 KiB）线协议硬上限，会话接力拆分为两阶段二进制上传：先通过 `/handoff/receive-bundle` 上传增量 `git bundle` 原始字节，再通过 `/handoff/receive-session` 以轻量元数据头（`< 512` 字节）携带 raw-deflate 压缩后的 `package` JSON 负载，完整同步对话历史、聊天附件、公告板帖子与附件快照（`board_posts` / `board_post_files`，自动重映射帖子引用关系）、会话画布（`canvases`）、验证记录与可选共生猫灵快照（`petSnapshot`），并幂等合并目标仓库的生效持久记忆（`merge_handoff_memories`）与无损合并猫灵状态（`merge_pet_snapshot`）。
+  - 为规避二进制帧 `meta_len` 的 `u16`（64 KiB）线协议硬上限，会话接力拆分为两阶段二进制上传：先通过 `/handoff/receive-bundle` 上传增量 `git bundle` 原始字节，再通过 `/handoff/receive-session` 以轻量元数据头（`< 512` 字节）携带 raw-deflate 压缩后的 `package` JSON 负载，完整同步对话历史、聊天附件、公告板帖子与附件快照（`board_posts` / `board_post_files`，自动重映射帖子引用关系）、会话画布（`canvases`）与验证记录，并幂等合并目标仓库的生效持久记忆（`merge_handoff_memories`）。
   - 引入全局唯一 `transferId` 与持久化 `handoff_transfers` 状态账本（`prepared` / `committed` / `rolled_back`），配合 `/handoff/status` 回执查证与 `/handoff/reconcile` 断线重连自动对账，彻底消除弱网丢回执引发的双主裂脑；源会话提交后锁定为只读 `handed_off`，支持一键「迁回本机」。
   - **严格 `listed_projects` 边界**：`/handoff/*` 与跨机仓库自动匹配（按标准化 `remote.origin.url`、根提交或手动映射 `peer_repo_overrides`）严格限制在目标 PC 已于侧栏登记的 `listed_projects` 范围内，禁止通过 `preferredRoot` / `targetRoot` 读写未登记目录或静默插入受管仓库列表。
 - **轻量三方补丁直投**：经 `/handoff/dispatch`（`mode: "patch"`）或 `/handoff/send-patch` 将候选改动生成二进制补丁直接投递至另一台个人 PC，经临时索引 `git apply --cached --3way` 预检通过后安全应用到目标工作区。
@@ -156,7 +156,7 @@ Avaloon 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 - **省电 Pull 重连与 20 秒后台宽限本地通知**：移动端采用单活跃加密连接的省电拉取（Pull）重连架构，回到前台时快速恢复连接与增量快照（含公告板帖子、游标与仓库记忆待审计数）；切入系统后台时维持 20 秒宽限窗口，若期间出现计划待批、问题待答、候选就绪、Watchdog L3 暂停或执行异常，立即通过系统本地通知提醒（支持点击深链直达对应 PC 与会话现场），宽限期结束后主动挂起后台连接以降低待机电耗。
 - **手机相册与文件上传**：仓库对话输入框的附件按钮支持调用系统「从相册选择」或「选择文件」（无需额外存储权限），经分片加密上传至 PC 暂存目录并复核限额（单文件 8 MiB、单次最多 16 个、合计 32 MiB）后随消息发送；从「公告板」或「视觉证据」点击「引用到对话 / 带图返修」时也会自动转存关联图片到主对话输入栏。
 - **触控与系统适配**：自动适配顶部刘海与底部安全区（`safeArea`）、软键盘弹起高度补偿（`keyboardFrame`）、Android 返回手势逐级关闭弹窗/面板/抽屉（`BackHandler`）、放大触控热区及关键操作触觉反馈（`Haptics`）。
-- **多端隔离与离线只读缓存**：手机与 PC 各自独立保存草稿与阅读视角，互不干扰。手机按 PC 分别缓存最近访问的最多 **10 个** 仓库会话详情（快照含公告板帖子、代码改动与 `/pet/state` 共生猫灵状态共用 **4 MiB** 上限，其中原生缓存 `ext/mobile-native/src/cache.rs` 通过 `EntryKind::Pet` 按 `root` 隔离并同步维护全局回退键），在断网或 PC 离线显示「离线只读」时仍可查阅历史对话、任务记录、公告板帖子、已打开过的代码改动，以及猫灵档案、领地印象、纸条与手账，写操作与猫灵 AI/写入路由（`/pet/configure`、`/pet/interact`、`/pet/think`、`/pet/forage`、`/pet/whisper`、`/pet/feed`、`/pet/cancel`）自动保护并返回 `ERR_OFFLINE_UNCACHED`；恢复「已加密连接」后无感刷新。
+- **多端隔离与离线只读缓存**：手机与 PC 各自独立保存草稿与阅读视角，互不干扰。手机按 PC 分别缓存最近访问的最多 **10 个** 仓库会话详情（快照含公告板帖子与代码改动，共用 **4 MiB** 上限），在断网或 PC 离线显示「离线只读」时仍可查阅历史对话、任务记录、公告板帖子与已打开过的代码改动，写操作自动保护并返回 `ERR_OFFLINE_UNCACHED`；恢复「已加密连接」后无感刷新。
 
 ---
 
@@ -194,7 +194,7 @@ Avaloon 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 
 ### 数据与环境变量
 
-- 全部仓库会话、聊天与公告板附件快照（`board_post_files`）、子任务记录、会话公告板帖子与读/休眠游标（`board_posts` / `board_cursors`）、会话画布（`session_canvases` / `session_canvas_versions` / `session_canvas_render_cache` / `session_canvases_fts`）、共生猫灵表（`pet_config` / `pet_profile` / `pet_repo_impressions` / `pet_gifts` / `pet_diary`）、仓库级跨会话持久记忆（`repo_memories`）、顾问式 AI 候选审查记录、交付状态、远程配置（含 `direct_port` / `allow_cgnat_direct`）、个人已授权设备（含独立 `client_ticket`）、持久化 3+ PC 离线引荐（`pending_outbound_intros` / `pending_peer_intros`）与 Handoff 状态账本（`handoff_transfers`）均持久化于本机 SQLite（Schema 136，默认位于 NSH 应用数据目录，可在启动前设置 `WORKBENCH_STATE` 指定独立目录）。首次启动时自动将版本 `120..=135` 的数据库幂等升级至 `136` 并执行 `PRAGMA foreign_key_check` 外键完整性校验，保留已有仓库、会话、消息、公告板记录与个人设备配对；不兼容版本的数据库将被拒绝打开。
+- 全部仓库会话、聊天与公告板附件快照（`board_post_files`）、子任务记录、会话公告板帖子与读/休眠游标（`board_posts` / `board_cursors`）、会话画布（`session_canvases` / `session_canvas_versions` / `session_canvas_render_cache` / `session_canvases_fts`）、仓库级跨会话持久记忆（`repo_memories`）、顾问式 AI 候选审查记录、交付状态、远程配置（含 `direct_port` / `allow_cgnat_direct`）、个人已授权设备（含独立 `client_ticket`）、持久化 3+ PC 离线引荐（`pending_outbound_intros` / `pending_peer_intros`）与 Handoff 状态账本（`handoff_transfers`）均持久化于本机 SQLite（Schema 136，默认位于 NSH 应用数据目录，可在启动前设置 `WORKBENCH_STATE` 指定独立目录）。首次启动时自动将版本 `120..=135` 的数据库幂等升级至 `136` 并执行 `PRAGMA foreign_key_check` 外键完整性校验，保留已有仓库、会话、消息、公告板记录与个人设备配对；不兼容版本的数据库将被拒绝打开。
 - Windows 使用 Job Object 管理进程树。停止 Codex 任务时只向指定线程和轮次发送 `turn/interrupt`，其他轮次继续执行。轮次结束后取消线程订阅，进程保留供相同策略复用，工作台退出时回收进程树。
 
 ### 开发、验证与打包命令
@@ -216,50 +216,3 @@ nsh package --target windows --out dist
 nsh package --target android --out dist/mobile mobile
 nsh package --target ios --out dist/mobile mobile
 ```
-
----
-
-## 8. Avaloon 共生猫灵（Phase 1 - Phase 3 完整能力）
-
-共生猫灵是面向 Windows 桌面端与移动端的本地优先只读研发伴灵，以 60fps 原生 Rust 物理、零 Token 逗猫物理玩具与程序化矢量渲染承载多代理状态可视化，并由严格限流降级的轻量受控 AI 意识层提供多轮会话脉搏耳语、领地画像自动演化、全类型只读仓库寻宝与投喂灵感。
-
-### 8.1 双层引擎、逗猫物理玩具、分身雷达与视觉表现
-
-- **60fps 跨端物理仿真与零 Token 逗猫玩具（`PetSimulationEngine`）**：核心状态机实现于 `ext/protocol/src/{pet,pet_nsh}.rs`，通过 `avaloon-native`（桌面端）与 `avaloon-mobile-native`（移动端）以原生类注册，并附 `shared/petEngine.ts` TS 回退。支持 13 种姿态（`idle`/`walk`/`run`/`hop`/`fall`/`perch`/`nap`/`stretch`/`bristle`/`celebrate`/`dragged`/`peek`/`orb`）、9 种情绪（`calm`/`curious`/`playful`/`focused`/`sleepy`/`proud`/`alert`/`grumpy`/`affectionate`）、6 节 Verlet 尾巴、18 枚渐隐墨迹猫爪印、12 枚公告板脉冲光点、最多 24 枚 Swarm Wisps 多代理分身，以及复用 `apply_signal`（`toy_start` / `toy_move` / `toy_toss` / `toy_stop`）并在 `FrameSnapshot` 暴露可选 `toy` 快照的零 Token 物理玩具：
-  - **极光激光点（`laser`）**：跟随鼠标或触控移动触发猫灵疾跑追扑、急停与微跃；Windows 悬浮态 60fps 主循环以 32ms 间隔采样 Win32 传感器并在相对光标位移 `> 1.5px`（`LASER_MOVE_THRESHOLD_PX`）时才经 `setPointer` 更新激光点与续期，光标静止后绝不重置 `ttl_ms`，超时期满自动收敛为 `None` 并自然停止高频轮询。
-  - **星核毛线球（`orb`）**：具备 2D 重力（`760 px/s^2`）、壁面与控件顶缘弹跳（反弹系数 `0.72`）及地面摩擦阻尼，支持点击拍飞与拖拽抛掷；拖拽触发 `toy_move` 时清零 `vx`/`vy`、延长追拍冷却（`380ms`）并在 `220ms` 拖拽保持窗口内暂停重力积分以消除拖拽下坠抖动，松手 `toy_toss` 时立即恢复正常弹跳。
-  - **防无限续期与避让区收敛**：仅用户主动 `toy_start`/`toy_move`/`toy_toss` 续期，猫灵自主拍球不续期 `ttl_ms`，无操作到达默认 18 秒（上限 45 秒）TTL 后自动收敛；玩具进入打字/检查器/弹窗等避让区、开启 `reduceMotion()` 或切换非 `active` 姿态时同步收敛。从互动抽屉启动玩具时会先 `closeInteraction()` 并由 `WorkbenchApp.tsx` 立即同步注销 `pet-sheet` 避让区（且异步测量回调二次校验抽屉开闭态）后再调用 `startToy(...)`，避免移动端 78% 抽屉或桌面端 420px 抽屉拦截落点。
-- **Swarm Wisps 可点击任务雷达（`PetStageOverlay.tsx` / `PetFloatingWindow.tsx` / `petStore.ts`）**：引擎 `WispFrame` 保持轻量仅传 `id`/`workspace`/`state`/`sleeping`（按 `readonly` / `direct` / `worktree` / `error` 分色绕轨，休眠态贴地打盹，交付时归核变形为极光星核），前端 `petStore.wispMetaById` 映射任务标题、实时阶段、休眠原因与异常状态；窗内与悬浮舞台均为每枚分身挂载 24x24pt 点击热区与悬停提示（窗内附实时悬浮状态卡），点击通过 `inspectWispTask(taskId)` 直达检查器「任务记录」定位对应子任务（悬浮态同步唤回主窗口）。
-- **四足骨骼、配饰衣橱、仓库主语言微光徽记与局部光晕（`shared/ui/petCatRig.ts` / `PetCanvas.tsx` / `PetAuroraShader.tsx`）**：`petCatRig.ts` 以位移锁步四足 2-bone IK 消除滑步，仅渲染 `equippedAccessories` 并按 `code-glasses` -> `night-cap` -> `star-pin` -> `constellation-halo` 固定层次绘制（与守夜绒帽混搭时星核耳饰自动移至帽檐外沿、星轨光环自动抬升并保持 3 颗星珠绕轨微动；颈部极光项圈带呼吸微光与轻摆铃铛）；在非 `nap`/`dragged`/`peek` 姿态下于猫灵头部旁绘制克制的仓库主语言极光微光徽记（覆盖 Rust / TypeScript / JavaScript / Python / Go / SQL 与通用 `<>`，左右转身自动保正不镜像，随 `catAlpha` 平滑淡出）。底层 `PetAuroraShader` 以 `renderScale: 0.75` 的局部 WGSL 光晕渲染六类氛围（含 23:00-05:00 深夜月色呼吸光晕），在不支持着色器或开启 `reduceMotion()` 时自动退回 2D Canvas 环晕。
-- **180ms 控件阻尼微晃闭环**：当任务验证失败、交付庆祝或 Watchdog 告警触发 `petStore.nudgeTarget()` 时，`CandidateCard`（`candidate-card`）与 `RepositoryWorkbench` 的停靠及非停靠检查器（`inspector`）执行统一的 180ms 阻尼 `Animated.spring` 微晃（50ms `easeOut` 脉冲 + `{ stiffness: 620, damping: 34, mass: 0.75 }` 回弹），`reduceMotion()` 下自动跳过。
-
-### 8.2 路由、零迁移存储、会话脉搏、领地演化与全类型只读寻宝
-
-- **8 个 `/pet/*` 路由与 `pet` 主题广播（`ext/native/src/repo/pet.rs`）**：提供 `/pet/state`、`/pet/configure`、`/pet/interact`、`/pet/think`、`/pet/forage`、`/pet/whisper`、`/pet/feed` 与 `/pet/cancel` 八个 RPC，全部状态变更零迁移持久化至 Schema 133 的 `pet_config` / `pet_profile` / `pet_repo_impressions` / `pet_gifts` / `pet_diary` 五张表（Phase 2 与 Phase 3 均保持 Schema 133 零 SQLite 迁移）并广播 `pet` 变更主题。
-- **11 种零 Token 互动、内容管理与复盘里程碑（`/pet/interact`）**：在 `pet`、`poke`、`drag`、`mode`、`gift_ack`、`rename`（trim 后 1-24 字符且拒绝控制字符）、`equip`（校验已解锁并去重，支持空数组全部摘下，JSON 序列化写入既有 `pet_profile.active_accessory` 并向后兼容旧单字符串，响应同时返回 `equippedAccessories` 与首个元素回填的 `activeAccessory`）、`gift_delete`、`gifts_clear_acked`（按当前仓库或全局清理 `acked=1` 纸条）与 `diary_delete` 基础上，新增幂等动作 `diary_milestone`：接收 `milestoneKey`（如 `retro:<sessionId>`）、`text`、可选 `mood`（默认 `proud`）及 `root`/`requirement`，按 `milestoneKey` 生成确定性主键 `milestone:<16位hex>` 并以 `INSERT OR IGNORE` 写入 `pet_diary`（`source = 'system'`），仅首次写入时羁绊 `+2`、`diligence +0.01` 并广播 `pet` 主题，重复调用幂等返回 `created: false`；在 `RetrospectiveDialog` 完成复盘加载时自动静默写入复盘里程碑手账。改名、换装、切姿态与删除清理仍不误增羁绊或熟悉度。
-- **多轮耳语与受控只读会话脉搏（`POST /pet/whisper` & `repo/pet/brain.rs`）**：按 `profile.name` 动态构造系统提示词并在 `think`/`forage`/`whisper`/`feed` 中统一注入 `SceneContext`（仓库主语言 `languageHint`、当前活跃画布数 `canvasCount`、交付连胜 `winStreak`、连续失败/告警 `failStreak`、深夜时段 `isLateNight` 及已穿戴配饰）。`/pet/whisper` 扩展可选 `history`（最多保留最近 6 轮 / 12 条，单条截断，前端按 `${machineKey}::${root}::${requirement}` 内存隔离并支持一键清空），携带 `root` 与 `requirement` 时通过 `st.read_snapshot` 严格只读加载受控 `SessionPulse`（总长上限 **1,200 字符**：当前 `sessions` 目标/状态/错误、最多 8 条活跃/休眠/失败任务及 `board_cursors.sleep_reason`、最多 3 条最新置顶 `contract`/`decision` 或未决 `blocker`、最新 `session_capsules` 摘要），使猫灵能准确回答当前任务进展与卡点；`pet_slots` 独立并发槽位支持按 lane 或全局 `/pet/cancel` 取消；`pet:*` 用量独立记录并从会话复盘主耗时中隔离。
-- **领地印象自动演化（`POST /pet/forage` & `store.rs`）**：`PetForageAiOutput` 新增可选 `repoSummary`，首次寻宝（原 `summary` 为空）或仓库熟悉度跨过 `[5, 15, 30, 60]` 阈值时在既有单次寻宝推理中顺手凝练领地画像（零额外 LLM 调用）；降级、超时或返回空时基于仓库名、`languageHint` 与线索生成确定性摘要，经 `persist_forage_gift` -> `touch_impression_in` 写入既有 `pet_repo_impressions.summary`。
-- **7 类严格只读寻宝、全类型纸条直达与人工沉淀记忆（`repo/pet/forage.rs` / `store.rs` / `RepoMemoryDialog.tsx`）**：校验规范化仓库根目录并拒绝符号链接与忽略目录，按指纹去重与游标轮换扫描 TODO/FIXME 标记、大文件热点（`>= 500` 行）、近期 Git 提交与往年今日周年彩蛋、置顶公告板契约/裁决、生效仓库记忆、`session_canvases` 活跃画布（排除猫灵自导出的 `pet-repo-digest` / `pet-activity-chart`）以及近 7 天 Git 高频改动源码文件（`git log -n 80 --since="7 days ago" --name-only`，改动 `>= 2` 次）。非源码纸条生成可读确定性 `fingerprint`（`canvas:<canvas_id>:v<ver>`、`contract:<post_id>:<req_id>`、`memory:<memory_id>`，去重同时兼容旧 16 位 SHA-256 截断哈希），`PetGift` 响应解析输出 `targetKind`（`source` / `canvas` / `board` / `memory`）、`targetId`、`targetRequirement`，前端纸条卡片据此提供一键直达（「跳转源码」「打开画布」「查看原帖」「查看记忆」高亮定位）；非记忆类纸条额外提供「沉淀为记忆」，仅以 `prefill` 打开 `RepoMemoryDialog` 创建态（附来源提示横幅）等待用户人工确认保存。
-
-### 8.3 程序化声效、互动工作流、护眼轻提醒与 Canvas 体检导出
-
-- **NSH 原生程序化声效（`shared/petAudio.ts`）**：`nsh.json`（保留 `windows.overlay: true`）与 `mobile/nsh.json` 启用 `"audio": true`。零外部音频文件，纯内存合成 22050Hz 16-bit 单声道 PCM WAV `Uint8Array`（`purr` / `chirp` / `gift` / `celebrate` / `alert`，170ms-520ms），经 `Sound.available()` + `Sound.load(Uint8Array)` 懒加载播放，按 cue 节流并微调音高。默认关闭，严格受 `enabled`、`soundEnabled`、`focusMode !== 'hidden'` 与 `lifecycle() === 'active'` 门控；`PetSettings` 提供本地「试听」按钮（`previewSound()`），不支持音频时静默降级不抛错。
-- **互动面板、快捷键协同与显式剪贴板投喂（`PetInteractionSheet.tsx` / `PetStageOverlay.tsx` / `WorkbenchApp.tsx` / `desktop/App.tsx`）**：支持头部内联改名、可点选配饰衣橱、多轮耳语气泡流与「清空对话」、快捷召唤「极光激光点 / 星核毛线球」、全类型纸条直达与「沉淀为记忆」、纸条单删与清理已读、手账单删、拖拽或显式点击读取 `Clipboard.readText()` 投喂（自动识别 `diff`/`error`/`code`/`text`），以及桌面快捷工作流：`Alt+Shift+P`（全局一键隐匿/恢复）、`Alt+Shift+W`（猫灵处于 Windows 破壁悬浮态时由 `App.tsx` 动态全局绑定原地开关 `pet-mini-whisper` 且不唤回主窗，未悬浮时由 `WorkbenchApp.tsx` 窗内 `keymap` 切换右侧耳语面板，避免双触发）、`Alt+Shift+F`（显式读取剪贴板投喂），并同步注册于命令面板与猫灵右键菜单。
-- **纯本地 50 分钟专注护眼轻提醒（`petStore.ts` / `PetSettings.tsx`）**：本机设备偏好 `eyeCareEnabled` 持久化于 `Storage` 键 `pet/eye-care-enabled`（默认 `true`，可在 `PetSettings` 的「专注护眼轻提醒」随时开关）。纯本地零 Token 30 秒周期计时（封顶休眠唤醒时间跳变），结合 Win32 桌面传感器或本地交互活跃度，在「活跃自由」姿态且非全屏避让时，连续专注满 **50 分钟** 触发猫灵 `stretch` 伸懒腰动作与单条温和护眼气泡提醒（不弹窗、不抢焦点），真实空闲满 **5 分钟** 自动重置计时。
-- **Canvas 体检画布导出（`petStore.exportDigestToCanvas`）**：复用当前会话 `repo.canvas.save(...)`，按固定幂等 slug 导出只读「体检周报 (Markdown)」（`pet-repo-digest`）或符合 `shared/canvas.ts` `prepareChartSpec` 柱状图规范的「活跃脉冲 (Chart)」（`pet-activity-chart`），保存后自动调用 `repo.openCanvasInspector(detail.id)` 定位展示。
-
-### 8.4 多 PC 联邦跟随、Windows 悬浮原地耳语窗、跨 PC 接力与安卓离线翻阅
-
-- **多 PC 联邦动态跟随与跨机状态隔离（`desktop/store/petStore.ts` / `desktop/WorkbenchApp.tsx`）**：`createPetStore` 动态解析当前活跃机器的 `activeStore().request` 与 `activeMachineKey`（`peerId || 'local'`）；切换本机或已配对远端自有 PC 仓库时，自动取消旧主机 `pet` 主题订阅并重订阅目标主机、中止在途 `load`/`ai` 请求、停止逗猫玩具与气泡、清空跨机临时态（`impression`/`gifts`/`diary`/`error`/连胜连败）并刷新目标主机数据，远端寻宝、耳语与配置直达目标主机。所有乐观写操作回滚（`renamePet`/`equipAccessories`/`deleteGift`/`clearAckedGifts`/`deleteDiaryEntry`）与异步返回/异常分支（`submitInteract`/`think`/`exportDigestToCanvas` 等）均校验 `reqMachineKey`，彻底杜绝旧机响应覆盖或污染新主机状态。
-- **Windows 透明叠加窗、永不抢焦点架构与原地迷你耳语窗（`PetFloatingWindow.tsx` / `desktop/App.tsx` / `pet_desktop_sensor.rs`）**：
-  - 主悬浮叠加窗正式使用 NSH `<Window id="pet-overlay" kind="overlay" focusable={false} activate={false} capture={!hideInCapture} ...>`，严守永不抢焦点约束，承载悬浮猫灵、Swarm Wisps 点击定位（同步唤回主窗）、星核毛线球拖拽拍飞、激光点 `> 1.5px` 光标位移门槛跟随与悬浮提醒气泡；本机设备偏好 `hideInCapture`（持久化于 `Storage` 键 `pet/hide-in-capture`，默认 `true`）控制录屏与会议共享自动隐身，可在 `PetSettings` 或悬浮右键菜单随时切换。
-  - 新增按需弹出的独立聚焦轻窗 `<Window id="pet-mini-whisper" kind="overlay" focusable activate closeOnEscape capture={!hideInCapture} ...>`（340x268pt，跟随猫灵与当前显示器 `visibleBounds` 自动定位并同步继承 `hideInCapture` 录屏隐身偏好），支持在悬浮猫灵旁原地开展多轮耳语、清空对话、一键投喂剪贴板、点击「回窗填草稿」或打开完整猫灵面板、按 `Esc` 收起，全程不强制唤回主窗口；通过悬浮右键菜单「原地耳语」或悬浮态动态全局绑定的 `Alt+Shift+W` 随时开关。
-  - Win32 `PetDesktopSensor` 采用 `GetDpiForMonitor` 双轴 `(scale_x, scale_y)` 混 DPI 校准、过滤 DWM 隐藏窗（`DWMWA_CLOAKED`）并裁剪最大化溢出边框，同时在内存提供截断 64 字符的前景窗短标题（绝不落盘或外发），用于识别外部活跃窗与 Avaloon 独立画布窗（`isOwnProcess && title` 含 `"Avaloon 画布"`）。
-  - 坐标转换职责完全收敛在 `PetFloatingWindow.tsx`：主屏与副屏统一按当前活跃显示器 `visibleBounds` 换算全局光标与前景窗局部坐标，支持 Win32 光标锁定拖拽跨屏（240ms 冷却）、边缘步行自动跨屏（320ms 驻留 + 2200ms 冷却）、光标与活跃外部/画布窗同屏持续 1600ms 后的防抖跨屏跟随、外部/独立画布窗顶缘停靠、托盘自动破壁守望与全屏应用自动隐身避让。
-- **跨 PC 会话接力无损合并（`handoff/transfer.rs` & `repo/pet.rs`）**：会话接力包附带可选 `petSnapshot`（兼容旧版无快照接力包），目标 PC 导入时按确定性无损规则合并：`bond`/`stage` 取较大值并补齐对应阶段配饰、`traits` 双端活跃取平滑均值、`accessories`/`quirks` 取去重并集、`name`/`mood`/`equippedAccessories` 按较新 `updated_at` 裁决且保留本机配额计数窗口、`impression` 绑定目标路径取较大熟悉度与较新摘要、`gifts` 按 `fingerprint`/`id` 去重并单调保留 `acked=1`（兼容新可读指纹与旧哈希）、`diary` 按 `id` 去重并重映射目标仓库路径。
-- **安卓端 `/pet/state` 离线只读翻阅（`ext/mobile-native/src/cache.rs` / `mobile/offlineCache.ts` / `mobile/Workspace.tsx`）**：原生离线缓存新增 `EntryKind::Pet`（落盘 `pet/` 子目录，放行 `is_cacheable_op` 自动缓存），按 `["pet", root]` 隔离并同步写全局 `"pet"` 回退键（跨仓未命中时回退读全局并将不匹配仓库的 `impression` 置 `null`、按 `root` 过滤 `gifts`）；移动端离线时可静默加载并完整翻阅猫灵档案、领地印象、纸条与手账，其余 `/pet/*` 写与 AI 路由离线继续返回 `ERR_OFFLINE_UNCACHED`。
-
-### 8.5 只读安全与配额隐私红线
-
-- **严格只读与显式确认**：猫灵绝不修改业务代码、绝不自动发送会话消息、绝不自动写入仓库记忆；`SessionPulse` 严格只读且限长 1,200 字符；耳语与投喂生成的草稿仅经用户点击「填入输入框草稿 / 回窗填草稿」回填，纸条「沉淀为记忆」仅打开 `RepoMemoryDialog` 预填创建态待人工保存，剪贴板读取与 Canvas 导出均仅响应用户显式点击或快捷键触发。
-- **零抢焦点、零打扰与额度降级**：Windows 主悬浮窗 `pet-overlay` 永不抢焦点，仅按需弹出的 `pet-mini-whisper` 接收键盘输入；50 分钟专注护眼轻提醒纯本地零 Token、不弹窗不抢焦点。AI 意识层支持配置后台冷却秒数（10-3600s）、每小时上限（0-120）与每日上限（0-600），并感知底层代理 `<10%` 低配额状态；任意护栏触发、断网或超时均静默降级为纯本地 60fps 物理与内置兜底模板，零额外 Token 消耗。

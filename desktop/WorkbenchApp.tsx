@@ -1,7 +1,6 @@
-import {batch,cleanup,computed,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type JSX,type ViewRef} from 'nsh';
+import {batch,cleanup,computed,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type JSX} from 'nsh';
 import {Menu as DesktopMenu,isAvailable as desktopAvailable} from 'nsh/desktop';
 import {authAccountFingerprint,isAuthLoginActive,type AuthLoginMethod,type AuthProviderId,type AuthStatusSnapshot,type ProviderAuthStatus} from '../shared/auth';
-import {supportsViewportSwitch} from '../shared/canvas';
 import type {NotificationLink,RemotePeerSummary} from '../shared/remote-protocol';
 import type {RequestFn} from '../shared/request';
 import {
@@ -14,17 +13,12 @@ import {WindowsUpdateSettings,type UpdateStatusDot,type WindowsUpdate} from './w
 import {RepositoryWorkbench,TERMINAL_HEIGHT_STORAGE_KEY,parseStoredTerminalHeight,type MobileSessionActions} from './RepositoryWorkbench';
 import {AuthLoginModal} from './components/AuthLoginModal';
 import {ComposerPredictSettings} from './components/ComposerPredictSettings';
-import {PetInteractionSheet,feedPetFromClipboard} from './components/PetInteractionSheet';
-import {PetSettings} from './components/PetSettings';
-import {PetStageOverlay} from './components/PetStageOverlay';
 import {MOBILE_SIDEBAR_VIEW_STORAGE_KEY,parseStoredMobileSidebarView,RepoSidebar,type MobileSidebarView} from './components/RepoSidebar';
 import {RepoDialogs} from './components/RepoDialogs';
 import {RepoMemoryDialog,type RepoMemoryDialogRequest,type RepoMemorySourceTarget} from './components/RepoMemoryDialog';
 import {CommandPaletteDialog,type PaletteAction} from './components/CommandPaletteDialog';
 import {RetrospectiveDialog,type RetroTarget} from './components/RetrospectiveDialog';
 import {createAuthStore,type AuthTarget} from './store/authStore';
-import {createPetStore,type PetStore} from './store/petStore';
-import {petFocusModeLabel} from '../shared/pet';
 import type {RepoMemoryTab} from './store/repoMemoryStore';
 import {boardAuthorLabel,createRepoStore,isRequirementActive,type BoardPost,type LayoutStorage,type RepoInfo,type RepoStore,type Requirement} from './store/repoStore';
 import {createPeerStore,type PeerStore} from './store/peerStore';
@@ -340,11 +334,6 @@ export function WorkbenchApp(p:{
   onQuit?:()=>void;
   onTerminalOpenChange?:(open:boolean)=>void;
   layoutStorage?:LayoutStorage;
-  petSuspended?:()=>boolean;
-  onTogglePetEscape?:()=>void;
-  onPetReady?:(store:PetStore|null)=>void;
-  mobileKeyboardHeight?:()=>number;
-  mobileSafeArea?:()=>{top:number;bottom:number;left:number;right:number};
   mobileOnline?:()=>boolean;
 }){
   const mobile=!!p.readOnly;
@@ -434,255 +423,6 @@ export function WorkbenchApp(p:{
     confirm:confirmAlert
   }):undefined);
   const activeStore=():RepoStore=>peerStore?peerStore.activeStore():localRepo;
-  const pet=createPetStore({
-    request:p.request,
-    getRequest:()=>activeStore().request,
-    repo:activeStore,
-    offline:()=>Boolean(p.readOnly?.()) || (p.mobileOnline?!p.mobileOnline():false) || activeStore().disconnected(),
-    isMobile:mobile,
-    reduceMotion,
-    bridge:()=>({
-      onJumpToSource:({root,path,line})=>{
-        const cur=activeStore();
-        const openTarget=()=>{
-          cur.openInspector({kind:'source',file:path,...(line!==undefined?{line}:{})});
-        };
-        if(root && cur.activeRepo()!==root && cur.repos().includes(root)){
-          void cur.selectRequirement(root,cur.requirement()).then(()=>{
-            if(!closed && cur.activeRepo()===root)openTarget();
-          });
-        }else{
-          openTarget();
-        }
-      },
-      onJumpToCanvas:({root,canvasId,requirement})=>{
-        const cur=activeStore();
-        const openTarget=()=>{
-          const target=canvasId?cur.canvases().find(item=>item.id===canvasId):undefined;
-          const interactive=!!target && supportsViewportSwitch(target.kind);
-          if(cur.mainView()==='canvas' || mobile || interactive){
-            cur.enterCanvasStage(canvasId);
-          }else{
-            cur.openCanvasInspector(canvasId);
-          }
-        };
-        const needSwitch=(root && cur.activeRepo()!==root && cur.repos().includes(root))
-          || (requirement && cur.requirement()!==requirement);
-        if(needSwitch){
-          const targetRoot=root || cur.activeRepo();
-          const targetReq=requirement??cur.requirement();
-          if(!targetRoot)return;
-          void cur.selectRequirement(targetRoot,targetReq).then(()=>{
-            if(!closed && cur.activeRepo()===targetRoot && (!requirement || cur.requirement()===requirement)){
-              openTarget();
-            }
-          });
-        }else{
-          openTarget();
-        }
-      },
-      onJumpToBoardPost:({root,postId,requirement})=>{
-        const cur=activeStore();
-        const openTarget=()=>{
-          cur.openBoardInspector(postId);
-        };
-        const needSwitch=(root && cur.activeRepo()!==root && cur.repos().includes(root))
-          || (requirement && cur.requirement()!==requirement);
-        if(needSwitch){
-          const targetRoot=root || cur.activeRepo();
-          const targetReq=requirement??cur.requirement();
-          if(!targetRoot)return;
-          void cur.selectRequirement(targetRoot,targetReq).then(()=>{
-            if(!closed && cur.activeRepo()===targetRoot && (!requirement || cur.requirement()===requirement)){
-              openTarget();
-            }
-          });
-        }else{
-          openTarget();
-        }
-      },
-      onOpenRepoMemory:({root,memoryId,prefill})=>{
-        const targetRoot=root || activeStore().activeRepo();
-        if(!targetRoot)return;
-        batch(()=>{
-          drawer.set(false);
-          memoryDialog.set({
-            root:targetRoot,
-            initialTab:'active',
-            ...(memoryId?{highlightMemoryId:memoryId}:{}),
-            ...(prefill?{prefill}:{})
-          });
-        });
-      },
-      onInspectTask:({root,requirement,taskId})=>{
-        const cur=activeStore();
-        const openTarget=()=>{
-          cur.openInspector({kind:'tasks',task:taskId});
-        };
-        const needSwitch=(root && cur.activeRepo()!==root && cur.repos().includes(root))
-          || (requirement && cur.requirement()!==requirement);
-        if(needSwitch){
-          const targetRoot=root || cur.activeRepo();
-          const targetReq=requirement??cur.requirement();
-          if(!targetRoot)return;
-          void cur.selectRequirement(targetRoot,targetReq).then(()=>{
-            if(!closed && cur.activeRepo()===targetRoot && (!requirement || cur.requirement()===requirement)){
-              openTarget();
-            }
-          });
-        }else{
-          openTarget();
-        }
-      },
-      onFillComposerDraft:({text,quoteRef})=>{
-        const cur=activeStore();
-        if(quoteRef && quoteRef.path){
-          const loc=quoteRef.lineStart
-            ? (quoteRef.lineEnd && quoteRef.lineEnd!==quoteRef.lineStart
-              ? `${quoteRef.path}:L${quoteRef.lineStart}-L${quoteRef.lineEnd}`
-              : `${quoteRef.path}:L${quoteRef.lineStart}`)
-            : quoteRef.path;
-          const refText=quoteRef.text
-            ? `引用 \`${loc}\`\n\`\`\`\n${quoteRef.text}\n\`\`\``
-            : `引用 \`${loc}\``;
-          cur.addCodeRef({
-            id:`pet-ref:${loc}:${(quoteRef.label??'').slice(0,24)}`,
-            path:quoteRef.path,
-            label:quoteRef.label || loc,
-            text:refText
-          });
-        }
-        if(text && text.trim()){
-          const trimmed=text.trim();
-          const prev=cur.draftValue();
-          const next=!prev.trim()
-            ? trimmed
-            : prev.includes(trimmed)
-              ? prev
-              : prev+'\n\n'+trimmed;
-          cur.setDraftValue(next,true);
-        }
-        cur.focusComposer();
-      },
-      onOpenSession:({root,requirement})=>{
-        const cur=activeStore();
-        if(!root)return;
-        void cur.selectRequirement(root,requirement??cur.requirement());
-      }
-    })
-  });
-  p.onPetReady?.(pet);
-  cleanup(()=>{p.onPetReady?.(null);});
-
-  if(mobile && (p.mobileSafeArea || p.mobileKeyboardHeight)){
-    effect(()=>{
-      const insets=p.mobileSafeArea?.();
-      const kb=p.mobileKeyboardHeight?.()??0;
-      untracked(()=>{
-        pet.configureViewport({
-          ...(insets?{safeTop:insets.top,safeBottom:insets.bottom}:{}),
-          keyboardHeight:Math.max(0,kb),
-          isMobile:true
-        });
-      });
-    });
-  }
-
-  let stageRootRef:ViewRef|null=null;
-  let sidebarBoxRef:ViewRef|null=null;
-  const stageOrigin=signal({x:0,y:0});
-  const sidebarLayoutSeq=signal(0);
-  let sidebarMeasureTimer:ReturnType<typeof setTimeout>|undefined;
-  let sidebarMeasureGen=0;
-  cleanup(()=>{
-    sidebarMeasureGen++;
-    if(sidebarMeasureTimer!==undefined){clearTimeout(sidebarMeasureTimer);sidebarMeasureTimer=undefined;}
-    pet.unregisterLandmark('sidebar');
-    pet.unregisterAvoidZone('pet-sheet');
-    pet.unregisterAvoidZone('modal-active');
-  });
-
-  function scheduleStageMetrics(){
-    if(closed)return;
-    sidebarLayoutSeq.update(n=>n+1);
-  }
-
-  effect(()=>{
-    const active=pet.visible() && !pet.escaped();
-    const isCompact=compact();
-    const collapsed=railCollapsed();
-    const rw=activeRailWidth();
-    const w=width();
-    const sheetOpen=pet.interactionOpen();
-    void sidebarLayoutSeq();
-
-    if(sidebarMeasureTimer!==undefined){
-      clearTimeout(sidebarMeasureTimer);
-      sidebarMeasureTimer=undefined;
-    }
-    if(!active){
-      sidebarMeasureGen++;
-      untracked(()=>{
-        pet.unregisterLandmark('sidebar');
-        pet.unregisterAvoidZone('pet-sheet');
-      });
-      return;
-    }
-    if(!sheetOpen){
-      untracked(()=>{pet.unregisterAvoidZone('pet-sheet');});
-    }
-    const gen=++sidebarMeasureGen;
-    sidebarMeasureTimer=setTimeout(()=>{
-      sidebarMeasureTimer=undefined;
-      if(closed || gen!==sidebarMeasureGen)return;
-      void (async()=>{
-        let origin=untracked(stageOrigin);
-        if(stageRootRef){
-          try{
-            const rm=await stageRootRef.measure();
-            if(rm){
-              origin={x:rm.pagePosition.x,y:rm.pagePosition.y};
-              if(Math.abs(origin.x-untracked(stageOrigin).x)>0.5 || Math.abs(origin.y-untracked(stageOrigin).y)>0.5){
-                stageOrigin.set(origin);
-              }
-            }
-          }catch{}
-        }
-        if(closed || gen!==sidebarMeasureGen || untracked(pet.escaped) || !untracked(pet.visible))return;
-        if(!isCompact && sidebarBoxRef){
-          try{
-            const sm=await sidebarBoxRef.measure();
-            if(sm && sm.bounds.size.width>0 && sm.bounds.size.height>0){
-              pet.registerLandmark({
-                id:'sidebar',
-                kind:'sidebar',
-                x:sm.pagePosition.x-origin.x,
-                y:sm.pagePosition.y-origin.y,
-                width:sm.bounds.size.width,
-                height:sm.bounds.size.height
-              });
-            }
-          }catch{}
-        }else if(!isCompact && rw>0){
-          pet.registerLandmark({id:'sidebar',kind:'sidebar',x:0,y:0,width:collapsed?collapsedRailWidth():rw,height:Math.max(400,windowSize().height-36)});
-        }else{
-          pet.unregisterLandmark('sidebar');
-        }
-        if(sheetOpen && untracked(pet.interactionOpen)){
-          const vh=Math.max(400,windowSize().height);
-          if(mobile){
-            const sheetH=Math.round(vh*0.78);
-            pet.registerAvoidZone('pet-sheet',{x:0,y:Math.max(0,vh-sheetH),width:Math.max(320,w),height:sheetH,priority:2.6});
-          }else{
-            const sheetW=420;
-            pet.registerAvoidZone('pet-sheet',{x:Math.max(0,w-sheetW),y:0,width:sheetW,height:vh,priority:2.6});
-          }
-        }else{
-          pet.unregisterAvoidZone('pet-sheet');
-        }
-      })();
-    },60);
-  });
   const visibleInspector=computed(()=>{
     const cur=activeStore();
     const item=cur.activeInspector();
@@ -1055,7 +795,7 @@ export function WorkbenchApp(p:{
   const mobileAgentSheetOpen=mobileComposerSheets.agentSheetOpen;
   const mobileOptionsSheetOpen=mobileComposerSheets.optionsSheetOpen;
   const mobileStageDepth=mobile?createMobileStageDepth():undefined;
-  const otherModalOpen=()=>confirmAlertOpen() || !!authModal() || searchOpen() || !!settingsTab() || !!retroTarget() || !!memoryDialog() || pet.interactionOpen() || mobileComposerSheets.anyOpen() || activeStore().addRepoOpen() || !!activeStore().workspacesRepo() || !!activeStore().commitWorkspaceDialog() || !!peerStore?.handoffDialog();
+  const otherModalOpen=()=>confirmAlertOpen() || !!authModal() || searchOpen() || !!settingsTab() || !!retroTarget() || !!memoryDialog() || mobileComposerSheets.anyOpen() || activeStore().addRepoOpen() || !!activeStore().workspacesRepo() || !!activeStore().commitWorkspaceDialog() || !!peerStore?.handoffDialog();
   // The handoff item uses session visibility even while its menu is open.
   const sessionVisible=computed(()=>!otherModalOpen() && !(drawer() && compact()) && !terminalOpen());
   const mobileMoreOpen=linkedSignal(()=>{
@@ -1066,25 +806,6 @@ export function WorkbenchApp(p:{
     return false;
   });
   const anyModalOpen=()=>mobileMoreOpen() || otherModalOpen();
-  effect(()=>{
-    const active=pet.visible() && !pet.escaped();
-    const blocked=anyModalOpen() && !pet.interactionOpen();
-    const w=width();
-    if(active && blocked){
-      const vh=Math.max(400,windowSize().height);
-      const modalW=Math.min(640,Math.max(300,w-space.gutter*2));
-      const modalH=Math.min(640,Math.max(260,vh-96));
-      pet.registerAvoidZone('modal-active',{
-        x:Math.max(0,(w-modalW)*0.5),
-        y:Math.max(0,(vh-modalH)*0.5),
-        width:modalW,
-        height:modalH,
-        priority:2.5
-      });
-    }else{
-      pet.unregisterAvoidZone('modal-active');
-    }
-  });
   const autoFocusBlocked=()=>mobileMoreOpen() || !sessionVisible() || (!canDockRepo() && !!visibleInspector());
   const leftEdgePan=mobile && mobileStageDepth?createMobileEdgeOpenResponder({
     side:'left',
@@ -1218,7 +939,6 @@ export function WorkbenchApp(p:{
       else if(mobileMoreOpen())mobileMoreOpen.set(false);
       else if(searchOpen())searchOpen.set(false);
       else if(memoryDialog())memoryDialog.set(null);
-      else if(pet.interactionOpen())pet.closeInteraction();
       else if(retroTarget())retroTarget.set(null);
       else if(peerStore?.handoffDialog())peerStore.closeHandoffDialog();
       else if(cur.addRepoOpen())cur.setAddRepoOpen(false);
@@ -1255,7 +975,6 @@ export function WorkbenchApp(p:{
         closeSettings();
         retroTarget.set(null);
         memoryDialog.set(null);
-        pet.closeInteraction();
         peerStore?.closeHandoffDialog();
         cur.setAddRepoOpen(false);
         cur.closeWorkspaces();
@@ -1333,33 +1052,6 @@ export function WorkbenchApp(p:{
     ]);
   });
   cleanup(()=>{if(desktopAvailable)DesktopMenu.setApplicationMenu(null);});
-
-  const PET_WHISPER_SHORTCUT='alt+shift+w';
-  const PET_FEED_CLIPBOARD_SHORTCUT='alt+shift+f';
-
-  function togglePetWhisper(){
-    if(!untracked(pet.enabled))return;
-    if(untracked(pet.interactionOpen) && untracked(pet.interactionTab)==='whisper'){
-      pet.closeInteraction();
-      return;
-    }
-    if(untracked(pet.interactionOpen) || !otherModalOpen()){
-      pet.openInteraction('whisper');
-    }
-  }
-
-  function feedPetClipboard(){
-    if(!untracked(pet.enabled))return;
-    void feedPetFromClipboard(pet);
-  }
-
-  effect(()=>{
-    if(mobile || activeStore().composerComposing() || !pet.enabled())return;
-    return keymap.bind({
-      [PET_WHISPER_SHORTCUT]:togglePetWhisper,
-      [PET_FEED_CLIPBOARD_SHORTCUT]:feedPetClipboard
-    },{when:'always',overFocused:true});
-  });
 
   effect(()=>{
     if(desktopAvailable || activeStore().composerComposing())return;
@@ -1453,16 +1145,6 @@ export function WorkbenchApp(p:{
                     onOpenLogin={(id,opts)=>openAuthLogin({provider:id,machineId:runtimeMachineId(),switchAccount:opts?.switchAccount})}
                     onAuthMutated={handleSystemAuthMutated}/>
                   <ComposerPredictSettings
-                    repo={runtimeStore()}
-                    open={settingsOpen() && activeTab()==='runtime'}
-                    inSheet={mobileSheet}
-                    remote={mobile}
-                    compact={compact()}
-                    offline={runtimeOffline()}
-                    machineName={runtimeTargetName()}
-                    refreshSeq={systemRefreshSeq}/>
-                  <PetSettings
-                    pet={pet}
                     repo={runtimeStore()}
                     open={settingsOpen() && activeTab()==='runtime'}
                     inSheet={mobileSheet}
@@ -1660,56 +1342,6 @@ export function WorkbenchApp(p:{
         run:commands.addRepo.run
       });
     }
-    list.push({
-      id:'pet-interact',
-      label:'打开共生猫灵',
-      description:'耳语速聊、投喂、叼回纸条与猫灵手账',
-      icon:'skill',
-      shortcut:PET_WHISPER_SHORTCUT,
-      keywords:['pet','cat','whisper','gift','diary','猫灵','宠物','耳语','纸条','手账'],
-      run:()=>{pet.openInteraction('whisper');}
-    });
-    if(pet.enabled()){
-      list.push({
-        id:'pet-feed-clipboard',
-        label:'投喂剪贴板给猫灵',
-        description:'显式读取当前剪贴板文本喂给猫灵，触发灵感吐槽或排查草稿',
-        icon:'copy',
-        shortcut:PET_FEED_CLIPBOARD_SHORTCUT,
-        keywords:['pet','feed','clipboard','paste','猫灵','投喂','剪贴板','粘贴'],
-        run:feedPetClipboard
-      });
-    }
-    if(root && !pet.offline() && pet.enabled()){
-      list.push({
-        id:'pet-forage',
-        label:'派猫灵去仓库寻宝',
-        description:'严格只读扫描 TODO、热点或提交彩蛋并叼回纸条',
-        icon:'skill',
-        keywords:['pet','forage','gift','todo','猫灵','寻宝','纸条'],
-        run:()=>{void pet.forage(true);}
-      });
-    }
-    if(pet.enabled()){
-      list.push({
-        id:'pet-cycle-focus',
-        label:`切换猫灵专注姿态（当前：${petFocusModeLabel(pet.focusMode())}）`,
-        description:'在活跃自由、边缘守望与一键隐匿之间切换',
-        icon:'focus',
-        keywords:['pet','focus','hide','edge','猫灵','隐匿','守望','专注'],
-        run:()=>{pet.cycleFocusMode();}
-      });
-    }
-    if(platform.desktop && p.onTogglePetEscape && pet.enabled()){
-      list.push({
-        id:'pet-escape',
-        label:pet.escaped()?'让猫灵回到 Avaloon 窗内':'让猫灵破壁跃出到桌面悬浮',
-        description:'切换窗内物理地形与 Windows 透明悬浮桌宠形态',
-        icon:'expand',
-        keywords:['pet','float','desktop','escape','破壁','悬浮','桌宠'],
-        run:()=>{p.onTogglePetEscape?.();}
-      });
-    }
     const hasWindowsUpdate=!!p.windowsUpdate;
     list.push({
       id:'settings',
@@ -1771,9 +1403,7 @@ export function WorkbenchApp(p:{
     repoMemoryOpen={()=>!!memoryDialog() && memoryDialog()!.root===store.activeRepo()}
     remoteStatus={p.remoteStatus} onRemoteSettings={openRemote}
     sessionToolbarAction={p.sessionToolbarAction}
-    gutter={gutter}
-    pet={pet}
-    petStageOrigin={stageOrigin}/>;
+    gutter={gutter}/>;
 
   const settingsDialogHeight=()=>{
     const vh=windowSize().height || 780;
@@ -1794,12 +1424,8 @@ export function WorkbenchApp(p:{
           size={railCollapsed()?collapsedRailWidth():railWidth()}
           minSize={railCollapsed()?collapsedRailWidth():railMin()}
           maxSize={railCollapsed()?collapsedRailWidth():railMax()}
-          onResize={e=>{if(!compact() && !railCollapsed()){rail.set(e.size);scheduleStageMetrics();}}}>
-          <If when={!compact()}>
-            <View ref={v=>{sidebarBoxRef=v;}} onLayout={scheduleStageMetrics} class="flex-1" style={{minHeight:0}}>
-              {sidebar()}
-            </View>
-          </If>
+          onResize={e=>{if(!compact() && !railCollapsed())rail.set(e.size);}}>
+          <If when={!compact()}>{sidebar()}</If>
         </ResizablePanel>
         <ResizablePanel class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
           <Each of={[activeStore()]} key={s=>s.peerId||'local'}>
@@ -1809,19 +1435,9 @@ export function WorkbenchApp(p:{
       </SplitGroup>
     </View>;
 
-  return <View ref={v=>{stageRootRef=v;}} class="flex-1 bg-background" style={{position:'relative'}}
+  return <View class="flex-1 bg-background" style={{position:'relative'}}
     onAuxClick={mobile?undefined:e=>{if(e.button==='back' && !confirmAlertOpen())navigation.back();}}
-    onMouseMove={mobile?undefined:e=>{
-      if(!untracked(pet.visible) || untracked(pet.escaped))return;
-      pet.setPointer(e.position.x,e.position.y,true);
-    }}
-    onMouseLeave={mobile?undefined:()=>{
-      if(!untracked(pet.escaped))pet.setPointer(0,0,false);
-    }}
-    onLayout={e=>{
-      if(e.bounds.size.width>0)width.set(e.bounds.size.width);
-      scheduleStageMetrics();
-    }}>
+    onLayout={e=>{if(e.bounds.size.width>0)width.set(e.bounds.size.width);}}>
     {repositoryWorkspace()}
 
     <If when={mobile} else={
@@ -1867,19 +1483,6 @@ export function WorkbenchApp(p:{
     </Each>
     <RetrospectiveDialog target={retroTarget} request={activeStore().request} compact={compact} viewportWidth={width}
       readOnly={()=>activeStore().readOnly() || activeStore().disconnected()}
-      onLoaded={d=>{
-        const targetRoot=d.root || activeStore().activeRepo();
-        if(targetRoot && d.id){
-          void pet.recordRetroMilestone({
-            root:targetRoot,
-            requirement:d.id,
-            title:d.title,
-            succeededTasks:d.metrics.succeededTasks,
-            taskCount:d.metrics.taskCount,
-            wallMs:d.metrics.wallMs
-          });
-        }
-      }}
       onMemorySaved={mem=>{void activeStore().refresh(mem.root);}}
       onOpenRepoMemory={(root,tab)=>{
         batch(()=>{
@@ -1909,14 +1512,6 @@ export function WorkbenchApp(p:{
       compact={compact()}
       onClose={closeAuthLogin}
       onSuccess={handleAuthLoginSuccess}/>
-    <PetStageOverlay
-      store={pet}
-      suspended={p.petSuspended}
-      keyboardHeight={p.mobileKeyboardHeight}
-      onToggleEscape={p.onTogglePetEscape}/>
-    <PetInteractionSheet
-      store={pet}
-      onToggleEscape={p.onTogglePetEscape}/>
     <AppToaster/>
     <If when={platform.desktop}><ConfirmDialogHost/></If>
   </View>;

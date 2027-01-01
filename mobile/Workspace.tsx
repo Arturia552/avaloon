@@ -1,4 +1,4 @@
-import {batch,cleanup,computed,effect,keyboardFrame,lifecycle,linkedSignal,network,safeArea,signal,Storage,untracked,View,type JSX} from 'nsh';
+import {batch,cleanup,computed,effect,lifecycle,linkedSignal,network,signal,Storage,untracked,View,type JSX} from 'nsh';
 import type {createApkUpdate} from './apkUpdate';
 import {WorkbenchApp,type WorkbenchNavigation} from '../desktop/WorkbenchApp';
 import {canonicalAttachmentPath,createRepoStore,isRequirementActive,isTaskActive,type RepoSnapshot,type Requirement,type TaskRow} from '../desktop/store/repoStore';
@@ -7,7 +7,6 @@ import {codedError,formatAccessError,isAbortError,type RequestFn,type RequestOpt
 import {getNativeTerminalClientEngine} from '../shared/nativeEngines';
 import type {ChatStreamEvent} from '../shared/stream';
 import {TERMINAL_ROUTES,type TerminalAttachResponse,type TerminalInputRequest,type TerminalInputResponse,type TerminalStreamEvent} from '../shared/terminal';
-import {PET_ROUTES,PET_TOPIC} from '../shared/pet';
 import {isAgentOptions} from '../shared/agents';
 import type {NotificationLink,RemoteNotice} from '../shared/remote-protocol';
 import type {NotificationController} from './notifications';
@@ -354,10 +353,6 @@ export function createWorkspaceConnection(options:{
         dispatch(active);
         remaining--;
       }
-      if(remaining>0 && bufferedTopics.delete(PET_TOPIC)){
-        dispatch(PET_TOPIC);
-        remaining--;
-      }
       for(const topic of bufferedTopics){
         if(!isActive())break;
         bufferedTopics.delete(topic);
@@ -560,14 +555,11 @@ export function createWorkspaceConnection(options:{
 
   const request:RequestFn=async <T,>(route:string,body:object,reqOptions?:RequestOptions)=>{
     const isTerminal=route.startsWith('/terminal/');
-    const isPetState=route===PET_ROUTES.state;
-    const isPetMutation=route.startsWith('/pet/') && !isPetState;
-    const cache=isTerminal || isPetMutation?undefined:await ready;
+    const cache=isTerminal?undefined:await ready;
     lifetime.signal.throwIfAborted();reqOptions?.signal?.throwIfAborted();
     if(route==='/open-local-path')throw Error('本地路径仅支持在主机桌面端打开');
     if(!online() || !client || !connection){
       if(isTerminal)throw Error('PC 未连接，终端连接已断开');
-      if(isPetMutation)throw codedError('离线只读','ERR_OFFLINE_UNCACHED');
       if(route==='/agent-options' && reqOptions?.forceRefresh)throw Error('PC 未连接');
       const value=await cache!.readAsync(route,body);
       lifetime.signal.throwIfAborted();reqOptions?.signal?.throwIfAborted();
@@ -683,9 +675,6 @@ export function createWorkspaceConnection(options:{
           url
         } as T;
       }
-    }
-    if(isPetState && cache && (options.remoteClient || !cache.nativeInstance)){
-      void cache.remember(route,body,value,{deferPersist:true}).catch(()=>{});
     }
     if(route==='/coordinator' && fields.action!=='diff')hapticNotify('success');
     return value;
@@ -945,14 +934,8 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
   );
   const isHandedOff=computed(()=>readRequirementHandoff(repo.selectedRequirement()).isHandedOff);
 
-  const mobileKeyboardHeight=()=>Math.max(0,keyboardFrame().height);
-  const mobileSafeArea=()=>safeArea();
-
   return <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column',position:'relative'}}>
     <WorkbenchApp request={request} repo={repo} apkSettings={p.apk?.render} apkStatusDot={p.apk?.statusDot} remoteSettings={p.remoteSettings} remoteStatus={p.remoteStatus}
-      mobileKeyboardHeight={mobileKeyboardHeight}
-      mobileSafeArea={mobileSafeArea}
-      mobileOnline={online}
       mobileSessionActions={{
         canHandoff:activeSessionHeaderVisible,
         openHandoff:()=>openHandoff('handoff'),

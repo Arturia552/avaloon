@@ -248,7 +248,7 @@ components:
 
 ### 光学极光减法与停靠面收敛
 
-- **画布/输入区零背景着色器与局部猫灵光晕隔离**：`shared/ui/Prism.tsx` 彻底移除 `emptyAuraWgsl` / `composerPrismWgsl` 着色器及全部历史极光兼容导出（`PrismaticAuraBackdrop`、`createAuraPointer`、`PRISM_SHADER_RENDER_SCALE`、`createShaderFallback`、`auraFallbackStyle`、`composerFallbackBorderStyle`），仅保留 `PrismComposerShell` 与 `EvidenceScanBeam`；`shared/theme.json` 与 `shared/ui/tokens.ts` 同步清理零引用光晕与光学玻璃表面导出。新需求与空仓欢迎页保持干净暖纸画布。唯一保留的 WGSL 着色器严格限定在共生猫灵 `128x128` 精灵底层的局部光晕组件 `shared/ui/PetAuroraShader.tsx`（`renderScale: 0.75`，同时受 `shadersAvailable()`、`!reduceMotion()`、`isMotionLifecycleActive()`（或桌面悬浮窗 `allowBackground`）与 `isMotionActive()` 门控，不可用或减少动态时自动降级为克制 2D Canvas 环晕）。
+- **全仓零 WGSL 着色器**：`shared/ui/Prism.tsx` 彻底移除 `emptyAuraWgsl` / `composerPrismWgsl` 着色器及全部历史极光兼容导出（`PrismaticAuraBackdrop`、`createAuraPointer`、`PRISM_SHADER_RENDER_SCALE`、`createShaderFallback`、`auraFallbackStyle`、`composerFallbackBorderStyle`），仅保留 `PrismComposerShell` 与 `EvidenceScanBeam`；`shared/theme.json` 与 `shared/ui/tokens.ts` 同步清理零引用光晕与光学玻璃表面导出。新需求与空仓欢迎页保持干净暖纸画布，全仓不再保留任何 WGSL 着色器。
 - **输入栏克制承托（`PrismComposerShell`）**：无论居中的新需求输入栏还是底部悬浮输入栏（`floatingComposerSurface`），空闲态均保留 1px `input`（浅 `#8c8e86` / 深 `#676d69`）细边与外层 `softShadow()`（悬浮态为 `0 3px 14px` 轻投影）；聚焦激活时（移动端仅软键盘弹起时）内层切为透明边，由外层 `PrismComposerShell` 切为 1px 低饱和黛青描边（`primary` 浅 28% / 深 34%）与 `0 4px 16px` 柔影；拖拽附件时切为 1px `ring` 聚焦描边（浅 48% / 深 58%），过渡时长 180ms `easeOutCurve`（受 `reduceMotion()` 门控）。
 - **停靠检查器、实色桌面顶栏与跨平台渐隐回退**：停靠检查器使用干净 `bg-background border-l border-border`，宽屏审查为 `bg-card border border-border rounded-[14px]`，窄桌面抽屉为 `bg-card`（`maxWidth: 480`）。桌面会话顶栏采用实色 `bg-background border-b border-border/60`（高 `52pt`，`chatLayout.toolbar`）与侧栏顶栏齐平，不使用悬浮顶栏模糊遮罩。底部悬浮输入栏渐隐底衬（`floatingBottomBackdropSurface`）以及移动端悬浮顶栏/抽屉边缘遮罩（`mobileHeaderBackdropSurface` / `mobileGlassEdgeMask`）按 `supportsBackdropMask()` 分流：仅在原生支持干净遮罩模糊的 iOS 与 macOS 上启用 `backdropFilter: blur(8px | 10px)` 配 Alpha `maskImage` 羽化；在 **Windows 桌面、Linux 与 Android** 上不启用 `backdropFilter` 或 `maskImage`，统一采用多段 `canvas` / `rail` 纯画布透明度渐变无缝融入背景。
 
@@ -378,30 +378,13 @@ components:
 
 配对页（`mobile/PairingView.tsx`）居中单列，最大宽 `400pt`，铺设于暖纸画布之上。标题为 `22 / 30`（`typeClass.display`）半粗，核心取景/核对框为 `24px` 圆角无边框纯白浮卡（`mobileMinimalCardSurface({radius: 24})`），内含四角取景框线（空闲 `border-muted-foreground`，等待授权时切为琥珀 `border-warning`）。空闲态默认居中展示「扫码连接」（`22 / 30`，`typeClass.display`），下方依次为「从相册识别二维码」次操作、按需以 `springLayout('fluid')` 展开的 20px 白卡短码/口令表单，以及 20px 白卡「附近的 PC」局域网发现列表。核对阶段以 `36 / 48`（`pairingCodeType`、`codeFont`、`tabular`、字距 2）突出 6 位码并按两组三位展示，屏幕阅读器逐位朗读；下方说明在 PC 上授权并展示等待状态与取消入口。远程工作台的连接状态仅在异常或重连时通过 `RemoteStatusPill` 或顶部错误浮卡提示，离线时支持查阅缓存记录。
 
-### 共生猫灵（Symbiotic Pet Stage、叠加窗与交互面板）
-
-Avaloon 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora）」美学，覆盖 Windows 桌面端与移动端，所有渲染与物理层遵循低眩光、防遮挡与隐私优先原则：
-
-- **程序化四足骨骼、配饰分层、主语言徽记与逗猫物理玩具（`PetCanvas.tsx` / `petCatRig.ts` / `PetAuroraShader.tsx`）**：
-  - 猫灵由 `PetSimulationEngine`（60fps Rust 物理仿真 + TS 回退）驱动 13 种姿态、9 种情绪、四足 2-bone IK 步态（位移锁步防滑步）、6 节 Verlet 尾巴、光标注视瞳孔、0..1 极光星核变形与零 Token 逗猫物理玩具（`laser` 极光激光点追扑急停与 `orb` 星核毛线球 2D 重力弹跳、拖拽 220ms 保持窗口防抖与仅用户交互续期，无操作按期超时或进入避让区自动收敛）。
-  - 仅渲染用户实际穿戴的 `equippedAccessories`，按固定层次绘制避免叠加穿插：`aurora-collar`（颈部极光项圈带呼吸微光与轻摆铃铛）、`code-glasses`（半透明极光镜片与细框）、`night-cap`（守夜绒帽与微摆绒球）、`star-pin`（星核耳饰，与绒帽同戴时自动偏移至帽檐外沿）、`constellation-halo`（星轨光环配 3 颗绕轨星珠，与绒帽同戴时自动抬升防碰撞）；在非 `nap`/`dragged`/`peek` 姿态下于猫灵头部旁绘制克制的仓库主语言极光微光徽记（Rust / TypeScript / JavaScript / Python / Go / SQL 与通用 `<>`，左右转身自动保正不镜像，随透明度平滑淡出）。
-  - 全舞台非交互层 `PetTrailCanvas` 绘制渐隐墨迹猫爪印、按工作区模式着色的 Swarm Wisps 分身群（`readonly` 海蓝、`direct` 琥珀、`worktree` 极光薄荷、`error` 红褐）、公告板光点脉冲与极光激光点/星核毛线球轨迹；其上由 `PetStageOverlay` 与 `PetFloatingWindow` 为每枚分身挂载 24x24pt 轻量点击命中热区与悬停提示（窗内附实时悬浮信息卡），点击直达检查器定位对应子任务（悬浮态同步唤回主窗）；底层 `PetAuroraShader` 为 `none` / `focus` / `celebrate` / `storm` / `night` / `alert` 六类情绪提供局部微光，并在深夜时段（23:00-05:00）空闲时自动呈现柔和月色呼吸光晕。
-- **零遮挡避让、Windows 多屏破壁不抢焦点架构与原地迷你耳语窗（`PetStageOverlay.tsx` / `PetFloatingWindow.tsx` / `App.tsx`）**：
-  - 三档专注姿态（`活跃自由`、`边缘守望`、`一键隐匿`）可从桌面标题栏胶囊、全局快捷键 `Alt+Shift+P` 或设置页即时切换；活跃态自动登记输入框打字区、检查器阅读区、互动抽屉（`pet-sheet`）、模态弹窗与底部终端为避让区（`avoidZones`），全屏应用激活时自动退让隐藏（`fullscreenDuck`）。关闭互动抽屉或从抽屉启动逗猫玩具时立即同步注销 `pet-sheet` 避让区（先关闭再启动玩具），确保移动端底部抽屉与桌面端右侧抽屉不拦截玩具落点；活跃姿态连续专注满 50 分钟时仅由猫灵伸懒腰弹出单条温和护眼气泡（不弹窗、不抢焦点，真实空闲 5 分钟自动重置）。
-  - Windows 破壁主叠加窗正式采用 NSH `<Window id="pet-overlay" kind="overlay" focusable={false} activate={false} capture={!hideInCapture} transparent pointerEvents="box-none" ...>`，严守永不抢焦点约束，本机偏好 `hideInCapture` 默认开启（`Storage` 键 `pet/hide-in-capture`）使录屏与会议共享自动隐身；主副屏统一按当前活跃显示器 `visibleBounds` 换算局部坐标，支持拖拽/步行平滑跨屏穿越、同屏防抖跟随、激光点 `> 1.5px` 光标位移门槛超时收敛、星核毛线球拍飞/拖拽抛掷，以及外部活跃窗与 Avaloon 独立画布窗（标题含 `Avaloon 画布`）顶缘停靠；移动端舞台自动适配 `safeArea` 与 `keyboardFrame`。
-  - 悬浮态原地迷你耳语窗采用按需弹出的独立聚焦轻窗 `<Window id="pet-mini-whisper" kind="overlay" focusable activate closeOnEscape capture={!hideInCapture} ...>`（340x268pt，跟随猫灵与当前显示器可见区定位并继承录屏隐身偏好），支持在悬浮猫灵旁直接进行多轮耳语、一键投喂剪贴板、「回窗填草稿」与 `Esc` 收起，无需唤回主窗；`Alt+Shift+W` 仅在悬浮可见态由 `App.tsx` 动态全局注册控制 `pet-mini-whisper`，未悬浮时由主窗 `WorkbenchApp.tsx` 响应打开右侧互动抽屉，杜绝双触发。
-- **互动面板、设置页与克制程序化声效（`PetInteractionSheet.tsx` / `PetSettings.tsx` / `shared/petAudio.ts`）**：
-  - `PetInteractionSheet` 在桌面端为 416pt 右侧 `AppSheet`、移动端为 `surface="canvas"` 高底部抽屉，含顶部 1-24 字符内联改名与三档姿态切换，以及「耳语与投喂」（含「极光激光点」/「星核毛线球」快捷按钮、按会话内存隔离的最多 6 轮 / 12 条多轮耳语气泡流与「清空对话」、逐条「填入输入框草稿」及显式「投喂剪贴板」按钮）、「叼回纸条」（单删、清理已读、全类型直达「跳转源码 / 打开画布 / 查看原帖 / 查看记忆」、非记忆纸条「沉淀为记忆」预填打开 `RepoMemoryDialog` 创建态待人工确认保存、引用到对话）、「猫灵手账」（性格四维、可点选配饰衣橱、含主语言标签与自动演化摘要的领地印象、显式导出 Markdown / Chart 体检画布、含复盘里程碑在内的手账单删）三页签。
-  - `PetSettings` 沿用运行环境卡片规范，提供总开关、专注姿态、托盘自动破壁、本机录屏自动隐身开关、本机「专注护眼轻提醒」开关（`Storage` 键 `pet/eye-care-enabled`，默认开启）、轻柔音效开关配本地「试听」按钮、专属 AI 模型选择、冷却与小时/日额度护栏以及桌面快捷键参考卡（`Alt+Shift+P` / `Alt+Shift+W` / `Alt+Shift+F`）。
-  - `shared/petAudio.ts` 零外部素材，纯内存生成 5 种 170ms-520ms 暖木极光 16-bit PCM WAV 短音效（`purr` / `chirp` / `gift` / `celebrate` / `alert`），经 NSH `Sound.load(Uint8Array)` 懒加载与节流播放，默认关闭且在不支持音频的平台静默降级。
-
 ## Motion & Micro-Interactions（流体物理与克制单色动效规范）
 
 ### 1. 动效哲学（Tactile Fluid Physics & Optical Restraint）
 
 - **全链路速度连续，零硬切**：所有空间位移、形变、显隐和状态切换均基于物理弹簧模型（`createMotion` / `Animated.spring` / `LayoutAnimation` 物理弹簧），在高频连点、快速取消或手势打断时继承当前速度平滑折返，绝不重置归零或生硬跳变。
 - **每个交互都跟手**：桌面端与移动端统一采用 60 / 120fps UI 线程驱动（`AnimatedValue`、`AnimatedNode`、`PanResponder`、`scrollValue`），避免 JS 逐帧修改布局属性。
-- **全端统一光学减法**：主界面背景与输入栏全面弃用高耗能 WGSL 流光着色器，桌面端与 iOS / Android 共享克制单色循环指示器与物理弹簧手感；光学扫光仅保留单次语义定位与里程碑确认（`EvidenceScanBeam`），唯一局部 WGSL 着色器隔离在共生猫灵 `128x128` 精灵底层（`PetAuroraShader`，`renderScale: 0.75` 且受 `isMotionLifecycleActive()` / `allowBackground`、`MotionScope` 与减少动态门控），绝不干扰连续阅读。
+- **全端统一光学减法**：全仓全面弃用高耗能 WGSL 着色器，桌面端与 iOS / Android 共享克制单色循环指示器与物理弹簧手感；光学扫光仅保留单次语义定位与里程碑确认（`EvidenceScanBeam`），绝不干扰连续阅读。
 
 ### 2. 四档弹簧动力学矩阵
 
@@ -432,7 +415,7 @@ Avaloon 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora
 | 协调员编织与步骤标记 | `AgentStatus`（2600ms）/ `CoordinatorThinking` `ThinkingMark` | `AgentStatus` 在 `thinking` / `dispatch` / `parallel` / `merge` 态以黛青 `primary` 绘制椭圆编织与分支节点（`waiting` 待回答问题为琥珀、`complete` 为松绿、`error` 为红褐）；步骤行 `ThinkingMark` 在实时运行步使用 `lead` 黛青，历史完成步为静默中性灰，异常步为红褐。 |
 | 任务状态丝带与对勾 | `inspectorShared` `TaskStatusMark` / `ExecutionTaskMark`，1800ms（等待 4400ms，30fps） | 运行/等待采用双层柔化丝带或圆角线框形变；完成态直接绘制单色松绿圆底描边与实心对勾，移除青紫渐变描边与星芒闪光。 |
 
-`StatusDot` 固定占位 7pt；显式 `activity` 优先，未指定时 `pulse` 为真等价于 `running`，否则为静止实心点。默认使用 `intensity="subtle"` 以保持列表安静，当前焦点可用 `intensity="strong"` 通过 `spring.fluid` 平滑增强呼吸幅度。所有循环仅在 `isMotionLifecycleActive()`（移动端仅前台 `lifecycle() === 'active'`；桌面端在窗口可见且未最小化时允许失焦 `lifecycle() === 'inactive'` 持续运行，最小化、不可见或切入 `background` 时停帧）、所在 `MotionScope` 活跃（桌面主窗由 `trayCtrl.visible() && !mainMinimized()` 门控且与同级悬浮桌宠隔离）且系统未开启 `reduceMotion()` 时运行，其余情况立即停帧于四分之一周期或静态图形，且光晕仅作视觉外扩，绝不改变行高与命中区域。
+`StatusDot` 固定占位 7pt；显式 `activity` 优先，未指定时 `pulse` 为真等价于 `running`，否则为静止实心点。默认使用 `intensity="subtle"` 以保持列表安静，当前焦点可用 `intensity="strong"` 通过 `spring.fluid` 平滑增强呼吸幅度。所有循环仅在 `isMotionLifecycleActive()`（移动端仅前台 `lifecycle() === 'active'`；桌面端在窗口可见且未最小化时允许失焦 `lifecycle() === 'inactive'` 持续运行，最小化、不可见或切入 `background` 时停帧）、所在 `MotionScope` 活跃（桌面主窗由 `trayCtrl.visible() && !mainMinimized()` 门控）且系统未开启 `reduceMotion()` 时运行，其余情况立即停帧于四分之一周期或静态图形，且光晕仅作视觉外扩，绝不改变行高与命中区域。
 
 ### 3. 核心场景微互动规格
 
@@ -472,9 +455,8 @@ Avaloon 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora
 - **行选区浮动引用条**：在 Diff 中划选代码行后，底部「引用所选行」工具条悬浮显现（移动端采用 `mobileGlassIslandSurface({elevated: true})`）。
 - **手机配对 6 位校验码落定**：`PairingView` 收到 6 位码时以 `scale(0.92 -> 1)` + `spring.snappy` 清晰落定并触发 `hapticImpact('rigid')`，四角取景框切为琥珀等待态；PC 授权通过后触发 `hapticNotify('success')` 与成功提示并自动切入工作区。
 
-#### 3.8 错误与阻断反馈、猫灵控件阻尼微晃闭环
+#### 3.8 错误与阻断反馈
 - **轻量物理拒止**：配对异常或校验错误时，错误提示卡通过 `createMotion` 播放克制水平微震（`motions.headShake`，`280ms`）并配合 `hapticNotify('error')`，同时明确展示可恢复说明。
-- **猫灵 180ms 控件阻尼微晃**：当猫灵触发验证失败、交付欢庆或 Watchdog 告警时，通过 `petStore.nudgeTarget()` 驱动对应目标（`CandidateCard` 候选卡片 `candidate-card` 与 `RepositoryWorkbench` 停靠/非停靠检查器 `inspector`）执行统一 180ms 阻尼微晃（50ms `easeOut` 微幅位移 + `Animated.spring({ stiffness: 620, damping: 34, mass: 0.75 })` 回弹），并在 `reduceMotion()` 开启时完全跳过。
 
 ### 4. 移动端精密触觉规范（Mobile Haptics）
 
@@ -494,10 +476,10 @@ Avaloon 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora
 
 1. **全链路 UI 线程执行**：所有高频动画必须运行在 NSH 原生动画图（`AnimatedValue` / `AnimatedNode` / `createMotion` / `LayoutAnimation`），禁止用 `setInterval` 或信号高频驱动 `width` / `height` / `top` / `left`。
 2. **强制中断与清理**：任何在 `effect` 中启动的动画必须返回清理函数调用 `.stop()`，确保快速切换会话、开关抽屉或卸载组件时不残留动画、不回跳。
-3. **后台、最小化与作用域强制停帧**：所有持续循环动画（`StatusDot` 呼吸/涟漪、`AppProgress` / `TopProgressBar` 扫光、`Spinner`、流式光标 `StreamingCaret`、`AgentStatus` / `AgentWelcome` 编织与欢迎动效、`TaskStatusMark` / `ExecutionTaskMark` 丝带、`RepositoryWelcomeFolder` 欢迎动效、窗内猫灵物理/精灵/极光光晕）与运行中 1 秒耗时读秒必须同时监听 `isMotionLifecycleActive()`、`isMotionActive()`（`MotionScope`）与 `reduceMotion()`（读秒不受 `reduceMotion()` 暂停）：桌面端未最小化且仍在桌面可见的失焦窗口（`lifecycle() === 'inactive'`）继续流畅播放与读秒；一旦最小化、驻留托盘、切入后台（`background`）或被抽屉覆盖，立即零帧消耗并暂停读秒（桌面主窗通过顶层 `MotionScope` 停帧且不影响同级 `PetFloatingWindow`；Toast 自动消失倒计时与后台额度/预测轮询维持失焦暂停）。
+3. **后台、最小化与作用域强制停帧**：所有持续循环动画（`StatusDot` 呼吸/涟漪、`AppProgress` / `TopProgressBar` 扫光、`Spinner`、流式光标 `StreamingCaret`、`AgentStatus` / `AgentWelcome` 编织与欢迎动效、`TaskStatusMark` / `ExecutionTaskMark` 丝带、`RepositoryWelcomeFolder` 欢迎动效）与运行中 1 秒耗时读秒必须同时监听 `isMotionLifecycleActive()`、`isMotionActive()`（`MotionScope`）与 `reduceMotion()`（读秒不受 `reduceMotion()` 暂停）：桌面端未最小化且仍在桌面可见的失焦窗口（`lifecycle() === 'inactive'`）继续流畅播放与读秒；一旦最小化、驻留托盘、切入后台（`background`）或被抽屉覆盖，立即零帧消耗并暂停读秒（桌面主窗通过顶层 `MotionScope` 停帧；Toast 自动消失倒计时与后台额度/预测轮询维持失焦暂停）。
 4. **减少动态效果（`reduceMotion()`）降级矩阵**：
    - 关闭所有弹簧位移、过冲、缩放（`pressScale`、`MobileStageDepth` 缩放、`translate`、`scale`）、水平微震及列表/工具提示的 `transition` 过渡类（`SkillPicker`、`CommandPaletteDialog`、`windowsUpdate`、`Toast`、`SplitGroup`、`RepoComposer`），改为即时落位或极短纯透明度切换。
-   - 暂停所有循环呼吸/旋转/丝带流动：`StatusDot` 直接退回 7pt 静态实心点（不挂载光晕/涟漪层）；不定进度 `AppProgress` 退回 35% 静态实条、`TopProgressBar` 退回 100% 宽 80% 透明度静态细条；`EvidenceScanBeam` 降级为目标区域 `800ms` 静态高亮（`bg-hit` 或 `bg-success/15`）；共生猫灵 `PetAuroraShader` 自动切至静态 2D Canvas 环晕、`PetSprite` 关闭步态摆动、粒子脚印与主语言微光徽记浮晃并自动收起/隐藏逗猫物理玩具，同时跳过 `CandidateCard` 与检查器的 180ms 阻尼微晃。
+   - 暂停所有循环呼吸/旋转/丝带流动：`StatusDot` 直接退回 7pt 静态实心点（不挂载光晕/涟漪层）；不定进度 `AppProgress` 退回 35% 静态实条、`TopProgressBar` 退回 100% 宽 80% 透明度静态细条；`EvidenceScanBeam` 降级为目标区域 `800ms` 静态高亮（`bg-hit` 或 `bg-success/15`）。
    - 完整保留颜色状态切换、黛青焦点轮廓（`focusRingClass`）、确定进度条数值与语义文字提示，绝不因降级丢失状态可读性。
 
 ## Do's and Don'ts
@@ -516,7 +498,7 @@ Avaloon 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora
 ### Don't
 
 - 避免拆分独立移动端主题文件，或硬编码紫晶、霓虹青紫等脱离 `shared/theme.json` 的散落色值。
-- 避免重新引入 WGSL 背景/输入流光着色器、已清理的历史极光/光学玻璃导出（`PrismaticAuraBackdrop`、`auroraPalette`、`auroraBand`、`opticalGlassSurface`、`inspectorGlassSurface`），避免用琥珀 `warning` 渲染无需人工介入的后台运行态，或为常规「已就绪」「已同步」状态叠加绿色胶囊/色点。
+- 避免重新引入 WGSL 着色器、已清理的历史极光/光学玻璃导出（`PrismaticAuraBackdrop`、`auroraPalette`、`auroraBand`、`opticalGlassSurface`、`inspectorGlassSurface`），避免用琥珀 `warning` 渲染无需人工介入的后台运行态，或为常规「已就绪」「已同步」状态叠加绿色胶囊/色点。
 - 避免在侧栏插入尚未发送的新需求占位行、在白卡内再嵌套纯白卡片、将候选卡片详情（AI 审查建议、冲突清单与交付错误日志）在主对话流默认直接展开或在检查器「任务记录」中重复渲染候选处理卡片、将非阻塞顾问式 AI 审查渲染为锁定交付的琥珀警告、用孤立源码问答遮挡主会话，或在 `RemotePanel` 中引入第三方虚拟组网及角色权限范围表单。
 - 避免在输入框卡片内恢复旧版 `SessionSettingsPopover` 齿轮弹窗、重复渲染 `session-read-only` 原生对话横条或 `composer-skip-verification-tag` / `composer-verification-status` 跳过验证芯片、在框下平铺重描边多枚胶囊导致视觉碎重或移动端裁切，或在 `MobileMoreMenu` 中重复收纳 `检查器` 与 `模型与代理` 及在 `mobileMoreDot` 中重复计入检查器关注点。
 - 避免将桌面字号、11px 极小字或停靠检查器布局直接套用到手机，避免全局隐藏移动端对话与宽 Diff 滚动条，或遗漏移动端 44 / 48pt 触控热区 `hitSlop` 补偿。

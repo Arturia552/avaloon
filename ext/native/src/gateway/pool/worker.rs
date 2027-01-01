@@ -3261,8 +3261,7 @@ pub(crate) fn is_replayable_route(route: &str, body: &Value) -> bool {
         | crate::repo::memory_routes::LIST_ROUTE
         | crate::repo::memory_routes::EXPORT_MARKDOWN_ROUTE
         | crate::repo::canvas::LIST_ROUTE
-        | crate::repo::canvas::GET_ROUTE
-        | crate::repo::pet::STATE_ROUTE => true,
+        | crate::repo::canvas::GET_ROUTE => true,
         crate::repo::canvas::STATE_ROUTE => body.get("state").is_none(),
         "/coordinator" => body.get("action").and_then(Value::as_str) == Some("diff"),
         _ => false,

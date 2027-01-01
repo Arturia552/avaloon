@@ -4,16 +4,12 @@ import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalCl
 import {
   registerNativeEngines,
   type NativeCanvasEngine,
-  type NativeCanvasStageEngineConstructor,
-  type NativePetSimulationEngineConstructor
+  type NativeCanvasStageEngineConstructor
 } from '../shared/nativeEngines';
 import {Action,captionClass,headingClass,restoreAppFontScale,space} from '../shared/ui';
 import {MobileShell} from './MobileShell';
 import {createTextShares} from './TextShares';
 
-const petMobileNative=mobileNative as typeof mobileNative & {
-  PetSimulationEngine?:NativePetSimulationEngineConstructor;
-};
 const canvasMobileNative=mobileNative as unknown as {
   CanvasEngine?:NativeCanvasEngine;
   CanvasStageEngine?:NativeCanvasStageEngineConstructor;
@@ -27,8 +23,7 @@ registerNativeEngines({
   SnapshotEngine,
   TerminalClientEngine,
   TerminalKeyEncoder,
-  TextEngine,
-  PetSimulationEngine:petMobileNative.PetSimulationEngine
+  TextEngine
 });
 
 mount(()=>{

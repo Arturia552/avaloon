@@ -1,13 +1,3 @@
-import type {
-  PetAvoidZone,
-  PetDesktopSensorSnapshot,
-  PetFrameSnapshot,
-  PetLandmark,
-  PetSignalInput,
-  PetSimConfig,
-  PetWispInput
-} from './pet';
-
 export type NativeDiffSide='old'|'new';
 
 export type NativeDiffFileStat={
@@ -823,23 +813,6 @@ export interface NativeFederationSnapshotStore{
 
 export type NativeFederationSnapshotStoreConstructor=new()=>NativeFederationSnapshotStore;
 
-export interface NativePetSimulationEngine{
-  configure(opts:PetSimConfig):void;
-  setLandmarks(rects:PetLandmark[]):void;
-  setAvoidZones(rects:PetAvoidZone[]):void;
-  setPointer(x:number,y:number,active:boolean):void;
-  setSwarm(wisps:PetWispInput[]):void;
-  applySignal(event:PetSignalInput):void;
-  step(dtMs:number):PetFrameSnapshot;
-  dispose?():void;
-}
-
-export type NativePetSimulationEngineConstructor=new(seed?:number|null)=>NativePetSimulationEngine;
-
-export interface NativePetDesktopSensor{
-  poll():PetDesktopSensorSnapshot;
-}
-
 export type NativeEngines={
   DiffIndex?:NativeDiffIndexConstructor|null;
   SkillCatalog?:NativeSkillCatalogConstructor|null;
@@ -848,8 +821,6 @@ export type NativeEngines={
   FederationSnapshotStore?:NativeFederationSnapshotStoreConstructor|null;
   TerminalClientEngine?:NativeTerminalClientEngineConstructor|null;
   TerminalKeyEncoder?:NativeTerminalKeyEncoder|null;
-  PetSimulationEngine?:NativePetSimulationEngineConstructor|null;
-  PetDesktopSensor?:NativePetDesktopSensor|null;
   CanvasEngine?:NativeCanvasEngine|null;
   CanvasStageEngine?:NativeCanvasStageEngineConstructor|null;
 };
@@ -862,8 +833,6 @@ let registered:{
   FederationSnapshotStore:NativeFederationSnapshotStoreConstructor|null;
   TerminalClientEngine:NativeTerminalClientEngineConstructor|null;
   TerminalKeyEncoder:NativeTerminalKeyEncoder|null;
-  PetSimulationEngine:NativePetSimulationEngineConstructor|null;
-  PetDesktopSensor:NativePetDesktopSensor|null;
   CanvasEngine:NativeCanvasEngine|null;
   CanvasStageEngine:NativeCanvasStageEngineConstructor|null;
 }={
@@ -874,8 +843,6 @@ let registered:{
   FederationSnapshotStore:null,
   TerminalClientEngine:null,
   TerminalKeyEncoder:null,
-  PetSimulationEngine:null,
-  PetDesktopSensor:null,
   CanvasEngine:null,
   CanvasStageEngine:null
 };
@@ -911,10 +878,6 @@ function isSnapshotEngine(value:NativeSnapshotEngine|null|undefined):value is Na
     && typeof value.boardPostCursor==='function';
 }
 
-function isPetDesktopSensor(value:NativePetDesktopSensor|null|undefined):value is NativePetDesktopSensor{
-  return !!value && typeof value.poll==='function';
-}
-
 function isCanvasEngine(value:NativeCanvasEngine|null|undefined):value is NativeCanvasEngine{
   return !!value
     && typeof value.sanitizeSvg==='function'
@@ -934,8 +897,6 @@ export function registerNativeEngines(engines:NativeEngines|null):void{
       FederationSnapshotStore:null,
       TerminalClientEngine:null,
       TerminalKeyEncoder:null,
-      PetSimulationEngine:null,
-      PetDesktopSensor:null,
       CanvasEngine:null,
       CanvasStageEngine:null
     };
@@ -949,8 +910,6 @@ export function registerNativeEngines(engines:NativeEngines|null):void{
     FederationSnapshotStore:typeof engines.FederationSnapshotStore==='function'?engines.FederationSnapshotStore:null,
     TerminalClientEngine:typeof engines.TerminalClientEngine==='function'?engines.TerminalClientEngine:null,
     TerminalKeyEncoder:isTerminalKeyEncoder(engines.TerminalKeyEncoder)?engines.TerminalKeyEncoder:null,
-    PetSimulationEngine:typeof engines.PetSimulationEngine==='function'?engines.PetSimulationEngine:null,
-    PetDesktopSensor:isPetDesktopSensor(engines.PetDesktopSensor)?engines.PetDesktopSensor:null,
     CanvasEngine:isCanvasEngine(engines.CanvasEngine)?engines.CanvasEngine:null,
     CanvasStageEngine:typeof engines.CanvasStageEngine==='function'?engines.CanvasStageEngine:null
   };
@@ -982,14 +941,6 @@ export function getNativeTerminalClientEngine():NativeTerminalClientEngineConstr
 
 export function getNativeTerminalKeyEncoder():NativeTerminalKeyEncoder|null{
   return registered.TerminalKeyEncoder;
-}
-
-export function getNativePetSimulationEngine():NativePetSimulationEngineConstructor|null{
-  return registered.PetSimulationEngine;
-}
-
-export function getNativePetDesktopSensor():NativePetDesktopSensor|null{
-  return registered.PetDesktopSensor;
 }
 
 export function getNativeCanvasEngine():NativeCanvasEngine|null{

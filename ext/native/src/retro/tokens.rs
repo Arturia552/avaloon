@@ -196,8 +196,6 @@ pub(super) fn auxiliary_role(attempt: &str) -> Option<&'static str> {
         Some("review")
     } else if attempt.starts_with("predict:") {
         Some("predict")
-    } else if attempt.starts_with("pet:") {
-        Some("pet")
     } else if attempt.starts_with("router:") {
         Some("router")
     } else {

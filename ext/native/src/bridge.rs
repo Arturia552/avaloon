@@ -150,7 +150,6 @@ fn service(dir: Option<PathBuf>, cache: Option<PathBuf>) -> Result<Arc<State>> {
 
 pub(crate) fn shutdown_state(st: &State) {
     crate::gateway::shutdown();
-    st.cancel_all_pets();
     st.auth.shutdown();
     st.watchdog.shutdown();
     st.board_mcp.shutdown();
@@ -300,7 +299,6 @@ pub(crate) fn dispatch_with_conn(
         "/quota" => crate::quota::request(st, body),
         route if crate::auth::is_route(route) => crate::auth::request(st, route, body, device),
         route if repo::predict::is_route(route) => repo::predict::request(st, route, body),
-        route if repo::pet::is_route(route) => repo::pet::request(st, route, body),
         route if repo::memory_routes::is_route(route) => {
             repo::memory_routes::handle_route(st, route, body)
         }
@@ -584,11 +582,6 @@ async fn value_request(st: Arc<State>, path: String, mut body: Value) -> Result<
             .await
             .map_err(anyhow_error);
     }
-    if repo::pet::is_route(&path) {
-        return repo::pet::request_async(&st, &path, &body)
-            .await
-            .map_err(anyhow_error);
-    }
     if path.starts_with("/remote/") || path.starts_with("/peers/") {
         let transport = st.peer_transport();
         let value = if path == "/peers/rpc" {
@@ -617,7 +610,6 @@ async fn json_request(st: Arc<State>, path: String, payload: String) -> Result<S
     if path == "/quota"
         || crate::auth::is_route(&path)
         || repo::predict::is_route(&path)
-        || repo::pet::is_route(&path)
     {
         let body =
             serde_json::from_str(&payload).map_err(|e| error_code("ERR_INVALID_ARGUMENT", e))?;

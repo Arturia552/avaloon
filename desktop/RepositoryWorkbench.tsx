@@ -1,4 +1,4 @@
-import {Animated,batch,cleanup,computed,createAnimatedValue,effect,ErrorBoundary,keyboardFrame,keymap,linkedSignal,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type CompositeAnimation,type JSX,type Signal,type ViewRef} from 'nsh';
+import {Animated,batch,cleanup,computed,createAnimatedValue,effect,ErrorBoundary,keyboardFrame,keymap,linkedSignal,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type CompositeAnimation,type JSX,type Signal} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   Action,AppMenu,AppMenuItem,AppMenuSeparator,AppPopover,AppScroll,AppSheet,AppTab,AppTabs,Glyph,IconButton,MobileEdgeDrawer,MobileStageDepth,MotionScope,RemoteStatusPill,ResizablePanel,Spinner,SplitGroup,StatusDot,StatusHint,Toolbar,TopProgressBar,
@@ -22,8 +22,6 @@ import {
   isDisconnectErrorMessage,isRequirementActive,parseWorkspaceChanges,repoBasename,
   type BoardPost,type MainViewMode,type PeerRole,type RepoInfo,type RepoInspectorItem,type RepoInspectorTab,type RepoSnapshot,type RepoStore,type Requirement,type SessionBoardAttention
 } from './store/repoStore';
-import type {PetStore} from './store/petStore';
-import {petFocusModeLabel} from '../shared/pet';
 import type {RepoMemoryTab} from './store/repoMemoryStore';
 
 export const TERMINAL_HEIGHT_STORAGE_KEY='terminal-height';
@@ -293,8 +291,6 @@ export function RepositoryWorkbench(p:{
   onRemoteSettings?:()=>void;
   sessionToolbarAction?:()=>JSX.Element;
   gutter?:()=>number;
-  pet?:PetStore;
-  petStageOrigin?:()=>{x:number;y:number};
 }){
   const r=p.repo;
   const repo=()=>r.repo();
@@ -612,219 +608,6 @@ export function RepositoryWorkbench(p:{
   }
   const measuredHeaderHeight=signal(0);
   const headerHeight=computed(()=>measuredHeaderHeight() || (r.mobile?mobileHeaderOffset():chatLayout.toolbar));
-  const petAlert=computed(()=>p.pet?.frame().mood==='alert');
-
-  let convContainerRef:ViewRef|null=null;
-  let canvasStageRef:ViewRef|null=null;
-  let canvasComposerRef:ViewRef|null=null;
-  let dockedInspectorRef:ViewRef|null=null;
-  let wideDiffContainerRef:ViewRef|null=null;
-  let wideComposerRef:ViewRef|null=null;
-  let terminalDrawerRef:ViewRef|null=null;
-  const petGeometrySeq=signal(0);
-  const bumpPetGeometry=()=>{petGeometrySeq.update(n=>n+1);};
-  const inspectorNudgeX=createAnimatedValue(0);
-  const inspectorNudgeY=createAnimatedValue(0);
-
-  if(p.pet){
-    const petStore=p.pet;
-    let lastNudgeSeq=0;
-    effect(()=>{
-      const target=petStore.nudgeTarget();
-      if(!target || target.id!=='inspector' || target.seq===lastNudgeSeq || reduceMotion())return;
-      lastNudgeSeq=target.seq;
-      let alive=true;
-      let anim:CompositeAnimation|null=null;
-      queueMicrotask(()=>{
-        if(!alive || dockDisposed)return;
-        anim=Animated.sequence([
-          Animated.parallel([
-            Animated.timing(inspectorNudgeX,{toValue:target.dx,duration:50,easing:'easeOut'}),
-            Animated.timing(inspectorNudgeY,{toValue:target.dy,duration:50,easing:'easeOut'})
-          ]),
-          Animated.parallel([
-            Animated.spring(inspectorNudgeX,{toValue:0,stiffness:620,damping:34,mass:0.75}),
-            Animated.spring(inspectorNudgeY,{toValue:0,stiffness:620,damping:34,mass:0.75})
-          ])
-        ]);
-        void anim.start();
-      });
-      return ()=>{alive=false;anim?.stop();};
-    });
-
-    let petMeasureTimer:ReturnType<typeof setTimeout>|undefined;
-    let petMeasureGen=0;
-    cleanup(()=>{
-      petMeasureGen++;
-      if(petMeasureTimer!==undefined){clearTimeout(petMeasureTimer);petMeasureTimer=undefined;}
-      petStore.unregisterLandmark('composer');
-      petStore.unregisterLandmark('candidate-card');
-      petStore.unregisterLandmark('inspector');
-      petStore.unregisterAvoidZone('composer-typing');
-      petStore.unregisterAvoidZone('canvas-stage');
-      petStore.unregisterAvoidZone('inspector-reading');
-      petStore.unregisterAvoidZone('terminal-drawer');
-    });
-
-    effect(()=>{
-      const active=petStore.visible() && !petStore.escaped();
-      const editing=r.composerEditing() || r.composerComposing();
-      const insp=visibleInspector();
-      const wide=isWideDiff();
-      const stage=inCanvasStage();
-      const dockOpen=dockExpanded();
-      const termOpen=desktopTerminalOpen();
-      const curReq=req();
-      const hasRepo=!!repo();
-      const kb=keyboardFrame().height;
-      const insetsBottom=safeArea().bottom;
-      const g=gutter();
-      const origin=p.petStageOrigin?.()??{x:0,y:0};
-      void petGeometrySeq();
-      void columnWidth();
-      void workspaceHeight();
-      void headerHeight();
-
-      if(petMeasureTimer!==undefined){
-        clearTimeout(petMeasureTimer);
-        petMeasureTimer=undefined;
-      }
-      if(!active){
-        petMeasureGen++;
-        untracked(()=>{
-          petStore.unregisterLandmark('composer');
-          petStore.unregisterLandmark('candidate-card');
-          petStore.unregisterLandmark('inspector');
-          petStore.unregisterAvoidZone('composer-typing');
-          petStore.unregisterAvoidZone('canvas-stage');
-          petStore.unregisterAvoidZone('inspector-reading');
-          petStore.unregisterAvoidZone('terminal-drawer');
-        });
-        return;
-      }
-
-      const gen=++petMeasureGen;
-      petMeasureTimer=setTimeout(()=>{
-        petMeasureTimer=undefined;
-        if(dockDisposed || gen!==petMeasureGen)return;
-        void (async()=>{
-          const measureLocal=async(node:ViewRef|null)=>{
-            if(!node)return null;
-            try{
-              const m=await node.measure();
-              if(!m || m.bounds.size.width<=0 || m.bounds.size.height<=0)return null;
-              return {
-                x:m.pagePosition.x-origin.x,
-                y:m.pagePosition.y-origin.y,
-                width:m.bounds.size.width,
-                height:m.bounds.size.height
-              };
-            }catch{
-              return null;
-            }
-          };
-
-          const [convRect,stageRect,stageCompRect,inspRect,wideRect,wideCompRect,termRect]=await Promise.all([
-            !wide && !stage && hasRepo?measureLocal(convContainerRef):Promise.resolve(null),
-            stage && hasRepo?measureLocal(canvasStageRef):Promise.resolve(null),
-            stage && hasRepo?measureLocal(canvasComposerRef):Promise.resolve(null),
-            dockOpen && !wide?measureLocal(dockedInspectorRef):Promise.resolve(null),
-            wide?measureLocal(wideDiffContainerRef):Promise.resolve(null),
-            wide?measureLocal(wideComposerRef):Promise.resolve(null),
-            termOpen?measureLocal(terminalDrawerRef):Promise.resolve(null)
-          ]);
-          if(dockDisposed || gen!==petMeasureGen || untracked(petStore.escaped) || !untracked(petStore.visible))return;
-
-          // 1. Composer landmark + typing avoidance zone
-          let composerBox=wideCompRect??stageCompRect;
-          if(!composerBox && convRect){
-            const padX=r.mobile || untracked(p.compact)?space.md:g;
-            const maxW=Math.max(200,convRect.width-padX*2);
-            const boxW=untracked(rid)?maxW:Math.min(chatLayout.column,maxW);
-            const boxH=84;
-            const bottomPad=(r.mobile?space.sm+Math.max(insetsBottom,kb):space.md);
-            const boxX=convRect.x+(convRect.width-boxW)*0.5;
-            const boxY=untracked(rid)
-              ? Math.max(convRect.y+64,convRect.y+convRect.height-bottomPad-boxH)
-              : convRect.y+Math.max(96,convRect.height*0.56);
-            composerBox={x:boxX,y:boxY,width:boxW,height:boxH};
-          }
-          if(composerBox){
-            petStore.registerLandmark({id:'composer',kind:'composer',...composerBox});
-            if(editing){
-              petStore.registerAvoidZone('composer-typing',{
-                x:Math.max(0,composerBox.x-20),
-                y:Math.max(0,composerBox.y-42),
-                width:composerBox.width+40,
-                height:composerBox.height+56,
-                priority:3.0
-              });
-            }else{
-              petStore.unregisterAvoidZone('composer-typing');
-            }
-          }else{
-            petStore.unregisterLandmark('composer');
-            petStore.unregisterAvoidZone('composer-typing');
-          }
-
-          // 2. Candidate / plan card landmark when active in conversation
-          const hasCandidate=Boolean(curReq && (
-            curReq.candidate
-            || curReq.state==='artifact_ready'
-            || curReq.state==='ready'
-            || curReq.state==='failed'
-          ));
-          if(hasCandidate && convRect && composerBox && !wide && !stage && !untracked(mobileTerminalOpen)){
-            const cardW=Math.min(chatLayout.column,Math.max(220,composerBox.width));
-            const cardH=112;
-            const cardX=convRect.x+(convRect.width-cardW)*0.5;
-            const cardY=Math.max(convRect.y+72,composerBox.y-cardH-16);
-            petStore.registerLandmark({
-              id:'candidate-card',
-              kind:'candidate-card',
-              x:cardX,
-              y:cardY,
-              width:cardW,
-              height:cardH
-            });
-          }else{
-            petStore.unregisterLandmark('candidate-card');
-          }
-
-          // 3. Canvas stage avoidance zone
-          if(stageRect){
-            petStore.registerAvoidZone('canvas-stage',{...stageRect,priority:2.8});
-          }else{
-            petStore.unregisterAvoidZone('canvas-stage');
-          }
-
-          // 4. Inspector / Diff / Source landmark & reading avoidance zone
-          const activeInspRect=wide?wideRect:inspRect;
-          if(activeInspRect){
-            petStore.registerLandmark({id:'inspector',kind:'inspector',...activeInspRect});
-            if(wide || insp?.kind==='diff' || insp?.kind==='source' || insp?.kind==='canvas'){
-              petStore.registerAvoidZone('inspector-reading',{
-                ...activeInspRect,
-                priority:wide?2.8:2.4
-              });
-            }else{
-              petStore.unregisterAvoidZone('inspector-reading');
-            }
-          }else{
-            petStore.unregisterLandmark('inspector');
-            petStore.unregisterAvoidZone('inspector-reading');
-          }
-
-          // 5. Desktop terminal drawer avoidance zone
-          if(termRect){
-            petStore.registerAvoidZone('terminal-drawer',{...termRect,priority:2.0});
-          }else{
-            petStore.unregisterAvoidZone('terminal-drawer');
-          }
-        })();
-      },80);
-    });
-  }
 
   function MobileMenuItem(item:{icon:SymbolName;label:string;detail?:string;hint:string;disabled?:boolean;warning?:boolean;onPress:()=>void}){
     return <Button disabled={item.disabled} accessibilityLabel={item.label} accessibilityHint={item.hint}
@@ -879,14 +662,6 @@ export function RepositoryWorkbench(p:{
           <If when={topbar.showHandoff()}>
             <MobileMenuItem icon="remote" label="跨机迁移 / 投递" hint="向其他 PC 迁移会话或投递补丁"
               warning={topbar.handoffWarning()} onPress={mobileActions!.openHandoff}/>
-          </If>
-          <If when={Boolean(p.pet && p.pet.enabled())}>
-            <View accessible={false} class="my-1 mx-3 border-t border-border"/>
-            <MobileMenuItem icon="skill" label="共生猫灵"
-              detail={p.pet!.unackedGiftCount()>0?`${p.pet!.unackedGiftCount()} 张新纸条`:petFocusModeLabel(p.pet!.focusMode())}
-              warning={petAlert()}
-              hint="打开猫灵耳语、投喂、纸条与手账"
-              onPress={()=>p.pet!.openInteraction('whisper')}/>
           </If>
         </View>
       </AppScroll>
@@ -987,10 +762,6 @@ export function RepositoryWorkbench(p:{
     const drop=createComposerDrop(r);
     const stagePicked=signal({key:'',options:[] as number[]});
     const {activeQuestion,questionKey}=r;
-    cleanup(()=>{
-      canvasStageRef=null;
-      canvasComposerRef=null;
-    });
     effect(()=>{
       if(!activeQuestion() && untracked(stagePicked).options.length){
         stagePicked.set({key:'',options:[]});
@@ -1024,7 +795,7 @@ export function RepositoryWorkbench(p:{
         selected={stageSelected}
         onToggleOption={toggleStageOption}
         onBackToChat={()=>r.exitCanvasStage(true)}/>
-      <View ref={v=>{canvasComposerRef=v;}} onLayout={bumpPetGeometry} {...drop.refs}>
+      <View {...drop.refs}>
         <RepoComposer review repo={r} compact={p.compact} gutter={gutter}
           bottomInset={stageBottomInset}
           agentSheetOpen={mobileAgentSheetOpen}
@@ -1042,8 +813,7 @@ export function RepositoryWorkbench(p:{
       style={{minWidth:0,minHeight:0,flexDirection:'column',paddingTop:headerHeight()}}
       {...drop.files}>
       <MotionScope active={baseMotionActive}>
-        <View ref={v=>{canvasStageRef=v;}} onLayout={bumpPetGeometry}
-          class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
+        <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
           <RepoInspectorCanvas repo={r} variant="stage" compact={p.compact() || r.mobile}/>
         </View>
         <If when={r.mobile} else={renderFooter()}>
@@ -1458,14 +1228,13 @@ export function RepositoryWorkbench(p:{
             </If>
             <If when={!mobileTerminalOpen() && !isWideDiff()}>
               <If when={inCanvasStage()} else={
-                <View ref={v=>{convContainerRef=v;}} onLayout={bumpPetGeometry} class="flex-1 flex-row" style={{minHeight:0}}>
+                <View class="flex-1 flex-row" style={{minHeight:0}}>
                   <MotionScope active={baseMotionActive}>
                     <CoordinatorPanel repo={r} compact={p.compact} gutter={gutter}
                       topOverlayOffset={headerHeight}
                       scrollValue={r.mobile?threadScrollY:undefined}
                       mobileAgentSheetOpen={mobileAgentSheetOpen}
                       mobileOptionsSheetOpen={mobileOptionsSheetOpen}
-                      pet={p.pet}
                       onPreview={openPreview}
                       autoFocusBlocked={()=>!!previewRequest() || !!p.autoFocusBlocked?.()}/>
                   </MotionScope>
@@ -1476,8 +1245,7 @@ export function RepositoryWorkbench(p:{
             </If>
             <If when={!mobileTerminalOpen() && isWideDiff()}>
               <View class="flex-1" style={{minHeight:0,flexDirection:'column',paddingTop:headerHeight()}}>
-                <View ref={v=>{wideDiffContainerRef=v;}} onLayout={bumpPetGeometry}
-                  class="flex-1" style={{minHeight:0,paddingHorizontal:gutter(),paddingTop:space.sm,paddingBottom:space.xs}}>
+                <View class="flex-1" style={{minHeight:0,paddingHorizontal:gutter(),paddingTop:space.sm,paddingBottom:space.xs}}>
                   <RepoInspector repo={r} docked expanded defaultTab={lastInspectorTab} onOpenPreview={openPreview}
                     pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
                 </View>
@@ -1498,7 +1266,7 @@ export function RepositoryWorkbench(p:{
 
   function WideDiffComposer(){
     const drop=createComposerDrop(r);
-    return <View ref={v=>{wideComposerRef=v;}} onLayout={bumpPetGeometry} {...drop.files} {...drop.refs}>
+    return <View {...drop.files} {...drop.refs}>
       <RepoComposer review repo={r} compact={p.compact} gutter={gutter}
         agentSheetOpen={mobileAgentSheetOpen}
         optionsSheetOpen={mobileOptionsSheetOpen}
@@ -1526,8 +1294,7 @@ export function RepositoryWorkbench(p:{
       minSize={dockExpanded()?Math.round(320*textScale()):0} maxSize={dockExpanded()?Math.round(620*textScale()):0}
       onResize={e=>{if(dockExpanded())p.onInspectorWidthChange(e.size);}} style={{minWidth:0,minHeight:0,overflow:'hidden'}}>
       <If when={dockContentMounted()}>
-        <View ref={v=>{dockedInspectorRef=v;}} onLayout={bumpPetGeometry}
-          class="flex-1" style={{minHeight:0,overflow:'hidden',...(reduceMotion()?{}:{opacity:dockOpacity,transform:[{translateX:dockShift.add(inspectorNudgeX)},{translateY:inspectorNudgeY}]})}}>
+        <View class="flex-1" style={{minHeight:0,overflow:'hidden',...(reduceMotion()?{}:{opacity:dockOpacity,transform:[{translateX:dockShift}]})}}>
           <View class="flex-1" style={{minHeight:0,minWidth:dockExpanded()?undefined:inspectorWidth()}}>
             <RepoInspector repo={r} docked defaultTab={lastInspectorTab} onOpenPreview={openPreview}
               pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
@@ -1582,8 +1349,7 @@ export function RepositoryWorkbench(p:{
               style={{minWidth:0,minHeight:0,overflow:'hidden',flexDirection:'column'}}>
               <If when={terminalSupported() && terminalMounted() && !!r.activeRepo()}>
                 <MotionScope active={desktopTerminalOpen}>
-                  <View ref={v=>{terminalDrawerRef=v;}} onLayout={bumpPetGeometry}
-                    testID="repo-terminal-panel" class="flex-1"
+                  <View testID="repo-terminal-panel" class="flex-1"
                     importantForAccessibility={desktopTerminalOpen()?'auto':'no-hide-descendants'}
                     accessibilityElementsHidden={!desktopTerminalOpen()}
                     style={{minWidth:0,minHeight:0,display:desktopTerminalOpen()?'flex':'none',flexDirection:'column'}}>
@@ -1608,10 +1374,8 @@ export function RepositoryWorkbench(p:{
             if(e.open)return;
             r.closeInspector();
           }} accessibilityLabel="检查器">
-          <View class="flex-1" style={{minHeight:0,...(reduceMotion() || !p.pet?{}:{transform:[{translateX:inspectorNudgeX},{translateY:inspectorNudgeY}]})}}>
-            <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}
-              pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
-          </View>
+          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}
+            pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
         </AppSheet>
       }>
         <MobileEdgeDrawer side="right"

@@ -458,36 +458,6 @@ impl Drop for CanvasInlineEditSlotGuard {
     }
 }
 
-struct PetSlot {
-    cancel: Cancellation,
-}
-
-/// RAII handle for an active pet AI inference lane outside `jobs`.
-pub(crate) struct PetSlotGuard {
-    state: Arc<State>,
-    lane: String,
-    cancel: Cancellation,
-}
-
-impl PetSlotGuard {
-    pub(crate) fn cancellation(&self) -> Cancellation {
-        self.cancel.clone()
-    }
-}
-
-impl Drop for PetSlotGuard {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        let mut slots = self.state.pet_slots.lock().expect("pet slot lock poisoned");
-        if slots
-            .get(&self.lane)
-            .is_some_and(|slot| slot.cancel.same_channel(&self.cancel))
-        {
-            slots.remove(&self.lane);
-        }
-    }
-}
-
 pub struct State {
     pub(crate) apk: Mutex<crate::apk::Builds>,
     pub(crate) auth: crate::auth::Auth,
@@ -513,7 +483,6 @@ pub struct State {
     jobs: Mutex<Vec<Job>>,
     predict_slots: Mutex<HashMap<String, PredictSlot>>,
     canvas_inline_edit_slots: Mutex<HashMap<(String, String), CanvasInlineEditSlot>>,
-    pet_slots: Mutex<HashMap<String, PetSlot>>,
     worker_pool: Mutex<WorkerPool>,
     finished: Condvar,
     gates: GateRegistry<Mutex<()>>,
@@ -522,14 +491,6 @@ pub struct State {
     board_event_hook: Mutex<Arc<dyn crate::repo::board::BoardEventHook>>,
     board_limits: Mutex<crate::repo::board::BoardCircuitLimits>,
 }
-
-const PET_TABLES_133: &[&str] = &[
-    "pet_config",
-    "pet_profile",
-    "pet_repo_impressions",
-    "pet_gifts",
-    "pet_diary",
-];
 
 const CANVAS_TABLES_133: &[&str] = &[
     "session_canvases",
@@ -569,76 +530,6 @@ CREATE TABLE IF NOT EXISTS handoff_transfers(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS handoff_transfers_req ON handoff_transfers(requirement, direction);
 CREATE INDEX IF NOT EXISTS handoff_transfers_pending ON handoff_transfers(direction, status, peer_pc_id);"#;
-
-const PET_SCHEMA_133_SQL: &str = r#"CREATE TABLE IF NOT EXISTS pet_config(
-    id INTEGER PRIMARY KEY CHECK(id=1),
-    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
-    focus_mode TEXT NOT NULL DEFAULT 'active' CHECK(focus_mode IN ('active','edge','hidden')),
-    sound_enabled INTEGER NOT NULL DEFAULT 0 CHECK(sound_enabled IN (0,1)),
-    auto_escape_on_tray INTEGER NOT NULL DEFAULT 1 CHECK(auto_escape_on_tray IN (0,1)),
-    model_config TEXT,
-    cooldown_sec INTEGER NOT NULL DEFAULT 120 CHECK(cooldown_sec>=10),
-    hourly_limit INTEGER NOT NULL DEFAULT 12 CHECK(hourly_limit>=0),
-    daily_limit INTEGER NOT NULL DEFAULT 60 CHECK(daily_limit>=0),
-    updated_at INTEGER NOT NULL DEFAULT 0
- ) STRICT;
- INSERT OR IGNORE INTO pet_config(id) VALUES(1);
-
- CREATE TABLE IF NOT EXISTS pet_profile(
-    id INTEGER PRIMARY KEY CHECK(id=1),
-    name TEXT NOT NULL DEFAULT '墨灵' CHECK(length(name)>0),
-    mood TEXT NOT NULL DEFAULT 'curious' CHECK(length(mood)>0),
-    bond INTEGER NOT NULL DEFAULT 0 CHECK(bond>=0),
-    stage INTEGER NOT NULL DEFAULT 1 CHECK(stage>=1),
-    traits TEXT NOT NULL DEFAULT '{"curiosity":0.55,"playfulness":0.50,"diligence":0.50,"affection":0.50}' CHECK(json_valid(traits)),
-    quirks TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(quirks) AND json_type(quirks)='array'),
-    accessories TEXT NOT NULL DEFAULT '["aurora-collar"]' CHECK(json_valid(accessories) AND json_type(accessories)='array'),
-    active_accessory TEXT DEFAULT 'aurora-collar',
-    last_ai_at INTEGER NOT NULL DEFAULT 0,
-    hour_window_start INTEGER NOT NULL DEFAULT 0,
-    hour_ai_count INTEGER NOT NULL DEFAULT 0 CHECK(hour_ai_count>=0),
-    day_window_start INTEGER NOT NULL DEFAULT 0,
-    day_ai_count INTEGER NOT NULL DEFAULT 0 CHECK(day_ai_count>=0),
-    updated_at INTEGER NOT NULL DEFAULT 0
- ) STRICT;
- INSERT OR IGNORE INTO pet_profile(id) VALUES(1);
-
- CREATE TABLE IF NOT EXISTS pet_repo_impressions(
-    root TEXT PRIMARY KEY REFERENCES projects(root) ON DELETE CASCADE,
-    summary TEXT NOT NULL DEFAULT '',
-    familiarity INTEGER NOT NULL DEFAULT 0 CHECK(familiarity>=0),
-    language_hint TEXT NOT NULL DEFAULT '',
-    forage_cursor INTEGER NOT NULL DEFAULT 0 CHECK(forage_cursor>=0),
-    last_seen_at INTEGER NOT NULL DEFAULT 0,
-    last_foraged_at INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL DEFAULT 0
- ) STRICT;
-
- CREATE TABLE IF NOT EXISTS pet_gifts(
-    id TEXT PRIMARY KEY,
-    root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK(kind IN ('todo','commit','hotspot','contract','memory','insight')),
-    title TEXT NOT NULL CHECK(length(title)>0),
-    note TEXT NOT NULL CHECK(length(note)>0),
-    file_path TEXT,
-    line INTEGER CHECK(line IS NULL OR line>=1),
-    quote_text TEXT,
-    fingerprint TEXT NOT NULL DEFAULT '',
-    acked INTEGER NOT NULL DEFAULT 0 CHECK(acked IN (0,1)),
-    created_at INTEGER NOT NULL
- ) STRICT;
- CREATE INDEX IF NOT EXISTS pet_gifts_root_created ON pet_gifts(root,created_at DESC,id DESC);
- CREATE INDEX IF NOT EXISTS pet_gifts_root_fp ON pet_gifts(root,fingerprint) WHERE length(fingerprint)>0;
-
- CREATE TABLE IF NOT EXISTS pet_diary(
-    id TEXT PRIMARY KEY,
-    root TEXT REFERENCES projects(root) ON DELETE SET NULL,
-    mood TEXT NOT NULL DEFAULT 'curious' CHECK(length(mood)>0),
-    entry TEXT NOT NULL CHECK(length(entry)>0),
-    source TEXT NOT NULL DEFAULT 'ai' CHECK(source IN ('ai','system','interaction')),
-    created_at INTEGER NOT NULL
- ) STRICT;
- CREATE INDEX IF NOT EXISTS pet_diary_created ON pet_diary(created_at DESC,id DESC);"#;
 
 const CANVAS_SCHEMA_133_SQL: &str = r#"CREATE TABLE IF NOT EXISTS session_canvases(
     id TEXT PRIMARY KEY,
@@ -1354,7 +1245,6 @@ impl State {
                     )?;
                 }
                 if version < 133 {
-                    tx.execute_batch(PET_SCHEMA_133_SQL)?;
                     tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
                 }
                 if version < 134 && tx.column_exists(None, "sessions", "read_only")? {
@@ -1395,9 +1285,6 @@ impl State {
             }
             tx.pragma_update(None, "user_version", SCHEMA)?;
         } else {
-            if missing_any_table(&tx, PET_TABLES_133)? {
-                tx.execute_batch(PET_SCHEMA_133_SQL)?;
-            }
             if missing_any_table(&tx, CANVAS_TABLES_133)? {
                 tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
             }
@@ -1419,7 +1306,7 @@ impl State {
             tx.execute_batch("ALTER TABLE session_canvases ADD COLUMN ui_state TEXT")?;
         }
         tx.execute_batch(
-            "DROP TABLE IF EXISTS design_assets; DROP TABLE IF EXISTS design_projects; DROP TABLE IF EXISTS retrospectives;",
+            "DROP TABLE IF EXISTS design_assets; DROP TABLE IF EXISTS design_projects; DROP TABLE IF EXISTS retrospectives; DROP TABLE IF EXISTS pet_diary; DROP TABLE IF EXISTS pet_gifts; DROP TABLE IF EXISTS pet_repo_impressions; DROP TABLE IF EXISTS pet_profile; DROP TABLE IF EXISTS pet_config;",
         )?;
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS timeline_session_attempt
@@ -1546,7 +1433,6 @@ impl State {
             jobs: Mutex::default(),
             predict_slots: Mutex::default(),
             canvas_inline_edit_slots: Mutex::default(),
-            pet_slots: Mutex::default(),
             worker_pool: Mutex::new(WorkerPool::new(max_global_workers)),
             finished: Condvar::new(),
             gates: Mutex::default(),
@@ -2144,55 +2030,6 @@ impl State {
             slot.cancel.cancel();
         }
     }
-    /// Registers an independent pet AI inference cancellation slot for `lane`, superseding any prior run on that lane.
-    pub(crate) fn begin_pet_slot(self: &Arc<Self>, lane: &str) -> PetSlotGuard {
-        let cancel = Cancellation::default();
-        let next = PetSlot {
-            cancel: cancel.clone(),
-        };
-        let previous = self
-            .pet_slots
-            .lock()
-            .expect("pet slot lock poisoned")
-            .insert(lane.to_owned(), next);
-        if let Some(prev) = previous {
-            prev.cancel.cancel();
-        }
-        PetSlotGuard {
-            state: Arc::clone(self),
-            lane: lane.to_owned(),
-            cancel,
-        }
-    }
-    /// Cancels any active pet AI inference on `lane`.
-    pub(crate) fn cancel_pet_slot(&self, lane: &str) -> bool {
-        let removed = self
-            .pet_slots
-            .lock()
-            .expect("pet slot lock poisoned")
-            .remove(lane);
-        if let Some(slot) = removed {
-            slot.cancel.cancel();
-            true
-        } else {
-            false
-        }
-    }
-    /// Cancels all active pet AI inferences across all lanes.
-    pub(crate) fn cancel_all_pets(&self) -> bool {
-        let drained: Vec<PetSlot> = self
-            .pet_slots
-            .lock()
-            .expect("pet slot lock poisoned")
-            .drain()
-            .map(|(_, slot)| slot)
-            .collect();
-        let had_any = !drained.is_empty();
-        for slot in drained {
-            slot.cancel.cancel();
-        }
-        had_any
-    }
     pub fn drain(&self, owner: &str) {
         let jobs = self.jobs.lock().expect("job lock poisoned");
         drop(
@@ -2539,7 +2376,6 @@ impl Drop for State {
     fn drop(&mut self) {
         self.cancel_all_predicts();
         self.cancel_all_canvas_inline_edits();
-        self.cancel_all_pets();
         self.watchdog.shutdown();
         self.board_mcp.shutdown();
         self.acp_servers.close_all();
