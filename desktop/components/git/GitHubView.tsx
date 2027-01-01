@@ -559,7 +559,7 @@ export function GitHubView(p:{
       class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
       style={{flexShrink:0,...gitCardStyle(p.mobileGlass)}}>
       <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
-        <View class={`flex-1 flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+        <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:120}}>
           <View class="shrink-0"><Glyph name="remote" size={15} tone="muted"/></View>
           <If when={info().remotes.length>1} else={
             <Text role="header" accessibilityLevel={3} class={headingClass}
@@ -575,7 +575,7 @@ export function GitHubView(p:{
               }}/>
           </If>
         </View>
-        <View class={`shrink-0 flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
+        <View class={`shrink-0 flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
           <If when={!!newPrUrl()}>
             <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="tonal" touch={isTouch()}
               leadingIcon="plus" label="新建 PR"
@@ -583,11 +583,11 @@ export function GitHubView(p:{
               onPress={()=>void openExternalLink(newPrUrl())}/>
           </If>
           <If when={!!info().htmlUrl}>
-            <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="expand" iconSize={13}
+            <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="expand" iconSize={13}
               label="在 GitHub 打开仓库" hint="在浏览器中打开仓库"
               onPress={()=>void openExternalLink(info().htmlUrl!)}/>
           </If>
-          <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="refresh" iconSize={13}
+          <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="refresh" iconSize={13}
             label="刷新 GitHub 数据" disabled={listLoading() || repoRes.loading()} busy={showHeaderRefreshBusy()}
             onPress={refreshAll}/>
         </View>
@@ -871,7 +871,7 @@ export function GitHubView(p:{
           onPress={()=>{hapticSelection();tabKind.set('issues');}}/>
       </AppTabs>
 
-      <View class={`flex-row items-center ${layoutSpace.tightGap}`}>
+      <View class={`flex-row flex-wrap items-center ${layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
         <Each of={STATE_OPTIONS} key={opt=>opt.value}>{opt=>{
           const active=()=>stateFilter()===opt().value;
           return <Action size={isTouch()?'md':'sm'} compact={!isTouch()}
@@ -949,12 +949,12 @@ export function GitHubView(p:{
               leadingIcon="back" label="返回列表"
               onPress={()=>{hapticSelection();selectedDetail.set(null);}}/>
           </If>
-          <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="refresh" iconSize={13}
+          <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="refresh" iconSize={13}
             label="刷新 PR 详情" disabled={pullDetailRes.loading()} busy={showPullRefreshBusy()}
             onPress={refreshDetail}/>
         </View>
         <If when={d()}>
-          {res=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
+          {res=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
             <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="tonal" touch={isTouch()}
               leadingIcon="quote" label="引用到对话"
               disabled={r.readOnly() || !(res().quoteText || res().pull.quoteText)}
@@ -1193,12 +1193,12 @@ export function GitHubView(p:{
               leadingIcon="back" label="返回列表"
               onPress={()=>{hapticSelection();selectedDetail.set(null);}}/>
           </If>
-          <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="refresh" iconSize={13}
+          <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="refresh" iconSize={13}
             label="刷新 Issue 详情" disabled={issueDetailRes.loading()} busy={showIssueRefreshBusy()}
             onPress={refreshDetail}/>
         </View>
         <If when={d()}>
-          {res=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
+          {res=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
             <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="tonal" touch={isTouch()}
               leadingIcon="quote" label="引用到对话"
               disabled={r.readOnly() || !(res().quoteText || res().issue.quoteText)}

@@ -233,7 +233,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
           </If>
           <If when={entries().length>0}>
             <View class="gap-2">
-              <View class="flex-row items-center justify-between gap-2">
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
                 <Text class="text-foreground" style={{...dialogStyles.label,...tabular}}>
                   {'改动文件 ('+visibleSelected().size+'/'+entries().length+')'}
                 </Text>
@@ -300,18 +300,18 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
         <Action variant="ghost" touch={r.mobile} label="取消"
           disabled={busy()} onPress={r.closeCommitWorkspaceDialog}/>
         <If when={canMergeAfterCommit()} else={
-          <View testID="commit-workspace-submit">
+          <View testID="commit-workspace-submit" style={{maxWidth:'100%'}}>
             <Action variant="primary" touch={r.mobile}
               label="提交改动" disabled={!canSubmit()} busy={commitBusy()} busyLabel="正在提交"
               onPress={()=>submit(false)}/>
           </View>
         }>
-          <View testID="commit-workspace-submit">
+          <View testID="commit-workspace-submit" style={{maxWidth:'100%'}}>
             <Action variant="secondary" touch={r.mobile}
               label="提交改动" disabled={!canSubmit()} busy={commitBusy()} busyLabel="正在提交"
               onPress={()=>submit(false)}/>
           </View>
-          <View testID="commit-workspace-submit-and-merge">
+          <View testID="commit-workspace-submit-and-merge" style={{maxWidth:'100%'}}>
             <Action variant="primary" touch={r.mobile}
               label="提交并合并候选" disabled={!canSubmit()} busy={mergeBusy()} busyLabel="正在提交并合并"
               onPress={()=>submit(true)}/>
@@ -396,7 +396,7 @@ export function RepoDialogs(p:{
       <If when={addRepoRetained.visible()}>
         <>
           <View class="flex-row items-center justify-between gap-2">
-            <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>添加本地仓库</Text>
+            <Text role="header" accessibilityLevel={2} class="flex-1 text-foreground" style={dialogStyles.title}>添加本地仓库</Text>
             <IconButton size="md" touch={r.mobile} icon="close" label="关闭添加仓库" disabled={r.addRepoLoading()} onPress={()=>r.setAddRepoOpen(false)}/>
           </View>
           <View class="gap-2">
@@ -415,8 +415,8 @@ export function RepoDialogs(p:{
             {err=><Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>{err()}</Text>}
           </If>
           <View style={dialogStyles.actions}>
-            <Action variant="ghost" label="取消" disabled={r.addRepoLoading()} onPress={()=>r.setAddRepoOpen(false)}/>
-            <Action variant="primary" label="添加仓库" disabled={r.addRepoLoading() || !r.addRepoPath().trim()}
+            <Action touch={r.mobile} variant="ghost" label="取消" disabled={r.addRepoLoading()} onPress={()=>r.setAddRepoOpen(false)}/>
+            <Action touch={r.mobile} variant="primary" label="添加仓库" disabled={r.addRepoLoading() || !r.addRepoPath().trim()}
               busy={r.adding()==='open'} busyLabel="正在添加仓库" onPress={()=>void r.submitAddRepo()}/>
           </View>
         </>
@@ -462,7 +462,7 @@ export function RepoDialogs(p:{
                       {workspacesChangeCount()>0?workspacesChangeCount()+' 项本地改动':'工作区干净'}
                     </Text>
                   </View>
-                  <View class="flex-row flex-wrap items-center gap-2">
+                  <View class="flex-row flex-wrap items-center gap-2" style={{maxWidth:'100%'}}>
                     <If when={workspacesChangeCount()>0 && !r.disconnected() && !r.repoReadOnly(repoRoot())}>
                       <View testID="workspaces-commit-button">
                         <Action size={r.mobile?'md':'sm'} variant="tonal" compact={!r.mobile} touch={r.mobile}
@@ -516,10 +516,10 @@ export function RepoDialogs(p:{
                   <Text class={captionClass} style={{...codeFont,minWidth:0}}>{ws().dir}</Text>
                   <View class="flex-row flex-wrap items-center gap-2">
                     <If when={local}>
-                      <IconButton size="sm" touch={r.mobile} icon="folder" disabled={r.readOnly()} busy={r.actionBusy('reveal',repoRoot(),ws().id)}
+                      <IconButton size={r.mobile?'md':'sm'} touch={r.mobile} icon="folder" disabled={r.readOnly()} busy={r.actionBusy('reveal',repoRoot(),ws().id)}
                         label={r.actionBusy('reveal',repoRoot(),ws().id)?'正在打开目录':'打开工作区目录'} onPress={()=>{if(r.workspacesRepo())void r.reveal(ws().id);}}/>
                     </If>
-                    <Action size="sm" variant="danger-text" busy={r.actionBusy('remove-worktree',repoRoot(),ws().id)} busyLabel="删除中" label="删除工作区" hint={ws().active?'运行中，无法删除':undefined} disabled={!!ws().active || r.readOnly()}
+                    <Action size={r.mobile?'md':'sm'} touch={r.mobile} variant="danger-text" busy={r.actionBusy('remove-worktree',repoRoot(),ws().id)} busyLabel="删除中" label="删除工作区" hint={ws().active?'运行中，无法删除':undefined} disabled={!!ws().active || r.readOnly()}
                       onPress={()=>{if(r.workspacesRepo())void r.removeWorktree(repoRoot(),ws().id);}}/>
                   </View>
                 </View>
@@ -539,8 +539,8 @@ export function RepoDialogs(p:{
       cardStyle={{width:dialogWidth(480),maxHeight:'85%',overflow:'hidden',flexDirection:'column'}}>
       <If when={activeHandoff()}>
         {dlg=><>
-          <View class="py-3 border-b border-border/60" style={dialogStyles.header}>
-            <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>
+          <View class="py-2 border-b border-border/60" style={dialogStyles.header}>
+            <Text role="header" accessibilityLevel={2} class="flex-1 text-foreground" style={dialogStyles.title}>
               {dlg().mode==='patch'?'仅投递补丁':'迁移会话'}
             </Text>
             <IconButton size="md" touch={r.mobile} icon="close" label={dlg().mode==='patch'?'关闭投递补丁':'关闭迁移会话'} disabled={ps?.handoffBusy()} onPress={()=>ps?.closeHandoffDialog()}/>
@@ -553,7 +553,7 @@ export function RepoDialogs(p:{
                   : '会话、历史记录与代码改动将迁至目标 PC，当前 PC 会话转为只读。'}
               </Text>
               <View class="gap-2">
-                <View class="flex-row items-center justify-between gap-2">
+                <View class="flex-row flex-wrap items-center justify-between gap-2">
                   <Text class="text-foreground" style={dialogStyles.label}>目标 PC</Text>
                   <If when={!!ps}>
                     <Action variant="ghost" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
@@ -613,8 +613,8 @@ export function RepoDialogs(p:{
             </View>
           </AppScroll>
           <View class="border-t border-border/60" style={{...dialogStyles.actions,paddingTop:space.md,paddingBottom:space.md,paddingHorizontal:space.xl}}>
-            <Action variant="ghost" label="取消" disabled={ps?.handoffBusy()} onPress={()=>ps?.closeHandoffDialog()}/>
-            <Action variant="primary"
+            <Action touch={r.mobile} variant="ghost" label="取消" disabled={ps?.handoffBusy()} onPress={()=>ps?.closeHandoffDialog()}/>
+            <Action touch={r.mobile} variant="primary"
               label={dlg().mode==='patch'?'投递补丁':'迁移会话'}
               busy={ps?.handoffBusy()}
               busyLabel={dlg().mode==='patch'?'正在投递补丁':'正在迁移会话'}

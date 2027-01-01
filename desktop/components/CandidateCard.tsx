@@ -3,7 +3,7 @@ import {Button} from 'nsh/base';
 import {activityTitle,isAgentOperation} from '../../shared/tasks';
 import {
   Action,AppProgress,Collapsible,EvidenceScanBeam,Glyph,IconButton,StatusDot,
-  captionClass,chatType,codeFont,focusRingClass,formatDuration,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,softShadow,
+  captionClass,chatType,codeFont,controlMetrics,focusRingClass,formatDuration,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,softShadow,
   spring,tabular,typeClass,type SemanticTone
 } from '../../shared/ui';
 import {
@@ -76,7 +76,7 @@ function ConflictFiles(p:{paths:string[];resolved?:boolean;openDiff:CandidateCar
         <Button accessibilityLabel={'查看'+label()+' '+path()} onPress={()=>p.openDiff(path())}
           class={`flex-row items-center gap-1 px-2 py-1 rounded-md hover:bg-muted active:bg-accent ${focusRingClass}`}
           activeStyle={pressScale()}
-          style={{minHeight:mobileTouchSize()??26,minWidth:mobileTouchSize()??0,maxWidth:'100%',...pressTransition()}}>
+          style={{minHeight:mobileTouchSize()??controlMetrics.sm.minHeight,minWidth:mobileTouchSize()??0,maxWidth:'100%',...pressTransition()}}>
           <Glyph name="fileDiff" size={12} tone="link"/>
           <Text class={`${typeClass.caption} text-link`} style={{...codeFont,flexShrink:1,minWidth:0}}>{path()}</Text>
         </Button>
@@ -169,9 +169,10 @@ export function CandidateCard(p:CandidateCardProps){
   const expanded=computed(()=>detailsExpanded() && canExpand());
   const expandLabel=computed(()=>{
     const rev=visibleReview();
-    if(rev?.status==='succeeded' && rev.findings.length && !rev.submission)return `查看审查建议 (${rev.findings.length})`;
-    if(rev?.submission || rev?.status==='running')return '审查记录';
-    return isProcessing() || guidance().reason || settledReqError() || activeDeliveryErr() || hasConflict()?'处理详情':'详情';
+    if(rev?.status==='succeeded' && rev.findings.length && !rev.submission)return `${expanded()?'收起':'查看'}审查建议 (${rev.findings.length})`;
+    if(rev?.submission || rev?.status==='running')return expanded()?'收起记录':'审查记录';
+    if(isProcessing() || guidance().reason || settledReqError() || activeDeliveryErr() || hasConflict())return expanded()?'收起详情':'处理详情';
+    return expanded()?'收起':'详情';
   });
 
   const buildEvents=computed(()=>{
@@ -380,7 +381,7 @@ export function CandidateCard(p:CandidateCardProps){
               <View style={{marginRight:'auto',maxWidth:'100%'}}>
                 <Action variant="ghost" size={r.mobile?'lg':'md'} centered touch={r.mobile}
                   expanded={expanded()} trailingIcon={expanded()?'chevronUp':'chevronDown'}
-                  label={expanded()?'收起':expandLabel()}
+                  label={expandLabel()}
                   hint={expanded()?'收起候选详情与次要操作':'展开候选详情与次要操作'}
                   onPress={()=>setDetailsExpanded(!expanded())}/>
               </View>
@@ -424,7 +425,7 @@ export function CandidateCard(p:CandidateCardProps){
             <ReviewDetails now={p.now} canMerge={canMerge() && !r.busy()} openDiff={p.openDiff}/>
             <CandidateVisualEvidence repo={r} compact={p.compact} evidence={evidence()} onPreview={p.onPreview} allowRework={!isProcessing()}/>
             <If when={!isProcessing() && (isDeliveryInterrupted() || hasHandoffActions() || canRefreshWorkspace())}>
-              <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+              <View class={cardActionRow} style={{minWidth:0}}>
                 <If when={isDeliveryInterrupted()}>
                   <CoordinatorAction repo={r} action="verify" label="重试验证" variant="secondary" size={r.mobile?'lg':'sm'} centered
                     disabled={!hasCandidate() || r.disconnected() || r.discussing()}/>

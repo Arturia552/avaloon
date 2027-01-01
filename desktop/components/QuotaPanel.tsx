@@ -17,7 +17,7 @@ import {
 import type {QuotaStore} from '../store/quotaStore';
 import {
   APP_SHEET_DETENTS,Action,AppPopover,AppProgress,AppScroll,AppSheet,AppSheetHeader,EmptyState,Glyph,ProviderGlyph,SkeletonBlock,Spinner,StatusDot,
-  captionClass,chatType,color,createDelayedReveal,focusRingClass,layoutSpace,mobileGlassIslandSurface,mobileMinimalCardSurface,
+  captionClass,chatType,color,controlMetrics,createDelayedReveal,focusRingClass,layoutSpace,mobileControlMetrics,mobileGlassIslandSurface,mobileMinimalCardSurface,
   mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,radius,space,tabular,textScale,tooltip,typeClass,
   type SemanticTone
 } from '../../shared/ui';
@@ -569,7 +569,7 @@ export function SidebarQuotaSection(p:{
   };
   const sheetCircleHitSlop=()=>{
     const target=mobileTouchSize()??44;
-    return Math.max(4,Math.ceil((target-36)/2));
+    return Math.max(4,Math.ceil((target-mobileControlMetrics.md.minHeight)/2));
   };
   const glassTriggerStyle=()=>({
     padding:0,
@@ -665,7 +665,7 @@ export function SidebarQuotaSection(p:{
       class={'items-center justify-center relative rounded-[10px] bg-transparent hover:bg-muted active:bg-accent '+focusRingClass}
       classList={{'bg-accent':isOpen()}}
       activeStyle={pressScale(true)}
-      style={{minWidth:38,minHeight:38,...pressTransition(true)}}>
+      style={{minWidth:controlMetrics.lg.iconSize,minHeight:controlMetrics.lg.minHeight,...pressTransition(true)}}>
       <If when={showTriggerLoading()} else={<Glyph name="retro" size={16} tone={isOpen()?'default':'muted'}/>}>
         <Spinner size={16}/>
       </If>
@@ -718,7 +718,7 @@ export function SidebarQuotaSection(p:{
                   class={'items-center justify-center rounded-full disabled:opacity-60 '+focusRingClass}
                   activeStyle={q.refreshing()?undefined:pressScale(true)}
                   style={{
-                    width:36,height:36,
+                    width:mobileControlMetrics.md.minHeight,height:mobileControlMetrics.md.minHeight,
                     ...mobileSheetActionSurface(),
                     ...pressTransition(true)
                   }}>

@@ -11,7 +11,7 @@ import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skil
 import {
   Action,AgentStatus,AgentWelcome,AppInput,AppProgress,AppScroll,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,isMotionLifecycleActive,PillButton,
   StatusDot,Toolbar,type AgentState,type ControlSize,
-  captionClass,chatType,codeFont,color,easeOutCurve,floatingBottomBackdropSurface,floatingBottomFadeTail,focusRingClass,formatDuration,formatMessageTime,hapticImpact,hapticNotify,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressTransition,
+  captionClass,chatType,codeFont,color,controlMetrics,easeOutCurve,floatingBottomBackdropSurface,floatingBottomFadeTail,focusRingClass,formatDuration,formatMessageTime,hapticImpact,hapticNotify,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressTransition,
   radius,scaledLineHeight,softShadow,space,spring,syncLayoutHeight,tabular,textScale,tooltip,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
 import {Message,promoteCodeBlockToCanvas} from './WorkbenchUI';
@@ -236,11 +236,10 @@ function DiscussionActions(p:{repo:RepoStore;message:RepoMessage;start:boolean;c
   const r=p.repo;
   const disabled=()=>r.busy() || r.selectedRequirement()?.state==='planning';
   const status=()=>p.message.discussion?.status;
-  const planFromConfirmed=()=>!p.start && status()==='confirmed';
   const planBlocked=()=>isDiscussionPlanBlocked(r.selectedRequirement()?.executionState??r.selectedRequirement()?.state);
   return <Each of={p.message.id!=null?[p.message.id]:[]}>{item=>{
     const messageId=item();
-    return <Toolbar axis="horizontal" accessibilityLabel="讨论摘要操作" class={p.start || planFromConfirmed()?cardActionRow:'flex-row flex-wrap items-center gap-2'}>
+    return <Toolbar axis="horizontal" accessibilityLabel="讨论摘要操作" class={cardActionRow}>
       <If when={p.start} else={
         <If when={status()==='confirmed'} else={
           <>
@@ -262,7 +261,7 @@ function DiscussionActions(p:{repo:RepoStore;message:RepoMessage;start:boolean;c
             label="生成执行计划"
             disabled={disabled()} busy={r.actionBusy('plan-discussion')}
             busyLabel="正在生成计划" onPress={()=>void r.planDiscussion(messageId)}/>
-          <Action size="md" variant="ghost" centered touch={r.mobile} label="继续讨论"
+          <Action size={r.mobile?'lg':'md'} variant="ghost" centered touch={r.mobile} fullWidth={p.compact} label="继续讨论"
             hint="补充说明" disabled={disabled()} onPress={r.focusComposer}/>
         </If>
       }>
@@ -270,7 +269,7 @@ function DiscussionActions(p:{repo:RepoStore;message:RepoMessage;start:boolean;c
           label={status()==='confirmed'?'按计划开始开发':'确认摘要并开始开发'}
           disabled={disabled()} busy={r.actionBusy('start')}
           busyLabel="正在启动开发" onPress={()=>void r.confirmDiscussion(messageId,true)}/>
-        <Action size="md" variant="ghost" centered touch={r.mobile} label="提出修改"
+        <Action size={r.mobile?'lg':'md'} variant="ghost" centered touch={r.mobile} fullWidth={p.compact} label="提出修改"
           hint="填写修改意见" disabled={disabled()} onPress={r.focusComposer}/>
       </If>
     </Toolbar>;
@@ -1285,10 +1284,10 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             }>
               <If when={mergeQuestionHint()}>
                 <View class="flex-row flex-wrap items-center gap-2">
-                  <Text class={`flex-1 ${typeClass.caption} text-warning`} style={{minWidth:180}}>{mergeQuestionHint()}</Text>
-                  <View class="flex-row flex-wrap items-center gap-2" style={{flexShrink:0}}>
+                  <Text class={`${typeClass.caption} text-warning`} style={{flexGrow:1,flexShrink:1,flexBasis:180,minWidth:0}}>{mergeQuestionHint()}</Text>
+                  <View class={cardActionRow} style={{maxWidth:'100%'}}>
                     <If when={!r.readOnly() && !r.disconnected() && !!r.repo()?.branch}>
-                      <View testID="merge-question-commit-workspace">
+                      <View testID="merge-question-commit-workspace" style={{maxWidth:'100%'}}>
                         <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile}
                           leadingIcon="check" label="提交本地改动"
                           disabled={r.busy()} busy={r.actionBusy('commit-workspace')} busyLabel="正在提交改动"
@@ -1602,7 +1601,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           onPress={followUpTask}/>
       </If>
       <View class="items-center" style={{
-        minWidth:r.readOnly()?0:mobileTouchSize()??(narrowTaskRow()?38:32),
+        minWidth:r.readOnly()?0:mobileTouchSize()??controlMetrics[narrowTaskRow()?'lg':'md'].iconSize,
         maxWidth:'100%',
         width:narrowTaskRow() && state()==='resume_failed'?'100%':undefined
       }}>
@@ -1837,10 +1836,10 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             onSending={handleSending}/>
         </View>
         <If when={!isMobileEmpty() && showScrollPill()}>
-          <View testID="thread-scroll-pill" class="absolute items-center" style={{left:0,right:0,bottom:composerDockHeight()+space.md,zIndex:18,pointerEvents:'box-none'}}>
+          <View testID="thread-scroll-pill" class="absolute items-center justify-center" style={{left:0,right:0,bottom:composerDockHeight()+space.md,minHeight:mobileTouchSize(),zIndex:18,pointerEvents:'box-none'}}>
             <View style={reduceMotion()?undefined:{opacity:pillOpacity,transform:[{translateY:pillLift},{scale:pillScale}]}}>
               <If when={unread()>0} else={
-                <IconButton round elevated size="md" touch={r.mobile} icon="down" tone="default"
+                <IconButton round elevated size={r.mobile?'lg':'md'} touch={r.mobile} icon="down" tone="default"
                   label="回到底部" onPress={()=>{hapticImpact('light');scrollToBottom();}}/>
               }>
                 <PillButton elevated touch={r.mobile} icon="down"

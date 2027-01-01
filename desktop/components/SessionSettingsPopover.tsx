@@ -2,7 +2,7 @@ import {computed,effect,lifecycle,linkedSignal,platform,Text,View,windowSize,typ
 import {Button} from 'nsh/base';
 import {
   APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,Glyph,Spinner,StatusDot,
-  chatType,color,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
+  chatType,color,controlMetrics,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,mobileTouchSize,
   pressScale,pressTransition,radius,space,tooltip,typeClass,typeScale,type SymbolName
 } from '../../shared/ui';
 import {effectiveReviewer} from '../../shared/agents';
@@ -337,9 +337,9 @@ export function ExecutionOptionsTrigger(p:{
     reviewerEnabled:s.reviewerEnabled()
   }));
   const busy=computed(()=>s.skipBusy() || s.reviewerBusy());
-  const embeddedHeight=36;
+  const embeddedHeight=mobileControlMetrics.md.minHeight;
   const embeddedInset=((mobileTouchSize()??44)-embeddedHeight)/2;
-  const visualHeight=()=>p.embedded?embeddedHeight:touch?28:26;
+  const visualHeight=()=>p.embedded?embeddedHeight:touch?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight;
   const popoverWidth=()=>Math.min(DESKTOP_OPTIONS_POPOVER_WIDTH,Math.max(0,windowSize().width-space.md*2));
 
   const bothSkipped=computed(()=>s.skipModuleVerification() && s.skipFullVerification());
@@ -416,17 +416,18 @@ export function ExecutionOptionsTrigger(p:{
       activeStyle={pressScale()}
       style={{
         minWidth:!hasLabel()?visualHeight():p.embedded?mobileTouchSize():undefined,
+        minHeight:visualHeight(),
         ...(p.embedded?{
-          height:embeddedHeight,maxWidth:'100%' as const,
+          maxWidth:'100%' as const,
           marginVertical:embeddedInset,marginHorizontal:hasLabel()?0:embeddedInset
-        }:{minHeight:visualHeight()}),
+        }:{}),
         borderRadius:p.embedded && !hasLabel()?visualHeight()/2:radius.md,flexShrink:0,...pressTransition()
       }}>
       <View
         accessible={false}
         importantForAccessibility={hideDescendants?'no-hide-descendants':undefined}
         accessibilityElementsHidden={hideDescendants||undefined}
-        class="shrink-0">
+        class="shrink-0 items-center" style={{minWidth:space.md}}>
         <If when={busy()} else={
           <If when={isWarning()} else={
             <If when={isLead()} else={

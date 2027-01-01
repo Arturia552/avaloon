@@ -1287,7 +1287,7 @@ export function createRemotePanel(p:RemotePanelProps={}){
               onPress={()=>showAdvanced.set(!showAdvanced())}
               class={'w-full flex-row items-center justify-between gap-3 rounded-lg bg-transparent hover:bg-muted/55 active:bg-accent/65 disabled:opacity-50 '+focusRingClass}
               activeStyle={busy('config')?undefined:pressScale()}
-              style={{minHeight:36,...pressTransition()}}>
+              style={{minHeight:dialogStyles.control.minHeight,...pressTransition()}}>
               <View class="flex-1 gap-1" style={{minWidth:0}}>
                 <Text role="header" accessibilityLevel={3} class={headingClass}>高级设置</Text>
                 <Text class={captionClass}>端口、虚拟内网直连、cloudflared 路径和后台运行</Text>

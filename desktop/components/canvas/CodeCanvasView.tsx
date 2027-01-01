@@ -16,7 +16,7 @@ import {
 } from '../../../shared/canvas';
 import {
   Action,AppCodeEditor,AppInput,AppOverlay,Glyph,IconButton,StatusDot,
-  codeFont,color,hapticImpact,hapticSelection,pushToast,space,tabular,typeClass,typeScale
+  codeFont,color,hapticImpact,hapticSelection,mobileTouchSize,pushToast,space,tabular,typeClass,typeScale
 } from '../../../shared/ui';
 
 export type CodeCanvasInlineEditRequest={
@@ -907,8 +907,8 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
     onFocusOut={()=>viewFocused.set(false)}>
     <View
       ref={node=>{toolbarRef=node;}}
-      class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70"
-      style={{minHeight:32}}>
+      class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70"
+      style={{minHeight:mobileTouchSize()??32}}>
       <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
         <Text class="text-muted-foreground" style={{...codeFont,...typeScale.caption,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
           {p.language || 'text'}
@@ -929,7 +929,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
         </If>
       </View>
 
-      <View class="flex-row flex-wrap items-center gap-1">
+      <View class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
         <If when={reviewActive()} else={
           <>
             <If when={!!p.canQuote && !!p.onQuoteSelection && !!selectedLines() && hasSelectionText()}>
@@ -1105,7 +1105,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
             </Text>
           </If>
 
-          <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+          <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
             <View class="flex-row items-center gap-1" style={{minWidth:0,flexShrink:1}}>
               <If when={inlineLoading()} else={
                 <Text class={`${typeClass.micro} text-muted-foreground`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -1117,7 +1117,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
                 </Text>
               </If>
             </View>
-            <View class="flex-row items-center gap-1 shrink-0">
+            <View class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
               <Action size="sm" variant="ghost" compact
                 label={inlineLoading()?'取消生成':'取消'}
                 onPress={cancelOrClosePrompt}/>

@@ -1,7 +1,7 @@
 import {computed,keyboardFrame,linkedSignal,Text,untracked,View} from 'nsh';
 import {
   Action,AppScroll,Glyph,IconButton,StatusDot,
-  color,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,
+  color,hapticImpact,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,
   radius,softShadow,space,tabular,typeClass,type SemanticTone
 } from '../../shared/ui';
 import {
@@ -201,8 +201,8 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
       <If when={model().kind==='question' && !!activeChoiceQuestion() && !!p.selected && !!p.onToggleOption} else={
         <View testID={'canvas-stage-status-'+model().kind}
           class={mobileRunning()?'flex-row items-center gap-2 px-1'
-            :'flex-row items-center gap-2 '+(model().kind==='error'?'flex-wrap ':'')+(isCompact()?'px-3 py-2':'px-3 py-1')+(r.mobile || model().kind==='error'?'':' bg-card border border-border')}
-          style={mobileRunning()?{minWidth:0,minHeight:showStop()?36:24}
+            :'flex-row flex-wrap items-center gap-2 '+(isCompact()?'px-3 py-2':'px-3 py-1')+(r.mobile || model().kind==='error'?'':' bg-card border border-border')}
+          style={mobileRunning()?{minWidth:0,minHeight:showStop()?mobileControlMetrics.md.minHeight:24}
             :{minWidth:0,minHeight:isCompact()?40:36,...surfaceStyle(model().kind)}}>
           <View class="shrink-0 flex-row items-center gap-2">
             <If when={model().kind==='reply'} else={
@@ -237,7 +237,7 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
             </Text>
           </If>
 
-          <View class="shrink-0 flex-row items-center gap-1">
+          <View class="shrink-0 flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
             <If when={showStop()}>
               <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
                 variant={r.mobile?'danger-text':'danger-chip'} leadingIcon="stop"
@@ -252,7 +252,7 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
                 onPress={handleBackToChat}/>
             </If>
             <If when={model().dismissible}>
-              <IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="close"
+              <IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} icon="close"
                 label={model().kind==='error'?'关闭错误提示':'关闭回复提示'}
                 onPress={handleDismiss}/>
             </If>

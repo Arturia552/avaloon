@@ -67,10 +67,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     const attempt=new Promise<void>((resolve,reject)=>{resolveInit=resolve;rejectInit=reject;});
     void attempt.catch(()=>{});
     init=attempt;
-    batch(()=>{
-      initLoading.set(true);
-      message.set('');
-    });
+    initLoading.set(true);
     void (async()=>{
       const [raw,pcs,last]=await Promise.all(['mobile-identity','mobile-pcs','mobile-selected'].map(k=>Storage.getItem(k)));
       identity=raw?JSON.parse(raw):{id:MobileNative.randomHex(16),seed:MobileNative.randomHex(32)};
@@ -82,6 +79,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
         bindings.set(records);
         selected.set(pc);
         pairing.set(!pc);
+        message.set('');
         loaded.set(true);
         initLoading.set(false);
       });
@@ -462,10 +460,8 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     if(previous && previous.name===name && previous.status===currentStatus && previous.tone===tone)return previous;
     return {name,status:currentStatus,tone};
   });
-  const keyboardHeight=()=>keyboardFrame().height;
-  const keyboardOpen=computed(()=>keyboardHeight()>0);
   const keyboardBottomInset=computed(()=>{
-    const kb=keyboardHeight();
+    const kb=keyboardFrame().height;
     return kb>0?Math.max(safeArea().bottom,kb):0;
   });
   const shellErrorBannerVisible=computed(()=>Boolean(message()));
@@ -549,7 +545,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
                     </If>
                   </Button>
                   <Action size="lg" touch centered variant="danger-text" label={error()?'重试移除':'移除'} accessibilityLabel={'移除已配对的 '+b().name}
-                    busy={busy()} busyLabel="移除中" onPress={()=>void forget(b())}/>
+                    busy={busy()} busyLabel="正在移除" onPress={()=>void forget(b())}/>
                 </View>
                 <If when={error()}>
                   {err=><View class={layoutSpace.rowPad} style={mobileMinimalCardSurface({tone:'danger',radius:radius.bubble,shadow:false})}>
@@ -559,11 +555,9 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
               </View>;
             }}</Each>
           </View>
-          <View class="pt-1">
-            <Action size="lg" touch fullWidth centered variant="tonal" leadingIcon="plus" label="配对其他 PC" onPress={()=>{
-              hapticSelection();batch(()=>{close();pairing.set(true);message.set('');});
-            }}/>
-          </View>
+          <Action size="lg" touch fullWidth centered variant="tonal" leadingIcon="plus" label="配对其他 PC" onPress={()=>{
+            hapticSelection();batch(()=>{close();pairing.set(true);message.set('');});
+          }}/>
         </>
       </If>
     </View>
@@ -625,7 +619,8 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
   </View>;
   return <View class="flex-1 bg-background" style={{minHeight:0,
     ...(reduceMotion()?{}:{transform:[{translateX:backShift},{scale:backScale}]})}}>
-    <If when={loaded()} else={<View class="flex-1 items-center justify-center" style={{
+    <If when={loaded()} else={<AppScroll class="flex-1" style={{minHeight:0}} contentClass="items-center justify-center" contentStyle={{
+      flexGrow:1,
       paddingTop:`calc(env(safe-area-inset-top) + ${space.lg}px)`,
       paddingBottom:`calc(env(safe-area-inset-bottom) + ${space.lg}px)`,
       paddingLeft:`calc(env(safe-area-inset-left) + ${space.lg}px)`,
@@ -645,7 +640,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
             label="重试" busy={initLoading()} busyLabel="正在重试" onPress={()=>void loadInitial()}/>
         </View>}
       </If>
-    </View>}>
+    </AppScroll>}>
       <>
         <If when={pairing()}>
           <View testID="pairing-container" class="flex-1" style={{minHeight:0,paddingBottom:keyboardBottomInset()}}>
@@ -653,22 +648,16 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
               paired={pc=>bindings().some(b=>b.pc===pc)} nearby={peer=>void start('lan',async()=>peer)}
               scan={()=>void start('scan',signal=>scanLink(signal,p.scannerPreview,presentScanner,()=>cameraReady.set(true)))}
               album={()=>void start('album',albumLink)} redeem={(domain,code)=>void start('code',signal=>redeem(domain,code,signal))}
-              cancelable={!!selected()} cancel={()=>stage()==='scan'?endAttempt():cancel()}/>
-            <If when={!stage()}>
-              <TextShareBar shares={p.shares}/>
-            </If>
-            <If when={!stage()}>
-              <View class={`pt-2 ${layoutSpace.cardGap}`} style={{
-                paddingBottom:keyboardOpen()?space.sm:`calc(env(safe-area-inset-bottom) + ${space.sm}px)`,
-                paddingLeft:'env(safe-area-inset-left)',
-                paddingRight:'env(safe-area-inset-right)'
-              }}>
-                <If when={!selected() && bindings().length>0}>
-                  <Action touch centered variant="secondary" label="选择已配对 PC" onPress={()=>void choosePaired().catch(e=>message.set(formatAccessError(e)))}/>
-                </If>
-                <Action touch centered variant="ghost" label={cleanupErrors().length?'本地数据清理失败，前往应用设置':'应用设置'} onPress={()=>appSettings.set(true)}/>
-              </View>
-            </If>
+              cancelable={!!selected()} cancel={()=>stage()==='scan'?endAttempt():cancel()}
+              footer={()=><View class={layoutSpace.cardGap}>
+                <TextShareBar shares={p.shares}/>
+                <View class={`flex-row flex-wrap items-center justify-center px-4 ${layoutSpace.cardGap}`}>
+                  <If when={!selected() && bindings().length>0}>
+                    <Action touch centered variant="secondary" label="选择已配对 PC" onPress={()=>void choosePaired().catch(e=>message.set(formatAccessError(e)))}/>
+                  </If>
+                  <Action touch centered variant="ghost" label={cleanupErrors().length?'本地数据清理失败，前往应用设置':'应用设置'} onPress={()=>appSettings.set(true)}/>
+                </View>
+              </View>}/>
           </View>
         </If>
         <MotionScope active={()=>!pairing()}>
@@ -688,7 +677,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
                   <View style={{flexShrink:0}}><StatusDot tone="danger"/></View>
                   <Text class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{err()}</Text>
                 </View>
-                <IconButton size="sm" touch icon="close" label="关闭提示" onPress={()=>message.set('')}/>
+                <IconButton size="md" touch icon="close" label="关闭提示" onPress={()=>message.set('')}/>
               </View>
             </View>}</If>
           </View>

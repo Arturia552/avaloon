@@ -4,7 +4,7 @@ import {
   EmptyState,IconButton,RadioGroup,RadioOption,SkeletonBlock,StatusDot,StatusHint,
   captionClass,chatType,codeFont,createDelayedReveal,hapticNotify,headingClass,layoutSpace,
   mobileMinimalCardSurface,mobileTouchSize,
-  pushToast,typeClass
+  pushToast,textScale,typeClass
 } from '../shared/ui';
 import {isRequirementHandedOff,type RepoStore,type Requirement} from '../desktop/store/repoStore';
 import type {HandoffTransferResponse,PeerOverviewItem,PeersOverviewResponse} from '../shared/remote-protocol';
@@ -55,11 +55,11 @@ export function readRequirementHandoff(req:Requirement|undefined):{handoffToPc:s
 function HandoffStatus(p:{name:string;reclaiming:boolean}){
   return <StatusHint label={p.reclaiming?'正在迁回当前 PC':'已迁至 '+p.name}
     description={p.reclaiming?'取回会话记录和最新改动。':'当前 PC 只读，可在目标 PC 继续或迁回。'}
-    trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileTouchSize()??44}}>
-      <View class="shrink-0"><StatusDot tone="warning" activity={p.reclaiming?'running':'static'}/></View>
-      <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-        {'已迁至 '+p.name}
-      </Text>
+    trigger={<View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileTouchSize()??44}}>
+      <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:Math.round(144*textScale())}}>
+        <View class="shrink-0"><StatusDot tone="warning" activity={p.reclaiming?'running':'static'}/></View>
+        <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0}}>{'已迁至 '+p.name}</Text>
+      </View>
       <PillBadge label="当前 PC 只读" tone="warning" tabularNums={false}/>
     </View>}/>;
 }
@@ -301,7 +301,7 @@ export function PeerHandoffSheet(p:{
     footerClass="w-full"
     footerStyle={{flexShrink:0}}
     footer={<If when={selectedPeer() || submitting()}>
-      <View class="border-t border-border/60 bg-background px-4 py-3">
+      <View class="border-t border-border/60 bg-background px-4 py-2">
         <Action size="lg" touch fullWidth centered variant="primary"
           label={activeMode()==='handoff'?'迁移会话':'投递补丁'}
           busy={submitting()}
@@ -311,7 +311,7 @@ export function PeerHandoffSheet(p:{
       </View>
     </If>}>
     <View testID="peer-handoff-sheet" style={{flex:1,flexDirection:'column',minHeight:0}}>
-      <AppSheetHeader title="跨机迁移 / 投递" closeLabel="关闭跨机面板" onClose={p.onClose}/>
+      <AppSheetHeader title="跨机迁移 / 投递" showClose closeLabel="关闭跨机面板" onClose={p.onClose}/>
 
       <View class="px-4 pb-3">
         <AppTabs variant="segmented" equal glass orientation="horizontal" accessibilityLabel="跨机操作模式">
@@ -337,12 +337,12 @@ export function PeerHandoffSheet(p:{
               <Text class={captionClass}>
                 迁回时将同步会话和最新改动。
               </Text>
-              <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
+              <View class={`flex-row flex-wrap items-center ${layoutSpace.cardGap}`}>
                 <Action size="md" touch centered variant="tonal" label="迁回当前 PC"
                   busy={p.reclaiming()} busyLabel="正在迁回" disabled={!p.online() || p.reclaiming()}
                   onPress={()=>{void p.onReclaim().then(ok=>{if(ok)p.onClose();});}}/>
                 <If when={isPaired(handoff().handoffToPc)}>
-                  <Action size="md" touch centered variant="secondary" shape="card" label={'切换到 '+handoffTargetName()}
+                  <Action size="md" touch centered variant="secondary" shape="card" label="切换到目标 PC" accessibilityLabel={'切换到 '+handoffTargetName()}
                     onPress={()=>{p.onClose();p.onSwitchPc(handoff().handoffToPc,{root:r().activeRepo(),req:r().requirement()});}}/>
                 </If>
               </View>
@@ -362,7 +362,7 @@ export function PeerHandoffSheet(p:{
             <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
               <Text role="header" accessibilityLevel={3} class={headingClass}>目标 PC</Text>
               <If when={availablePeers().length>0}>
-                <Action size="md" touch variant="ghost" label="刷新列表" leadingIcon="refresh"
+                <Action size="md" touch centered variant="ghost" label="刷新列表" leadingIcon="refresh"
                   busy={p.peersLoading()} busyLabel="正在刷新" disabled={!p.online()} onPress={p.onRefreshPeers}/>
               </If>
             </View>
@@ -378,7 +378,7 @@ export function PeerHandoffSheet(p:{
               </Text>
             </If>
             <If when={!availablePeers().length}>
-              <If when={!!p.peersError?.() && !p.peersLoading()} else={
+              <If when={!!p.peersError?.()} else={
                 <If when={initialPeersLoading()} else={
                   <View style={mobileMinimalCardSurface()}>
                     <EmptyState
@@ -485,7 +485,7 @@ export function PeerHandoffSheet(p:{
                 <Text class={`${typeClass.label} text-destructive`} style={{minWidth:0}}>{formatHandoffErrorTitle(err())}</Text>
                 <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-foreground`} style={{minWidth:0}}>{err().message}</Text>
               </View>
-              <IconButton size="sm" touch icon="close" label="关闭提示" onPress={()=>setHandoffError(null)}/>
+              <IconButton size="md" touch icon="close" label="关闭提示" onPress={()=>setHandoffError(null)}/>
             </View>}
           </If>
 

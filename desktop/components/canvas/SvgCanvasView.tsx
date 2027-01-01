@@ -2,7 +2,7 @@ import {Canvas,colorScheme,computed,Image,linkedSignal,platform,signal,Text,View
 import {sanitizeSvg} from '../../../shared/canvas';
 import {
   Action,AppScroll,AppTab,AppTabs,Glyph,IconButton,
-  captionClass,color,hapticSelection,headingClass,radius,space,tabular,textScale,typeClass
+  captionClass,color,hapticSelection,headingClass,mobileTouchSize,radius,space,tabular,textScale,typeClass
 } from '../../../shared/ui';
 
 type SvgBackdrop='light'|'dark'|'checker';
@@ -86,12 +86,12 @@ export function SvgCanvasView(p:SvgCanvasViewProps){
   };
 
   return <View testID="canvas-svg-view" class="flex-1" style={{minWidth:0,minHeight:0}}>
-    <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32,minWidth:0}}>
+    <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70" style={{minHeight:mobileTouchSize()??32,minWidth:0}}>
       <View class="flex-row items-center gap-1">
-        <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="minus" label="缩小" disabled={zoom()<=ZOOM_MIN} onPress={()=>stepZoom(-ZOOM_STEP)}/>
+        <IconButton size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} icon="minus" label="缩小" disabled={zoom()<=ZOOM_MIN} onPress={()=>stepZoom(-ZOOM_STEP)}/>
         <Action size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} variant="ghost"
           tabular minWidth={Math.round(48*textScale())} label={`${zoom()}%`} hint="重置为 100%" onPress={()=>{hapticSelection();zoom.set(100);}}/>
-        <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="plus" label="放大" disabled={zoom()>=ZOOM_MAX} onPress={()=>stepZoom(ZOOM_STEP)}/>
+        <IconButton size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} icon="plus" label="放大" disabled={zoom()>=ZOOM_MAX} onPress={()=>stepZoom(ZOOM_STEP)}/>
       </View>
 
       <AppTabs variant="segmented" compact accessibilityLabel="SVG 背景底色">

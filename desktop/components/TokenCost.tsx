@@ -1,5 +1,5 @@
 import {cleanup,computed,effect,platform,signal,Storage,Text,View} from 'nsh';
-import {Action,AppInput,AppProgress,captionClass,chatType,createDelayedReveal,layoutSpace,mobileMinimalCardSurface,tabular,typeClass} from '../../shared/ui';
+import {Action,AppInput,AppProgress,captionClass,chatType,createDelayedReveal,layoutSpace,mobileMinimalCardSurface,scaledLineHeight,tabular,typeClass,typeScale} from '../../shared/ui';
 
 export type TotalSource='reported'|'legacy_derived'|'mixed';
 export type TokenCostModel={
@@ -130,7 +130,7 @@ export function TokenCost(p:{
   onPricesChange?:(prices:TokenPrices)=>void;
 }){
   const prices=signal<TokenPrices|null>(null);
-  const loadError=signal(false);
+  const retryState=signal<'failed'|'retrying'|null>(null);
   const saving=signal(false);
   const estimate=computed(()=>estimateTokenCost(p.byModel??[],prices()??{}));
   let closed=false;
@@ -140,26 +140,27 @@ export function TokenCost(p:{
   async function load(){
     if(closed)return;
     const seq=++loadSeq;
-    loadError.set(false);
+    if(retryState())retryState.set('retrying');
     try{
       const raw=await Storage.getItem(storageKey);
       if(closed || seq!==loadSeq)return;
       const saved=raw==null?{}:JSON.parse(raw);
       if(!saved || typeof saved!=='object' || Array.isArray(saved))throw Error();
       prices.set(saved);
+      retryState.set(null);
     }catch{
-      if(!closed && seq===loadSeq)loadError.set(true);
+      if(!closed && seq===loadSeq)retryState.set('failed');
     }
   }
   effect(()=>{queueMicrotask(()=>{if(!closed)void load();});});
 
   function sessionText(){
     if(!estimate().rows.length)return '缺少模型用量明细';
-    if(loadError())return '本机单价读取失败';
+    if(retryState())return '本机单价读取失败';
     return formatTokenCost(estimate().total);
   }
 
-  const loadingPrices=()=>estimate().rows.length>0 && !loadError() && !prices();
+  const loadingPrices=()=>estimate().rows.length>0 && !retryState() && !prices();
   const showLoading=createDelayedReveal(loadingPrices);
   const touch=!platform.desktop;
 
@@ -171,15 +172,20 @@ export function TokenCost(p:{
     <View class="flex-row flex-wrap items-center justify-between gap-2">
       <Text class="text-foreground" style={chatType.role}>预估费用 (USD)</Text>
       <If when={loadingPrices()} else={
-        <Text accessibilityLiveRegion={loadError()?'polite':undefined}
-          class={`${typeClass.heading} ${loadError()?'text-destructive':'text-foreground'}`}
+        <Text accessibilityLiveRegion={retryState()?'polite':undefined}
+          class={`${typeClass.heading} ${retryState()?'text-destructive':'text-foreground'}`}
           style={tabular}>{sessionText()}</Text>
       }>
-        <If when={showLoading()}>
-          <AppProgress class="w-16" indeterminate accessibilityLabel="正在读取单价"/>
-        </If>
+        <View class="w-16 justify-center" style={{minHeight:scaledLineHeight(typeScale.heading)}}>
+          <If when={showLoading()}>
+            <AppProgress class="w-full" indeterminate accessibilityLabel="正在读取单价"/>
+          </If>
+        </View>
       </If>
-      <If when={loadError()}><Action size={touch?'md':'sm'} touch={touch} label="重试" onPress={()=>void load()}/></If>
+      <If when={!!retryState()}>
+        <Action size={touch?'md':'sm'} centered touch={touch} label="重试"
+          busy={retryState()==='retrying'} busyLabel="重试中" onPress={()=>void load()}/>
+      </If>
     </View>
     <If when={prices()}>
       <Each of={estimate().rows} key={row=>row.key}>{row=>{
@@ -243,10 +249,10 @@ export function TokenCost(p:{
         }
         return <View class="gap-2">
           <View class="flex-row flex-wrap items-center gap-2">
-            <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:120}}>{row().label}</Text>
+            <Text class={`${typeClass.label} text-foreground`} style={{flexGrow:1,flexShrink:1,flexBasis:120,minWidth:0}}>{row().label}</Text>
             <Text class={captionClass} style={tabular}>{formatTokenCost(row().cost,row().issue)}</Text>
             <If when={row().editable && !editing()}>
-              <Action size={touch?'md':'sm'} touch={touch} variant="ghost" label={row().price?'修改单价':'设置单价'} onPress={edit}/>
+              <Action size={touch?'md':'sm'} centered touch={touch} variant="ghost" label={row().price?'修改单价':'设置单价'} onPress={edit}/>
             </If>
           </View>
           <If when={editing()}>
@@ -261,9 +267,9 @@ export function TokenCost(p:{
               }</Each>
             </View>
             <If when={error()}><Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>{error()}</Text></If>
-            <View class="flex-row flex-wrap justify-end gap-2">
-              <Action size={touch?'md':'sm'} touch={touch} variant="ghost" label="取消" disabled={saving()} onPress={()=>editing.set(false)}/>
-              <Action size={touch?'md':'sm'} touch={touch} variant="primary" label="保存单价" busy={saving()} busyLabel="保存中" onPress={()=>void save()}/>
+            <View class="flex-row flex-wrap items-center justify-end gap-2">
+              <Action size={touch?'md':'sm'} centered touch={touch} variant="ghost" label="取消" disabled={saving()} onPress={()=>editing.set(false)}/>
+              <Action size={touch?'md':'sm'} centered touch={touch} variant="primary" label="保存单价" busy={saving()} busyLabel="保存中" onPress={()=>void save()}/>
             </View>
           </If>
         </View>;

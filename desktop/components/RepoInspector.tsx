@@ -144,9 +144,10 @@ export function RepoInspector(p:{
   const floatingBottomInset=computed(()=>mobileGlass() && !keyboardOpen()?bottomMaskHeight():0);
 
   const tabWidth=signal(0);
+  const desktopSlot=controlMetrics.md.iconSize;
 
   function InspectorTabs(opt:{align?:'center';glass?:boolean;reserveExpand?:boolean}){
-    const stableWidth=()=>opt.reserveExpand && tab()!=='diff'?tabWidth()-controlMetrics.md.iconSize-space.xs:tabWidth();
+    const stableWidth=()=>opt.reserveExpand && tab()!=='diff'?tabWidth()-desktopSlot-space.xs:tabWidth();
     const iconOnly=()=>!!opt.glass || stableWidth()<visibleTabCount()*64*textScale();
     const denseGlass=()=>!!opt.glass && visibleTabCount()>=5;
     const tabIconSize=()=>denseGlass()?16:undefined;
@@ -214,7 +215,8 @@ export function RepoInspector(p:{
       queueMicrotask(()=>{if(active)back.focus();});
       return ()=>{active=false;};
     });
-    const slotSize=()=>isTouch?touchSlot():controlMetrics.md.iconSize;
+    const buttonSize=isTouch?'lg':'md';
+    const slotSize=()=>isTouch?touchSlot():desktopSlot;
     const wrap=(testID:string,node:JSX.Element)=>opt.glass
       ? <View testID={testID} class="items-center justify-center rounded-full overflow-hidden"
           style={{minWidth:touchSlot(),minHeight:touchSlot(),flexShrink:0,...mobileGlassIslandSurface()}}>
@@ -223,7 +225,7 @@ export function RepoInspector(p:{
       : node;
     return <>
       {wrap('mobile-inspector-back-island',
-        <Action icon={hasPrev() || inMobileTaskDetail()?'back':'close'} centered touch={isTouch} variant="ghost" label={backLabel()} onBind={back.bind} onPress={r.stepBackInspector}/>)}
+        <Action icon={hasPrev() || inMobileTaskDetail()?'back':'close'} size={buttonSize} centered touch={isTouch} variant="ghost" label={backLabel()} onBind={back.bind} onPress={r.stepBackInspector}/>)}
       <If when={inMobileTaskDetail() || separateTabs()} else={
         <View class="flex-1 items-center justify-center" style={{minWidth:0,...(opt.glass?{pointerEvents:'box-none'}:{})}}
           onLayout={e=>tabWidth.set(e.bounds.size.width)}>
@@ -256,11 +258,11 @@ export function RepoInspector(p:{
           <View accessible={false} style={{width:slotSize(),height:slotSize(),flexShrink:0,...(opt.glass?{pointerEvents:'none'}:{})}}/>
         }>
           {wrap('mobile-inspector-action-island',
-            <Action icon="close" centered touch={isTouch} variant="ghost" label="关闭检查器" onPress={()=>r.closeInspector()}/>)}
+            <Action icon="close" size={buttonSize} centered touch={isTouch} variant="ghost" label="关闭检查器" onPress={()=>r.closeInspector()}/>)}
         </If>
       }>
         {wrap('mobile-inspector-action-island',
-          <Action variant="ghost" centered touch={isTouch} icon="retro" label="复盘"
+          <Action variant="ghost" size={buttonSize} centered touch={isTouch} icon="retro" label="复盘"
             hint="查看耗时和改进建议" onPress={p.onOpenRetro!}/>)}
       </If>
     </>;

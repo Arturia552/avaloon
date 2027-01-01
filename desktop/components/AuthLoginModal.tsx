@@ -1049,12 +1049,12 @@ export function AuthLoginModal(p:AuthLoginModalProps){
       </View>
 
       <View testID="auth-code-step-2" class={stepCardClass()} style={stepCardStyle()}>
-        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
-          <View class={`flex-row items-center ${layoutSpace.inlineGap} flex-1`} style={{minWidth:0}}>
+        <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:120}}>
             {renderStepBadge('2')}
             <Text role="header" accessibilityLevel={3} class={`flex-1 ${headingClass}`} style={{minWidth:0}}>输入授权码</Text>
           </View>
-          <Action size={isMobile()?'md':'sm'} touch={touch()} variant="tonal" leadingIcon="copy"
+          <Action size={isMobile()?'md':'sm'} touch={touch()} centered variant="tonal" leadingIcon="copy"
             label="粘贴"
             hint="从剪贴板粘贴授权码并自动去除空白"
             busy={pasting()} busyLabel="粘贴中"

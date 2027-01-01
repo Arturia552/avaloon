@@ -6,7 +6,7 @@ import {
   applyPickedSkill,hasLeadingSkillMention,inferCaret,removeSkillMention,skillAtCaret,skillCatalogTtlMs,splitLeadingSkills,type ChatSkill,type SkillWorkflow
 } from '../../shared/skills';
 import {
-  Action,AppMenu,AppMenuItem,AppOverlay,AppScroll,Glyph,PrismComposerShell,Spinner,StatusHint,chatLayout,codeFont,color,controlMetrics,easeOutCurve,floatingComposerSurface,focusRingClass,hapticImpact,hapticNotify,hapticSelection,mobileGlassIslandSurface,mobileTouchSize,motion,pressScale,pressTransition,primaryTouchShadow,radius,space,spring,springLayout,tabular,textScale,tooltip,typeClass,typeScale,type TypeMetric
+  Action,AppMenu,AppMenuItem,AppOverlay,AppScroll,Glyph,PrismComposerShell,Spinner,StatusHint,chatLayout,codeFont,color,controlMetrics,easeOutCurve,floatingComposerSurface,focusRingClass,hapticImpact,hapticNotify,hapticSelection,mobileControlMetrics,mobileGlassIslandSurface,mobileTouchSize,motion,pressScale,pressTransition,primaryTouchShadow,radius,space,spring,springLayout,tabular,textScale,tooltip,typeClass,typeScale,type TypeMetric
 } from '../../shared/ui';
 import {SkillPicker} from '../SkillPicker';
 import {ComposerAttachments,ComposerUploadStatus} from './ComposerAttachments';
@@ -391,14 +391,11 @@ export function RepoComposer(p:{
   });
   const showSkillPicker=computed(()=>!!skillToken() && (editing() || composerFocused()));
   const pickerOpen=computed(()=>!!workflowSkill() || showSkillPicker());
-  const separateMobileSend=computed(()=>{
-    if(!r.mobile || !nativeDualSend() || !composerWidth())return false;
+  const mobileSettingsBasis=computed(()=>{
+    if(!r.mobile || !nativeDualSend() || stopAction())return 0;
     const scale=textScale();
-    const middle=(settings.showAgent()?touchSize+space.gutter*scale:0)
+    return (settings.showAgent()?touchSize+space.gutter*scale:0)
       +(settings.showExecutionOptions()?touchSize+(settings.executionOptionsSummary().active?space.lg*scale:0):0);
-    // Action 为常态和忙态中较宽的标签占位，打断发送和入队中共 7 字。
-    const actions=controlMetrics.md.padX*4+controlMetrics.md.fontSize*scale*7+space.xs;
-    return composerWidth()-2*space.sm-touchSize-middle<actions;
   });
   const mobilePlaceholder=()=>nativeLive()?'输入消息（默认排队）':inactive()?'输入消息或问题':'继续补充或调整';
 
@@ -791,7 +788,7 @@ export function RepoComposer(p:{
       activeStyle={sendDisabled()?undefined:pressScale(true)}
       style={{width:touchSize,height:touchSize,...pressTransition(true)}}>
       <View class="items-center justify-center rounded-full" style={{
-        width:36,height:36,
+        width:mobileControlMetrics.md.minHeight,height:mobileControlMetrics.md.minHeight,
         backgroundColor:activeSurface()?color.action:color.tint,
         boxShadow:activeSurface()?primaryTouchShadow:undefined,
         opacity:activeSurface()?1:0.55,
@@ -1093,7 +1090,7 @@ export function RepoComposer(p:{
                 class={'flex-row shrink-0 items-center gap-1 px-2 py-1 rounded-lg hover:bg-muted active:bg-accent '+focusRingClass}
                 classList={{'w-full bg-secondary/85':!trayPreview()}}
                 activeStyle={pressScale()}
-                style={{minHeight:r.mobile?touchSize:26,maxWidth:'100%',...pressTransition()}}>
+                style={{minHeight:r.mobile?touchSize:controlMetrics.sm.minHeight,maxWidth:'100%',...pressTransition()}}>
                 <If when={!trayPreview()}>
                   <View class="flex-1" style={{minWidth:0}}><TrayContext/></View>
                 </If>
@@ -1128,7 +1125,7 @@ export function RepoComposer(p:{
                 onPress={acceptPrediction}
                 class={'group flex-row items-center gap-1 px-2 rounded-md border border-border bg-secondary/75 hover:bg-muted active:bg-accent '+focusRingClass}
                 activeStyle={pressScale()}
-                style={{minHeight:24,flexShrink:0,...pressTransition()}}>
+                style={{minHeight:controlMetrics.sm.minHeight,flexShrink:0,...pressTransition()}}>
                 <Text class={`${typeClass.micro} font-medium text-muted-foreground group-hover:text-foreground`} style={codeFont}>Tab</Text>
                 <If when={!p.compact()}>
                   <Text class={`${typeClass.micro} text-muted-foreground group-hover:text-foreground`}>填入</Text>
@@ -1142,7 +1139,7 @@ export function RepoComposer(p:{
             style={{paddingHorizontal:space.xs,paddingVertical:space.sm,minHeight:touchSize,justifyContent:'center'}}>
             <Input/>
           </View>
-          <View class="flex-row items-center" classList={{'flex-wrap':separateMobileSend()}}>
+          <View class="flex-row flex-wrap items-center" style={{rowGap:space.xs}}>
             <AppMenu open={addMenuOpen()} onOpenChange={e=>{
               if(e.open && !canOpenAddMenu())return;
               addMenuOpen.set(e.open);
@@ -1164,10 +1161,10 @@ export function RepoComposer(p:{
                 </If>
               </>
             </AppMenu>
-            <View class="flex-1" style={{minWidth:0}}>
+            <View style={{flexGrow:1,flexShrink:1,flexBasis:mobileSettingsBasis(),minWidth:0}}>
               <SettingsBar/>
             </View>
-            <View class={separateMobileSend()?'w-full flex-row items-center justify-end pt-1':'shrink-0'}>
+            <View class="shrink-0" style={{marginLeft:'auto',maxWidth:'100%'}}>
               <SendControls/>
             </View>
           </View>

@@ -1,6 +1,6 @@
 import {computed,effect,Image,inputModality,linkedSignal,signal,Text,untracked,View,type ViewRef,type ViewStyle} from 'nsh';
 import {Button,Slider} from 'nsh/base';
-import {Action,Glyph,Spinner,color,createDelayedReveal,focusRingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,radius,softShadow,space,tabular,typeClass,typeScale} from '../../shared/ui';
+import {Action,Glyph,Spinner,color,controlMetrics,createDelayedReveal,focusRingClass,layoutSpace,mobileControlMetrics,mobileTouchSize,pressScale,pressTransition,radius,softShadow,space,tabular,typeClass,typeScale} from '../../shared/ui';
 import type {MessagePreviewScope,RepoMessage,RepoMessageAttachment,RepoStore} from '../store/repoStore';
 import {
   buildMessageImagePreviewRequest,buildMessageMediaModels,buildMessageMediaPreviewRequest,
@@ -527,7 +527,7 @@ function MessageAudioCard(p:{
     const cap=p.outgoing()?(p.compact()?264:296):(p.compact()?292:328);
     return Math.min(avail,cap);
   };
-  const btnSize=()=>p.compact()?36:32;
+  const btnSize=()=>p.repo.mobile?mobileControlMetrics.md.minHeight:controlMetrics.md.minHeight;
   const toggleHitSlop=()=>{
     const touch=mobileTouchSize();
     if(!touch)return {top:3,bottom:3,left:3,right:3};

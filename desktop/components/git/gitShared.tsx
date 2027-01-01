@@ -386,7 +386,7 @@ export function GitDiffViewer(p:{
             const parts=splitPathParts(f.path);
             const touchHeight=r.mobile?(mobileTouchSize()??44):undefined;
             return <View class={`flex-1 flex-row items-center justify-between ${layoutSpace.inlineGap} px-3 bg-sidebar/55 border-b border-border/70`}
-              style={{minHeight:touchHeight??28,paddingVertical:space.xs,minWidth:0}}>
+              style={{minHeight:touchHeight??28,minWidth:0}}>
               <Button accessibilityLabel={(f.collapsed?'展开':'折叠')+'文件 '+f.path} expanded={!f.collapsed}
                 onPress={()=>view()?.toggleFile(f.path)}
                 class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} `+focusRingClass}
@@ -414,7 +414,7 @@ export function GitDiffViewer(p:{
             </View>;
           }}
           renderHunkActions={h=><If when={!r.readOnly()}>
-            <IconButton round elevated={!r.mobile} size="sm" compact={!isTouch()} touch={isTouch()} icon="quote" iconSize={13} tone="default"
+            <IconButton round elevated={!r.mobile} size={isTouch()?'lg':'sm'} compact={!isTouch()} touch={isTouch()} icon="quote" iconSize={13} tone="default"
               disabled={referencing()!==null} busy={referencing()===h.index}
               label="引用此修改块" hint="引用到对话"
               onPress={()=>void reference(h)}/>
@@ -460,7 +460,7 @@ export function GitDiffViewer(p:{
               label="引用所选行" disabled={referencing()!==null}
               busy={referencing()===-1} busyLabel="引用中"
               onPress={()=>void reference()}/>
-            <IconButton size="sm" compact={!isTouch()} touch={isTouch()}
+            <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()}
               icon="close" label="清除选择"
               disabled={referencing()!==null}
               onPress={()=>{view()?.setSelectedLines(null);selection.set(null);}}/>

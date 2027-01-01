@@ -433,7 +433,7 @@ export function GitChangesView(p:{
       </If>
 
       <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
-        <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
+        <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{maxWidth:'100%'}}>
           <If when={(st()?.stagedCount??0)>0} else={
             <Action size={isTouch()?'md':'sm'} variant="primary" touch={isTouch()}
               leadingIcon="check" label="一键暂存并提交"
@@ -518,7 +518,7 @@ export function GitChangesView(p:{
             scope:'unstaged',
             items:unstagedEntries,
             tone:'default',
-            headerActions:()=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
+            headerActions:()=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
               <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
                 leadingIcon="plus" label="全部暂存"
                 disabled={writeBlocked()} busy={busyKey()==='stage-unstaged'} busyLabel="暂存中"
@@ -536,7 +536,7 @@ export function GitChangesView(p:{
             scope:'untracked',
             items:untrackedEntries,
             tone:'default',
-            headerActions:()=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
+            headerActions:()=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
               <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
                 leadingIcon="plus" label="全部暂存"
                 disabled={writeBlocked()} busy={busyKey()==='stage-untracked'} busyLabel="暂存中"
@@ -573,9 +573,9 @@ export function GitChangesView(p:{
       }>
         {cur=><>
           <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap} pb-1 border-b border-border/60`} style={{flexShrink:0,minWidth:0}}>
-            <View class={`flex-1 flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+            <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:160}}>
               <If when={showBack}>
-                <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="back" label="返回改动列表"
+                <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="back" label="返回改动列表"
                   onPress={()=>{hapticSelection();selected.set(null);}}/>
               </If>
               <If when={badge()}>
@@ -598,7 +598,7 @@ export function GitChangesView(p:{
                 </If>
               </View>
             </View>
-            <View class={`shrink-0 flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
+            <View class={`shrink-0 flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
               <If when={canPreviewFile()}>
                 <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="secondary" touch={isTouch()}
                   leadingIcon="fileCode" label="查看全文"
@@ -620,7 +620,7 @@ export function GitChangesView(p:{
                   onPress={()=>stageEntry(matchedEntry()!)}/>
               </If>
               <If when={cur().scope==='unstaged' || cur().scope==='untracked'}>
-                <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="trash" danger
+                <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="trash" danger
                   label={cur().scope==='untracked'?'删除未跟踪文件':'丢弃改动'}
                   busy={busyKey()==='discard:'+cur().path}
                   disabled={writeBlocked()}

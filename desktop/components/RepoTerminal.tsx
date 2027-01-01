@@ -1858,8 +1858,8 @@ function MobileTerminalButton(p:{
     class={'items-center justify-center rounded-lg active:bg-accent '+(p.busy?'':'disabled:opacity-40 ')+focusRingClass}
     classList={{'bg-action-soft':!!p.selected}}
     activeStyle={pressScale(true)}
-    hitSlop={{top:4,bottom:4}}
-    style={{width:target,height:target-8,flexShrink:0,...pressTransition(true)}}>
+    hitSlop={{top:space.xs,bottom:space.xs}}
+    style={{width:target,height:target-2*space.xs,flexShrink:0,...pressTransition(true)}}>
     <If when={p.busy} else={<Glyph name={p.icon} size={18} tone={p.selected?'action-soft':'muted'}/>}>
       <Spinner size={16}/>
     </If>
@@ -2021,7 +2021,7 @@ export function RepoTerminal(p:RepoTerminalProps){
           </Text>
         </View>
 
-        <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+        <View class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
           <Action
             size="sm"
             compact

@@ -1,9 +1,9 @@
-import {appInfo,batch,cleanup,computed,effect,linkedSignal,openUrl,reduceMotion,signal,Storage,Text,View} from 'nsh';
+import {appInfo,batch,cleanup,computed,effect,linkedSignal,openUrl,reduceMotion,signal,Storage,Text,View,windowSize} from 'nsh';
 import {MobileNative,TextEngine,type ApkRelease} from 'avaloon-mobile-native';
 import {
   APP_SHEET_DETENTS,Action,AppProgress,AppScroll,AppSheet,AppSheetHeader,Collapsible,StatusDot,StatusHint,TextView,
   captionClass,chatType,codeFont,color,createDelayedReveal,createRetainedValue,hapticNotify,hapticSelection,headingClass,
-  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,spring,tabular,typeClass,typeScale,
+  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,spring,tabular,textScale,typeClass,typeScale,
   type SemanticTone,type TextViewStyles
 } from '../shared/ui';
 import {formatAccessError,isAbortError} from '../shared/request';
@@ -399,27 +399,19 @@ export function createApkUpdate(options?:ApkUpdateOptions){
     class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}
     style={mobileMinimalCardSurface()}>
     <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
-      <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0,flexBasis:embedded?144:undefined}}>
+      <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0,flexBasis:Math.round(144*textScale())}}>
         <Text role="header" accessibilityLevel={3} class={headingClass}>Android 更新包</Text>
         <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
           <Text class={captionClass} style={tabular}>{'当前版本 '+(current??'未知')}</Text>
           <If when={release()}>{next=><PillBadge label={'新版 '+next().version} tone="success" size="sm"/>}</If>
         </View>
       </View>
-      <View style={{flexShrink:0}}>
-        <Action
-          size="md"
-          touch
-          centered
-          variant={embedded || release()?'ghost':'secondary'}
-          shape={embedded || release()?'default':'card'}
-          leadingIcon="refresh"
-          label="检查更新"
-          disabled={busy()}
-          busy={phase()==='checking'}
-          busyLabel="正在检查"
-          onPress={()=>void check('settings')}/>
-      </View>
+      <Action size="md" touch centered
+        variant={embedded || release()?'ghost':'secondary'}
+        shape={embedded || release()?'default':'card'}
+        leadingIcon="refresh" label="检查更新"
+        disabled={busy()} busy={phase()==='checking'} busyLabel="正在检查"
+        onPress={()=>void check('settings')}/>
     </View>
     <ReleaseNotes notes={release()?.notes} embedded={embedded}/>
     {renderFeedback(false,embedded)}
@@ -431,10 +423,8 @@ export function createApkUpdate(options?:ApkUpdateOptions){
           label={downloaded()===next().url?'打开安装界面':'下载并安装'}
           onPress={()=>void download()}/>
       }>
-        <View class={`flex-row items-center justify-end ${layoutSpace.inlineGap}`}>
-          <Action size="md" touch centered variant="secondary" shape="card"
-            label="取消下载" onPress={()=>cancelDownload()}/>
-        </View>
+        <Action size="md" touch fullWidth centered variant="secondary" shape="card"
+          label="取消下载" onPress={()=>cancelDownload()}/>
       </If>
     }</If>
   </View>;
@@ -453,19 +443,18 @@ export function createApkUpdate(options?:ApkUpdateOptions){
     footerClass="w-full"
     footerStyle={{flexShrink:0}}
     footer={<If when={retainedPrompt.value()}>{rel=>
-      <View testID="apk-prompt-footer" class={`border-t border-border/60 bg-background px-4 py-3 ${layoutSpace.inlineGap}`}>
+      <View testID="apk-prompt-footer" class={`border-t border-border/60 bg-background px-4 py-2 ${layoutSpace.inlineGap}`}
+        style={windowSize().width>windowSize().height?{display:'grid',gridTemplateColumns:'minmax(0, 1fr) minmax(0, 1fr)'}:undefined}>
+        <Action size="lg" touch fullWidth centered variant="primary"
+          disabled={busy() || !prompt()} busy={phase()==='downloading' || phase()==='installing'}
+          busyLabel={phase()==='downloading'?'正在下载更新':'正在打开安装'}
+          label={downloaded()===rel().url?'打开安装界面':'下载并安装'}
+          onPress={()=>void download()}/>
         <If when={phase()==='downloading'} else={
-          <>
-            <Action size="lg" touch fullWidth centered variant="primary"
-              disabled={busy() || !prompt()} busy={phase()==='installing'}
-              busyLabel="正在打开安装"
-              label={downloaded()===rel().url?'打开安装界面':'下载并安装'}
-              onPress={()=>void download()}/>
-            <Action size="md" touch centered variant="ghost"
-              label="忽略此版本"
-              disabled={phase()==='installing' || !prompt()}
-              onPress={()=>void dismiss()}/>
-          </>
+          <Action size="lg" touch fullWidth centered variant="ghost"
+            label="忽略此版本"
+            disabled={phase()==='installing' || !prompt()}
+            onPress={()=>void dismiss()}/>
         }>
           <Action size="lg" touch fullWidth centered variant="secondary" shape="card"
             label="取消下载" onPress={()=>cancelDownload()}/>

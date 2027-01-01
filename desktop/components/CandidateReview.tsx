@@ -2,11 +2,11 @@ import {computed,Text,View} from 'nsh';
 import {Button} from 'nsh/base';
 import type {CandidateReviewTarget} from '../../shared/request';
 import {
-  Action,AppCheckbox,Glyph,captionClass,codeFont,
+  Action,AppCheckbox,Glyph,captionClass,codeFont,controlMetrics,
   focusRingClass,formatDuration,hapticImpact,mobileTouchSize,
   pressScale,pressTransition,space,tabular,typeClass,typeScale
 } from '../../shared/ui';
-import {CoordinatorAction} from './CoordinatorAction';
+import {cardActionRow,CoordinatorAction} from './CoordinatorAction';
 import {canReviewCandidate,candidateReviewLabel,visibleCandidateReview,type DiffSide,type RepoStore,type Requirement} from '../store/repoStore';
 
 export type CandidateReviewRecord=NonNullable<Requirement['candidateReview']>;
@@ -86,7 +86,7 @@ export function createCandidateReviewCard(r:RepoStore){
 
   function ReviewSummary(p:{prioritizeRetry:boolean}){
     return <If when={summary()}>{message=>
-      <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+      <View class={cardActionRow} style={{minWidth:0}}>
         <Text accessibilityLiveRegion="polite"
           class={failed() || review()?.status==='failed'?`${typeClass.caption} text-destructive`:captionClass}
           style={{minWidth:0,flexShrink:1}}>{message()}</Text>
@@ -95,7 +95,7 @@ export function createCandidateReviewCard(r:RepoStore){
             variant="danger-text" size={r.mobile?'lg':'sm'} centered/>
         </If>
         <If when={failed()}>
-          <Action size={r.mobile?'lg':'sm'} variant={p.prioritizeRetry?'tonal':'secondary'} touch={r.mobile}
+          <Action size={r.mobile?'lg':'sm'} variant={p.prioritizeRetry?'tonal':'secondary'} centered touch={r.mobile}
             label="重新提交" accessibilityLabel="重新提交审查问题" disabled={unavailable() || !selectedFindings().length}
             busy={submitting()} busyLabel="正在重新提交" onPress={()=>void submit()}/>
         </If>
@@ -154,7 +154,7 @@ export function createCandidateReviewCard(r:RepoStore){
                   });
                 }}
                 class={jumpTarget()?'pt-2 pb-1':'py-2'}
-                style={r.mobile?undefined:{minHeight:38}}>
+                style={r.mobile?undefined:{minHeight:controlMetrics.lg.minHeight}}>
                 <FindingContent/>
               </AppCheckbox>
             </If>
@@ -168,7 +168,7 @@ export function createCandidateReviewCard(r:RepoStore){
                   }}
                   class={`flex-row items-center gap-1 px-2 py-1 rounded-md hover:bg-muted active:bg-accent ${focusRingClass}`}
                   activeStyle={pressScale()}
-                  style={{minHeight:mobileTouchSize()??24,maxWidth:'100%',minWidth:mobileTouchSize()??0,...pressTransition()}}>
+                  style={{minHeight:mobileTouchSize()??controlMetrics.sm.minHeight,maxWidth:'100%',minWidth:mobileTouchSize()??0,...pressTransition()}}>
                   <Glyph name="fileDiff" size={12} tone="link"/>
                   <Text class={`${typeClass.caption} text-link font-medium`}
                     style={{...codeFont,flexShrink:1,minWidth:0}}>{location()}</Text>
@@ -178,7 +178,7 @@ export function createCandidateReviewCard(r:RepoStore){
           </View>;
         }}</Each>
         <If when={editable()}>
-          <View class="flex-row items-center pt-1" style={{minWidth:0}}>
+          <View class={cardActionRow} style={{minWidth:0}}>
             <Action size={r.mobile?'lg':'md'} shape="card" variant={hasSelection() && p.canMerge?'primary':'secondary'}
               centered touch={r.mobile} label={'提交所选问题 ('+selectedFindings().length+')'} hint="提交给协调员"
               disabled={unavailable() || !selectedFindings().length} busy={submitting()} busyLabel="正在提交问题"

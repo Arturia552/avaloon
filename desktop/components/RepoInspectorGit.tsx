@@ -4,8 +4,8 @@ import type {GitHubBranchStatusResponse,GitHubCheckOverall,GitInspectorSection,G
 import {formatAccessError} from '../../shared/request';
 import {
   Action,AppTab,AppTabs,Glyph,IconButton,SkeletonBlock,StatusDot,TopProgressBar,
-  captionClass,codeFont,confirmAlert,createDelayedReveal,focusRingClass,hapticImpact,hapticNotify,hapticSelection,
-  headingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,pushToast,radius,space,tabular,textScale,typeClass,type SemanticTone
+  captionClass,codeFont,confirmAlert,controlMetrics,createDelayedReveal,focusRingClass,hapticImpact,hapticNotify,hapticSelection,
+  headingClass,layoutSpace,mobileControlMetrics,mobileTouchSize,pressScale,pressTransition,pushToast,radius,space,tabular,textScale,typeClass,type SemanticTone
 } from '../../shared/ui';
 import type {RepoStore} from '../store/repoStore';
 import {GitBranchesView} from './git/GitBranchesView';
@@ -92,7 +92,8 @@ export function RepoInspectorGit(p:{
   }
 
   const isTouch=()=>r.mobile || !platform.desktop;
-  const pillHitY=()=>Math.max(6,Math.ceil(((mobileTouchSize()??44)-32)/2));
+  const buttonHeight=()=>isTouch()?mobileControlMetrics.md.minHeight:controlMetrics.sm.minHeight;
+  const pillHitY=()=>Math.ceil(((mobileTouchSize()??44)-buttonHeight())/2);
   const wideSplit=computed(()=>!p.compact && !r.mobile && platform.desktop && containerWidth()>=Math.round(700*textScale()));
   const initialFile=()=>r.activeInspector()?.kind==='git'?r.activeInspector()?.file:undefined;
 
@@ -329,7 +330,7 @@ export function RepoInspectorGit(p:{
         <SkeletonBlock height={68} radius={radius.md}/>
         <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
           <SkeletonBlock width={118} height={28} radius={radius.control}/>
-          <SkeletonBlock width={72} height={26} radius={radius.control}/>
+          <SkeletonBlock width={72} height={buttonHeight()} radius={radius.control}/>
         </View>
       </View>
       <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
@@ -413,10 +414,10 @@ export function RepoInspectorGit(p:{
             <SkeletonBlock width={116} height={14}/>
             <SkeletonBlock width={56} height={14}/>
           </View>
-          <View class={`flex-row items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
-            <SkeletonBlock width={64} height={26} radius={radius.control}/>
-            <SkeletonBlock width={64} height={26} radius={radius.control}/>
-            <SkeletonBlock width={72} height={26} radius={radius.control}/>
+          <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
+            <SkeletonBlock width={64} height={buttonHeight()} radius={radius.control}/>
+            <SkeletonBlock width={64} height={buttonHeight()} radius={radius.control}/>
+            <SkeletonBlock width={72} height={buttonHeight()} radius={radius.control}/>
           </View>
         </View>
       </If>
@@ -452,9 +453,9 @@ export function RepoInspectorGit(p:{
                 accessibilityLabel={'查看当前分支 GitHub 检查状态：'+ci().label}
                 hitSlop={isTouch()?{top:pillHitY(),bottom:pillHitY(),left:2,right:2}:undefined}
                 onPress={()=>openGitHubPull(branchStatus()?.openPull?.number)}
-                class={`flex-row items-center ${layoutSpace.tightGap} px-2 py-1 rounded-md ${ci().bg} `+focusRingClass}
+                class={`flex-row items-center ${layoutSpace.tightGap} px-2 rounded-md ${ci().bg} `+focusRingClass}
                 activeStyle={pressScale()}
-                style={{...(isTouch()?{minHeight:32}:{}),...pressTransition()}}>
+                style={{minHeight:buttonHeight(),...pressTransition()}}>
                 <StatusDot tone={ci().tone} activity={ci().tone==='primary'?'running':'static'}/>
                 <Text class={`${typeClass.micro} font-medium ${ci().text}`} style={tabular}>
                   {ci().label}
@@ -466,9 +467,9 @@ export function RepoInspectorGit(p:{
                 accessibilityLabel={`查看当前分支关联 PR #${pr().number}`}
                 hitSlop={isTouch()?{top:pillHitY(),bottom:pillHitY(),left:2,right:2}:undefined}
                 onPress={()=>openGitHubPull(pr().number)}
-                class={`flex-row items-center ${layoutSpace.tightGap} px-2 py-1 rounded-md bg-muted/80 hover:bg-muted `+focusRingClass}
+                class={`flex-row items-center ${layoutSpace.tightGap} px-2 rounded-md bg-muted/80 hover:bg-muted `+focusRingClass}
                 activeStyle={pressScale()}
-                style={{...(isTouch()?{minHeight:32}:{}),...pressTransition()}}>
+                style={{minHeight:buttonHeight(),...pressTransition()}}>
                 <Text class={`${typeClass.micro} font-medium text-link`} style={tabular}>
                   {'PR #'+pr().number}
                 </Text>

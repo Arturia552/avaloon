@@ -4,8 +4,8 @@ import {formatAccessError} from '../../shared/request';
 import {
   Action,AppDialog,AppInput,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,
   EmptyState,Glyph,IconButton,SkeletonBlock,StatusDot,Toolbar,
-  captionClass,chatType,codeFont,color,createDelayedReveal,createRetainedValue,dialogStyles,focusRingClass,
-  formatMessageTime,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
+  captionClass,chatType,codeFont,color,controlMetrics,createDelayedReveal,createRetainedValue,dialogStyles,focusRingClass,
+  formatMessageTime,hapticImpact,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,mobileTouchSize,
   pressScale,pressTransition,pushToast,space,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
@@ -851,7 +851,7 @@ function RepoMemoryDialogContent(p:{
 
   const renderListHeader=()=>{
     const touchTarget=mobileTouchSize();
-    const pillMinH=touchTarget?36:26;
+    const pillMinH=touchTarget?mobileControlMetrics.md.minHeight:controlMetrics.sm.minHeight;
     const pillHitSlop=touchTarget
       ? {top:Math.ceil((touchTarget-pillMinH)/2),bottom:Math.ceil((touchTarget-pillMinH)/2),left:2,right:2}
       : undefined;
@@ -879,7 +879,7 @@ function RepoMemoryDialogContent(p:{
             selected={active()}
             hitSlop={pillHitSlop}
             onPress={()=>{hapticSelection();store.category.set(cat().value);}}
-            class={'flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
+            class={'flex-row items-center gap-1 px-2 rounded-lg border '+focusRingClass}
             classList={{
               'bg-accent border-border/80':active(),
               'bg-muted/60 border-transparent hover:bg-muted':!active()
@@ -916,7 +916,7 @@ function RepoMemoryDialogContent(p:{
       </View>
 
       <View class={`flex-row items-center gap-2 px-3 py-1 rounded-lg bg-card border ${p.compact()?'border-input':'border-dialog-field'} focus-within:border-ring`}
-        style={{minHeight:isTouch()?(mobileTouchSize()??44):36}}>
+        style={{minHeight:isTouch()?(mobileTouchSize()??44):dialogStyles.control.minHeight}}>
         <View class="shrink-0"><Glyph name="search" size={14} tone="muted"/></View>
         <AppInput variant="plain" autoCorrect={false} class={`flex-1 bg-transparent text-foreground ${typeClass.label}`}
           accessibilityLabel="搜索仓库记忆"

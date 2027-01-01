@@ -5,8 +5,8 @@ import {
 import {Button} from 'nsh/base';
 import {
   Action,Collapsible,EmptyState,Glyph,Spinner,StatusDot,
-  captionClass,codeFont,color,createDelayedReveal,focusRingClass,formatMessageTime,hapticSelection,headingClass,
-  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,
+  captionClass,codeFont,color,controlMetrics,createDelayedReveal,focusRingClass,formatMessageTime,hapticSelection,headingClass,
+  layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,
   softShadow,space,spring,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
@@ -766,6 +766,10 @@ export function RepoInspectorBoard(p:{
     </View>;
   }
 
+  const touch=mobileTouchSize();
+  const pillMinH=touch?mobileControlMetrics.md.minHeight:controlMetrics.sm.minHeight;
+  const hitSlopY=touch?Math.ceil((touch-pillMinH)/2):0;
+  const pillHitSlop=touch?{top:hitSlopY,bottom:hitSlopY,left:2,right:2}:undefined;
   const renderListHeader=()=><View class={`${layoutSpace.cardGap} pb-3`} style={{minWidth:0}}>
     <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass} inBoard onQuotePost={quotePost}/>
     {renderOverview()}
@@ -804,21 +808,17 @@ export function RepoInspectorBoard(p:{
     </If>
 
     <View testID="board-filter-bar" class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-      <View class={'flex-row flex-wrap items-center '+(mobileTouchSize()?'gap-2':'gap-1')} style={{minWidth:0}}>
+      <View class={'flex-row flex-wrap items-center '+(touch?'gap-2':'gap-1')} style={{minWidth:0,maxWidth:'100%'}}>
         <Each of={FILTER_OPTIONS} key={opt=>opt.value}>{opt=>{
           const active=()=>filter()===opt().value;
           const count=()=>filterCounts()[opt().value];
           const isAlertWithItems=()=>opt().value==='alert' && (blockerIds().size>0 || r.sessionAttention().watchdogPaused) && !active();
-          const touch=mobileTouchSize();
-          const pillMinH=touch?36:26;
-          const hitSlopY=touch?Math.max(4,Math.ceil((touch-pillMinH)/2)):0;
-          const hitSlop=touch?{top:hitSlopY,bottom:hitSlopY,left:2,right:2}:undefined;
           return <Button testID={'board-filter-'+opt().value}
             accessibilityLabel={`筛选 ${opt().label} (${count()})`}
             selected={active()}
-            hitSlop={hitSlop}
+            hitSlop={pillHitSlop}
             onPress={()=>{hapticSelection();filter.set(opt().value);}}
-            class={'flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
+            class={'flex-row items-center gap-1 px-2 rounded-lg border '+focusRingClass}
             classList={{
               'bg-accent border-border/80':active(),
               'bg-warning/10 border-warning/30 hover:bg-warning/15':isAlertWithItems(),
@@ -841,36 +841,30 @@ export function RepoInspectorBoard(p:{
       </View>
 
       <If when={!!p.onOpenRepoMemory}>
-        {(()=>{
-          const touch=mobileTouchSize();
-          const pillMinH=touch?36:26;
-          const hitSlopY=touch?Math.max(4,Math.ceil((touch-pillMinH)/2)):0;
-          const hitSlop=touch?{top:hitSlopY,bottom:hitSlopY,left:2,right:2}:undefined;
-          return <Button testID="board-open-repo-memory"
-            accessibilityLabel={pendingMem()>0?`仓库记忆（${pendingMem()} 条待审核）`:'仓库记忆'}
-            hitSlop={hitSlop}
-            onPress={()=>{hapticSelection();p.onOpenRepoMemory?.();}}
-            class={'shrink-0 flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
-            classList={{
-              'bg-warning/10 border-warning/30 hover:bg-warning/15':pendingMem()>0,
-              'bg-secondary/80 border-border/70 hover:bg-muted':pendingMem()===0
-            }}
-            activeStyle={pressScale()}
-            style={{minHeight:pillMinH,...pressTransition()}}>
-            <Glyph name="skill" size={12} tone={pendingMem()>0?'warning':'muted'}/>
-            <Text class={pendingMem()>0?'text-warning':'text-foreground/90'}
-              style={{...typeScale.caption,fontWeight:500}}>
-              仓库记忆
-            </Text>
-            <If when={pendingMem()>0}>
-              <View testID="board-pending-memory-badge" class="px-1 rounded bg-warning/20">
-                <Text class={`${typeClass.micro} font-semibold text-warning`} style={tabular}>
-                  {String(pendingMem())}
-                </Text>
-              </View>
-            </If>
-          </Button>;
-        })()}
+        <Button testID="board-open-repo-memory"
+          accessibilityLabel={pendingMem()>0?`仓库记忆（${pendingMem()} 条待审核）`:'仓库记忆'}
+          hitSlop={pillHitSlop}
+          onPress={()=>{hapticSelection();p.onOpenRepoMemory?.();}}
+          class={'shrink-0 flex-row items-center gap-1 px-2 rounded-lg border '+focusRingClass}
+          classList={{
+            'bg-warning/10 border-warning/30 hover:bg-warning/15':pendingMem()>0,
+            'bg-secondary/80 border-border/70 hover:bg-muted':pendingMem()===0
+          }}
+          activeStyle={pressScale()}
+          style={{minHeight:pillMinH,...pressTransition()}}>
+          <Glyph name="skill" size={12} tone={pendingMem()>0?'warning':'muted'}/>
+          <Text class={pendingMem()>0?'text-warning':'text-foreground/90'}
+            style={{...typeScale.caption,fontWeight:500}}>
+            仓库记忆
+          </Text>
+          <If when={pendingMem()>0}>
+            <View testID="board-pending-memory-badge" class="px-1 rounded bg-warning/20">
+              <Text class={`${typeClass.micro} font-semibold text-warning`} style={tabular}>
+                {String(pendingMem())}
+              </Text>
+            </View>
+          </If>
+        </Button>
       </If>
     </View>
   </View>;

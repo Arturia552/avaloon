@@ -13,7 +13,7 @@ import {
 } from '../store/mediaPlayback';
 import {isInlineImageDataUrl,isRelativePathLike} from '../markdownLinks';
 import {releasePreviewUrl} from '../../shared/chat';
-import {Action,AppDialog,Glyph,IconButton,Spinner,StatusHint,captionClass,chatType,color,createDelayedReveal,createRetainedValue,dialogStyles,focusRingClass,layoutSpace,mobileTouchSize,motion,pressScale,pressTransition,space,spring,tabular,typeClass,typeScale,withAlpha} from '../../shared/ui';
+import {Action,AppDialog,Glyph,IconButton,Spinner,StatusHint,captionClass,chatType,color,createDelayedReveal,createRetainedValue,dialogStyles,focusRingClass,layoutSpace,mobileControlMetrics,mobileTouchSize,motion,pressScale,pressTransition,space,spring,tabular,typeClass,typeScale,withAlpha} from '../../shared/ui';
 
 export type {OpenPreviewFn,PreviewImage,PreviewItemKind,PreviewRequest};
 
@@ -1075,7 +1075,7 @@ function MobileImagePreviewDialog(p:{
                   class={'items-center justify-center px-3 rounded-full '+focusRingClass}
                   activeStyle={pressScale()}
                   style={{
-                    minHeight:Math.min(touchButtonSize(),36),
+                    minHeight:mobileControlMetrics.md.minHeight,
                     backgroundColor:color.mediaOverlayControl,
                     ...pressTransition()
                   }}>

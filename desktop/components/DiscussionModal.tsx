@@ -5,7 +5,7 @@ import type {DiscussionRound,RepoStore} from '../store/repoStore';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {
   Action,APP_SHEET_DETENTS,AppDialog,AppScroll,AppSheet,AppSheetHeader,AppTab,AppTabs,Glyph,IconButton,Spinner,StatusDot,
-  chatType,createRetainedValue,dialogStyles,discussionBadgeSurface,discussionInsetSurface,focusRingClass,hapticNotify,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,pushToast,spring,tabular,typeClass,
+  chatType,createRetainedValue,dialogStyles,discussionBadgeSurface,discussionInsetSurface,focusRingClass,hapticNotify,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,pushToast,spring,tabular,typeClass,
   scaledLineHeight,type SemanticTone
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
@@ -107,9 +107,10 @@ export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>
 
   const dialogLabel=()=>retained.value()?.mode==='summary'?'讨论摘要':'本轮问题';
   const closeLabel=(mode:DiscussionModalMode)=>mode==='summary'?'关闭讨论摘要':'关闭讨论详情';
+  const sheetCircleSize=mobileControlMetrics.md.minHeight;
   const sheetCircleHitSlop=()=>{
     const target=mobileTouchSize()??44;
-    return Math.max(4,Math.ceil((target-36)/2));
+    return Math.max(4,Math.ceil((target-sheetCircleSize)/2));
   };
   function selectTab(next:'summary'|'confirmed'){
     hapticSelection();
@@ -232,7 +233,7 @@ export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>
                   class={`items-center justify-center rounded-full disabled:opacity-40 ${focusRingClass}`}
                   activeStyle={copying() || !canCopy()?undefined:pressScale(true)}
                   style={{
-                    width:36,height:36,
+                    width:sheetCircleSize,height:sheetCircleSize,
                     ...mobileSheetActionSurface(),
                     ...pressTransition(true)
                   }}>

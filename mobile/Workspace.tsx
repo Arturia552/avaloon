@@ -1,11 +1,11 @@
-import {batch,cleanup,computed,effect,lifecycle,linkedSignal,network,safeArea,signal,Storage,Text,untracked,View,type JSX} from 'nsh';
+import {batch,cleanup,computed,effect,keyboardFrame,lifecycle,linkedSignal,network,safeArea,signal,Storage,Text,untracked,View,type JSX} from 'nsh';
 import type {createApkUpdate} from './apkUpdate';
 import {WorkbenchApp,type WorkbenchNavigation} from '../desktop/WorkbenchApp';
 import type {MobileSidebarSearch} from '../desktop/components/RepoSidebar';
 import {canonicalAttachmentPath,createRepoStore,isRequirementActive,isTaskActive,type RepoSnapshot,type Requirement,type TaskRow} from '../desktop/store/repoStore';
 import {
   Action,IconButton,StatusDot,confirmAlert,hapticNotify,hapticSelection,layoutSpace,
-  mobileFloatingHeaderOffset,mobileMinimalCardSurface,pushToast,space,typeClass
+  mobileFloatingHeaderOffset,mobileMinimalCardSurface,pushToast,space,textScale,typeClass
 } from '../shared/ui';
 import {codedError,formatAccessError,isAbortError,type RequestFn,type RequestOptions} from '../shared/request';
 import {getNativeTerminalClientEngine} from '../shared/nativeEngines';
@@ -844,10 +844,7 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
       return;
     }
     const seq=++peerFetchSeq;
-    batch(()=>{
-      peersLoading.set(true);
-      peersError.set('');
-    });
+    peersLoading.set(true);
     try{
       const root=untracked(repo.activeRepo);
       const raw=await request<unknown>('/peers/overview',root?{root}:{},{signal:lifetime.signal});
@@ -913,6 +910,7 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
 
   function openHandoff(mode:HandoffSheetMode='handoff'){
     hapticSelection();
+    if(keyboardFrame().height>0)repo.blurComposer();
     batch(()=>{handoffMode.set(mode);handoffOpen.set(true);});
   }
 
@@ -1020,24 +1018,27 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
           pointerEvents:'box-none'
         }}>
         <View accessibilityLiveRegion="polite"
-          class={`${layoutSpace.rowPad} ${layoutSpace.inlineGap}`}
+          class={`flex-row flex-wrap items-center justify-end ${layoutSpace.rowPad} ${layoutSpace.inlineGap}`}
           style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
-          <View class={`flex-row items-start ${layoutSpace.inlineGap}`}>
+          <View class={`flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:Math.round(168*textScale())}}>
             <View class="pt-1" style={{flexShrink:0}}><StatusDot tone="danger"/></View>
             <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
               <Text class={`${typeClass.label} text-destructive`} style={{minWidth:0}}>
-                {formatHandoffErrorTitle(err())}
+                {formatHandoffErrorTitle({mode:err().mode})}
               </Text>
+              <If when={err().targetName}>{name=>
+                <Text class={`${typeClass.caption} text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{name()}</Text>
+              }</If>
               <Text class={`${typeClass.caption} text-foreground`} style={{minWidth:0,numberOfLines:3,textOverflow:'ellipsis'}}>
                 {err().message}
               </Text>
             </View>
-            <IconButton size="sm" touch icon="close" label="关闭跨机失败提示" onPress={dismissHandoffError}/>
           </View>
-          <View class={`flex-row flex-wrap items-center justify-end ${layoutSpace.inlineGap}`}>
-            <Action size="md" touch variant="secondary" shape="card"
+          <View class={`flex-row flex-wrap items-center justify-end ${layoutSpace.cardGap}`} style={{maxWidth:'100%'}}>
+            <Action size="md" touch centered variant="secondary" shape="card"
               label="重新打开跨机面板"
               onPress={()=>openHandoff(err().mode)}/>
+            <IconButton size="md" touch icon="close" label="关闭跨机失败提示" onPress={dismissHandoffError}/>
           </View>
         </View>
       </View>}

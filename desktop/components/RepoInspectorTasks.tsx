@@ -1575,7 +1575,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
 
   return <View class="flex-1" style={{minHeight:0,...(reduceMotion()?{}:{opacity:detailOpacity,transform:[{translateX:detailShift}]})}}>
     <If when={p.docked}>
-      <View class={`flex-row flex-wrap items-center justify-between gap-2 ${layoutSpace.rowPad} bg-sidebar/40 border-b border-border/60`} style={{minHeight:38}}>
+      <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 bg-sidebar/40 border-b border-border/60" style={{minHeight:38}}>
         <View style={{marginLeft:-space.sm,flexShrink:0,maxWidth:'100%'}}>
           <Action variant="ghost" size="sm" compact leadingIcon="back"
             initialFocus={platform.desktop} label={inspectorBackLabel(r)} onPress={r.stepBackInspector}/>
@@ -1985,18 +1985,10 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                   </View>
 
                   <If when={cmdFilter()==='all' && operationWindow().truncated}>
-                    <Button testID="task-operations-show-more" expanded={operationReading().showAll}
-                      accessibilityLabel={showMoreLabel()}
-                      class={'flex-row items-center justify-center gap-1 px-3 py-1 '+(platform.desktop
-                        ?'rounded-md bg-secondary/60 hover:bg-muted/80 active:bg-accent/70 '
-                        :'rounded-lg border border-border/60 bg-background/50 hover:bg-muted/70 active:bg-accent/70 ')+focusRingClass}
-                      activeStyle={pressScale()}
-                      style={{minHeight:mobileTouchSize()??28,...pressTransition()}}
-                      onPress={()=>{hapticImpact('light');saveOperationReading({showAll:!operationReading().showAll});}}>
-                      <Text class={`${typeClass.caption} font-medium text-muted-foreground`} style={{...tabular,minWidth:0,flexShrink:1}}>
-                        {showMoreLabel()}
-                      </Text>
-                    </Button>
+                    <Action testID="task-operations-show-more" expanded={operationReading().showAll}
+                      variant={r.mobile?'ghost':'chip'} size={r.mobile?'lg':'sm'} compact={!r.mobile} touch={r.mobile}
+                      fullWidth tabular label={showMoreLabel()}
+                      onPress={()=>{hapticImpact('light');saveOperationReading({showAll:!operationReading().showAll});}}/>
                     <If when={operationReading().showAll}>
                       <View class="gap-1" style={{minWidth:0}}>
                         <Each of={operationSummary().allEntries.slice(operationWindow().entries.length)} key={entry=>entry.key}>{entry=>operationRow(entry)}</Each>

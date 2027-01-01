@@ -793,7 +793,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
             </View>
           </If>
           <If when={!!visible() || (isRunning() && hasDiffContent())}>
-            <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+            <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
               <If when={!!visible()} else={<View/>}>
                 <View class="shrink-0">
                   <AppSwitch compact accessibilityLabel="忽略空白差异" checked={ignoreWhitespace()} disabled={referencing()!==null}
@@ -804,7 +804,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
               </If>
               <View class="shrink-0 flex-row items-center gap-1">
                 <If when={isRunning() && hasDiffContent()}>
-                  <IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="refresh" label="刷新改动"
+                  <IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} icon="refresh" label="刷新改动"
                     busy={request.loading()} onPress={()=>refreshTick.set(refreshTick()+1)}/>
                 </If>
                 <If when={!!visible()}>
@@ -818,8 +818,8 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
           </If>
         </View>
       }>
-        <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-          <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+        <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+          <View class="flex-row items-center gap-2" style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:240}}>
             <If when={showSourceSwitcher()}>
               <AppSelect compact accessibilityLabel="切换改动来源" items={sourceItems()} value={activeSourceValue()} minWidth={248} maxWidth={340}
                 class="overflow-hidden border-transparent bg-secondary/75 hover:bg-muted"
@@ -849,7 +849,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
             </If>
           </View>
           <If when={!!visible() || (isRunning() && hasDiffContent())}>
-            <View class="shrink-0 flex-row items-center gap-2">
+            <View class="flex-row flex-wrap items-center justify-end gap-2" style={{maxWidth:'100%'}}>
               <If when={!!visible()}>
                 <View class="shrink-0 flex-row items-center gap-3">
                   <If when={canSplitLayout()}>
@@ -1008,7 +1008,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                 const parts=cachedPathParts(f.path);
                 const touchHeight=r.mobile?(mobileTouchSize()??44):undefined;
                 return <View class="flex-1 flex-row items-center justify-between gap-2 px-3 bg-sidebar/55 border-b border-border/70"
-                  style={{minHeight:touchHeight??28,paddingVertical:space.xs,minWidth:0}}>
+                  style={{minHeight:touchHeight??28,minWidth:0}}>
                   <Button accessibilityLabel={(f.collapsed?'展开':'折叠')+'文件 '+f.path} expanded={!f.collapsed} onPress={()=>view()?.toggleFile(f.path)}
                     class={'flex-1 flex-row items-center gap-2 px-1 -mx-1 rounded-md hover:bg-muted/60 active:bg-accent/70 '+focusRingClass}
                     activeStyle={pressScale()}
@@ -1036,7 +1036,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                 </View>;
               }}
               renderHunkActions={h=><ReferenceDrag hunk={h}>
-                <IconButton round elevated={!r.mobile} size="sm" compact={!r.mobile} touch={r.mobile} icon="quote" iconSize={13} tone="default"
+                <IconButton round elevated={!r.mobile} size={r.mobile?'lg':'sm'} compact={!r.mobile} touch={r.mobile} icon="quote" iconSize={13} tone="default"
                   disabled={referencing()!==null} busy={referencing()===h.index}
                   label="引用此修改块" hint={p.compact?'引用到输入框':'点击引用或拖到输入框'}
                   onPress={()=>void reference(h)}/>
@@ -1085,7 +1085,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                       busyLabel="正在引用所选行"
                       onPress={()=>void reference()}/>
                   </ReferenceDrag>
-                  <IconButton size="sm" touch={r.mobile} icon="close"
+                  <IconButton size={r.mobile?'md':'sm'} touch={r.mobile} icon="close"
                     label="清除选择"
                     disabled={referencing()!==null}
                     onPress={()=>{view()?.setSelectedLines(null);selection.set(null);}}/>

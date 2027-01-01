@@ -175,7 +175,7 @@ export function MessageCanvasCards(p:{
   onOpenCanvasStage?:(canvasId:string)=>void;
 }){
   return <If when={p.canvases.length>0}>
-    <View testID="message-canvas-cards" class="self-stretch gap-2 pt-1" style={{minWidth:0}}>
+    <View testID="message-canvas-cards" class="self-stretch gap-2" style={{minWidth:0}}>
       <Each of={p.canvases} key={c=>c.id}>
         {item=>{
           const stageActive=()=>!!p.activeStageCanvasId && p.activeStageCanvasId===item().id;
@@ -184,8 +184,8 @@ export function MessageCanvasCards(p:{
           const hasStage=()=>!!p.onOpenCanvasStage;
           return <View testID={'message-canvas-card-'+item().slug}
             class={p.mobile
-              ? 'flex-row items-center gap-2 px-3 py-2'
-              : 'flex-row items-center gap-2 px-3 py-2 rounded-[10px] bg-card border border-border'}
+              ? 'flex-row flex-wrap items-center gap-2 px-3 py-2'
+              : 'flex-row flex-wrap items-center gap-2 px-3 py-2 rounded-[10px] bg-card border border-border'}
             style={{
               minWidth:0,
               ...(p.mobile
@@ -195,7 +195,7 @@ export function MessageCanvasCards(p:{
             <View class="shrink-0">
               <Glyph name={canvasKindIcon(item().kind)} size={15} selected={active()} tone={active()?'default':'muted'} animate={false}/>
             </View>
-            <View class="flex-1 gap-1" style={{minWidth:0}}>
+            <View class="gap-1" style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:96}}>
               <Text class={`${typeClass.label} font-semibold text-foreground`}
                 style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {item().title}
@@ -212,11 +212,11 @@ export function MessageCanvasCards(p:{
                 </If>
               </View>
             </View>
-            <View class="shrink-0 flex-row items-center gap-1">
-              <Action size={p.mobile?'md':'sm'} compact={!p.mobile} touch={p.mobile}
+            <View class="flex-row flex-wrap items-center justify-end gap-1" style={{maxWidth:'100%',marginLeft:'auto'}}>
+              <Action size={p.mobile?'md':'sm'} compact={!p.mobile} centered touch={p.mobile}
                 variant={(hasStage()?stageActive():inspectorActive())?'tonal':'secondary'}
                 leadingIcon={hasStage()?'expand':'panelRight'}
-                label={(hasStage()?stageActive():inspectorActive())?'查看中':'打开画布'}
+                label={(hasStage()?stageActive():inspectorActive())?'正在查看':'打开画布'}
                 onPress={()=>{
                   hapticSelection();
                   if(p.onOpenCanvasStage)p.onOpenCanvasStage(item().id);
@@ -1140,14 +1140,14 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
     return <View class="shrink-0 flex-row items-center gap-1"
       classList={{'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100':!keepActionsVisible()}}
       style={{
-        minHeight:mobileTouchSize()??24,
+        minHeight:mobileTouchSize(),
         ...(reduceMotion()?{}:{transitionProperty:'opacity',transitionDuration:motion.instant,transitionTimingFunction:easeOutCurve})}}>
       <View style={reduceMotion()?undefined:{transform:[{scale:copyPop}]}}>
         <CompactIconButton wide={p.wide} icon={copied()?'check':'copy'} busy={copying()} label={copying()?'正在复制':copied()?'已复制':'复制内容'}
-          tone={copied() && !copying()?'success':'muted'} text={copied() && !copying()?'已复制':undefined} onPress={copyBody}/>
+          tone={copied() && !copying()?'success':'muted'} onPress={copyBody}/>
       </View>
       <If when={!!p.onReuse}>
-        <IconButton size="sm" compact={!touchAction()} touch={touchAction()} disabled={reuseDisabled()}
+        <IconButton size={touchAction()?'md':'sm'} compact={!touchAction()} touch={touchAction()} disabled={reuseDisabled()}
           icon="reuse" label="放入输入框编辑" hint="填入草稿" onPress={pressReuse}/>
       </If>
     </View>;
@@ -1301,9 +1301,9 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
                   </View>
                 </View>
               }>
-              <View testID={tid('message-bubble-menu')} class="flex-row items-center gap-1">
+              <View testID={tid('message-bubble-menu')} class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
                 <If when={!!p.body || !p.onReuse}>
-                  <Action variant="ghost" touch size="md"
+                  <Action variant="ghost" centered touch size="md"
                     leadingIcon={copied()?'check':'copy'}
                     selected={copied() && !copying()}
                     busy={copying()} busyLabel="正在复制"
@@ -1312,17 +1312,12 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
                     onPress={selectBubbleCopy}/>
                 </If>
                 <If when={!!p.onReuse}>
-                  <>
-                    <If when={!!p.body}>
-                      <View accessible={false} class="bg-border/75" style={{width:1,height:16}}/>
-                    </If>
-                    <Action variant="ghost" touch size="md"
-                      disabled={reuseDisabled()}
-                      leadingIcon="reuse"
-                      label="填入草稿"
-                      hint="放入输入框编辑"
-                      onPress={selectBubbleReuse}/>
-                  </>
+                  <Action variant="ghost" centered touch size="md"
+                    disabled={reuseDisabled()}
+                    leadingIcon="reuse"
+                    label="填入草稿"
+                    hint="放入输入框编辑"
+                    onPress={selectBubbleReuse}/>
                 </If>
               </View>
             </AppPopover>
@@ -1335,7 +1330,7 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
         </View>
       </If>
       <If when={!p.mobile || !!p.body || !!p.onReuse || !!p.meta || !!p.time || !!p.footerEnd}>
-        <View testID={tid('message-outgoing-footer')} class="flex-row flex-wrap items-center justify-end gap-2" style={{maxWidth:'100%',minWidth:0,minHeight:p.mobile?16:24}}>
+        <View testID={tid('message-outgoing-footer')} class="flex-row flex-wrap items-center justify-end gap-2" style={{maxWidth:'100%',minWidth:0}}>
           <If when={!p.mobile} else={
             <If when={!!p.body || !!p.onReuse}>
               <CompactIconButton wide={false} icon="more" label="消息操作" hint="复制或填入草稿"

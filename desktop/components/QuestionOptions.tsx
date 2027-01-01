@@ -2,7 +2,7 @@ import {Animated,createAnimatedValue,effect,platform,reduceMotion,Text,untracked
 import {Button} from 'nsh/base';
 import {
   AppCheckbox,Glyph,Radio,RadioGroup,StatusDot,
-  captionClass,discussionPillActiveSurface,discussionPillHoverSurface,discussionPillSurface,focusRingClass,hapticSelection,layoutSpace,mobileTouchSize,pressScale,pressTransition,space,spring,typeClass,typeScale,
+  captionClass,controlMetrics,discussionPillActiveSurface,discussionPillHoverSurface,discussionPillSurface,focusRingClass,hapticSelection,layoutSpace,mobileControlMetrics,mobileTouchSize,pressScale,pressTransition,space,spring,typeClass,typeScale,
   scaledLineHeight,type SemanticTone
 } from '../../shared/ui';
 import {recommendationForOption,type ChoiceQuestion} from '../../shared/chat';
@@ -37,7 +37,7 @@ export function DiscussionSummary(p:{id?:string;round:DiscussionRound;current:bo
   const detailMode=():'summary'|'question'=>hasSummary()?'summary':'question';
   const actionLabel=()=>(hasSummary()?'查看摘要 · ':'查看详情 · ')+title();
   const compact=()=>!!p.compact || !platform.desktop;
-  const height=()=>compact()?26:22;
+  const height=()=>platform.desktop?controlMetrics.sm.minHeight:mobileControlMetrics.md.minHeight;
   const hitSlop=()=>{
     const touch=mobileTouchSize();
     if(!touch)return 4;
@@ -136,7 +136,7 @@ export function QuestionOptions(p:{compact?:boolean;question:()=>ChoiceQuestion;
             align={isMobile?'center':'start'} compact={isMobile} touch={isMobile}
             onChange={()=>p.toggle(idx())}
             class={optionClass()}
-            style={platform.desktop?{minHeight:38}:undefined}>
+            style={platform.desktop?{minHeight:controlMetrics.lg.minHeight}:undefined}>
             {optionText(opt,idx,checked)}
           </AppCheckbox>;
         }}
@@ -168,7 +168,7 @@ export function QuestionOptions(p:{compact?:boolean;question:()=>ChoiceQuestion;
             onChange={e=>{if(e.checked){hapticSelection();p.toggle(idx());}}}
             class={optionClass()}
             activeStyle={p.disabled()?undefined:pressScale()}
-            style={{minHeight:platform.desktop?38:(mobileTouchSize()??44),...pressTransition()}}>
+            style={{minHeight:mobileTouchSize()??controlMetrics.lg.minHeight,...pressTransition()}}>
             <View style={{height:isMobile?undefined:scaledLineHeight(typeScale.label),justifyContent:'center',flexShrink:0}}>
               <View class={isMobile?'w-[18px] h-[18px] rounded-full items-center justify-center':'w-4 h-4 rounded-full items-center justify-center'}
                 classList={{'border-primary':checked(),'border-muted-foreground':!checked()}}

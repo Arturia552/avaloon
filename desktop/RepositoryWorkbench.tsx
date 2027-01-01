@@ -686,7 +686,7 @@ export function RepositoryWorkbench(p:{
     }}
       placement="bottom" align="end" offset={space.xs} margin={margin} surface="glass" width={width()} padding={0}
       popupStyle={{borderRadius:mobileIslandSize()/2,transformOrigin:'100% 0%'}}
-      trigger={<Action variant="ghost" centered touch icon="more" label="更多" expanded={showMore() && moreOpen()}
+      trigger={<Action variant="ghost" size="lg" centered touch icon="more" label="更多" expanded={showMore() && moreOpen()}
         dot={mobileMoreDot()} dotTestID="mobile-header-more-dot"/>}>
       <AppScroll style={{minHeight:0,maxHeight:maxHeight(),flexShrink:1}}>
         <View testID="mobile-more-menu" class="p-2">
@@ -916,7 +916,7 @@ export function RepositoryWorkbench(p:{
               expanded={statusDetailOpen()}
               onPress={()=>statusDetailOpen.set(!statusDetailOpen())}/>
           </If>
-          <IconButton size="sm" compact={!r.mobile} touch={r.mobile} round icon="close" label="关闭提示" onPress={()=>r.setStatus('')}/>
+          <IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} round icon="close" label="关闭提示" onPress={()=>r.setStatus('')}/>
         </View>
       </View>
       <If when={statusDetailOpen() && statusSummary().hasDetail}>
@@ -1006,7 +1006,7 @@ export function RepositoryWorkbench(p:{
             <If when={!p.showRail()}>
               <View testID="mobile-header-nav-island" class="items-center justify-center rounded-full overflow-hidden"
                 style={{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
-                <Action variant="ghost" centered touch icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
+                <Action variant="ghost" size="lg" centered touch icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
               </View>
             </If>
 
@@ -1057,7 +1057,7 @@ export function RepositoryWorkbench(p:{
                   <View testID="mobile-header-actions-island" class="flex-row items-center rounded-full overflow-hidden"
                     style={{minHeight:mobileIslandSize(),minWidth:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
                     <If when={topbar.showMobileInspector()}>
-                      <Action variant="ghost" centered touch icon="panelRight" label="检查器"
+                      <Action variant="ghost" size="lg" centered touch icon="panelRight" label="检查器"
                         selected={!!visibleInspector()}
                         dot={inspectorAttentionDot()}
                         dotTestID="mobile-header-inspector-dot"
@@ -1076,7 +1076,7 @@ export function RepositoryWorkbench(p:{
             }>
               <View class="items-center justify-center rounded-full overflow-hidden"
                 style={{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
-                <Action variant="ghost" size="sm" centered touch icon="back" label="返回对话" hint="退出代码审查" onPress={r.closeWideDiff}/>
+                <Action variant="ghost" size="lg" centered touch icon="back" label="返回对话" hint="退出代码审查" onPress={r.closeWideDiff}/>
               </View>
             </If>
           </View>
@@ -1105,7 +1105,7 @@ export function RepositoryWorkbench(p:{
             }}>
             <View class="flex-row items-center gap-2" style={{flexGrow:1,flexShrink:1,flexBasis:272*textScale(),minWidth:0}}>
               <If when={!p.showRail()}>
-                <Action variant="ghost" centered icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
+                <IconButton size="md" icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
               </If>
               <View class="flex-1 justify-center" style={{minWidth:0}}>
                 <ToolbarTitle title={repo()?(req()?.goal || '新会话'):r.activeRepo()?repoBasename(r.activeRepo()):'仓库开发'}/>
@@ -1166,7 +1166,7 @@ export function RepositoryWorkbench(p:{
             <If when={isWideDiff()} else={
               <View class="flex-row flex-wrap items-center justify-end gap-2" style={{maxWidth:'100%'}}>
                 <If when={topbar.showMainViewSwitch()}>
-                  <View class="shrink-0">
+                  <View style={{minWidth:0,maxWidth:'100%'}}>
                     <MotionScope active={baseMotionActive}><MainViewSwitcher/></MotionScope>
                   </View>
                 </If>

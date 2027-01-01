@@ -1148,7 +1148,7 @@ export function WorkbenchApp(p:{
 
   const settingsContent=(dialog=false,inSheet=false)=>{
     const mobileSheet=inSheet && mobile;
-    const navStyle=dialog?{minHeight:36,justifyContent:'flex-start' as const,gap:space.sm,borderRadius:radius.md}:undefined;
+    const navStyle=dialog?{minHeight:dialogStyles.control.minHeight,justifyContent:'flex-start' as const,gap:space.sm,borderRadius:radius.md}:undefined;
     const categories=()=><>
       <AppTab label={shortSettingsTabs()?'环境':'运行环境'} selected={displayTab()==='runtime'}
         accessibilityLabel={['运行环境',updateStatusDot()?.label].filter(Boolean).join('，')}

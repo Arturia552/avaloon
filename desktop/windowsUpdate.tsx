@@ -4,7 +4,7 @@ import {getNativeTextEngine} from '../shared/nativeEngines';
 import {formatAccessError,type RequestFn} from '../shared/request';
 import {
   Action,AppPopover,AppProgress,AppScroll,Collapsible,Glyph,Spinner,StatusDot,TextView,
-  captionClass,chatType,color,confirmAlert,easeOutCurve,focusRingClass,headingClass,
+  captionClass,chatType,color,confirmAlert,controlMetrics,easeOutCurve,focusRingClass,headingClass,
   layoutSpace,mono,motion,pressScale,pressTransition,pushToast,radius,scaledLineHeight,space,spring,tabular,typeClass,typeScale,
   type SemanticTone,type StatusDotProps,type TextViewStyles
 } from '../shared/ui';
@@ -531,7 +531,7 @@ export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetail
       margin={space.md}
       padding={0}
       width={popoverWidth()}
-      style={{flexShrink:0}}
+      style={{minWidth:0,flexShrink:1}}
       popupStyle={{maxWidth:'100%'}}
       trigger={
         <Button
@@ -542,11 +542,12 @@ export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetail
           hasPopup
           busy={busy()}
           disabled={disabled()}
-          class={'flex-row items-center justify-center gap-2 px-3 py-1 rounded-full border border-action-soft-foreground/20 bg-action-soft hover:bg-action-soft-hover active:bg-action-soft-active aria-expanded:bg-action-soft-active disabled:opacity-65 '+focusRingClass}
+          class={'flex-row items-center justify-center gap-1 rounded-full border border-action-soft-foreground/20 bg-action-soft hover:bg-action-soft-hover active:bg-action-soft-active aria-expanded:bg-action-soft-active disabled:opacity-65 '+focusRingClass}
           activeStyle={disabled()?undefined:pressScale(true)}
           style={{
-            minHeight:24,
-            flexShrink:0,
+            minHeight:controlMetrics.sm.minHeight,
+            paddingHorizontal:controlMetrics.sm.padX,
+            minWidth:0,maxWidth:'100%',flexShrink:1,
             opacity:isFocused() || open()?1:0.72,
             ...(reduceMotion()?{}:{
               ...pressTransition(true),
@@ -558,18 +559,16 @@ export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetail
               <Spinner size={12} tone="action-soft"/>
             </If>
           </View>
-          <Text class={`${typeClass.micro} font-semibold text-action-soft-foreground`} style={{...tabular,numberOfLines:1}}>
-            {busy()?'正在更新...':'更新到 v'+rel().version}
+          <Text class={`${typeClass.micro} font-semibold text-action-soft-foreground`} style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+            {(busy()?'更新中 v':'更新到 v')+rel().version}
           </Text>
-          <If when={!busy()}>
-            <View accessible={false} style={{
-              flexShrink:0,
-              transform:[{rotate:open()?'180deg':'0deg'}],
-              ...(reduceMotion()?{}:{transitionProperty:'transform',transitionDuration:motion.instant,transitionTimingFunction:easeOutCurve})
-            }}>
-              <Glyph name="chevronDown" size={11} tone="action-soft" strokeWidth={2.2}/>
-            </View>
-          </If>
+          <View accessible={false} style={{
+            flexShrink:0,visibility:busy()?'hidden':'visible',
+            transform:[{rotate:open()?'180deg':'0deg'}],
+            ...(reduceMotion()?{}:{transitionProperty:'transform',transitionDuration:motion.instant,transitionTimingFunction:easeOutCurve})
+          }}>
+            <Glyph name="chevronDown" size={11} tone="action-soft" strokeWidth={2.2}/>
+          </View>
         </Button>
       }>
       <View testID="windows-update-popover" class={`${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}>

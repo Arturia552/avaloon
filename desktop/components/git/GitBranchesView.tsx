@@ -451,8 +451,8 @@ export function GitBranchesView(p:{
                 return <View testID={'git-local-branch-'+branch().name}
                   class={rowCls()}
                   style={{minWidth:0,minHeight:touchMinH(),...rowStyle()}}>
-                  <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
-                    <View class={`flex-1 flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+                  <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+                    <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:120}}>
                       <If when={branch().isCurrent}>
                         <StatusDot tone="primary"/>
                       </If>
@@ -480,7 +480,7 @@ export function GitBranchesView(p:{
                           busy={checkoutBusy()} busyLabel="切换中"
                           onPress={()=>checkoutLocal(branch())}/>
                       </If>
-                      <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="trash" danger
+                      <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="trash" danger
                         label={'删除分支 '+branch().name}
                         hint={branch().canDelete?'删除分支 (-d)':(branch().deleteBlockedReason??'不可删除此分支')}
                         disabled={!branch().canDelete || writeBlocked()}

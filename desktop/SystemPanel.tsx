@@ -705,7 +705,7 @@ export function SystemPanel(p:SystemProps){
         <View class={sectionHeaderClass}>
           <Text role="header" accessibilityLevel={3} class={headingClass}>代理引擎</Text>
           <If when={quotaEnabled() && !p.offline}>
-            <View class="flex-row flex-wrap items-center gap-2">
+            <View class="flex-row flex-wrap items-center gap-2" style={{maxWidth:'100%'}}>
               <If when={quotaUpdated()}>
                 {text=><Text class={captionClass} style={{...description,...tabular}}>{text()}</Text>}
               </If>
@@ -866,7 +866,7 @@ export function SystemPanel(p:SystemProps){
                   </Text>
                 </View>
                 <View class="gap-2 pt-3 border-t border-border/60">
-                  <View class="flex-row items-center justify-between gap-2">
+                  <View class="flex-row flex-wrap items-center justify-between gap-2">
                     <Text class={captionClass} style={{...description,flexShrink:0}}>数据目录</Text>
                     <View style={{flexShrink:0}}>
                       <Action variant="ghost" size={p.remote?'md':'sm'} leadingIcon="copy" centered touch={p.remote}

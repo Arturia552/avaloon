@@ -2,7 +2,7 @@ import {computed,effect,keyboardFrame,linkedSignal,reduceMotion,Text,untracked,V
 import {Button} from 'nsh/base';
 import {
   Action,AppScroll,Glyph,IconButton,Spinner,StatusDot,
-  captionClass,color,focusRingClass,hapticImpact,hapticSelection,mobileMinimalCardSurface,mobileTouchSize,
+  captionClass,color,controlMetrics,focusRingClass,hapticImpact,hapticSelection,mobileMinimalCardSurface,mobileTouchSize,
   pressScale,pressTransition,radius,softShadow,space,springLayout,tabular,typeClass
 } from '../../shared/ui';
 import {getMessageAttachments,getTaskSpec,type QueuedNativeMessage,type RepoStore} from '../store/repoStore';
@@ -16,13 +16,6 @@ export function summarizeQueuedMessage(item:Pick<QueuedNativeMessage,'content'|'
   if(single)return single;
   const count=queuedAttachmentCount(item);
   return count>0?'仅附件消息':'待发送消息';
-}
-
-function queueTouchHitSlop(visualHeight:number,horizontal=2){
-  const target=mobileTouchSize();
-  if(!target)return undefined;
-  const y=Math.max(0,Math.ceil((target-visualHeight)/2));
-  return y>0 || horizontal>0?{top:y,bottom:y,left:horizontal,right:horizontal}:undefined;
 }
 
 export function NativeQueueTray(p:{
@@ -80,7 +73,8 @@ export function NativeQueueTray(p:{
   const firstPreview=()=>items().length?summarizeQueuedMessage(items()[0]):'';
   const actionsDisabled=computed(()=>r.readOnly() || r.disconnected() || r.busy());
 
-  const headerHeight=()=>r.mobile?34:30;
+  const touchSize=mobileTouchSize()??44;
+  const actionHeight=r.mobile?touchSize:controlMetrics.sm.minHeight+2*space.xs;
 
   function toggleExpanded(){
     hapticSelection();
@@ -108,12 +102,7 @@ export function NativeQueueTray(p:{
 
     return <View testID={'native-queue-item-'+item().id}
       class="flex-row items-center gap-2 border-t border-border/55"
-      style={{
-        minWidth:0,
-        minHeight:r.mobile?44:34,
-        paddingHorizontal:r.mobile?space.md:space.sm,
-        paddingVertical:r.mobile?space.sm:space.xs
-      }}>
+      style={{minWidth:0,paddingHorizontal:r.mobile?space.md:space.sm}}>
       <View class="shrink-0 items-center justify-center rounded-full bg-secondary/90"
         style={{minWidth:18,height:18,paddingHorizontal:4}}>
         <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={tabular}>
@@ -152,7 +141,7 @@ export function NativeQueueTray(p:{
         </If>
       </View>
       <If when={isPending()} else={
-        <View class={`shrink-0 flex-row items-center ${r.mobile?'gap-2':'gap-1'}`}>
+        <View class={`shrink-0 flex-row items-center ${r.mobile?'gap-2':'gap-1'}`} style={{minHeight:actionHeight}}>
           <Action testID={'native-queue-promote-'+item().id}
             size={r.mobile?'md':'sm'}
             compact={!r.mobile}
@@ -170,7 +159,7 @@ export function NativeQueueTray(p:{
               void r.promoteQueuedMessage(item().id);
             }}/>
           <IconButton testID={'native-queue-recall-'+item().id}
-            size="sm"
+            size={r.mobile?'md':'sm'}
             compact={!r.mobile}
             touch={r.mobile}
             icon="edit"
@@ -185,7 +174,7 @@ export function NativeQueueTray(p:{
               void r.recallQueuedMessage(item().id);
             }}/>
           <IconButton testID={'native-queue-delete-'+item().id}
-            size="sm"
+            size={r.mobile?'md':'sm'}
             compact={!r.mobile}
             touch={r.mobile}
             danger
@@ -202,7 +191,8 @@ export function NativeQueueTray(p:{
             }}/>
         </View>
       }>
-        <View testID={'native-queue-pending-'+item().id} accessibilityLiveRegion="polite" class="shrink-0 flex-row items-center gap-1 px-1">
+        <View testID={'native-queue-pending-'+item().id} accessibilityLiveRegion="polite"
+          class="shrink-0 flex-row items-center gap-1 px-1" style={{minHeight:actionHeight}}>
           <Spinner size={12} tone="muted"/>
           <Text class={captionClass}>入队中</Text>
         </View>
@@ -240,13 +230,12 @@ export function NativeQueueTray(p:{
         expanded={expanded()}
         accessibilityLabel={headerTitle()+'，'+headerStateText()}
         accessibilityHint={expanded()?'收期待发送队列':'展开待发送队列'}
-        hitSlop={queueTouchHitSlop(headerHeight(),0)}
         onPress={toggleExpanded}
         class={'flex-row items-center gap-2 hover:bg-muted/45 active:bg-accent/50 '+focusRingClass}
         activeStyle={pressScale()}
         style={{
           minWidth:0,
-          minHeight:headerHeight(),
+          minHeight:r.mobile?touchSize:30,
           paddingHorizontal:r.mobile?space.md:space.sm,
           paddingVertical:space.xs,
           backgroundColor:isRunning()?'transparent':color.tintWarningSubtle,

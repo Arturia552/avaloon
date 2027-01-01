@@ -1091,7 +1091,7 @@ export function RepoSidebar(p:{
   }
 
   function AddRepoButton(){
-    return <IconButton size="md" icon="folderPlus" label="添加本地仓库" onPress={addLocalRepo}/>;
+    return <IconButton size={p.railCollapsed()?'lg':'md'} icon="folderPlus" label="添加本地仓库" onPress={addLocalRepo}/>;
   }
 
   function SettingsButton(){
@@ -1111,7 +1111,7 @@ export function RepoSidebar(p:{
     }>
       <Button accessibilityLabel={label()} tooltip={tooltip(hint())} selected={settingsActive()} onPress={p.onOpenSettings}
         class={`w-full flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-lg hover:bg-muted/85 active:bg-accent selected:bg-accent ${focusRingClass}`}
-        activeStyle={pressScale()} style={{minHeight:36,...pressTransition()}}>
+        activeStyle={pressScale()} style={{minHeight:desktopRowHeight,...pressTransition()}}>
         <Glyph name="settings" size={16} tone="muted"/>
         <Text class={`shrink-0 ${typeClass.label} text-foreground`}>设置</Text>
         <View class="flex-1 flex-row items-center justify-end gap-1" style={{minWidth:0}}>
@@ -1769,7 +1769,7 @@ export function RepoSidebar(p:{
       onFocusIn={()=>focused.set(true)} onFocusOut={()=>focused.set(false)}
       style={{
         minWidth:0,
-        minHeight:isMobile?mobileIslandSize():32,
+        minHeight:isMobile?mobileIslandSize():controlMetrics.md.minHeight,
         ...(isMobile?mobileGlassIslandSurface({elevated:focused()}):{})
       }}>
       <View class="shrink-0"><Glyph name="search" size={isMobile?16:14} tone="muted"/></View>
@@ -1780,7 +1780,7 @@ export function RepoSidebar(p:{
         <View class="shrink-0"><Spinner size={14} tone="muted"/></View>
       </If>
       <If when={!!filter()}>
-        <IconButton touch={isMobile} size="sm" icon="close" label="清空搜索" onPress={clearSearch}/>
+        <IconButton touch={isMobile} size={isMobile?'lg':'sm'} icon="close" label="清空搜索" onPress={clearSearch}/>
       </If>
     </View>;
   }
@@ -2181,7 +2181,7 @@ export function RepoSidebar(p:{
             <If when={p.compact()} else={
               <IconButton size="md" icon="search" label="搜索与命令" hint={paletteHint} onPress={p.onOpenSearch}/>
             }>
-              <Action size="sm" label="命令" variant="ghost" accessibilityLabel="搜索与命令" hint={paletteHint} onPress={p.onOpenSearch}/>
+              <Action size="md" centered label="命令" variant="ghost" accessibilityLabel="搜索与命令" hint={paletteHint} onPress={p.onOpenSearch}/>
             </If>
           </If>
           <AddRepoButton/>
@@ -2193,7 +2193,7 @@ export function RepoSidebar(p:{
         </>}>
           <>
             <SearchField/>
-            <Action size="sm" label="取消" accessibilityLabel="取消搜索" variant="ghost" onPress={closeSidebarSearch}/>
+            <Action size="md" centered label="取消" accessibilityLabel="取消搜索" variant="ghost" onPress={closeSidebarSearch}/>
           </>
         </If>
       </View>
@@ -2280,7 +2280,7 @@ export function RepoSidebar(p:{
         <Button accessibilityLabel={'展开仓库列表，'+context()} tooltip={tooltip(context())}
           selected={!!root()} onPress={()=>open(false)}
           class={'items-center justify-center rounded-lg hover:bg-muted active:bg-accent selected:bg-accent '+focusRingClass}
-          activeStyle={pressScale()} style={{width:'72%',minHeight:38,...pressTransition()}}>
+          activeStyle={pressScale()} style={{width:'72%',minHeight:controlMetrics.lg.minHeight,...pressTransition()}}>
           <Text class={typeClass.label+' font-semibold text-foreground'} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
             {Array.from(name()).slice(0,2).join('').toUpperCase()}
           </Text>
@@ -2288,7 +2288,7 @@ export function RepoSidebar(p:{
         <Button accessibilityLabel={'查看'+activityLabel()} tooltip={tooltip(activityLabel())}
           onPress={()=>open(true)}
           class={'flex-col items-center justify-center rounded-lg py-1 hover:bg-muted active:bg-accent '+focusRingClass}
-          activeStyle={pressScale()} style={{width:'84%',minHeight:38,...pressTransition()}}>
+          activeStyle={pressScale()} style={{width:'84%',minHeight:controlMetrics.lg.minHeight,...pressTransition()}}>
           <Text class={typeClass.label+' font-semibold text-foreground'} style={tabular}>
             {desktopActivity().total>99?'99+':String(desktopActivity().total)}
           </Text>

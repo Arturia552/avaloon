@@ -3,7 +3,7 @@ import {Button} from 'nsh/base';
 import {formatAccessError} from '../../shared/request';
 import {encodeBracketedPaste,encodeTerminalKey,TERMINAL_KEYS} from '../../shared/terminal';
 import {
-  AppScroll,codeFontFamily,confirmAlert,focusRingClass,hapticImpact,hapticSelection,mobileControlMetrics,mobileTouchSize,pressScale,pressTransition,radius,space,typeScale
+  AppScroll,codeFontFamily,confirmAlert,focusRingClass,hapticImpact,hapticSelection,mobileControlMetrics,mobileTouchSize,pressScale,pressTransition,radius,space,textScale,typeScale
 } from '../../shared/ui';
 
 export type StickyModifiers={
@@ -257,6 +257,7 @@ export interface TerminalKeyBarProps{
 
 const KEY_GAP=space.xs;
 const KEY_PADDING=space.sm;
+const keyWidth=()=>Math.ceil(((mobileTouchSize()??44)-KEY_GAP)*textScale());
 
 function terminalKeyBarTwoRows(width:number,height:number,target:number):boolean{
   const available=width-2*KEY_PADDING+KEY_GAP;
@@ -283,7 +284,7 @@ function KeyCap(p:KeyCapProps){
     selected={p.selected}
     disabled={p.disabled || p.busy}
     busy={p.busy}
-    hitSlop={{top:4,bottom:4,left:KEY_GAP/2,right:KEY_GAP/2}}
+    hitSlop={{top:space.xs,bottom:space.xs,left:KEY_GAP/2,right:KEY_GAP/2}}
     onPressDown={()=>p.selected!==undefined?hapticSelection():hapticImpact('light')}
     onPress={p.onPress}
     activeStyle={p.disabled || p.busy?undefined:pressScale(true)}
@@ -293,7 +294,7 @@ function KeyCap(p:KeyCapProps){
       'bg-card border-border active:bg-accent':!p.selected
     }}
     style={{
-      flexGrow:1,flexShrink:0,flexBasis:target-KEY_GAP,minHeight:target-8,
+      flexGrow:1,flexShrink:0,flexBasis:keyWidth(),minHeight:target-2*space.xs,
       borderRadius:radius.control,borderWidth:1,
       ...pressTransition(true)
     }}>
@@ -319,7 +320,7 @@ export function TerminalKeyBar(p:TerminalKeyBarProps){
     return terminalKeyBarTwoRows(
       (barWidth() || width)-insets.left-insets.right,
       height-insets.top-Math.max(insets.bottom,keyboardFrame().height),
-      target
+      keyWidth()+KEY_GAP
     );
   });
   const primaryKeys=()=><>
@@ -368,7 +369,7 @@ export function TerminalKeyBar(p:TerminalKeyBarProps){
           {primaryKeys()}
           {navigationKeys()}
         </AppScroll>
-        <View class="flex-row" style={{width:target-KEY_GAP+KEY_PADDING,paddingRight:KEY_PADDING}}>{keyboardKey()}</View>
+        <View class="flex-row" style={{width:keyWidth()+KEY_PADDING,paddingRight:KEY_PADDING}}>{keyboardKey()}</View>
       </View>
     }>
       <View style={{gap:space.sm,paddingHorizontal:KEY_PADDING,paddingVertical:space.xs}}>

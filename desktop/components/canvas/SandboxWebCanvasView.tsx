@@ -12,7 +12,7 @@ import {
 import {bytesToBase64} from '../../../shared/chat';
 import {
   Action,AppScroll,AppTab,AppTabs,IconButton,Spinner,Toolbar,
-  captionClass,color,createDelayedReveal,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,pushToast,radius,softShadow,space,tabular,typeClass
+  captionClass,color,createDelayedReveal,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,softShadow,space,tabular,typeClass
 } from '../../../shared/ui';
 
 export type SandboxWebCanvasViewProps=SandboxCanvasProps & {
@@ -700,7 +700,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
 
   return <View testID="canvas-sandbox-root" class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0,minWidth:0}}>
     <If when={!p.hideToolbar}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/70 bg-card" style={{minHeight:36,minWidth:0}}>
+      <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/70 bg-card" style={{minHeight:mobileTouchSize()??36,minWidth:0}}>
         <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,flexShrink:1}}>
           <If when={canSwitchViewport()}>
             <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="沙箱视口切换">
@@ -709,10 +709,10 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
             </AppTabs>
           </If>
           <If when={p.kind==='mermaid' && !!cachedMermaidSvg()}>
-            <Toolbar axis="horizontal" accessibilityLabel="图表缩放控制" class="flex-row items-center gap-1">
-              <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="minus" label="缩小" disabled={zoom()<=MIN_ZOOM} onPress={()=>adjustZoom(-ZOOM_STEP)}/>
+            <Toolbar axis="horizontal" accessibilityLabel="图表缩放控制" class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
+              <IconButton size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} icon="minus" label="缩小" disabled={zoom()<=MIN_ZOOM} onPress={()=>adjustZoom(-ZOOM_STEP)}/>
               <Text class={`${typeClass.micro} text-muted-foreground px-1`} style={tabular}>{Math.round(zoom()*100)}%</Text>
-              <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="plus" label="放大" disabled={zoom()>=MAX_ZOOM} onPress={()=>adjustZoom(ZOOM_STEP)}/>
+              <IconButton size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} icon="plus" label="放大" disabled={zoom()>=MAX_ZOOM} onPress={()=>adjustZoom(ZOOM_STEP)}/>
               <If when={zoom()!==1}>
                 <Action size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} variant="ghost" label="重置" onPress={()=>{hapticSelection();zoom.set(1);}}/>
               </If>
@@ -726,10 +726,10 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
         </View>
         <Toolbar axis="horizontal" accessibilityLabel="沙箱预览操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
           <If when={p.kind==='mermaid' && !!cachedMermaidSvg()}>
-            <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="copy" label="导出 SVG"
+            <IconButton size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} icon="copy" label="导出 SVG"
               onPress={()=>{const svg=untracked(cachedMermaidSvg);if(svg)void handleExportSvg(svg);}}/>
           </If>
-          <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="refresh" label={p.kind==='mermaid'?'重新渲染':'重载'} onPress={triggerReload}/>
+          <IconButton size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} icon="refresh" label={p.kind==='mermaid'?'重新渲染':'重载'} onPress={triggerReload}/>
         </Toolbar>
       </View>
     </If>
@@ -753,7 +753,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
         <Text class={`${typeClass.caption} text-destructive flex-1`} style={{minWidth:0}}>
           运行错误：{err()}
         </Text>
-        <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+        <View class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
           <Action size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop}
             variant="secondary" leadingIcon="refresh" label="重试" onPress={triggerReload}/>
           <If when={!!p.onSwitchToSource}>

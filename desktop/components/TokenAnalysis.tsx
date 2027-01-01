@@ -512,10 +512,11 @@ function TaskUsage(p:{tasks:()=>Task[];compact:()=>boolean}){
   return <If when={p.tasks().length>0} else={<Text class={captionClass}>暂无任务用量</Text>}>
     <View class="gap-2">
       <View class="flex-row flex-wrap items-center gap-2">
-        <Text class={captionClass}>排序</Text>
+        <Text class={captionClass}>{sort().descending?'降序排列':'升序排列'}</Text>
         <Each of={metrics} key="index">{m=>
-          <Action size={!platform.desktop?'md':'sm'} touch={!platform.desktop} variant={sort().key===m().key?'tonal':'ghost'}
-            selected={sort().key===m().key} label={m().label+(sort().key===m().key?(sort().descending?' 降序':' 升序'):'')}
+          <Action size={!platform.desktop?'md':'sm'} centered touch={!platform.desktop} variant={sort().key===m().key?'tonal':'ghost'}
+            selected={sort().key===m().key} label={m().label}
+            accessibilityLabel={sort().key===m().key?m().label+(sort().descending?' 降序':' 升序'):undefined}
             onPress={()=>sort.set({key:m().key,descending:sort().key!==m().key || !sort().descending})}/>
         }</Each>
       </View>

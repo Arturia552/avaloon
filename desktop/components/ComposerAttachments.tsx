@@ -1,6 +1,6 @@
 import {Animated,createAnimatedValue,effect,Image,reduceMotion,Text,View,type CompositeAnimation} from 'nsh';
 import {Button} from 'nsh/base';
-import {Action,AppProgress,Glyph,focusRingClass,hapticImpact,layoutSpace,mobileTouchSize,motion,pressScale,pressTransition,radius,softShadow,space,spring,tabular,tooltip,typeClass} from '../../shared/ui';
+import {Action,AppProgress,Glyph,controlMetrics,focusRingClass,hapticImpact,layoutSpace,mobileTouchSize,motion,pressScale,pressTransition,radius,softShadow,space,spring,tabular,tooltip,typeClass} from '../../shared/ui';
 import {
   buildDraftAttachmentViewModel,buildDraftPreviewRequest,
   type OpenPreviewFn
@@ -83,8 +83,8 @@ export function ComposerAttachments(p:{
               <View class="flex-row items-center gap-1 bg-secondary"
                 style={{
                   maxWidth:'100%',
-                  minHeight:p.compact()?28:26,
-                  paddingLeft:space.sm,paddingRight:space.xs,paddingVertical:touch?0:space.xs,
+                  minHeight:touch??(p.compact()?28:controlMetrics.sm.minHeight),
+                  paddingLeft:space.sm,paddingRight:space.xs,
                   borderRadius:radius.composerInner,
                   ...chipMotion()
                 }}>
@@ -107,8 +107,8 @@ export function ComposerAttachments(p:{
                 class="flex-row items-center gap-1 bg-secondary border border-border/70"
                 style={{
                   maxWidth:touch?'100%':p.compact()?252:276,
-                  minHeight:p.compact()?40:36,
-                  paddingLeft:space.xs,paddingRight:space.xs,paddingVertical:touch?0:space.xs,
+                  minHeight:touch??(p.compact()?40:36),
+                  paddingHorizontal:space.xs,
                   borderRadius:radius.composerInner,
                   ...chipMotion()
                 }}>

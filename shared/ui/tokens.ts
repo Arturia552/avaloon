@@ -62,23 +62,24 @@ export const radius={sm:6,md:8,control:7,sheet:10,popup:12,dialog:14,composer:18
 
 export type ControlSize='sm'|'md'|'lg';
 export type ControlMetric={minHeight:number;iconSize:number;fontSize:number;padX:number;padY:number;radius:number};
+type ButtonMetric=ControlMetric & {lineHeight:number;glyphSize:number};
 /** Semantic status tones used across badges, dots, toasts, and buttons. */
 export type SemanticTone='default'|'muted'|'primary'|'lead'|'success'|'warning'|'danger';
 /** Extended semantic tones accepted by icon and spinner primitives. */
 export type IconTone=SemanticTone|'action'|'action-soft'|'link'|'overlay'|'overlay-muted';
 
 /** Desktop button sizing metrics by control size. */
-export const controlMetrics:Record<ControlSize,ControlMetric>={
-  sm:{minHeight:26,iconSize:28,fontSize:11,padX:8,padY:3,radius:radius.sm},
-  md:{minHeight:32,iconSize:32,fontSize:12,padX:12,padY:4,radius:radius.control},
-  lg:{minHeight:38,iconSize:38,fontSize:13,padX:14,padY:6,radius:radius.sheet}
+export const controlMetrics:Record<ControlSize,ButtonMetric>={
+  sm:{minHeight:26,iconSize:26,glyphSize:15,fontSize:11,lineHeight:16,padX:8,padY:3,radius:radius.sm},
+  md:{minHeight:32,iconSize:32,glyphSize:16,fontSize:12,lineHeight:16,padX:12,padY:4,radius:radius.control},
+  lg:{minHeight:38,iconSize:38,glyphSize:18,fontSize:13,lineHeight:18,padX:14,padY:6,radius:radius.sheet}
 };
 
 /** Mobile button sizing metrics by control size. */
-export const mobileControlMetrics:Record<ControlSize,ControlMetric>={
-  sm:{minHeight:28,get iconSize(){return mobileTouchSize()??44;},fontSize:12,padX:10,padY:4,radius:radius.control},
-  md:{minHeight:36,get iconSize(){return mobileTouchSize()??44;},fontSize:13,padX:12,padY:6,radius:radius.md},
-  lg:{get minHeight(){return mobileTouchSize()??44;},get iconSize(){return mobileTouchSize()??44;},fontSize:15,padX:16,padY:10,radius:radius.sheet}
+export const mobileControlMetrics:Record<ControlSize,ButtonMetric>={
+  sm:{minHeight:28,get iconSize(){return mobileTouchSize()??44;},glyphSize:15,fontSize:12,lineHeight:16,padX:10,padY:4,radius:radius.control},
+  md:{minHeight:36,get iconSize(){return mobileTouchSize()??44;},glyphSize:16,fontSize:13,lineHeight:18,padX:12,padY:6,radius:radius.md},
+  lg:{get minHeight(){return mobileTouchSize()??44;},get iconSize(){return mobileTouchSize()??44;},glyphSize:18,fontSize:15,lineHeight:22,padX:16,padY:10,radius:radius.sheet}
 };
 
 const primaryHighlight:BoxShadowLayer={x:0,y:1,blur:0,inset:true,get color(){return color.controlHighlight;}};
@@ -135,7 +136,7 @@ export const dialogStyles={
   header:{flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:space.sm,minHeight:chatLayout.toolbar,paddingHorizontal:space.xl},
   body:{paddingHorizontal:space.xl,gap:space.md},
   actions:{flexDirection:'row',flexWrap:'wrap',alignItems:'center',justifyContent:'flex-end',gap:space.sm,paddingTop:space.xs},
-  control:{...controlMetrics.md,minHeight:36,fontSize:13,padY:6,radius:radius.md}
+  control:{...controlMetrics.md,minHeight:36,iconSize:36,fontSize:13,lineHeight:18,padY:6,radius:radius.md}
 } as const;
 
 export const dialogBackdropClass=platform.desktop?'bg-dialog-scrim':'bg-scrim';
@@ -385,10 +386,9 @@ export function toneBgClass(tone:SemanticTone='default'):string{
 
 /** Standard keyboard focus-visible outline utility classes. */
 export const focusRingClass='focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring';
-/** Shared metrics and token names for text-only action controls. */
+/** Typography and colors for text-only action controls. */
 export const textAction={
-  layout:{gap:6,paddingHorizontal:8,paddingVertical:2,borderRadius:radius.sm},
-  minHeight:28,arrowSize:14,fontWeight:500,selectedWeight:600,
+  fontWeight:500,selectedWeight:600,
   ink:{link:'link',neutral:'muted-foreground',selected:'foreground',danger:'destructive',disabled:'muted-foreground'},
   linkHover:'group-hover:text-link-hover',
   linkSurface:'hover:bg-hit/75 active:bg-hit selected:bg-hit',

@@ -2,7 +2,7 @@ import {batch,computed,platform,signal,Text,View,windowSize,type ViewRef} from '
 import {Button,type OpenChangeReason} from 'nsh/base';
 import {
   AppPopover,AppScroll,AppSheet,AppSheetHeader,Glyph,IconButton,ProviderGlyph,Spinner,
-  captionClass,createDelayedReveal,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,
+  captionClass,controlMetrics,createDelayedReveal,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,
   mobileTouchSize,pressScale,pressTransition,radius,space,typeClass
 } from '../../shared/ui';
 import {modelOptions,type AgentConfig,type AgentOptions,type AgentSelection,type Provider} from '../../shared/agents';
@@ -74,7 +74,7 @@ export function SessionAgentFields(p:OptionSource & {
   };
   const stackedTopBar=()=>!!p.topBar && !!p.topBarStacked;
   const compactPill=()=>!!p.existing && !p.topBar && !quietBar();
-  const quietBarHeight=()=>p.embedded?(mobileTouchSize()??44):touch?28:26;
+  const quietBarHeight=()=>p.embedded?(mobileTouchSize()??44):touch?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight;
   const triggerClass=()=>stackedTopBar()
     ? ('flex-row items-center gap-1 pl-0 pr-1 bg-transparent hover:bg-muted/60 active:bg-accent/65 '+focusRingClass)
     : p.topBar

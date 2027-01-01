@@ -3,7 +3,7 @@ import {Button} from 'nsh/base';
 import {MobileNative} from 'avaloon-mobile-native';
 import type {LanDiscoveredPeer} from '../shared/remote-protocol';
 import {
-  Action,AppInput,AppScroll,Collapsible,EmptyState,Spinner,StatusDot,StatusHint,captionClass,codeFont,createDelayedReveal,focusRingClass,hapticImpact,headingClass,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,pairingCodeType,pressScale,pressTransition,space,spring,tabular,typeClass
+  Action,AppInput,AppScroll,Collapsible,EmptyState,Spinner,StatusDot,StatusHint,captionClass,codeFont,createDelayedReveal,focusRingClass,hapticImpact,headingClass,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,pairingCodeType,pressScale,pressTransition,space,spring,tabular,textScale,typeClass
 } from '../shared/ui';
 import {MobileActivity} from './MobileActivity';
 import {parsePairingToken} from './pairing';
@@ -21,7 +21,7 @@ const pairingSteps={
 export function PairingView(p:{pending:string;stage:PairingStage;message:string;scan:()=>void;album:()=>void;
   paired:(pc:string)=>boolean;nearby:(peer:LanDiscoveredPeer)=>void;
   scanner:(()=>JSX.Element)|null;cameraReady:boolean;cameraError:string;
-  redeem:(domain:string,code:string)=>void;cancel:()=>void;cancelable:boolean}){
+  redeem:(domain:string,code:string)=>void;cancel:()=>void;cancelable:boolean;footer?:()=>JSX.Element}){
   const expanded=signal(false),domain=signal(''),code=signal(''),directToken=signal('');
   const discoveryActive=computed(()=>!p.stage && lifecycle()==='active');
   const peers=linkedSignal<LanDiscoveredPeer[]>(()=>{void discoveryActive();return [];});
@@ -63,6 +63,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
   const canSubmit=()=>!p.stage && (!!directToken() || (!!domain() && codeReady()));
   const frameSize=()=>Math.min(296,windowSize().width-safeArea().left-safeArea().right-space.xl*2,Math.max(192,windowSize().height*0.4));
   const keyboardOpen=computed(()=>keyboardFrame().height>0);
+  const fixedFooter=()=>!!p.footer && !p.stage && !keyboardOpen() && windowSize().height>windowSize().width;
   const frameFade=()=>({transitionProperty:'opacity',transitionDuration:reduceMotion()?0:motion.fast});
   const corner=()=>'absolute w-6 h-6 '+(p.pending?'border-warning':'border-muted-foreground');
   const sasScale=createAnimatedValue(1);
@@ -195,11 +196,12 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
     });
   }
 
-  return <AppScroll testID="pairing-scroll" class="flex-1 bg-background" style={{minHeight:0}}
+  const content=<AppScroll testID="pairing-scroll" class="flex-1 bg-background" style={{minHeight:0}} keyboardShouldPersistTaps="handled"
     contentStyle={{
       flexGrow:1,
-      paddingTop:Math.max(safeArea().top+space.xl,(windowSize().height+safeArea().top-safeArea().bottom-frameSize())/2-(p.stage?50:210)),
-      paddingBottom:(keyboardOpen()?0:safeArea().bottom)+space.xxl,
+      gap:space.lg,
+      paddingTop:Math.max(safeArea().top+space.xl,(windowSize().height+safeArea().top-safeArea().bottom-frameSize())/2-(p.pending || p.stage==='scan'?50:210)),
+      paddingBottom:fixedFooter()?space.sm:(keyboardOpen()?0:safeArea().bottom)+space.lg,
       paddingLeft:safeArea().left,
       paddingRight:safeArea().right
     }}>
@@ -208,7 +210,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
         {p.pending?'核对校验码':'连接 PC 工作台'}
       </Text>
       <View testID="pairing-frame" class="relative items-center justify-center"
-        style={{width:frameSize(),height:frameSize(),alignSelf:'center',...mobileMinimalCardSurface({radius:24})}}>
+        style={{width:frameSize(),minHeight:frameSize(),alignSelf:'center',...mobileMinimalCardSurface({radius:24})}}>
         <If when={p.pending}>{sas=><View style={reduceMotion()?undefined:{opacity:sasOpacity,transform:[{scale:sasScale}]}}>
           <Text accessibilityLabel={'校验码 '+sas().split('').join(' ')}
             class="text-foreground" style={{...codeFont,...tabular,...pairingCodeType,letterSpacing:2}}>
@@ -231,12 +233,12 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
           <If when={p.cameraError} else={
             <Button accessibilityLabel="扫码连接" accessibilityHint="在 PC 远程访问设置中生成二维码" onPress={p.scan}
               activeStyle={pressScale()}
-              style={pressTransition()}
-              class={`absolute inset-2 items-center justify-center ${layoutSpace.cardGap} px-6 rounded-[16px] active:bg-muted/60 ${focusRingClass}`}>
+              style={{flexGrow:1,...pressTransition()}}
+              class={`self-stretch m-2 items-center justify-center ${layoutSpace.cardGap} px-6 py-4 rounded-[16px] active:bg-muted/60 ${focusRingClass}`}>
               <Text class={`${typeClass.display} text-foreground`}>扫码连接</Text>
               <Text class={`${captionClass} text-center`}>在 PC 远程访问设置中生成二维码。</Text>
             </Button>
-          }>{reason=><View class={`items-center ${layoutSpace.cardGap} px-5`}>
+          }>{reason=><View class={`items-center ${layoutSpace.cardGap} p-5`} style={{maxWidth:'100%'}}>
             <Text accessibilityLiveRegion="polite" class={`text-center ${typeClass.label} text-destructive`}>{reason()}</Text>
             <Action size="lg" touch centered variant="primary" label="重新扫码" onPress={p.scan}/>
           </View>}</If>
@@ -309,7 +311,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
         <View class={layoutSpace.inlineGap}>
           <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
             <Text role="header" accessibilityLevel={2} class={headingClass} style={{minWidth:0,flexShrink:1}}>附近的 PC</Text>
-            <Action touch variant="text" label="刷新" disabled={discovering()} busy={discoveredOnce() && discovering()} busyLabel="搜索中" onPress={()=>refresh.set(refresh()+1)}/>
+            <Action touch centered variant="text" label="刷新" disabled={discovering()} busy={discoveredOnce() && discovering()} busyLabel="搜索中" onPress={()=>refresh.set(refresh()+1)}/>
           </View>
           <If when={nearby().length} else={
             <If when={discoveryError()} else={
@@ -332,17 +334,15 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
               </View>
             </If>
           }>
-            <View class="px-4 py-1" style={mobileMinimalCardSurface()}>
+            <View class="px-4" style={mobileMinimalCardSurface()}>
               <Each of={nearby()} key={peer=>peer.pcId}>{(peer,idx)=>
-                <View class={idx()>0?`flex-row items-center ${layoutSpace.inlineGap} border-t border-border/50 py-3`:`flex-row items-center ${layoutSpace.inlineGap} py-3`}>
-                  <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
-                    <Text class={headingClass} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{peer().name}</Text>
+                <View class={`flex-row flex-wrap items-center justify-end ${layoutSpace.inlineGap} py-3`} classList={{'border-t border-border/50':idx()>0}}>
+                  <View class={layoutSpace.tightGap} style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:Math.round(168*textScale())}}>
+                    <Text class={headingClass}>{peer().name}</Text>
                     <Text class={captionClass} style={{...codeFont,...tabular}}>{new URL(peer().endpoint).host}</Text>
                     <Text class={captionClass} style={{...codeFont,...tabular}}>{'指纹 '+peer().pkFingerprint}</Text>
                   </View>
-                  <View class="shrink-0">
-                    <Action touch variant="secondary" label="申请配对" hint={peer().name} onPress={()=>p.nearby(peer())}/>
-                  </View>
+                  <Action touch centered variant="secondary" label="申请配对" hint={peer().name} onPress={()=>p.nearby(peer())}/>
                 </View>}
               </Each>
             </View>
@@ -353,5 +353,14 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
         <Action size="md" touch fullWidth centered label={p.stage==='scan'?'取消扫码':'取消配对'} variant="text" onPress={p.cancel}/>
       </If>
     </View>
+    <If when={!p.stage && !fixedFooter()}>{p.footer?.()}</If>
   </AppScroll>;
+  return <>
+    {content}
+    <If when={fixedFooter()}>
+      <View class="pt-2" style={{paddingBottom:safeArea().bottom+space.sm,paddingLeft:safeArea().left,paddingRight:safeArea().right}}>
+        {p.footer?.()}
+      </View>
+    </If>
+  </>;
 }

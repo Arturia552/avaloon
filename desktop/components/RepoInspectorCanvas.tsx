@@ -130,7 +130,7 @@ function CanvasDetailSkeleton(p:{kind?:CanvasKind;mode:CanvasViewMode;compact:bo
 
   return <View testID="canvas-detail-skeleton" class="flex-1" style={{minWidth:0,minHeight:0,paddingBottom:space.xl+p.bottomInset}}>
     <If when={!isChart()}>
-      <View class="flex-row items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32}}>
+      <View class="flex-row items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70" style={{minHeight:mobileTouchSize()??32}}>
         <SkeletonBlock width={88} height={14}/>
         <SkeletonBlock width={64} height={14}/>
       </View>
@@ -974,7 +974,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           }
         }}/>;
     }
-    return <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+    return <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,maxWidth:'100%'}}>
       <AppTabs variant="segmented" compact accessibilityLabel="画布视图模式">
         <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{hapticSelection();mode.set('preview');}}/>
         <AppTab label="源码" selected={mode()==='source'} onPress={()=>{hapticSelection();mode.set('source');}}/>
@@ -993,7 +993,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   function renderMoreMenu(){
     return <AppMenu open={moreMenuOpen()} onOpenChange={e=>moreMenuOpen.set(e.open)}
       placement="bottom" align="end" minWidth={200}
-      trigger={<IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="more" label="更多画布操作"
+      trigger={<IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} icon="more" label="更多画布操作"
         expanded={moreMenuOpen()} selected={includeArchived()}/>}>
       <>
         <If when={selectedSummary()}>
@@ -1058,7 +1058,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
 
   function renderCanvasActions(summary:()=>CanvasSummary){
     if(isMobileStage())return renderMoreMenu();
-    return <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
+    return <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0,maxWidth:'100%'}}>
       <If when={!isStage() && !summary().archived}>
         <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} variant="tonal" leadingIcon="expand" label="主区直面交互"
           onPress={()=>{hapticSelection();r.enterCanvasStage(summary().id);}}/>
@@ -1073,7 +1073,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
             disabled={!detail()}
             onPress={quoteCanvasToChat}/>
         }>
-          <IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="quote" label="引用到对话"
+          <IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} icon="quote" label="引用到对话"
             disabled={!detail()}
             onPress={quoteCanvasToChat}/>
         </If>
@@ -1147,7 +1147,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
             </If>
 
             <View class="shrink-0 flex-row items-center gap-1">
-              <IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="refresh" label="刷新画布"
+              <IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} icon="refresh" label="刷新画布"
                 disabled={r.canvas.listLoading() || detailLoading()}
                 onPress={refreshActiveCanvas}/>
               <If when={!selectedSummary()}>
@@ -1206,7 +1206,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
 
           <If when={isCompact() && (!isMobileStage() || !selectedSummary())}>
             <View class="shrink-0 flex-row items-center gap-1">
-              <IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="refresh" label="刷新画布"
+              <IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} icon="refresh" label="刷新画布"
                 disabled={r.canvas.listLoading() || detailLoading()}
                 onPress={refreshActiveCanvas}/>
               <If when={!selectedSummary()}>
@@ -1227,9 +1227,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           </If>
         }>
           {summary=><View class={isMobileStage()?'flex-row items-center gap-1':'flex-row flex-wrap items-center justify-between gap-2'}
-            style={{minWidth:0,flexShrink:isCompact() && !isMobileStage()?1:0}}>
+            style={{minWidth:0,maxWidth:'100%',flexShrink:isCompact() && !isMobileStage()?1:0}}>
             {renderViewControls(summary)}
-            <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+            <View class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
               <If when={!isCompact()}>
                 <IconButton size="sm" compact icon="refresh" label="刷新画布"
                   disabled={r.canvas.listLoading() || detailLoading()}
@@ -1253,12 +1253,12 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         <Text class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:0}}>
           {'渲染报错：'+runtimeError()}
         </Text>
-        <View class="shrink-0 flex-row items-center gap-1">
+        <View class="shrink-0 flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
           <If when={!r.readOnly()}>
             <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} variant="tonal" leadingIcon="quote" label="带错返修"
               onPress={()=>repairErrorInChat()}/>
           </If>
-          <IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="close" label="关闭错误提示" onPress={()=>runtimeError.set('')}/>
+          <IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} icon="close" label="关闭错误提示" onPress={()=>runtimeError.set('')}/>
         </View>
       </View>
     </If>
@@ -1448,7 +1448,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                     title="暂无历史版本可对比"
                     description="画布保存多个版本后，可在此对比任意版本差异。"/>
                 }>
-                  <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32,minWidth:0}}>
+                  <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70" style={{minHeight:mobileTouchSize()??32,minWidth:0}}>
                     <View class="flex-row items-center gap-2" style={{minWidth:0}}>
                       <AppSelect compact accessibilityLabel="选择对比基准版本"
                         items={compareSelectItems()}

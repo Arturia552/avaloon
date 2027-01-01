@@ -58,16 +58,18 @@
 
 同一决策区最多一个实心 `variant="primary"`。次强调或列表内重复操作用 `tonal`。标准次操作用默认 `secondary`，卡内可加 `shape="card"` 取得低对比底和细边。取消、关闭或工具用 `ghost`。纯文字用 `text`，链接色文字用 `subtle`，行尾紧凑操作用 `chip`。危险操作按相同位置选 `danger`、`danger-text` 或 `danger-chip`，保留红褐文字和图标。`Action` 统一使用 `variant` 与 `onPress`，已移除历史布尔别名与 `run`。
 
-下表为普通 `Action` 文本按钮的最小高度 / 字号 / 圆角，默认 `size="md"`。图标、文字变体、`ghost`、`compact`、`shape="composer"` 和桌面弹窗另有尺寸逻辑。
+同组显式传相同的 `size`、`touch` 和 `compact`。`Action` 默认 `md`，`IconButton` 默认 `lg`。下表依次为单行外框高度、字号、行高和水平内边距。所有视觉变体 (含 `ghost`、`text`、`chip` 和危险操作) 共用同一档尺寸。图文按钮的前后图标同大，纯图标按钮用等高方框，`iconSize` 属性只调整图形。
 
 | `size` | `controlMetrics` | `touch` 对应 `mobileControlMetrics` | 常见位置 |
 | --- | --- | --- | --- |
-| `sm` | 26 / 11 / 6 | 28 / 12 / 7 | 局部工具、辅助操作 |
-| `md` | 32 / 12 / 7 | 36 / 13 / 8 | 常规操作、卡内动作 |
-| `lg` | 38 / 13 / 10 | iOS 44 或 Android 48 / 15 / 10 | 页面主操作、手机底部提交 |
+| `sm` | 26 / 11 / 16 / 8 | 28 / 12 / 16 / 10 | 局部工具、辅助操作 |
+| `md` | 32 / 12 / 16 / 12 | 36 / 13 / 18 / 12 | 常规操作、卡内动作 |
+| `lg` | 38 / 13 / 18 / 14 | iOS 44 或 Android 48 / 15 / 22 / 16 | 页面主操作、手机底部提交 |
 
-- `IconButton` 默认 `lg`，常规桌面 `sm`、`md`、`lg` 的按钮框分别为 28、32、38，图形为 15、16、18。`iconSize` 只调图形。手机常规按钮显式传 `touch`，底部主操作常配 `size="lg" touch fullWidth`。
-- 以 `mobileTouchSize()` 为触控目标 (iOS 44、Android 48)。`compact` 是独立属性，显式紧凑的普通文本按钮最小高度为 26。`hitSlop` 补偿有上限，不能假定所有小按钮都自动达到目标。优先给主要操作完整空间，检查相邻热区。
+- 桌面弹窗 `md` 用 `dialogStyles.control` (36 / 13 / 18 / 12)。`shape="composer"` 沿用 `controlMetrics` 字阶与内边距，传 `touch` 时用完整触控高度。`compact` 优先，外框高 26，图文间距从 8 收到 4。
+- `PillButton` 按 `md` 排版。`CompactIconButton` 按桌面 `sm`、手机 `md` 排版，带短文字时仍用紧凑间距。`InlineAction` 保留正文基线，导航和菜单行按内容布局。
+- 手机显式传 `touch`，底部主操作常配 `size="lg" touch fullWidth`。小按钮用 `hitSlop` 补足 `mobileTouchSize()` (iOS 44、Android 48)，纯图标横向留出完整触控宽度。核对父容器边界和相邻热区，紧邻的多排操作优先用完整触控尺寸。
+- 文字按钮以表中高度为下限。字号放大时先收紧垂直内边距，长文案允许换行增长。固定工具栏空间不足时先重排操作组，避免裁切文字或焦点轮廓。
 - 保留共享焦点样式。自定义按钮沿用 `focusRingClass` (2px 轮廓、偏移 1px)，行内 `InlineAction` 自带较细轮廓。
 
 按钮忙态的占位稳定性见[加载状态与视觉稳定性](./feedback.md#加载状态与视觉稳定性)，手机投递面板按钮位置与层级正反例见[浮层正反例](./overlays.md#正反例)，分段与单选控件的阈值选型正反例见[表单正反例](./forms.md#正反例)。
