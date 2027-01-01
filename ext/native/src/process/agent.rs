@@ -34,15 +34,36 @@ fn codex_executable() -> Command {
     if let Some(exe) = std::env::var_os("WORKBENCH_CODEX") {
         return Command::new(exe);
     }
-    if cfg!(windows) {
-        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|d| d.is_absolute())
-        {
+    #[cfg(windows)]
+    {
+        use std::{env, path::PathBuf};
+
+        let path = env::var_os("PATH").unwrap_or_default();
+        let path_dirs = || env::split_paths(&path).filter(|dir| dir.is_absolute());
+
+        // Desktop processes may still have the PATH from before install.ps1 ran.
+        let env_dir = |key: &str| {
+            env::var_os(key)
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute())
+        };
+        let current = env_dir("CODEX_HOME")
+            .or_else(|| env::home_dir().map(|home| home.join(".codex")))
+            .map(|home| home.join("packages/standalone/current"));
+        let standalone = [
+            env_dir("CODEX_INSTALL_DIR"),
+            env_dir("LOCALAPPDATA").map(|root| root.join("Programs/OpenAI/Codex/bin")),
+            current.as_ref().map(|dir| dir.join("bin")),
+            current,
+        ];
+        for dir in path_dirs().chain(standalone.into_iter().flatten()) {
             let exe = dir.join("codex.exe");
-            let js = dir.join("node_modules/@openai/codex/bin/codex.js");
             if exe.is_file() {
                 return Command::new(exe);
             }
+        }
+        for dir in path_dirs() {
+            let js = dir.join("node_modules/@openai/codex/bin/codex.js");
             if js.is_file() {
                 let mut cmd = Command::new("node");
                 cmd.arg(js);

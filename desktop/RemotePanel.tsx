@@ -1187,7 +1187,7 @@ export function RemotePanel(){
               <View class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.cardPadDesktop} gap-2`}>
                 <View class="gap-1">
                   <Text class="text-foreground" style={dialogStyles.label}>后台运行</Text>
-                  <Text class={captionClass} style={dialogStyles.description}>远程访问开启时，关窗后应用留在托盘。可从托盘重新打开或退出。</Text>
+                  <Text class={captionClass} style={dialogStyles.description}>关闭主窗口后，应用始终留在系统托盘。可从托盘重新打开或退出。</Text>
                 </View>
                 <If when={readingLogin()}>
                   <View class="flex-row items-center justify-between gap-2 pt-1">

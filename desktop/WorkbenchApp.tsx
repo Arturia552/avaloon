@@ -197,7 +197,7 @@ export function createDesktopTrayController(deps:{
     const peerList=status.peers!==undefined
       ? status.peers
       : await deps.fetchPeers().catch(()=>[] as RemotePeerSummary[]);
-    if(version===remoteVersion){
+    if(!closed && version===remoteVersion){
       const items=Array.isArray(peerList)?peerList:(Array.isArray(peerList?.peers)?peerList.peers:[]);
       peerNames.clear();
       for(const p of items)if(p?.pcId)peerNames.set(p.pcId,p.name || p.pcId);
@@ -207,24 +207,20 @@ export function createDesktopTrayController(deps:{
       onlineCount=status.onlineDevices.length;
       if(!visible())tray();
     }
-    return status.enabled || connectedPeers>0;
   }
 
   function quit(){return closeOrQuit(true);}
 
   async function closeOrQuit(quitApp:boolean){
+    if(closed)return;
     const attempt=++closing;
-    const enabled=!quitApp && await refreshRemote().catch(()=>true);
-    if(closed || attempt!==closing)return;
     if(deps.beforeClose && !await deps.beforeClose())return;
     if(closed || attempt!==closing)return;
     if(quitApp){deps.quit();return;}
-    const active=deps.activeTasks();
-    const terminals=deps.activeTerminals();
-    if(!active && !terminals && !enabled){deps.quit();return;}
     deps.onHideWindow?.();
     visible.set(false);
-    tray(active,terminals);
+    tray();
+    void refreshRemote().catch(()=>{});
   }
 
   async function updateProgress(){
