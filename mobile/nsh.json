@@ -1,7 +1,7 @@
 {
   "id": "dev.avaloon.mobile",
   "name": "Avaloon",
-  "version": "0.0.22",
+  "version": "0.0.23",
   "build": 60,
   "entry": "App.tsx",
   "icon": {
