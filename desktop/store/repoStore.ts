@@ -1,5 +1,6 @@
 import {batch,cleanup,computed,effect,linkedSignal,resource,signal,Storage,untracked,type Signal} from 'nsh';
 import {defaultAgents,normalizeAgentConfig,storedSelection,type AgentConfig,type AgentSelection,type SessionAgents} from '../../shared/agents';
+import {getNativeTextEngine,type NativeFederationSnapshotStore,type NativeSnapshotSessionRepoInput} from '../../shared/nativeEngines';
 import type {ChatSkill} from '../../shared/skills';
 import {formatAccessError,type RequestFn} from '../../shared/request';
 import {deferEffect} from '../defer';
@@ -952,3 +953,165 @@ export function createRepoStore(options:{
 }
 
 export type RepoStore=ReturnType<typeof createRepoStore>;
+
+export function searchSnapshotSessions(snaps:Record<string,RepoSnapshot>,query:SessionSearchQuery):SessionSearchHit[]{
+  const {roots,pcName,tokens,limit}=query;
+  if(!roots.length)return [];
+  const native=getNativeTextEngine();
+  if(!native)throw new Error('TextEngine 原生模块未注册');
+  const seenRoots=new Set<string>();
+  const entries:NativeSnapshotSessionRepoInput[]=[];
+  for(const {root,branch} of roots){
+    if(seenRoots.has(root))continue;
+    seenRoots.add(root);
+    const snap=snaps[root];
+    if(!snap)continue;
+    entries.push({root,branch,requirements:snap.requirements,messages:snap.messages});
+  }
+  if(!entries.length)return [];
+  return native.searchSnapshotSessions(entries,pcName,tokens,limit);
+}
+
+function sameSearchData(a:RepoSnapshot|undefined,b:RepoSnapshot|undefined){
+  if(a===b)return true;
+  if(!a || !b)return false;
+  if(a.seq!==b.seq || a.stateHash!==b.stateHash)return false;
+  if(a.requirements!==b.requirements && (a.requirements.length!==b.requirements.length || !a.requirements.every((r,i)=>{
+    const s=b.requirements[i];
+    return r===s || (r.id===s.id && r.goal===s.goal && r.state===s.state && r.candidateReview?.status===s.candidateReview?.status);
+  })))return false;
+  return a.messages===b.messages || (a.messages.length===b.messages.length && a.messages.every((m,i)=>{
+    const n=b.messages[i];
+    return m===n || (m.requirement===n.requirement && m.content===n.content);
+  }));
+}
+
+export type SessionSearchSource={
+  pcId:string;
+  pcName:string;
+  store?:RepoStore;
+  searchCache?:(query:SessionSearchQuery,abort:AbortSignal)=>Promise<SessionSearchHit[]>;
+};
+type SearchResult={pending?:boolean;status:'live'|'cached'|'failed';hits:SessionSearchHit[]};
+export type SearchWork={controller:AbortController;hits?:Signal<SessionSearchHit[]|undefined>};
+export type MachineSearch={
+  src:SessionSearchSource;snaps:Record<string,RepoSnapshot>;offline:boolean;
+  params:SessionSearchQuery;work:SearchWork;getFederationStore?:()=>NativeFederationSnapshotStore|null;
+};
+
+async function searchOfflineMachine({src,snaps,params,work,getFederationStore}:MachineSearch){
+  if(src.searchCache)return src.searchCache(params,work.controller.signal);
+  const {roots,pcName,tokens,limit}=params;
+  try{
+    const native=getFederationStore?.()??src.store?.snapshotStore?.();
+    if(native && roots.some(({root})=>native.repoSummary(src.pcId,root))){
+      return native.searchMachine(src.pcId,roots,pcName,tokens,limit);
+    }
+  }catch{
+    // The native store can be disposed while a request is in flight.
+  }
+  if(!roots.some(({root})=>snaps[root]))throw Error('没有可搜索的快照');
+  return searchSnapshotSessions(snaps,params);
+}
+
+export async function searchMachine(machine:MachineSearch):Promise<SearchResult|undefined>{
+  const {src,offline,params,work}=machine;
+  const abort=work.controller.signal;
+  if(abort.aborted)return;
+  let result:SearchResult|undefined;
+  if(!offline && src.store){
+    try{
+      const hits=params.roots.length?await src.store.searchSessions(params,abort):[];
+      result={status:'live',hits};
+    }catch{
+      if(abort.aborted)return;
+    }
+  }
+  if(!result){
+    try{
+      result={status:'cached',hits:await searchOfflineMachine(machine)};
+    }catch{
+      result={status:'failed',hits:[]};
+    }
+  }
+  if(abort.aborted)return;
+  work.hits?.set(result.hits);
+  return result;
+}
+
+type SearchSpec=Omit<MachineSearch,'work'> & {retained?:SearchResult};
+
+export function createMachineSearch(
+  sources:()=>SessionSearchSource[],tokens:()=>string[],limit:()=>number,
+  getFederationStore?:()=>NativeFederationSnapshotStore|null
+){
+  const results=signal(new Map<SearchSpec,SearchResult>());
+  const specs=computed<SearchSpec[]>((previous:SearchSpec[]|undefined)=>{
+    const prior=new Map(previous?.map(m=>[m.src.pcId,m]));
+    const terms=tokens(),count=limit();
+    const next=sources().map(src=>{
+      const snaps=src.store?.snapshots()??{};
+      const roots=src.store?.repos().map(root=>({root,branch:snaps[root]?.repo.branch??''}))??[];
+      const offline=src.store?.disconnected()??true;
+      const prev=prior.get(src.pcId);
+      const sameQuery=prev && prev.src.store===src.store && prev.src.pcName===src.pcName
+        && prev.params.limit===count && prev.params.tokens.length===terms.length && terms.every((t,i)=>t===prev.params.tokens[i])
+        && prev.params.roots.length===roots.length && roots.every(({root,branch},i)=>
+          root===prev.params.roots[i].root && branch===prev.params.roots[i].branch);
+      if(sameQuery && prev.offline===offline && roots.every(({root})=>sameSearchData(prev.snaps[root],snaps[root])))return prev;
+      const retained=sameQuery?untracked(results).get(prev)??prev.retained:undefined;
+      return {src,snaps,offline,params:{roots,pcName:src.pcName,tokens:terms,limit:count},getFederationStore,retained};
+    });
+    return previous && previous.length===next.length && next.every((spec,i)=>previous[i]===spec)?previous:next;
+  });
+  const active=new Map<SearchSpec,AbortController>();
+  function run(spec:SearchSpec){
+    const controller=new AbortController();
+    active.set(spec,controller);
+    void searchMachine({...spec,work:{controller}}).then(result=>{
+      if(!result || active.get(spec)!==controller)return;
+      results.update(prev=>{
+        const old=prev.get(spec)??spec.retained;
+        if(result.status==='failed' && old?.hits.length)result.hits=old.hits;
+        return new Map(prev).set(spec,result);
+      });
+    });
+  }
+  effect(()=>{
+    const machines=specs();
+    let current=true;
+    queueMicrotask(()=>{
+      if(!current)return;
+      const keep=new Set(machines);
+      for(const [spec,controller] of active){
+        if(keep.has(spec))continue;
+        controller.abort();
+        active.delete(spec);
+      }
+      if([...results().keys()].some(spec=>!keep.has(spec))){
+        results.update(prev=>new Map([...prev].filter(([spec])=>keep.has(spec))));
+      }
+      for(const spec of machines)if(!active.has(spec))run(spec);
+    });
+    return ()=>{current=false;};
+  });
+  cleanup(()=>{for(const controller of active.values())controller.abort();active.clear();});
+
+  const machines=computed(()=>specs().map(spec=>({
+    src:spec.src,
+    result:results().get(spec)??(spec.retained?{...spec.retained,pending:true}:undefined)
+  })));
+  const searching=()=>machines().some(m=>!m.result || m.result.pending);
+  function retry(){
+    if(searching())return;
+    const next=new Map(results());
+    for(const spec of specs()){
+      const old=next.get(spec);
+      if(!old || old.status==='live' || (!spec.src.store && old.status==='cached'))continue;
+      next.set(spec,{...old,pending:true});
+      run(spec);
+    }
+    results.set(next);
+  }
+  return {machines,searching,retry};
+}

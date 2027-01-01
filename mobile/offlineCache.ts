@@ -258,6 +258,23 @@ export class OfflineCache {
     return this.runNativeAfterFlush(native=>native.read(route,p));
   }
 
+  async searchCachedSessions(query:SessionSearchQuery,abort:AbortSignal):Promise<SessionSearchHit[]>{
+    const roots=query.roots.length?query.roots:(await this.readAsync('/projects',{}) as string[]).map(root=>({root,branch:''}));
+    abort.throwIfAborted();
+    if(roots.length){
+      const hits=await this.searchSessions({...query,roots});
+      abort.throwIfAborted();
+      if(hits.length)return hits;
+      // The native search skips missing snapshots, including when every listed repo is uncached.
+      for(const {root} of roots){
+        const snapshot=await this.readAsync('/snapshot',{root}).catch(()=>null);
+        abort.throwIfAborted();
+        if(isRepoSnapshotResponse(snapshot))return [];
+      }
+    }
+    throw codedError('此 PC 没有可搜索的缓存','ERR_OFFLINE_UNCACHED');
+  }
+
   async searchSessions(query:SessionSearchQuery):Promise<SessionSearchHit[]>{
     const raw=query as {roots?:unknown;pcName?:unknown;tokens?:unknown;limit?:unknown};
     const roots=Array.isArray(raw.roots)

@@ -6,17 +6,13 @@ import {
   Action,AppPopover,AppProgress,AppScroll,Collapsible,Glyph,Spinner,StatusDot,TextView,
   captionClass,chatType,color,confirmAlert,easeOutCurve,focusRingClass,headingClass,
   layoutSpace,mono,motion,pressScale,pressTransition,pushToast,radius,scaledLineHeight,space,spring,tabular,typeClass,typeScale,
-  type SemanticTone,type TextViewStyles
+  type SemanticTone,type StatusDotProps,type TextViewStyles
 } from '../shared/ui';
 import {openExternalLink} from './WorkbenchUI';
 
 export type Release={version:string;notes:string;url:string;sha256:string;signature:string;dismissed:boolean};
 
-export type UpdateStatusDot={
-  tone:SemanticTone;
-  activity?:'static'|'running'|'waiting';
-  pulse?:boolean;
-};
+export type UpdateStatusDot=StatusDotProps & {label:string};
 
 export type WindowsUpdateStorage={
   getItem:(key:string)=>Promise<string|null>;
@@ -154,16 +150,14 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
   });
 
   const statusDot=computed(():UpdateStatusDot|undefined=>{
-    if(manual() || preparing() || installing()){
-      return {tone:'primary',activity:'running'};
-    }
+    if(installing())return {tone:'primary',activity:'running',label:message() || '正在启动更新'};
+    if(preparing())return {tone:'primary',activity:'running',label:'正在准备安装包'};
+    if(manual())return {tone:'primary',activity:'running',label:'正在检查更新'};
     if(messageTone()==='danger' && message()){
-      return {tone:'danger',activity:'static'};
+      return {tone:'danger',activity:'static',label:message().split('：',1)[0]};
     }
-    const found=titleBarRelease()??(release() && !isDismissed(release())?release():null);
-    if(found){
-      return {tone:'success',activity:'static'};
-    }
+    if(titleBarRelease())return {tone:'success',activity:'static',label:'更新已就绪'};
+    if(release() && !isDismissed(release()))return {tone:'success',activity:'static',label:'有新版本'};
     return undefined;
   });
 
@@ -632,7 +626,7 @@ export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean;e
   const errorMessage=()=>u.messageTone()==='danger'?u.message():'';
   const showOverviewProgress=()=>(isPreparing() || isInstalling()) && !u.release();
 
-  const overviewDot=computed(():UpdateStatusDot|undefined=>{
+  const overviewDot=computed(():StatusDotProps|undefined=>{
     if(isPreparing() || isInstalling())return {tone:'primary',activity:'running'};
     if(errorMessage())return {tone:'danger',activity:'static'};
     const rel=u.release();

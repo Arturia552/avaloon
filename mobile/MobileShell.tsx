@@ -54,6 +54,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
       const open=()=>OfflineCache.openNative(pc);
       cache=pendingClear?pendingClear.catch(()=>{}).then(open):open();
       caches.set(pc,cache);
+      void cache.catch(()=>{if(caches.get(pc)===cache)caches.delete(pc);});
     }
     return cache;
   }
@@ -676,7 +677,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
             importantForAccessibility={pairing()?'no-hide-descendants':'auto'}
             style={{display:pairing()?'none':'flex',flexDirection:'column',minWidth:0,minHeight:0,paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)',paddingBottom:keyboardBottomInset(),position:'relative'}}>
             <Each of={bindings().filter(b=>b.pc===selected())} key={b=>[b.pc,b.host_pk].join('\0')}>
-              {b=><Workspace binding={b()} identity={identity} remoteClient={p.remoteClient} cache={cacheFor(b().pc)} remembered={()=>bindings().some(record=>record.pc===b().pc)} pairedBindings={bindings} onSwitchPc={select} onBinding={updateBinding} handoffTarget={handoffTarget} consumeHandoffTarget={val=>{if(handoffTarget()===val)handoffTarget.set(null);}} pairing={pairing} suppressErrorBanner={shellErrorBannerVisible} notifications={notifications} status={handleWorkspaceStatus} error={v=>message.set(v)}
+              {b=><Workspace binding={b()} identity={identity} remoteClient={p.remoteClient} cache={cacheFor(b().pc)} cacheFor={cacheFor} remembered={()=>bindings().some(record=>record.pc===b().pc)} pairedBindings={bindings} onSwitchPc={select} onBinding={updateBinding} handoffTarget={handoffTarget} consumeHandoffTarget={val=>{if(handoffTarget()===val)handoffTarget.set(null);}} pairing={pairing} suppressErrorBanner={shellErrorBannerVisible} notifications={notifications} status={handleWorkspaceStatus} error={v=>message.set(v)}
                 shares={p.shares} apk={apk} remoteSettings={renderRemoteSettings} remoteStatus={remoteStatus} back={fn=>{back=fn;}} link={link} consume={value=>{if(link()===value)link.set(null);}}/>}
             </Each>
             <If when={message()}>{err=><View style={{position:'absolute',top:mobileFloatingHeaderOffset(safeArea().top)+space.sm,left:safeArea().left+space.md,right:safeArea().right+space.md,zIndex:30,pointerEvents:'box-none'}}>

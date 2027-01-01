@@ -66,6 +66,8 @@ export function AppMenu(p:AppMenuProps){
 
 /** Props for AppContextMenu. */
 export interface AppContextMenuProps{
+  open?:boolean;
+  onOpenChange?:(e:{open:boolean})=>void;
   minWidth?:number;
   class?:string;
   style?:ViewStyle;
@@ -79,6 +81,8 @@ export function AppContextMenu(p:AppContextMenuProps){
   const edgeStyle=()=>popupEdgeStyle('top');
   const grabber=menuGrabberConfig();
   return <ContextMenu
+    open={p.open}
+    onOpenChange={p.onOpenChange}
     class={p.class}
     style={p.style}
     backdropClass="bg-scrim"
@@ -104,6 +108,7 @@ export function AppMenuSeparator(p:{class?:string;style?:ViewStyle}={}){
 /** Props for AppMenuItem. */
 export interface AppMenuItemProps{
   disabled?:boolean;
+  haptic?:boolean;
   label:string;
   accessibilityLabel?:string;
   icon?:SymbolName;
@@ -115,7 +120,7 @@ export interface AppMenuItemProps{
 /** Styled menu action item with optional icon, danger styling, and mobile haptics. */
 export function AppMenuItem(p:AppMenuItemProps){
   const compact=()=>p.size==='sm';
-  return <MenuItem disabled={p.disabled} destructive={p.danger} accessibilityLabel={p.accessibilityLabel??p.label} onSelect={()=>{hapticSelection();p.onSelect();}}
+  return <MenuItem disabled={p.disabled} destructive={p.danger} accessibilityLabel={p.accessibilityLabel??p.label} onSelect={()=>{if(p.haptic!==false)hapticSelection();p.onSelect();}}
     class="flex-row items-center px-3 py-1 rounded-lg disabled:opacity-45"
     classList={{
       'gap-3':!!p.icon,

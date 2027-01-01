@@ -23,6 +23,7 @@ const GB=1024*1024*1024;
 export type ApkUpdatePhase='idle'|'checking'|'downloading'|'installing';
 
 export type ApkStatusDot={
+  label:string;
   tone:SemanticTone;
   activity:'static'|'running'|'waiting';
   pulse?:boolean;
@@ -330,12 +331,15 @@ export function createApkUpdate(options?:ApkUpdateOptions){
   const statusDot=():ApkStatusDot|undefined=>{
     const currentPhase=phase();
     if(currentPhase==='checking' || currentPhase==='downloading'){
-      return {tone:'primary',activity:'running',pulse:true};
+      return {tone:'primary',activity:'running',pulse:true,label:currentPhase==='checking'?'正在检查更新':'正在下载安装包'};
     }
     if(currentPhase==='installing' || message()===confirmInstall){
-      return {tone:'warning',activity:'waiting',pulse:true};
+      return {tone:'warning',activity:'waiting',pulse:true,label:currentPhase==='installing'?'正在打开安装界面':confirmInstall};
     }
-    return release()?{tone:'success',activity:'static'}:undefined;
+    const next=release();
+    if(!next)return undefined;
+    if(error())return {tone:'danger',activity:'static',label:'更新出错'};
+    return {tone:'success',activity:'static',label:downloaded()===next.url?'安装包已下载':'有新版本'};
   };
 
   const renderFeedback=(showChecking=true,embedded=false)=><>

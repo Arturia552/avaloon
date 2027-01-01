@@ -1,6 +1,7 @@
 import {batch,cleanup,computed,effect,lifecycle,linkedSignal,network,safeArea,signal,Storage,Text,untracked,View,type JSX} from 'nsh';
 import type {createApkUpdate} from './apkUpdate';
 import {WorkbenchApp,type WorkbenchNavigation} from '../desktop/WorkbenchApp';
+import type {MobileSidebarSearch} from '../desktop/components/RepoSidebar';
 import {canonicalAttachmentPath,createRepoStore,isRequirementActive,isTaskActive,type RepoSnapshot,type Requirement,type TaskRow} from '../desktop/store/repoStore';
 import {
   Action,IconButton,StatusDot,confirmAlert,hapticNotify,hapticSelection,layoutSpace,
@@ -695,6 +696,7 @@ export function createWorkspaceConnection(options:{
 export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:RemoteClientFactory;cache:Promise<OfflineCache>;remembered:()=>boolean;link:()=>NotificationLink|null;consume:(link:NotificationLink)=>void;
   shares:TextShares;
   onBinding?:(binding:Binding)=>void;
+  cacheFor?:(pc:string)=>Promise<OfflineCache>;
   pairedBindings?:()=>Binding[];onSwitchPc?:(pc:string,target?:{root?:string;req?:string})=>void;
   handoffTarget?:()=>{pc:string;root?:string;req?:string}|null;consumeHandoffTarget?:(val:{pc:string;root?:string;req?:string})=>void;
   pairing?:()=>boolean;suppressErrorBanner?:()=>boolean;notifications?:NotificationController;apk?:ReturnType<typeof createApkUpdate>;
@@ -779,6 +781,25 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
   hasActiveWork=()=>activeWork();
   currentSession=()=>({root:untracked(repo.activeRepo),req:untracked(repo.requirement)});
   const pairedBindings=()=>p.pairedBindings?.()??[p.binding];
+  const mobileSearch:MobileSidebarSearch={
+    sources:()=>{
+      const others=p.cacheFor && p.onSwitchPc?pairedBindings().filter(b=>b.pc!==pc()):[];
+      return [p.binding,...others].map(binding=>{
+        const current=binding.pc===pc();
+        return {
+          pcId:current?'local':binding.pc,
+          pcName:binding.name || binding.pc,
+          store:current?repo:undefined,
+          searchCache:async (query,abort)=>{
+            const cache=await (p.cacheFor?.(binding.pc)??p.cache);
+            abort.throwIfAborted();
+            return cache.searchCachedSessions(query,abort);
+          }
+        };
+      });
+    },
+    open:(target,hit)=>switchPc(target,{root:hit.root,req:hit.id})
+  };
 
   const handoffOpen=linkedSignal(()=>{
     void repo.activeRepo();
@@ -971,7 +992,7 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
   });
 
   return <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column',position:'relative'}}>
-    <WorkbenchApp request={request} repo={repo} mobileMachineId={pc()} apkSettings={p.apk?.render} apkStatusDot={p.apk?.statusDot} remoteSettings={p.remoteSettings} remoteStatus={p.remoteStatus}
+    <WorkbenchApp request={request} repo={repo} mobileMachineId={pc()} mobileSearch={mobileSearch} apkSettings={p.apk?.render} apkStatusDot={p.apk?.statusDot} remoteSettings={p.remoteSettings} remoteStatus={p.remoteStatus}
       mobileSessionActions={{
         canHandoff:activeSessionHeaderVisible,
         openHandoff:()=>openHandoff(currentHandoffError()?.mode??'handoff'),

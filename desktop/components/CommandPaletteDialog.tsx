@@ -1,19 +1,17 @@
-import {cleanup,computed,effect,keymap,platform,reduceMotion,signal,Text,View,windowSize,type Signal} from 'nsh';
+import {cleanup,computed,keymap,platform,reduceMotion,signal,Text,View,windowSize} from 'nsh';
 import type {CommandItem} from 'nsh/base';
 import {
   AppDialog,AppTab,AppTabs,Command,EmptyState,Glyph,IconButton,Spinner,StatusDot,
   captionClass,color,createDelayedReveal,createRetainedOpen,dialogStyles,focusRingClass,layoutSpace,space,tabular,textScale,typeClass,
   type CommandRef,type SemanticTone,type StatusDotProps,type SymbolName
 } from '../../shared/ui';
-import {
-  getNativeTextEngine,
-  type NativeFederationSnapshotStore,
-  type NativeSnapshotSessionRepoInput
-} from '../../shared/nativeEngines';
-import {isRequirementActive,repoBasename,type RepoSnapshot,type RepoStore,type SessionSearchHit,type SessionSearchMatchSource,type SessionSearchQuery} from '../store/repoStore';
+import {createMachineSearch,isRequirementActive,repoBasename,searchSnapshotSessions,type RepoStore,type SessionSearchMatchSource} from '../store/repoStore';
 import type {PeerStore} from '../store/peerStore';
-import {HighlightedText,reqStatusTone,requirementInlineStatus,searchMatchSourceMeta} from './RepoSidebar';
+import {desktopSearchSources,HighlightedText,reqStatusTone,searchFeedback,searchMatchSourceMeta,SearchNotice,SearchScopeTabs} from './RepoSidebar';
 import {requirementActivity} from './inspectorShared';
+
+export {searchSnapshotSessions};
+export {searchMachine,type MachineSearch,type SearchWork} from '../store/repoStore';
 
 export type PaletteCategory='all'|'sessions'|'actions'|'repos';
 
@@ -47,76 +45,6 @@ function matchesAllTokens(haystack:string,tokens:string[]):boolean{
   return tokens.every(tok=>lower.includes(tok));
 }
 
-export function searchSnapshotSessions(snaps:Record<string,RepoSnapshot>,query:SessionSearchQuery):SessionSearchHit[]{
-  const {roots,pcName,tokens,limit}=query;
-  if(!roots.length)return [];
-  const native=getNativeTextEngine();
-  if(!native)throw new Error('TextEngine 原生模块未注册');
-  const seenRoots=new Set<string>();
-  const entries:NativeSnapshotSessionRepoInput[]=[];
-  for(const {root,branch} of roots){
-    if(seenRoots.has(root))continue;
-    seenRoots.add(root);
-    const snap=snaps[root];
-    if(!snap)continue;
-    entries.push({root,branch,requirements:snap.requirements,messages:snap.messages});
-  }
-  if(!entries.length)return [];
-  return native.searchSnapshotSessions(entries,pcName,tokens,limit);
-}
-
-function sameSearchData(a:RepoSnapshot|undefined,b:RepoSnapshot|undefined){
-  if(a===b)return true;
-  if(!a || !b)return false;
-  if(a.seq!==b.seq || a.stateHash!==b.stateHash)return false;
-  if(a.requirements!==b.requirements && (a.requirements.length!==b.requirements.length || !a.requirements.every((r,i)=>{
-    const s=b.requirements[i];
-    return r===s || (r.id===s.id && r.goal===s.goal && r.state===s.state && requirementInlineStatus(r)===requirementInlineStatus(s));
-  })))return false;
-  return a.messages===b.messages || (a.messages.length===b.messages.length && a.messages.every((m,i)=>{
-    const n=b.messages[i];
-    return m===n || (m.requirement===n.requirement && m.content===n.content);
-  }));
-}
-
-export type SearchWork={controller:AbortController;hits:Signal<SessionSearchHit[]|undefined>};
-export type MachineSearch={
-  src:{pcId:string;pcName:string;store:RepoStore};snaps:Record<string,RepoSnapshot>;offline:boolean;
-  params:SessionSearchQuery;work:SearchWork;getFederationStore?:()=>NativeFederationSnapshotStore|null;
-};
-
-function searchOfflineMachine(
-  src:{pcId:string;store:RepoStore},
-  snaps:Record<string,RepoSnapshot>,
-  params:SessionSearchQuery,
-  getFederationStore?:()=>NativeFederationSnapshotStore|null
-):SessionSearchHit[]{
-  const nativeStore=getFederationStore?.()??(typeof src.store.snapshotStore==='function'?src.store.snapshotStore():null);
-  if(nativeStore){
-    try{
-      return nativeStore.searchMachine(src.pcId,params.roots,params.pcName,params.tokens,params.limit);
-    }catch{
-      // Native handle was disposed concurrently before fallback completed; fall back to JS snapshots.
-    }
-  }
-  return searchSnapshotSessions(snaps,params);
-}
-
-export async function searchMachine({src,snaps,offline,params,work,getFederationStore}:MachineSearch){
-  const abort=work.controller.signal;
-  let rows:SessionSearchHit[];
-  if(!params.roots.length)rows=[];
-  else if((offline && !src.store.mobile) || typeof src.store.searchSessions!=='function')rows=searchOfflineMachine(src,snaps,params,getFederationStore);
-  else{
-    try{rows=await src.store.searchSessions(params,abort);}
-    catch{
-      if(abort.aborted)return;
-      rows=searchOfflineMachine(src,snaps,params,getFederationStore);
-    }
-  }
-  if(!abort.aborted)work.hits.set(rows);
-}
-
 function CommandPaletteContent(p:{
   open:()=>boolean;
   onClose:()=>void;
@@ -136,98 +64,15 @@ function CommandPaletteContent(p:{
 
   const ps=p.peerStore;
   const federated=()=>!!ps?.federated();
-  type SearchSource={pcId:string;pcName:string;store:RepoStore};
-  const sources=computed<SearchSource[]>(()=>
-    federated() && ps
-      ? [{pcId:'local',pcName:'本机',store:ps.localRepo},
-          ...ps.peers().map(peer=>({pcId:peer.pcId,pcName:peer.name,store:ps.getStore(peer.pcId)}))]
-      : [{pcId:'local',pcName:'',store:p.repo()}]
-  );
-
-  type MachineSearchSpec={
-    src:SearchSource;
-    snaps:Record<string,RepoSnapshot>;
-    offline:boolean;
-    params:SessionSearchQuery;
-    token:number;
-  };
-  let nextSpecToken=0;
-  type SearchState={limit:number;machines:MachineSearchSpec[]}|null;
-  const search=computed<SearchState>((previous:SearchState|undefined)=>{
-    if(!p.open())return null;
-    const cat=category();
-    if(cat!=='all' && cat!=='sessions')return null;
+  const allPcs=signal(false);
+  const sources=computed(()=>desktopSearchSources(p.repo(),ps,allPcs()));
+  const limit=()=>category()==='all' && !tokens().length?8:40;
+  const search=createMachineSearch(()=>{
+    if(!p.open() || (category()!=='all' && category()!=='sessions'))return [];
     ps?.snapshotVersion();
-    const toks=tokens();
-    const limit=cat==='all' && !toks.length?8:40;
-    const prior=new Map(previous?.machines.map(m=>[m.src.pcId,m]));
-    const machines=sources().map(src=>{
-      const snaps=src.store.snapshots();
-      const roots=src.store.repos().map(root=>({root,branch:snaps[root]?.repo.branch??''}));
-      const offline=src.store.disconnected();
-      const prev=prior.get(src.pcId);
-      const reuse=prev && prev.src.store===src.store && prev.src.pcName===src.pcName && prev.offline===offline
-        && prev.params.limit===limit && prev.params.tokens.length===toks.length && toks.every((t,i)=>t===prev.params.tokens[i])
-        && prev.params.roots.length===roots.length && roots.every(({root,branch},i)=>
-          root===prev.params.roots[i].root && branch===prev.params.roots[i].branch && sameSearchData(prev.snaps[root],snaps[root]));
-      const token=reuse?prev.token:++nextSpecToken;
-      return {src,snaps,offline,params:{roots,pcName:src.pcName,tokens:toks,limit},token};
-    });
-    return {limit,machines};
-  });
-  const machineHits=signal<Map<number,SessionSearchHit[]|undefined>>(new Map());
-  let active=new Map<number,AbortController>();
-  let searchDisposed=false;
-  let searchSyncSeq=0;
-  effect(()=>{
-    const machines=p.open()?(search()?.machines??[]):[];
-    if(!machines.length && !active.size)return;
-    const seq=++searchSyncSeq;
-    queueMicrotask(()=>{
-      if(searchDisposed || seq!==searchSyncSeq)return;
-      const nextTokens=new Set(machines.map(m=>m.token));
-      const removed:number[]=[];
-      for(const [token,controller] of active){
-        if(!nextTokens.has(token)){
-          controller.abort();
-          active.delete(token);
-          removed.push(token);
-        }
-      }
-      const added:MachineSearchSpec[]=[];
-      for(const machine of machines){
-        if(!active.has(machine.token))added.push(machine);
-      }
-      if(removed.length || added.length){
-        machineHits.update(prev=>{
-          const next=new Map(prev);
-          for(const token of removed)next.delete(token);
-          for(const machine of added)next.set(machine.token,undefined);
-          return next;
-        });
-      }
-      for(const machine of added){
-        const controller=new AbortController();
-        active.set(machine.token,controller);
-        const token=machine.token;
-        const hitsProxy={
-          set:(rows:SessionSearchHit[]|undefined)=>{
-            if(searchDisposed || controller.signal.aborted || active.get(token)!==controller)return;
-            machineHits.update(prev=>new Map(prev).set(token,rows));
-          }
-        } as Signal<SessionSearchHit[]|undefined>;
-        void searchMachine({
-          src:machine.src,
-          snaps:machine.snaps,
-          offline:machine.offline,
-          params:machine.params,
-          work:{controller,hits:hitsProxy},
-          getFederationStore:()=>ps?.snapshotStore()??null
-        });
-      }
-    });
-  });
-  cleanup(()=>{searchDisposed=true;searchSyncSeq++;for(const controller of active.values())controller.abort();active.clear();});
+    return sources();
+  },tokens,limit,()=>ps?.snapshotStore()??null);
+  const feedback=searchFeedback(search);
 
   type BuiltPalette={items:CommandItem[];meta:Map<string,PaletteEntryMeta>;searching:boolean};
   const emptyBuilt:BuiltPalette={items:[],meta:new Map(),searching:false};
@@ -257,13 +102,12 @@ function CommandPaletteContent(p:{
       }
     }
 
-    const current=search();
-    const hitsMap=machineHits();
-    if(current){
-      const found=current.machines.flatMap(({token},machine)=>(hitsMap.get(token)??[]).map(hit=>({hit,machine})));
+    const machines=search.machines();
+    if(machines.length){
+      const found=machines.flatMap(({result},machine)=>(result?.hits??[]).map(hit=>({hit,machine})));
       found.sort((a,b)=>a.hit.score-b.hit.score || a.hit.rank-b.hit.rank || a.machine-b.machine || a.hit.order-b.hit.order);
-      for(const {hit,machine} of found.slice(0,current.limit)){
-        const {src}=current.machines[machine];
+      for(const {hit,machine} of found.slice(0,limit())){
+        const src=sources()[machine];
         const id='req:'+src.pcId+'\0'+hit.root+'\0'+hit.id;
         const repo=repoBasename(hit.root);
         items.push({id,label:hit.title,group:'会话'});
@@ -323,11 +167,11 @@ function CommandPaletteContent(p:{
       }
     }
 
-    const searching=current?.machines.some(({token})=>hitsMap.get(token)===undefined)??false;
-    return {items,meta,searching};
+    return {items,meta,searching:search.searching()};
   });
 
-  const listHeight=()=>Math.min(420,Math.max(160,windowSize().height-p.topOffset()-160));
+  const showScope=()=>federated() && category()!=='actions';
+  const listHeight=()=>Math.min(420,Math.max(88,windowSize().height-p.topOffset()-160-(showScope()?36:0)-(feedback().message?48:0)));
   const showSearchingSpinner=createDelayedReveal(()=>built().searching);
 
   function handleSelect(id:string){
@@ -353,6 +197,11 @@ function CommandPaletteContent(p:{
           class="flex-1"
           style={{minHeight:0,flexDirection:'column'}}
           searchBarClass="flex-row items-center gap-2 px-5 py-3 min-h-[52px]"
+          header={<If when={showScope()}>
+            <View class="px-5 pt-2">
+              <SearchScopeTabs all={allPcs} select={value=>{allPcs.set(value);cmdRef?.focus();}}/>
+            </View>
+          </If>}
           searchPrefix={<Glyph name="search" size={16} tone="muted"/>}
           searchSuffix={<If when={showSearchingSpinner() || !!query()}>
             <View class="flex-row items-center gap-1">
@@ -372,9 +221,11 @@ function CommandPaletteContent(p:{
           renderGroup={g=><View class="px-3 pt-3 pb-1">
             <Text class={captionClass}>{g.heading}</Text>
           </View>}
-          empty={<EmptyState title="无匹配结果" description="换个关键词或切换底部分类"
-            actionLabel={query()?'清空搜索':undefined}
-            onAction={query()?()=>{query.set('');cmdRef?.focus();}:undefined}/>}
+          empty={<If when={!feedback().failure}>
+            <EmptyState title={feedback().limited?'已查范围内无匹配':'无匹配结果'} description="换个关键词或切换底部分类"
+              actionLabel={query()?'清空搜索':undefined}
+              onAction={query()?()=>{query.set('');cmdRef?.focus();}:undefined}/>
+          </If>}
           renderItem={entry=>{
             const info=()=>built().meta.get(entry.id);
             const sourceBadge=()=>searchMatchSourceMeta(info()?.matchSource);
@@ -428,22 +279,25 @@ function CommandPaletteContent(p:{
               </View>
             </View>}</If>;
           }}
-          footer={<View class="flex-row flex-wrap items-center justify-between gap-2 px-5 py-2 border-t border-border/70">
-            <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="结果分类">
-              <AppTab testID="palette-cat-all" label="全部" accessibilityLabel="筛选 全部"
-                selected={category()==='all'} onPress={()=>category.set('all')}/>
-              <AppTab testID="palette-cat-sessions" label="会话" accessibilityLabel="筛选 会话"
-                selected={category()==='sessions'} onPress={()=>category.set('sessions')}/>
-              <AppTab testID="palette-cat-actions" label="操作" accessibilityLabel="筛选 操作"
-                selected={category()==='actions'} onPress={()=>category.set('actions')}/>
-              <AppTab testID="palette-cat-repos" label="仓库" accessibilityLabel="筛选 仓库"
-                selected={category()==='repos'} onPress={()=>category.set('repos')}/>
-            </AppTabs>
-            <If when={p.paletteWidth()>=Math.round(460*textScale())}>
-              <Text class={`${captionClass} shrink-0`}>
-                Enter 打开  Esc 关闭
-              </Text>
-            </If>
+          footer={<View class="px-5 py-2 border-t border-border/70">
+            <SearchNotice message={feedback().message} busy={built().searching} retry={search.retry}/>
+            <View class="flex-row flex-wrap items-center justify-between gap-2">
+              <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="结果分类">
+                <AppTab testID="palette-cat-all" label="全部" accessibilityLabel="筛选 全部"
+                  selected={category()==='all'} onPress={()=>category.set('all')}/>
+                <AppTab testID="palette-cat-sessions" label="会话" accessibilityLabel="筛选 会话"
+                  selected={category()==='sessions'} onPress={()=>category.set('sessions')}/>
+                <AppTab testID="palette-cat-actions" label="操作" accessibilityLabel="筛选 操作"
+                  selected={category()==='actions'} onPress={()=>category.set('actions')}/>
+                <AppTab testID="palette-cat-repos" label="仓库" accessibilityLabel="筛选 仓库"
+                  selected={category()==='repos'} onPress={()=>category.set('repos')}/>
+              </AppTabs>
+              <If when={p.paletteWidth()>=Math.round(460*textScale())}>
+                <Text class={`${captionClass} shrink-0`}>
+                  Enter 打开  Esc 关闭
+                </Text>
+              </If>
+            </View>
           </View>}/>;
 }
 

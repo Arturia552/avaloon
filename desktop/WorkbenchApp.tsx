@@ -1,5 +1,5 @@
 import {batch,cleanup,computed,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type JSX} from 'nsh';
-import {Tabs} from 'nsh/base';
+import {Tabs,type OpenChangeReason} from 'nsh/base';
 import {Menu as DesktopMenu,isAvailable as desktopAvailable} from 'nsh/desktop';
 import {authAccountFingerprint,isAuthLoginActive,type AuthLoginMethod,type AuthProviderId,type AuthStatusSnapshot,type ProviderAuthStatus} from '../shared/auth';
 import type {NotificationLink,RemotePeerSummary} from '../shared/remote-protocol';
@@ -14,7 +14,7 @@ import {WindowsUpdateSettings,type UpdateStatusDot,type WindowsUpdate} from './w
 import {RepositoryWorkbench,TERMINAL_HEIGHT_STORAGE_KEY,parseStoredTerminalHeight,type MobileSessionActions} from './RepositoryWorkbench';
 import {AuthLoginModal} from './components/AuthLoginModal';
 import {ComposerPredictSettings} from './components/ComposerPredictSettings';
-import {MOBILE_SIDEBAR_VIEW_STORAGE_KEY,parseStoredMobileSidebarView,RepoSidebar,type MobileSidebarView} from './components/RepoSidebar';
+import {createSidebarSearch,type MobileSidebarSearch,MOBILE_SIDEBAR_VIEW_STORAGE_KEY,parseStoredMobileSidebarView,RepoSidebar,type MobileSidebarView} from './components/RepoSidebar';
 import {FilePreviewDialog} from './components/FilePreviewDialog';
 import {RepoDialogs} from './components/RepoDialogs';
 import {RepoMemoryDialog,type RepoMemoryDialogRequest,type RepoMemorySourceTarget} from './components/RepoMemoryDialog';
@@ -341,6 +341,7 @@ export function WorkbenchApp(p:{
   layoutStorage?:LayoutStorage;
   mobileOnline?:()=>boolean;
   mobileMachineId?:string;
+  mobileSearch?:MobileSidebarSearch;
 }){
   const mobile=!!p.readOnly;
   const initialWidth=mobile?untracked(windowSize).width:0;
@@ -352,6 +353,7 @@ export function WorkbenchApp(p:{
   const folded=signal(false);
   const mobileSidebarView=signal<MobileSidebarView>('repos');
   const searchOpen=signal(false);
+  const sidebarSearch=createSidebarSearch();
   const settingsTab=signal<SettingsTab|null>(null);
   const runtimeMachinePref=signal<RuntimeMachineOption|null>(null);
   const systemRefreshSeq=signal(0);
@@ -390,7 +392,7 @@ export function WorkbenchApp(p:{
   const threadMin=()=>chatLayout.indent+22*chatType.body.fontSize*textScale()+48;
   const railMax=()=>Math.max(railMin(),Math.min(Math.round(360*textScale()),Math.floor(width()-threadMin())));
   const compact=()=>width()<Math.max(760,railMin()+threadMin()+chatLayout.indent);
-  const railCollapsed=():boolean=>!compact() && (wideReview()?!reviewRailOpen():folded());
+  const railCollapsed=():boolean=>!compact() && !(mobile && sidebarSearch.open()) && (wideReview()?!reviewRailOpen():folded());
   const railWidth=()=>Math.min(railMax(),Math.max(railMin(),rail.value()??Math.round(Math.min(304*textScale(),width()*.22))));
   const collapsedRailWidth=()=>Math.round(56*textScale());
   const activeRailWidth=()=>compact()?width():railCollapsed()?collapsedRailWidth():railWidth();
@@ -832,7 +834,7 @@ export function WorkbenchApp(p:{
     return false;
   });
   const anyModalOpen=()=>mobileMoreOpen() || otherModalOpen();
-  const autoFocusBlocked=()=>mobileMoreOpen() || !sessionVisible() || (!canDockRepo() && !!visibleInspector());
+  const autoFocusBlocked=()=>sidebarSearch.open() || mobileMoreOpen() || !sessionVisible() || (!canDockRepo() && !!visibleInspector());
   const leftEdgePan=mobile && mobileStageDepth?createMobileEdgeOpenResponder({
     side:'left',
     stageDepth:mobileStageDepth,
@@ -841,13 +843,30 @@ export function WorkbenchApp(p:{
 
   function setDrawer(next:boolean){
     batch(()=>{
+      if(!next)sidebarSearch.close();
       if(mobile && next)activeStore().closeInspector();
       drawer.set(next);
     });
   }
 
+  function changeDrawer(e:{open:boolean;reason:OpenChangeReason}){
+    if(!e.open && e.reason==='cancel' && sidebarSearch.open())sidebarSearch.close();
+    else setDrawer(e.open);
+  }
+
+  effect(()=>{
+    if(!sidebarSearch.open() || (showRail() && !railCollapsed() && (mobile || compact())))return;
+    let current=true;
+    queueMicrotask(()=>{if(current)sidebarSearch.close();});
+    return ()=>{current=false;};
+  });
+
   async function toggleRail(){
     if(settingsOpen() && !await changeSettings(null))return;
+    if(!compact() && mobile && sidebarSearch.open()){
+      sidebarSearch.close();
+      if(railCollapsed())return;
+    }
     if(compact()){
       setDrawer(!drawer());
     }else if(wideReview()){
@@ -887,7 +906,7 @@ export function WorkbenchApp(p:{
       run:()=>{
         if(mobile)return;
         if(searchOpen()){searchOpen.set(false);return;}
-        if(!anyModalOpen())searchOpen.set(true);
+        if(!anyModalOpen())batch(()=>{sidebarSearch.close();searchOpen.set(true);});
       }
     },
     newRequirement:{
@@ -974,7 +993,8 @@ export function WorkbenchApp(p:{
       else if(cur.commitWorkspaceDialog()){if(!cur.commitWorkspaceMode())cur.closeCommitWorkspaceDialog();}
       else if(cur.filePreview())cur.closeFilePreview();
       else if(settingsTab())closeSettings();
-      else if(drawer())drawer.set(false);
+      else if(sidebarSearch.open())sidebarSearch.close();
+      else if(drawer() && compact())drawer.set(false);
       else if(terminalOpen())terminalOpen.set(false);
       else if(visibleInspector() && cur.stepBackInspector())return true;
       else if(mobile && cur.mainView()==='canvas'){cur.exitCanvasStage(true);return true;}
@@ -1004,6 +1024,7 @@ export function WorkbenchApp(p:{
         drawer.set(false);
         terminalOpen.set(false);
         searchOpen.set(false);
+        sidebarSearch.close();
         if(mobile)closeSettings();
         retroTarget.set(null);
         memoryDialog.set(null);
@@ -1117,7 +1138,7 @@ export function WorkbenchApp(p:{
 
   effect(()=>{
     const cur=activeStore();
-    if(mobile || anyModalOpen() || terminalOpen() || cur.composerEditing() || cur.composerComposing() || cur.diffFilePickerOpen())return;
+    if(mobile || anyModalOpen() || sidebarSearch.open() || terminalOpen() || cur.composerEditing() || cur.composerComposing() || cur.diffFilePickerOpen())return;
     if(visibleInspector())return keymap.bind('escape',()=>{cur.stepBackInspector();});
     if(cur.messageSearch().length)return keymap.bind('escape',()=>cur.messageSearch.set([]));
   });
@@ -1126,7 +1147,8 @@ export function WorkbenchApp(p:{
     const mobileSheet=inSheet && mobile;
     const navStyle=dialog?{minHeight:36,justifyContent:'flex-start' as const,gap:space.sm,borderRadius:radius.md}:undefined;
     const categories=()=><>
-      <AppTab label={shortSettingsTabs()?'环境':'运行环境'} accessibilityLabel="运行环境" selected={displayTab()==='runtime'}
+      <AppTab label={shortSettingsTabs()?'环境':'运行环境'} selected={displayTab()==='runtime'}
+        accessibilityLabel={['运行环境',updateStatusDot()?.label].filter(Boolean).join('，')}
         icon={dialog?'system':undefined} style={navStyle} disabled={savingSettings()} class="disabled:opacity-50"
         dot={updateStatusDot()?.tone} dotActivity={updateStatusDot()?.activity} dotPulse={updateStatusDot()?.pulse}
         onPress={()=>selectSettingsTab('runtime')}/>
@@ -1428,9 +1450,11 @@ export function WorkbenchApp(p:{
     return list;
   });
 
-  const sidebar=()=><RepoSidebar
+  const sidebar=(inDrawer=true)=><RepoSidebar
+    sidebarSearch={sidebarSearch}
+    mobileSearch={p.mobileSearch}
     repo={activeStore()}
-    visible={showRail}
+    visible={()=>inDrawer===compact() && showRail()}
     peerStore={peerStore}
     quota={quota}
     quotaCanLogin={quotaCanLogin}
@@ -1443,7 +1467,7 @@ export function WorkbenchApp(p:{
     onOpenSettings={()=>openSidebarSettings('runtime')}
     onOpenSearch={!mobile?()=>searchOpen.set(true):undefined}
     onToggleRail={commands.toggleRail.run}
-    onCloseDrawer={()=>drawer.set(false)}
+    onCloseDrawer={()=>setDrawer(false)}
     onRemoteSettings={openRemote?()=>openSidebarSettings('remote'):undefined}
     remoteStatus={p.remoteStatus}
     updateStatusDot={updateStatusDot}/>;
@@ -1494,7 +1518,7 @@ export function WorkbenchApp(p:{
           minSize={railCollapsed()?collapsedRailWidth():railMin()}
           maxSize={railCollapsed()?collapsedRailWidth():railMax()}
           onResize={e=>{if(!compact() && !railCollapsed())rail.set(e.size);}}>
-          <If when={!compact()}>{sidebar()}</If>
+          <If when={!compact()}>{sidebar(false)}</If>
         </ResizablePanel>
         <ResizablePanel class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
           <Each of={[activeStore()]} key={s=>s.peerId||'local'}>
@@ -1508,19 +1532,26 @@ export function WorkbenchApp(p:{
     onAuxClick={mobile?undefined:e=>{if(e.button==='back' && !confirmAlertOpen())navigation.back();}}
     onLayout={e=>{
       const w=e.bounds.size.width;
-      if(w>0 && Math.abs(w-untracked(width))>0.5)width.set(w);
+      if(w<=0 || Math.abs(w-untracked(width))<=0.5)return;
+      const wasCompact=compact();
+      batch(()=>{
+        width.set(w);
+        if(!mobile || !sidebarSearch.open() || wasCompact===compact())return;
+        if(compact())setDrawer(true);
+        else drawer.set(false);
+      });
     }}>
     {repositoryWorkspace()}
 
     <If when={mobile} else={
-      <AppSheet side="left" fullScreen open={compact() && drawer()} onOpenChange={e=>setDrawer(e.open)} accessibilityLabel="导航">
+      <AppSheet side="left" fullScreen open={compact() && drawer()} onOpenChange={changeDrawer} accessibilityLabel="导航">
         {sidebar()}
       </AppSheet>
     }>
       <MobileEdgeDrawer side="left"
         progress={leftDrawerProgress}
         open={compact() && drawer()}
-        onOpenChange={e=>setDrawer(e.open)}
+        onOpenChange={changeDrawer}
         accessibilityLabel="导航"
         stageDepth={mobileStageDepth}
         escapeBlocked={()=>anyModalOpen() || mobilePreviewOpen()}>
