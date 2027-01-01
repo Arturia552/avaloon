@@ -25,7 +25,7 @@ import {sameAnalysisSteps,sameTaskDelivery} from './store/repoSnapshot';
 import {createThreadListSource,type ThreadListSource} from './store/threadListSource';
 import {
   getMessageAttachments,getPlanTasks,getTaskSpec,hasCandidateConflict,hasDiscussionPlan,
-  isRequirementActive,isTaskActive,isTaskComplete,isTaskSleeping,requirementStateLabel,shouldShowCandidate,uncommittedChangesHint,
+  isRequirementActive,isTaskActive,isTaskComplete,isTaskSleeping,requirementStateLabel,reviewBlocksMerge,shouldShowCandidate,uncommittedChangesHint,
   type AnalysisGroup,type AnalysisStep,type CanvasSummary,type DiffSide,type DiscussionRound,type RepoMessage,type RepoMessageAttachment,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow
 } from './store/repoStore';
 
@@ -707,7 +707,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     }
   };
   const mergeQuestionHint=computed(()=>uncommittedChangesHint(r.repo()));
-  const mergeQuestionDisabled=()=>req()?.state==='planning' || !!mergeQuestionHint();
+  const mergeQuestionDisabled=()=>req()?.state==='planning' || reviewBlocksMerge(req()) || !!mergeQuestionHint();
   const openCandidateDiff=(file?:string,line?:number,side?:DiffSide)=>p.compact()
     ? r.openInspector({kind:'diff',...(file?{file}:{}),...(line!==undefined?{line}:{}),...(side!==undefined?{side}:{})})
     : r.openWideDiff(file,undefined,line!==undefined || side!==undefined?{line,side}:undefined);

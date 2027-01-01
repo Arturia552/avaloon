@@ -203,21 +203,29 @@ pub(super) fn current(db: &Connection, r: &Value) -> Result<Value> {
         .unwrap_or(Value::Null))
 }
 
-pub(super) fn allows_delivery(_state: &Value, review: &Value) -> bool {
-    review["submission"]["status"] != "pending"
+pub(super) fn has_pending_submission(review: &Value) -> bool {
+    review["submission"]["status"] == "pending"
 }
 
-pub(super) fn require_finished(db: &Connection, r: &Value) -> Result<()> {
+pub(super) fn allows_delivery(review: &Value) -> bool {
+    review["status"] != "running" && !has_pending_submission(review)
+}
+
+pub(super) fn require_finished(review: &Value) -> Result<()> {
     ensure!(
-        allows_delivery(&r["state"], &current(db, r)?),
-        "请等待协调员处理当前候选的审查问题后再交付"
+        allows_delivery(review),
+        if review["status"] == "running" {
+            "当前候选正在审查中"
+        } else {
+            "请等待协调员处理当前候选的审查问题后再交付"
+        }
     );
     Ok(())
 }
 
 pub(super) fn require_processed(db: &Connection, r: &Value) -> Result<()> {
     ensure!(
-        current(db, r)?["submission"]["status"] != "pending",
+        !has_pending_submission(&current(db, r)?),
         "请等待协调员处理当前候选的审查问题"
     );
     Ok(())

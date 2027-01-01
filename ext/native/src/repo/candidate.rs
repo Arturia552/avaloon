@@ -1030,13 +1030,13 @@ pub(super) fn deliver_locked(
     s: &str,
     r: &Value,
 ) -> Result<DeliveredCommit> {
-    st.cancel(s, Some("candidate-review"));
     st.write(root, |db| {
-        review::require_finished(db, r)?;
+        review::require_finished(&review::current(db, r)?)?;
         ensure!(db.execute("UPDATE sessions SET state='delivering' WHERE id=? AND state=? AND rev=? AND base=? AND candidate=?",
             params![s,r["state"].as_str(),r["rev"].as_i64(),field(r,"base")?,field(r,"candidate")?])? == 1, "候选已更新");
         Ok(())
     })?;
+    st.cancel(s, Some("candidate-review"));
     let result = merge_target(st, root, s, r);
     if result.is_err() {
         st.write(root, |db| {

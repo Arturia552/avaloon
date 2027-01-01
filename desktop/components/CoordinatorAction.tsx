@@ -179,7 +179,7 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'merge'|null;touch:b
       const canReview=canReviewCandidate(current);
       items.push({action:'review',label:'AI 审查',disabled:!canReview});
     }
-    const lead:CandidateAction|null=p.delivery??(canSimplify?'simplify':null);
+    const lead:CandidateAction|null=current.candidateReview?.status==='running'?'merge':p.delivery??(canSimplify?'simplify':null);
     const rank=(item:CandidateButton)=>item.action===lead?0:item.disabled?2:1;
     items.sort((a,b)=>rank(a)-rank(b));
     const leadItem=lead?items.find(item=>item.action===lead)??null:null;

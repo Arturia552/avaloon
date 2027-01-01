@@ -521,13 +521,15 @@ pub(crate) fn request_for(
         if let Some(rev) = b["rev"].as_i64() {
             ensure!(r["rev"] == rev, "会话版本已更新");
         }
-        if matches!(
-            action,
-            "merge" | "simplify" | "test-and-merge" | "skip-test-and-merge"
-        ) && let Some(version) = b.get("candidateVersion")
-        {
+        let merging = matches!(action, "merge" | "test-and-merge" | "skip-test-and-merge");
+        if merging || (action == "simplify" && b.get("candidateVersion").is_some()) {
             let review = st.read(|db| review::current(db, &r))?;
-            ensure!(version == &review["version"], "候选已更新，请重新确认");
+            if let Some(version) = b.get("candidateVersion") {
+                ensure!(version == &review["version"], "候选已更新，请重新确认");
+            }
+            if merging {
+                review::require_finished(&review)?;
+            }
         }
         if action == "diff" {
             enum DiffTarget {
@@ -1439,7 +1441,7 @@ pub(crate) fn request_for(
                         && (matches!(r["state"].as_str(), Some("stopped" | "failed"))
                             || (r["state"] == "paused" && r["question"].is_null()))
                         && !full_test_requested(db, &s, rev)?
-                        && review::allows_delivery(&r["state"], &current_review)
+                        && !review::has_pending_submission(&current_review)
                 } else {
                     false
                 };
@@ -1761,7 +1763,7 @@ pub(crate) fn request_for(
                     };
                     if skip_matches
                         && !full_test_requested(db, &s, rev)?
-                        && review::allows_delivery(&r["state"], &review)
+                        && !review::has_pending_submission(&review)
                     {
                         db.execute(
                             "UPDATE sessions SET state='artifact_ready',error=NULL,question=NULL WHERE id=?",

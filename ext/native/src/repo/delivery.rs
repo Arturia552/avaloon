@@ -127,7 +127,7 @@ pub(super) fn reserve(
     let token = id();
     let resolving = matches!(checks, Checks::Resolve);
     if !resolving {
-        review::require_finished(db, r)?;
+        review::require_finished(&review::current(db, r)?)?;
     }
     st.cancel(s, Some("candidate-review"));
     let queue = if resolving {
@@ -256,7 +256,7 @@ pub(super) fn reserve_simplification(
             && r["analyzing"] == 0,
         "当前候选不可简化"
     );
-    review::require_finished(db, r)?;
+    review::require_processed(db, r)?;
     let base = field(r, "base")?.to_owned();
     let candidate = field(r, "candidate")?.to_owned();
     let rev = r["rev"].as_i64().context("缺少候选版本")?;

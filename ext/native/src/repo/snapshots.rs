@@ -305,7 +305,7 @@ pub(crate) fn snapshot_response(
         for r in &mut requirements {
             let rid = field(r, "id")?.to_owned();
             let review = review::current(db, r)?;
-            r["reviewAllowsMerge"] = json!(review::allows_delivery(&r["executionState"], &review));
+            r["reviewAllowsMerge"] = json!(review::allows_delivery(&review));
             r["candidateReview"] = review;
             r["autoResolvedConflicts"] = auto_resolved_map.remove(&rid).unwrap_or(Value::Null);
             r["reviewerEnabled"] = json!(r["reviewerEnabled"] == 1);

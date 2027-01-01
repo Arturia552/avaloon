@@ -366,6 +366,11 @@ export function isRequirementHandedOff(req:Pick<Requirement,'state'|'handoffToPc
   return !!req && (req.state==='handed_off' || req.state==='handing_off' || !!req.handoffToPc);
 }
 
+export function reviewBlocksMerge(req:Requirement|undefined){
+  const review=req?.candidateReview;
+  return review?.status==='running' || review?.submission?.status==='pending';
+}
+
 export function canSimplifyCandidate(req:Requirement|undefined){
   return !!req?.candidate && req.state==='artifact_ready' && !req.question;
 }
@@ -595,6 +600,7 @@ export function deliveryGuidance(req:Requirement|undefined,repo:RepoInfo|null):{
   if(repo.branch!==req.branch)return {primary:null,reason:'请切换到目标分支 '+req.branch};
   const hint=uncommittedChangesHint(repo);
   if(hint)return {primary:null,reason:hint};
+  if(reviewBlocksMerge(req))return {primary:null,reason:''};
   if(repo.head===req.base)return {primary:'merge',reason:''};
   const skipFull=skipFullVerificationOf(req);
   const skipModule=skipModuleVerificationOf(req);

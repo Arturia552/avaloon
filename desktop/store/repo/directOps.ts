@@ -2,7 +2,7 @@ import {batch,signal,untracked,type Signal} from 'nsh';
 import {newId} from '../../../shared/chat';
 import {formatAccessError} from '../../../shared/request';
 import {
-  extractDirectRollbackConflict,extractStructuredDeliveryConflict,getTaskSpec,
+  extractDirectRollbackConflict,extractStructuredDeliveryConflict,getTaskSpec,reviewBlocksMerge,
   type DirectRollbackConflict
 } from '../repoSelectors';
 import type {
@@ -338,6 +338,7 @@ export function createDirectOpsController(deps:DirectOpsDeps){
       ? input.requirement.trim()
       : (untracked(commitWorkspaceDialog)?.requirement ?? (targetRoot===activeRepo()?requirement():''));
     if(!targetRoot || isDisconnected() || repoReadOnly(targetRoot))return false;
+    if(input.mergeAfterCommit && reviewBlocksMerge(snapshots()[targetRoot]?.requirements.find(r=>r.id===targetRid)))return false;
     const message=input.message.replace(/\r\n/g,'\n').trim();
     if(!message){
       commitWorkspaceError.set('请输入提交说明');
@@ -390,6 +391,7 @@ export function createDirectOpsController(deps:DirectOpsDeps){
             && targetRid===requirement()
             && latestReq?.state==='artifact_ready'
             && latestExec==='artifact_ready'
+            && !reviewBlocksMerge(latestReq)
             && !!latestReq.candidate
             && !!latestReq.branch
             && next.repo.branch===latestReq.branch;

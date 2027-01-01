@@ -7,7 +7,7 @@ import {
 } from '../../../shared/chat';
 import {formatAccessError,type CandidateReviewTarget,type RequestFn} from '../../../shared/request';
 import {canonicalAttachmentPath,isBoardFilePath} from '../boardAttachments';
-import {createDeliveryError,getMessageAttachments,getTaskSpec,parseDeliveryError} from '../repoSelectors';
+import {createDeliveryError,getMessageAttachments,getTaskSpec,parseDeliveryError,reviewBlocksMerge} from '../repoSelectors';
 import type {
   BoardPost,DeliveryError,DiffOptions,DiffResponse,NativeDiscussMode,QueuedNativeMessage,
   RecalledNativeMessage,RepoMessage,RepoMessageAttachment,RepoSnapshot,RepoSnapshotResponse,
@@ -19,8 +19,6 @@ import {
 import {
   optimisticConflictPattern,type RepoFederationBindings,type SnapshotCursor,type WorkItem
 } from './snapshotSync';
-
-const isDeliveryAction=(name:string)=>['merge','rebase','resolve','simplify','test-and-merge','skip-test-and-merge'].includes(name);
 
 function sameBoardPostAttachments(a:BoardPost['attachments'],b:BoardPost['attachments']):boolean{
   if(a===b)return true;
@@ -206,7 +204,9 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
   function coordinatorAction(actionName:string,text:string,{task,attachments,candidate,discussionMessage,mode}:{
     task?:string;attachments?:string[];candidate?:string;discussionMessage?:number;mode?:NativeDiscussMode
   }){
-    const isDelivery=isDeliveryAction(actionName);
+    const isMerge=['merge','test-and-merge','skip-test-and-merge'].includes(actionName);
+    if(isMerge && reviewBlocksMerge(selectedRequirement()))return Promise.resolve(false);
+    const isDelivery=isMerge || ['rebase','resolve','simplify'].includes(actionName);
     const isDiscuss=actionName==='discuss';
     const key=draftKey();
     const sentTask=isDiscuss?draftTasks()[key]:undefined;
@@ -256,7 +256,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
         requirement:rid||undefined,
         rev:selected?.rev,
         ...(useExpectedRev?{expectedRev:snapReq!.rev}:{}),
-        ...(['merge','simplify','test-and-merge','skip-test-and-merge','stop-review'].includes(actionName) && selected?.candidateReview
+        ...((isMerge || actionName==='simplify' || actionName==='stop-review') && selected?.candidateReview
           ?{candidateVersion:selected.candidateReview.version}:{}),
         ...(actionName==='stop-analysis'?{analysis:selected?.analysis}:{}),
         ...(actionName==='skip-test-and-merge'?{candidate}:{}),

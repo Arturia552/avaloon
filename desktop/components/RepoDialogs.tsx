@@ -4,7 +4,7 @@ import {
   captionClass,chatType,codeFont,dialogStyles,hapticImpact,layoutSpace,space,tabular,typeClass,typeScale
 } from '../../shared/ui';
 import {
-  defaultWorkspaceCommitMessage,matchWorkspacePaths,parseWorkspaceChanges,repoBasename,
+  defaultWorkspaceCommitMessage,matchWorkspacePaths,parseWorkspaceChanges,repoBasename,reviewBlocksMerge,
   type RepoStore,type WorkspaceChangeStatus
 } from '../store/repoStore';
 import type {PeerStore} from '../store/peerStore';
@@ -97,6 +97,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
     const exec=req.executionState??req.state;
     return req.state==='artifact_ready'
       && exec==='artifact_ready'
+      && !reviewBlocksMerge(req)
       && !!req.candidate
       && !!req.branch
       && repo.branch===req.branch
