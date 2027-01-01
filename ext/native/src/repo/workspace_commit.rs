@@ -306,6 +306,10 @@ pub(super) fn commit_workspace(
 ) -> Result<WorkspaceCommitOutcome> {
     let message = validate_commit_message(b)?;
     let requested_paths = parse_commit_paths(b)?;
+    let exact = b["exactPaths"] == true;
+    if exact {
+        ensure!(requested_paths.is_some(), "请先选择要提交的任务文件");
+    }
 
     // Session gate is released by routes.rs before entering; acquire delivery -> direct-snapshot.
     let delivery_gate = st.gate("delivery", root);
@@ -324,7 +328,16 @@ pub(super) fn commit_workspace(
     );
     ensure_clean_git_operation_state(repo_root)?;
 
-    let (_, entries) = project::status_porcelain_entries(repo_root)?;
+    let (_, entries) = if exact {
+        let raw = project::git_bytes(
+            repo_root,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            None,
+        )?;
+        project::parse_porcelain_v1_z(&raw)
+    } else {
+        project::status_porcelain_entries(repo_root)?
+    };
     ensure!(!entries.is_empty(), "当前工作区没有可提交的改动");
     ensure!(
         entries.iter().all(|entry| entry.status != "U"),
@@ -354,7 +367,22 @@ pub(super) fn commit_workspace(
             }
         }
         Some(req_paths) => {
-            let effective_paths = resolve_effective_paths(&req_paths, &entries);
+            let effective_paths = if exact {
+                let selected: HashSet<_> = req_paths.iter().map(String::as_str).collect();
+                let mut matched = HashSet::new();
+                for entry in &entries {
+                    let path = entry.path.as_str();
+                    let orig = entry.orig_path.as_deref();
+                    if selected.contains(path) || orig.is_some_and(|p| selected.contains(p)) {
+                        matched.insert(path);
+                        matched.extend(orig);
+                    }
+                }
+                ensure!(matched == selected, "所选任务文件已变化，请刷新后重新选择");
+                req_paths.clone()
+            } else {
+                resolve_effective_paths(&req_paths, &entries)
+            };
             ensure!(!effective_paths.is_empty(), "所选路径没有可提交的改动");
             if effective_paths != req_paths {
                 st.read(|db| check_repo_commit_guards(db, root, &effective_paths))?;
@@ -378,7 +406,9 @@ pub(super) fn commit_workspace(
                 let has_unrelated_staged = staged_before.iter().any(|staged| {
                     let norm = project::normalize_repo_rel_path(staged);
                     norm.as_deref()
-                        .is_none_or(|p| !effective_paths.iter().any(|req| paths_overlap(req, p)))
+                        .is_none_or(|p| !effective_paths.iter().any(|req| {
+                            if exact { req == p } else { paths_overlap(req, p) }
+                        }))
                 });
                 ensure!(
                     !has_unrelated_staged,
@@ -431,6 +461,12 @@ pub(super) fn commit_workspace(
                 if staged_paths.is_empty() {
                     let _ = refresh_meta(st, root);
                     bail!("所选路径没有可提交的改动");
+                }
+                if exact {
+                    ensure!(
+                        staged_paths.iter().all(|p| effective_paths.contains(p)),
+                        "暂存范围已变化，请刷新后重新选择任务文件"
+                    );
                 }
 
                 if let Err(err) =

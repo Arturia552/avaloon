@@ -10,7 +10,7 @@ import {
   createDiffViewIndex,extractFileDiff,lineSpan,parsePatchStats,selectedLineCodeReference
 } from '../store/diffReference';
 import {getTaskSpec,type DiffFileStat,type RepoInspectorItem,type RepoStore} from '../store/repoStore';
-import {InspectorEmptyCard,diffableTasksFor,diffTaskId,splitPathParts,taskActivity,taskTone} from './inspectorShared';
+import {InspectorEmptyCard,diffableTasksFor,diffTaskId,splitPathParts,taskActivity,taskDiffUnavailableReason,taskTone} from './inspectorShared';
 
 function DiffStatColumns(p:{added:number;removed:number;binary?:boolean;compact?:boolean}){
   const colMinWidth=()=>Math.round((p.compact?28:32)*textScale());
@@ -210,8 +210,13 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
     const tid=effectiveTaskId();
     return tid?r.sessionTasksById().get(tid):undefined;
   });
+  const unavailableReason=computed(()=>{
+    const item=r.activeInspector();
+    if(item?.kind!=='diff' || item.task===undefined || activeTask())return '';
+    return taskDiffUnavailableReason(r.sessionTasksById().get(item.task)) || '此任务的改动已不可用。';
+  });
   const isRunning=computed(()=>activeTask()?.state==='running');
-  const showSourceSwitcher=computed(()=>diffableTasks().length>(r.selectedRequirement()?.candidate?0:1));
+  const showSourceSwitcher=computed(()=>!unavailableReason() && diffableTasks().length>(r.selectedRequirement()?.candidate?0:1));
   const sourceItems=computed(()=>{
     const items:{value:string;title:string}[]=[];
     if(r.selectedRequirement()?.candidate)items.push({value:'__candidate__',title:'候选改动'});
@@ -224,19 +229,34 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
   const activeSourceValue=computed(()=>effectiveTaskId()??'__candidate__');
   const activeSourceLabel=computed(()=>sourceItems().find(i=>i.value===activeSourceValue())?.title??'候选改动');
 
-  const patchKey=computed(()=>{
+  const sourceKey=computed(()=>{
     const item=r.activeInspector(),req=r.selectedRequirement();
-    if(item?.kind!=='diff' || !req)return false as const;
+    if(item?.kind!=='diff' || !req || unavailableReason())return false as const;
+    const task=activeTask();
+    if(!task && !req.candidate)return false as const;
+    return JSON.stringify([r.activeRepo(),req.id,task?.id,task?.current_attempt,task?.artifact,task?.dir,task?null:req.candidate]);
+  });
+  const patchKey=computed(()=>{
+    const source=sourceKey();
+    if(!source)return false as const;
     const task=activeTask(),tid=task?.id;
-    if(!req.candidate && !task?.dir && !task?.artifact)return false as const;
     const liveChanges=tid && task?.state==='running'
       ? (task.view!==undefined
         ? task.view.liveChangeSeq
         : (r.snapshot()?.timeline??[]).filter(e=>e.task===tid && (e.event.kind==='files' || (e.event.kind==='command' && e.event.exit!=null))).length)
       : 0;
-    return JSON.stringify([r.activeRepo(),r.disconnected(),req.id,req.candidate,tid,task?.stage,task?.artifact,task?.dir,liveChanges,refreshTick()]);
+    return JSON.stringify([source,r.disconnected(),task?.stage,liveChanges,refreshTick()]);
   });
-  const patch=resource(patchKey,()=>r.diff(effectiveTaskId()));
+  const request=resource(patchKey,async key=>{
+    const source=sourceKey();
+    if(!source || key!==patchKey())return;
+    return {source,data:await r.diff(effectiveTaskId())};
+  });
+  // A resource retains the previous value during refresh and after errors.
+  const patch=computed(()=>{
+    const result=request();
+    return result && result.source===sourceKey() && !request.error()?result.data:undefined;
+  });
 
   const rawDiff=computed(()=>patch()?.diff||'');
   const hasServerIndex=computed(()=>Array.isArray(patch()?.files));
@@ -445,7 +465,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
     const targetSide=item?.kind==='diff'?item.side:undefined;
     const activeFile=file();
     const doc=scope();
-    if(!res || patch.loading())return;
+    if(!res || request.loading())return;
     let stale=false;
     if(!doc){
       if(!item || !target || handledTarget===item || fetchedTarget===item)return;
@@ -511,6 +531,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
   });
 
   async function selectFile(path:string){
+    if(disposed || !patch())return;
     closeFilePicker();
     if(!path){showAllFiles();return;}
     path=currentPath(path);
@@ -603,11 +624,15 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
 
   const pickerOpen=computed(()=>r.diffFilePickerOpen() && fileStats().length>0);
   const retainedPicker=createRetainedValue(()=>!p.expanded && p.compact && pickerOpen()
-    ? {files:fileStats(),added:totalAdded(),removed:totalRemoved()}
+    ? {source:sourceKey(),files:fileStats(),added:totalAdded(),removed:totalRemoved()}
     : null);
-  const pickerFiles=computed(()=>retainedPicker.value()?.files??[]);
-  const pickerAdded=()=>retainedPicker.value()?.added??0;
-  const pickerRemoved=()=>retainedPicker.value()?.removed??0;
+  const pickerData=computed(()=>{
+    const data=retainedPicker.value();
+    return data?.source===sourceKey()?data:null;
+  });
+  const pickerFiles=computed(()=>pickerData()?.files??[]);
+  const pickerAdded=()=>pickerData()?.added??0;
+  const pickerRemoved=()=>pickerData()?.removed??0;
   const selectedFileParts=computed(()=>file()?cachedPathParts(file()):null);
   const fileTriggerLabel=()=>selectedFileParts()
     ? selectedFileParts()!.name
@@ -628,7 +653,8 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
 
   const onSourceChange=(e:{value?:unknown})=>{
     const val=String(e.value??'');
-    r.openInspector(!val || val==='__candidate__' ? {kind:'diff'} : {kind:'diff',task:val},{replace:true});
+    if(disposed || unavailableReason() || val===activeSourceValue() || !sourceItems().some(item=>item.value===val))return;
+    r.openInspector(val==='__candidate__' ? {kind:'diff'} : {kind:'diff',task:val},{replace:true});
   };
 
   const onWhitespaceChange=(e:{checked:boolean})=>{
@@ -663,15 +689,15 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
 
   const hasScopeRow=computed(()=>showSourceSwitcher() || fileStats().length>0 || !!file());
   const mobileSurface=()=>!!p.mobileGlass || !platform.desktop;
-  const showInitialSkeleton=createDelayedReveal(()=>patch.loading() && !hasDiffContent() && !patch.error());
-  const showRefreshBar=createDelayedReveal(()=>(patch.loading() && hasDiffContent() && !isRunning()) || (!!openingFile() && !p.expanded));
+  const showInitialSkeleton=createDelayedReveal(()=>request.loading() && !hasDiffContent() && !request.error());
+  const showRefreshBar=createDelayedReveal(()=>(request.loading() && hasDiffContent() && !isRunning()) || (!!openingFile() && !p.expanded));
 
   return <View class={'flex-1 relative px-3 gap-2'+(p.mobileGlass?'':' pt-2 pb-3')}
     style={{
       minHeight:0,
       ...(p.mobileGlass?{paddingTop:(p.topInset?.()??0)+space.sm}:{})
     }}>
-    <TopProgressBar active={showRefreshBar()}
+    <TopProgressBar active={!!sourceKey() && showRefreshBar()}
       top={p.mobileGlass?(p.topInset?.()??0):0}
       zIndex={p.mobileGlass?22:20}
       accessibilityLabel={openingFile()?'正在读取 '+openingFile():'正在读取改动'}/>
@@ -779,7 +805,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
               <View class="shrink-0 flex-row items-center gap-1">
                 <If when={isRunning() && hasDiffContent()}>
                   <IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="refresh" label="刷新改动"
-                    busy={patch.loading()} onPress={()=>refreshTick.set(refreshTick()+1)}/>
+                    busy={request.loading()} onPress={()=>refreshTick.set(refreshTick()+1)}/>
                 </If>
                 <If when={!!visible()}>
                   <View class="shrink-0 flex-row items-center gap-1">
@@ -841,7 +867,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
               <View class="shrink-0 flex-row items-center gap-1">
                 <If when={isRunning() && hasDiffContent()}>
                   <IconButton size="sm" compact icon="refresh" label="刷新改动"
-                    busy={patch.loading()} onPress={()=>refreshTick.set(refreshTick()+1)}/>
+                    busy={request.loading()} onPress={()=>refreshTick.set(refreshTick()+1)}/>
                 </If>
                 <If when={!!visible()}>
                   <View class="shrink-0 flex-row items-center gap-1">
@@ -873,7 +899,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
     </If>
 
     <If when={patch()?.cachedAt}>{at=><Text class={captionClass} style={tabular}>{'离线缓存于 '+new Date(at()).toLocaleString()}</Text>}</If>
-    <If when={patch.error()}>{e=><View accessibilityLiveRegion="polite"
+    <If when={sourceKey() && request.error()}>{e=><View accessibilityLiveRegion="polite"
       class={`flex-row flex-wrap items-center gap-2 ${layoutSpace.rowPad}`+(mobileSurface()?'':' rounded-[10px] bg-destructive/10')}
       style={mobileSurface()?mobileMinimalCardSurface({tone:'danger',radius:16}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
       <Text class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:0}}>{formatAccessError(e())}</Text>
@@ -887,7 +913,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
       </View>
     </If>
 
-    <If when={showInitialSkeleton()}>
+    <If when={sourceKey() && showInitialSkeleton()}>
       <View testID="diff-loading-skeleton" accessibilityLabel="正在读取改动" accessibilityLiveRegion="polite"
         class={'flex-1 overflow-hidden '+(p.mobileGlass?'':'bg-card border border-border rounded-[10px]')}
         style={p.mobileGlass
@@ -908,12 +934,18 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
       </View>
     </If>
 
-    <If when={!hasDiffContent() && !patch.loading() && !patch.error()}>
+    <If when={!!unavailableReason() || (!hasDiffContent() && !request.loading() && !request.error())}>
       <AppScroll class="flex-1" style={{minHeight:0}}>
         <View style={p.mobileGlass?{paddingBottom:(p.bottomInset?.()??0)+space.lg}:undefined}>
-          <InspectorEmptyCard repo={r} kind="diff" compact={p.compact} mobileGlass={p.mobileGlass} running={isRunning()}
-            selectedTask={activeTask}
-            refreshing={patch.loading()} onRefresh={()=>refreshTick.set(refreshTick()+1)}/>
+          <If when={unavailableReason()} else={
+            <InspectorEmptyCard repo={r} kind="diff" compact={p.compact} mobileGlass={p.mobileGlass} running={isRunning()}
+              selectedTask={activeTask}
+              refreshing={request.loading()} onRefresh={()=>refreshTick.set(refreshTick()+1)}/>
+          }>
+            {reason=><View accessibilityLiveRegion="polite">
+              <EmptyState compact icon="fileDiff" title="无法查看任务改动" description={reason()}/>
+            </View>}
+          </If>
         </View>
       </AppScroll>
     </If>

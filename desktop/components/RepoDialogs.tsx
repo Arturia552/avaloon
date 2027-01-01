@@ -4,7 +4,7 @@ import {
   captionClass,chatType,codeFont,createDelayedReveal,createRetainedOpen,createRetainedValue,dialogStyles,hapticImpact,layoutSpace,space,tabular,typeClass
 } from '../../shared/ui';
 import {
-  defaultWorkspaceCommitMessage,matchWorkspacePaths,parseWorkspaceChanges,repoBasename,reviewBlocksMerge,
+  defaultWorkspaceCommitMessage,parseWorkspaceChanges,repoBasename,reviewBlocksMerge,taskWorkspaceEntries,workspaceEntryPaths,
   type RepoStore,type WorkspaceChangeStatus
 } from '../store/repoStore';
 import type {PeerStore} from '../store/peerStore';
@@ -45,15 +45,22 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
     const rid=activeDlg()?.requirement;
     return rid?(targetSnap()?.tasks??[]).filter(item=>item.requirement===rid && !!item.enabled):[];
   };
-  const entries=computed(()=>parseWorkspaceChanges(targetRepo()));
+  const changes=computed(()=>parseWorkspaceChanges(targetRepo()));
+  const initialEntries=computed(()=>{
+    const paths=activeDlg()?.initialPaths;
+    return paths===undefined?null:taskWorkspaceEntries(untracked(changes),paths);
+  });
+  const entries=computed(()=>{
+    const initial=initialEntries(),paths=activeDlg()?.initialPaths;
+    if(!initial || !paths)return changes();
+    const originals=new Map(initial.map(entry=>[entry.path,entry.origPath]));
+    return taskWorkspaceEntries(changes(),paths)
+      .filter(entry=>originals.has(entry.path) && originals.get(entry.path)===entry.origPath);
+  });
   const selectedSet=linkedSignal<Set<string>>(()=>{
     const current=activeDlg();
     if(!current)return new Set();
     const list=untracked(entries);
-    if(current.initialPaths?.length){
-      const matched=matchWorkspacePaths(list,current.initialPaths);
-      if(matched.length>0)return new Set(matched);
-    }
     return new Set(list.map(item=>item.path));
   });
   const visibleSelected=computed(()=>{
@@ -76,9 +83,19 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
   const committing=()=>busy() || (!!targetRoot() && r.actionBusy('commit-workspace',targetRoot(),activeDlg()?.requirement??''));
   const branch=()=>targetRepo()?.branch?.trim()||'';
   const detached=()=>!!targetRepo() && !branch();
-  const hasConflict=computed(()=>entries().some(item=>item.status==='U'));
-  const allSelected=computed(()=>entries().length>0 && visibleSelected().size===entries().length);
+  const hasConflict=computed(()=>changes().some(item=>item.status==='U'));
   const readOnlyTarget=()=>r.disconnected() || r.repoReadOnly(targetRoot());
+  const selectionHint=computed(()=>{
+    const current=activeDlg();
+    if(!current || current.initialPaths===undefined)return '';
+    if(r.disconnected())return '连接已断开，请重新连接后再提交。';
+    if(readOnlyTarget())return '当前仓库只读，无法提交。';
+    if(!r.commitTargetValid(current))return '任务状态已变化，请关闭后重新打开任务。';
+    if(!entries().length)return '当前工作区没有匹配的任务文件，请刷新后重新打开提交窗口。';
+    if(visibleSelected().size!==selectedSet().size)return '所选文件已变化，请刷新工作区并重新选择。';
+    return visibleSelected().size?'':'请至少选择一个任务文件。';
+  });
+  const allSelected=computed(()=>entries().length>0 && visibleSelected().size===entries().length);
   const targetRepoBusy=()=>!!targetRoot() && r.repoBusy(targetRoot());
   const canRefreshTarget=()=>targetRoot()===r.activeRepo() && !r.disconnected();
   const canSubmit=computed(()=>
@@ -87,12 +104,13 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
     && !detached()
     && !hasConflict()
     && !readOnlyTarget()
+    && !selectionHint()
     && visibleSelected().size>0
     && message().trim().length>0
   );
   const canMergeAfterCommit=computed(()=>{
     const current=activeDlg();
-    if(!current || current.allowMergeCandidate===false)return false;
+    if(!current || current.initialPaths!==undefined || current.allowMergeCandidate===false)return false;
     const req=targetReq();
     const repo=targetRepo();
     if(!req || !repo || current.root!==r.activeRepo() || current.requirement!==r.requirement())return false;
@@ -130,15 +148,10 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
     if(!current || !canSubmit())return;
     hapticImpact('light');
     let paths:string[]|undefined;
-    if(!allSelected()){
+    if(current.initialPaths!==undefined || !allSelected()){
       const picked=visibleSelected();
-      const collected:string[]=[];
-      for(const entry of entries()){
-        if(!picked.has(entry.path))continue;
-        collected.push(entry.path);
-        if(entry.origPath)collected.push(entry.origPath);
-      }
-      paths=collected;
+      paths=workspaceEntryPaths(entries().filter(entry=>picked.has(entry.path)));
+      if(!paths.length)return;
     }
     void r.commitWorkspace({
       root:current.root,
@@ -149,7 +162,8 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
     });
   }
 
-  return <AppDialog open={!!dlg()} testID="commit-workspace-dialog" accessibilityLabel="提交主工作区改动"
+  const title=()=>activeDlg()?.initialPaths!==undefined?'提交任务改动':'提交主工作区改动';
+  return <AppDialog open={!!dlg()} testID="commit-workspace-dialog" accessibilityLabel={title()}
     padding={p.compact()?space.lg:space.xxl}
     closeOnEscape={!busy()} closeOnBackdropPress={!busy()}
     onOpenChange={e=>{if(!e.open && !busy())r.closeCommitWorkspaceDialog();}}
@@ -159,7 +173,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
       <View class="py-3 border-b border-border/60" style={dialogStyles.header}>
         <View class="flex-1 gap-1" style={{minWidth:0}}>
           <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>
-            提交主工作区改动
+            {title()}
           </Text>
           <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
             <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -209,11 +223,15 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
             </View>
           </If>
 
-          <If when={entries().length>0} else={
+          <If when={selectionHint()}>{hint=>
+            <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-warning`}>{hint()}</Text>
+          }</If>
+          <If when={!entries().length && !selectionHint()}>
             <View class={`rounded-[10px] border border-border bg-sidebar/40 ${layoutSpace.rowPad}`}>
               <Text class={captionClass}>主工作区暂无未提交改动。</Text>
             </View>
-          }>
+          </If>
+          <If when={entries().length>0}>
             <View class="gap-2">
               <View class="flex-row items-center justify-between gap-2">
                 <Text class="text-foreground" style={{...dialogStyles.label,...tabular}}>
@@ -231,18 +249,18 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
                   const checked=()=>visibleSelected().has(item().path);
                   return <AppCheckbox align="start" compact={r.mobile} touch={r.mobile}
                     checked={checked()} disabled={busy()}
-                    accessibilityLabel={badge().label+' '+item().path}
+                    accessibilityLabel={badge().label+' '+(item().origPath?item().origPath+' 到 ':'')+item().path}
                     onChange={e=>togglePath(item().path,e.checked)}
                     class="py-2" style={{minWidth:0}}>
                     <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
                       <View class="flex-1 gap-1" style={{minWidth:0}}>
                         <Text class={`${typeClass.caption} text-foreground`}
-                          style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                          style={{...codeFont,minWidth:0,numberOfLines:current().initialPaths?undefined:1,textOverflow:'ellipsis'}}>
                           {parts().name}
                         </Text>
                         <If when={!!item().origPath || !!parts().dir}>
                           <Text class={`${typeClass.micro} text-muted-foreground`}
-                            style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                            style={{...codeFont,minWidth:0,numberOfLines:current().initialPaths?undefined:1,textOverflow:'ellipsis'}}>
                             {item().origPath?`${item().origPath} -> ${item().path}`:parts().dir}
                           </Text>
                         </If>

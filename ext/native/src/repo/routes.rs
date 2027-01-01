@@ -1550,6 +1550,7 @@ pub(crate) fn request_for(
                 }
             }
             "stop-task" | "retry" | "new-task-session" => {
+                ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
                 let task = field(b, "task")?;
                 let t = one(db, "SELECT * FROM tasks WHERE id=? AND requirement=? AND enabled=1", params![task, s])?;
                 if let Some(attempt) = b.get("attempt") {
@@ -1590,6 +1591,12 @@ pub(crate) fn request_for(
                 let task_id = field(&t, "id")?.to_owned();
                 let task_key = field(&t, "plan_key")?.to_owned();
                 let task_state = field(&t, "state")?;
+                if let Some(attempt) = b.get("attempt") {
+                    ensure!(
+                        task_id == task_ref && attempt == &t["current_attempt"] && task_state == "sleeping",
+                        "任务休眠状态已更新，请刷新后核对"
+                    );
+                }
                 let note = match b.get("note") {
                     None | Some(Value::Null) => None,
                     Some(v) => {

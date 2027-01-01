@@ -518,13 +518,18 @@ export function createNavigationController(deps:NavigationDeps){
         mainViewState.set('chat');
       }
       diffExpanded.set(true);
+      const current=activeInspector();
+      if(current?.kind==='diff' && current.task===task && current.file===file && !location){
+        diffFilePickerOpen.set(false);
+        return;
+      }
       openInspector({
         kind:'diff',
         file,
         task,
         ...(location?.line!==undefined?{line:location.line}:{}),
         ...(location?.side!==undefined?{side:location.side}:{})
-      });
+      },{push:current?.kind==='tasks' && task!==undefined && task===current.task});
     });
   }
 

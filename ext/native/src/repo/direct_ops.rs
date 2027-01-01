@@ -305,6 +305,8 @@ pub(super) fn rollback_direct_task(
     };
     let expected_rev = parse_expected_rev(b)?;
 
+    let snapshot_gate = st.gate("direct-snapshot", root);
+    let _snapshot_guard = snapshot_gate.lock().expect("direct snapshot lock poisoned");
     let record = st.read(|db| -> Result<DirectTaskRecord> {
         let r = session(db, s)?;
         ensure!(
@@ -314,14 +316,15 @@ pub(super) fn rollback_direct_task(
         ensure_expected_rev(&r, expected_rev)?;
         let row = find_enabled_task_by_ref(db, s, task_ref)?;
         let rec = load_direct_task_record(db, s, &row)?;
+        if force || b.get("attempt").is_some() {
+            ensure!(
+                rec.id == task_ref && b["attempt"].as_str() == Some(rec.attempt.as_str()),
+                "任务运行已更新，请刷新后重新确认回滚"
+            );
+        }
         ensure!(!rec.rolled_back, "该直改任务已回滚");
         Ok(rec)
     })?;
-
-    let snapshot_gate = st.gate("direct-snapshot", root);
-    let _snapshot_guard = snapshot_gate
-        .lock()
-        .expect("direct snapshot lock poisoned");
 
     let repo_root = Path::new(root);
     verify_tree_exists(repo_root, &record.before_tree, "直改前快照")?;
@@ -347,6 +350,12 @@ pub(super) fn rollback_direct_task(
         }
     }
 
+    if let Some(expected) = b.get("expectedPaths") {
+        ensure!(
+            *expected == json!(target_paths),
+            "直改文件范围已变化，请刷新后重新确认回滚"
+        );
+    }
     st.read(|db| ensure_no_conflicting_running_direct(db, root, &target_paths))?;
 
     let current_tree = project::snapshot_working_tree(repo_root)?;
@@ -357,7 +366,10 @@ pub(super) fn rollback_direct_task(
         Some(&target_paths),
     )?;
     let conflicts: Vec<String> = post_changes.into_iter().map(|c| c.path).collect();
-    if !conflicts.is_empty() && !force {
+    if force {
+        ensure!(!conflicts.is_empty(), "冲突已解除，请重新确认普通回滚");
+    }
+    if !conflicts.is_empty() && (!force || b["confirmedConflicts"] != json!(conflicts)) {
         let detail = format!("存在二次修改的文件：{}", conflicts.join(", "));
         return Err(DirectRollbackConflictError::new(conflicts, detail).into());
     }

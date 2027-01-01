@@ -24,7 +24,7 @@ export const DEFAULT_OPERATION_WINDOW=12;
 
 const MAX_COMPACT_TWO_SEGMENT_LENGTH=44;
 
-const CATEGORY_GROUP_LABELS:Record<OperationCategory,string>={
+export const CATEGORY_GROUP_LABELS:Record<OperationCategory,string>={
   file:'文件操作',
   tool:'工具调用',
   command:'命令执行'
@@ -308,7 +308,7 @@ function classifyAndFormatOperation(cmd:TaskCommand):{
   detailText:string;
   raw:string;
 }{
-  const raw=(cmd.raw||cmd.label||'').trim();
+  const raw=cmd.raw||cmd.label||'';
   const collapsed=raw.replace(/\s+/g,' ').trim();
   if(!collapsed){
     return {category:'command',title:'未命名操作',detailText:'',raw};
@@ -573,7 +573,7 @@ export function summarizeTaskOperations(commands:readonly TaskCommand[]):TaskOpe
   const totalCount=items.length;
   const attentionCount=attentionEntries.length;
   const routineCount=totalCount-attentionCount;
-  const hasFilterToggle=issueCount>0 && routineCount>0;
+  const hasFilterToggle=attentionCount>0 && routineCount>0;
   const attentionFilterLabel=runningCount>0?'需关注':'仅异常';
 
   return {
@@ -610,11 +610,14 @@ export function sliceOperationEntries(
   }
   const visible=entries.slice(0,safeLimit);
   const hidden=entries.slice(safeLimit);
+  let hiddenCount=0;
   let hiddenAttentionCount=0;
   for(const entry of hidden){
     if(entry.kind==='item'){
+      hiddenCount+=1;
       if(entry.item.needsAttention)hiddenAttentionCount+=1;
     }else{
+      hiddenCount+=entry.count;
       for(const item of entry.items){
         if(item.needsAttention)hiddenAttentionCount+=1;
       }
@@ -623,7 +626,7 @@ export function sliceOperationEntries(
   return {
     entries:visible,
     totalEntries:entries.length,
-    hiddenCount:hidden.length,
+    hiddenCount,
     hiddenAttentionCount,
     truncated:true
   };

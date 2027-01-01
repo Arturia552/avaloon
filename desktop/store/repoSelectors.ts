@@ -114,6 +114,11 @@ export function isTaskActive(state:string|undefined):boolean{
   return state==='running' || state==='waiting' || state==='sleeping';
 }
 
+export type TaskAction='stop-task'|'wake-task'|'retry'|'new-task-session';
+export function isTaskAction(action:string):action is TaskAction{
+  return action==='stop-task' || action==='wake-task' || action==='retry' || action==='new-task-session';
+}
+
 export function canWakeSleepingTask(
   task:Pick<TaskRow,'enabled'|'state'>|null|undefined,
   req:Pick<Requirement,'state'|'executionState'|'handoffToPc'>|null|undefined
@@ -124,24 +129,40 @@ export function canWakeSleepingTask(
   return exec!=='merged' && exec!=='applied';
 }
 
-export function canRollbackDirectTask(
-  task:Pick<TaskRow,'enabled'|'view'>|null|undefined,
+function directTaskReady(
+  task:TaskRow|null|undefined,
   req:Pick<Requirement,'state'|'executionState'|'handoffToPc'>|null|undefined
 ):boolean{
-  if(!task || !task.enabled || !task.view?.directSafety?.canRollback)return false;
-  if(!req || isRequirementHandedOff(req))return false;
+  if(!canCommitDirectTask(task) || !req || isRequirementHandedOff(req))return false;
   const exec=req.executionState??req.state;
-  return exec!=='merged' && exec!=='applied' && exec!=='building' && exec!=='delivering';
+  return !['merged','applied','building','delivering','delivery_interrupted','deleting','handing_off','handed_off'].includes(exec);
+}
+
+export function directTaskPaths(task:TaskRow){
+  const paths=task.view?.directSafety?.paths;
+  return paths?.length?paths:task.view?.changedFiles.map(file=>file.repoPath || file.path)??[];
+}
+
+export function canRollbackDirectTask(
+  task:TaskRow|null|undefined,
+  req:Pick<Requirement,'state'|'executionState'|'handoffToPc'>|null|undefined
+):boolean{
+  return !!task?.view?.directSafety?.canRollback && directTaskReady(task,req) && directTaskPaths(task).length>0;
 }
 
 export function canPromoteDirectTask(
-  task:Pick<TaskRow,'enabled'|'view'>|null|undefined,
+  task:TaskRow|null|undefined,
   req:Pick<Requirement,'state'|'executionState'|'handoffToPc'>|null|undefined
 ):boolean{
-  if(!task || !task.enabled || !task.view?.directSafety?.canPromote)return false;
-  if(!req || isRequirementHandedOff(req))return false;
-  const exec=req.executionState??req.state;
-  return exec!=='merged' && exec!=='applied' && exec!=='building' && exec!=='delivering' && exec!=='running';
+  const safety=task?.view?.directSafety;
+  return !!safety?.canPromote && !safety.promoted && directTaskReady(task,req)
+    && (req?.executionState??req?.state)!=='running' && req?.state!=='planning' && req?.state!=='ready';
+}
+
+export function canCommitDirectTask(task:TaskRow|null|undefined){
+  const safety=task?.view?.directSafety;
+  return !!task?.enabled && !!task.current_attempt && isTaskComplete(task.state)
+    && !!safety && !safety.rolledBack && safety.changedCount>0;
 }
 
 function allEnabledTasksComplete(req:Requirement,tasks:TaskRow[]){
@@ -534,6 +555,26 @@ export function matchWorkspacePaths(
     if(hit)matched.push(entry.path);
   }
   return matched;
+}
+
+export function taskWorkspaceEntries(entries:readonly WorkspaceChangeEntry[],paths:readonly string[]){
+  const scope=new Set(paths.map(normalizeWorkspacePath).filter(Boolean));
+  const matched:WorkspaceChangeEntry[]=[];
+  for(const entry of entries){
+    if(entry.status==='?' && entry.path.endsWith('/')){
+      // Git groups untracked files by directory. Keep only concrete task paths.
+      for(const path of scope){
+        if(path.startsWith(entry.path) && !path.endsWith('/'))matched.push({...entry,path});
+      }
+    }else if(scope.has(entry.path) || (entry.origPath && scope.has(entry.origPath))){
+      matched.push(entry);
+    }
+  }
+  return matched;
+}
+
+export function workspaceEntryPaths(entries:readonly WorkspaceChangeEntry[]){
+  return entries.flatMap(item=>item.origPath?[item.path,item.origPath]:[item.path]);
 }
 
 export function defaultWorkspaceCommitMessage(

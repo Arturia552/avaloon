@@ -7,10 +7,10 @@ import {
 } from '../../../shared/chat';
 import {formatAccessError,type CandidateReviewTarget,type RequestFn} from '../../../shared/request';
 import {canonicalAttachmentPath,isBoardFilePath} from '../boardAttachments';
-import {createDeliveryError,getMessageAttachments,getTaskSpec,parseDeliveryError,reviewBlocksMerge} from '../repoSelectors';
+import {createDeliveryError,getMessageAttachments,getTaskSpec,parseDeliveryError,reviewBlocksMerge,type TaskAction} from '../repoSelectors';
 import type {
   BoardPost,DeliveryError,DiffOptions,DiffResponse,NativeDiscussMode,QueuedNativeMessage,
-  RecalledNativeMessage,RepoMessage,RepoMessageAttachment,RepoSnapshot,RepoSnapshotResponse,
+  RecalledNativeMessage,RepoInspectorItem,RepoMessage,RepoMessageAttachment,RepoSnapshot,RepoSnapshotResponse,
   Requirement,StoreConfirmFn,StoreNotifyFn,TaskRow
 } from '../repoTypes';
 import {
@@ -63,6 +63,8 @@ export type CoordinatorActionsDeps={
   selectedRequirement:()=>Requirement|undefined;
   savedMessages:()=>RepoMessage[];
   sessionTasksById:()=>ReadonlyMap<string,TaskRow>;
+  canRunTaskAction:(action:TaskAction,task:TaskRow|undefined)=>boolean;
+  activeInspector:()=>RepoInspectorItem|null;
   activeQuestion:()=>Requirement['question'];
   questionKey:()=>string;
   reviewerEnabled:()=>boolean;
@@ -184,7 +186,31 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     });
   }
 
-  function sendCoordinator(actionName:string,text:string,task?:string,attachments?:string[],candidate?:string){
+  const confirmingRedo=new Set<string>();
+  async function sendCoordinator(actionName:string,text:string,task?:string,attachments?:string[],candidate?:string){
+    if(actionName==='wake-task')return task?wakeTask(task,text):false;
+    if(actionName==='new-task-session' && task){
+      const target=sessionTasksById().get(task);
+      if(!target || !deps.canRunTaskAction(actionName,target))return false;
+      const spec=getTaskSpec(target);
+      if(spec.workspace==='direct'){
+        const scope=draftKey(),key=scope+'\0'+task;
+        const visit=getNavigation(),entry=deps.activeInspector(),rev=selectedRequirement()?.rev;
+        if(!deps.confirm || confirmingRedo.has(key))return false;
+        confirmingRedo.add(key);
+        try{
+          const answer=await deps.confirm({
+            title:'在当前工作区重做任务？',
+            description:spec.title+'\n将新建执行会话，仍会直接修改当前工作区。已有改动不会自动撤销。重做后如需回滚，只能恢复到本次重做前的文件状态。',
+            actions:[{id:'cancel',label:'取消',role:'cancel'},{id:'redo',label:'在当前工作区重做',role:'destructive'}]
+          });
+          if(answer?.action!=='redo' || visit!==getNavigation() || entry!==deps.activeInspector()
+            || scope!==draftKey() || rev!==selectedRequirement()?.rev || !deps.canRunTaskAction(actionName,target))return false;
+        }finally{
+          confirmingRedo.delete(key);
+        }
+      }
+    }
     return coordinatorAction(actionName,text,{task,attachments,candidate});
   }
   function sendDiscussion(text:string,attachments:string[],questionTaskId?:string|null,mode?:NativeDiscussMode){
@@ -263,7 +289,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
         ...(actionName==='test-and-merge'?{candidate:selected?.question?.mergeCandidate,command:text}:{}),
         ...(['simplify','review'].includes(actionName)?{candidate:selected?.candidate}:{}),
         ...(actionName==='merge' && (selected?.candidate || selected?.question?.mergeCandidate)?{candidate:selected?.candidate || selected?.question?.mergeCandidate}:{}),
-        ...(['stop-task','retry','new-task-session'].includes(actionName)?{attempt:(task?(sessionTasksById().get(task)??snap?.tasks.find(row=>row.id===task)):undefined)?.current_attempt}:{}),
+        ...(task && ['stop-task','retry','new-task-session'].includes(actionName)?{attempt:sessionTasksById().get(task)?.current_attempt}:{}),
         ...(wireAgents?{agents:wireAgents}:{}),
         ...(rid && agentDraft?{expectedAgents:agentDraft.expectedAgents}:{}),
         ...(discussMode?{mode:discussMode}:{}),
@@ -666,11 +692,12 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
 
   function wakeTask(task:string,note?:string):Promise<boolean>{
     const taskRef=task.trim();
-    if(!taskRef)return Promise.resolve(false);
+    const target=sessionTasksById().get(taskRef);
+    if(!target || !deps.canRunTaskAction('wake-task',target))return Promise.resolve(false);
     const trimmedNote=note?.trim()||'';
     return runBoardAction(
       'wake-task',
-      {task:taskRef,...(trimmedNote?{note:trimmedNote}:{})},
+      {task:taskRef,attempt:target.current_attempt,expectedRev:selectedRequirement()?.rev,...(trimmedNote?{note:trimmedNote}:{})},
       {task:taskRef,onSuccess:()=>notify('已唤醒任务','success')}
     );
   }

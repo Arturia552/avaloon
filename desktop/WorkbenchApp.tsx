@@ -1140,7 +1140,10 @@ export function WorkbenchApp(p:{
   effect(()=>{
     const cur=activeStore();
     if(mobile || anyModalOpen() || sidebarSearch.open() || terminalOpen() || cur.composerEditing() || cur.composerComposing() || cur.diffFilePickerOpen())return;
-    if(visibleInspector())return keymap.bind('escape',()=>{cur.stepBackInspector();});
+    if(visibleInspector()){
+      if(!canDockRepo())return;
+      return keymap.bind('escape',()=>{cur.stepBackInspector();});
+    }
     if(cur.messageSearch().length)return keymap.bind('escape',()=>cur.messageSearch.set([]));
   });
 
@@ -1531,7 +1534,9 @@ export function WorkbenchApp(p:{
     </View>;
 
   return <View class="flex-1 bg-background" style={{position:'relative'}}
-    onAuxClick={mobile?undefined:e=>{if(e.button==='back' && !confirmAlertOpen())navigation.back();}}
+    onAuxClick={mobile || (!canDockRepo() && hasInspector() && !anyModalOpen())
+      ? undefined
+      : e=>{if(e.button==='back' && !confirmAlertOpen())navigation.back();}}
     onLayout={e=>{
       const w=e.bounds.size.width;
       if(w<=0 || Math.abs(w-untracked(width))<=0.5)return;

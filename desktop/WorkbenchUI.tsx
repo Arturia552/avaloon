@@ -809,6 +809,7 @@ function StreamingCaret(p:{small?:boolean}){
 export function ReportBody(p:{
   body?:string;
   document?:TextViewDocument;
+  horizontalScrollbars?:boolean;
   small?:boolean;
   streaming?:boolean;
   finishing?:boolean;
@@ -839,7 +840,7 @@ export function ReportBody(p:{
     onCodeBlockAction={canPreviewBlock()?(e:TextViewCodeActionEvent)=>{
       if(e.id===CODE_BLOCK_PREVIEW_ACTION_ID)p.onPreviewCodeBlock?.(e.code);
     }:undefined}
-    codeBlockScrollbar={platform.desktop} tableScrollbar={platform.desktop}
+    codeBlockScrollbar={p.horizontalScrollbars??platform.desktop} tableScrollbar={p.horizontalScrollbars??platform.desktop}
     renderImage={(image:TextViewImage,context:TextViewImageContext)=>
       <MarkdownInlineImage image={image} context={context} repo={p.repo} repoRoot={p.repoRoot} small={p.small}/>}
     onLinkPress={(e:TextViewLinkPressEvent)=>{void dispatchMarkdownLink(e.url,interactionOptions());}}

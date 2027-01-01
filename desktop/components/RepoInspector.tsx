@@ -1,13 +1,13 @@
-import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,linkedSignal,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
+import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,linkedSignal,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type CompositeAnimation,type JSX} from 'nsh';
 import {
   Action,AppTab,AppTabs,IconButton,isMotionActive,isMotionLifecycleActive,Toolbar,
-  chatLayout,chatType,controlMetrics,fontScalePercent,hapticSelection,
+  actionRef,chatLayout,chatType,controlMetrics,fontScalePercent,hapticSelection,textScale,tooltip,
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,
   mobileGlassEdgeMask,mobileGlassIslandSurface,mobileGlassTopFadeTail,mobileGlassTopOffset,mobileTouchSize,motion,space,spring,typeClass
 } from '../../shared/ui';
 import type {BoardPost,RepoInspectorTab,RepoStore} from '../store/repoStore';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
-import {isTaskDiffable} from './inspectorShared';
+import {inspectorBackLabel} from './inspectorShared';
 import {RepoInspectorBoard} from './RepoInspectorBoard';
 import {RepoInspectorCanvas} from './RepoInspectorCanvas';
 import {RepoInspectorDiff} from './RepoInspectorDiff';
@@ -64,16 +64,7 @@ export function RepoInspector(p:{
   const inMobileTaskDetail=()=>!p.docked && tab()==='tasks' && !!detailTask();
   const prevItem=r.previousInspector;
   const hasPrev=()=>!!prevItem();
-  const detailBackLabel=()=>prevItem()?.kind==='tasks' && !prevItem()?.task?'返回任务列表':'返回对话';
-  const rootBackLabel=()=>{
-    const prev=prevItem();
-    if(!prev)return '关闭检查器';
-    if(prev.kind==='tasks')return prev.task?'返回任务详情':'返回任务列表';
-    if(prev.kind==='board')return '返回公告板';
-    if(prev.kind==='canvas')return '返回画布';
-    if(prev.kind==='git')return '返回 Git';
-    return '返回上一步';
-  };
+  const backLabel=()=>inspectorBackLabel(r);
   const showMobileTasksRetro=()=>r.mobile && tab()==='tasks' && !!p.canRetro?.() && !!p.onOpenRetro;
   const touchSlot=()=>mobileTouchSize()??44;
   const tabOpacity=createAnimatedValue(1);
@@ -136,8 +127,11 @@ export function RepoInspector(p:{
   const sidebar=()=>p.docked && !p.expanded;
   const mobileGlass=()=>r.mobile && !p.docked;
   const keyboardOpen=computed(()=>keyboardFrame().height>0);
-  const headerLayoutKey=computed(()=>`${Math.round(safeArea().top)}:${touchSlot()}:${fontScalePercent()}:${inMobileTaskDetail()?1:0}`);
-  const estimatedHeaderHeight=computed(()=>mobileGlassTopOffset(safeArea().top,2));
+  const visibleTabCount=()=>(showHistoryTabs()?3:0)+(showCanvasTab()?1:0)+(showGitTab()?1:0);
+  const separateTabs=()=>mobileGlass() && !inMobileTaskDetail()
+    && windowSize().width<(visibleTabCount()+2)*touchSlot()+space.md*2+space.sm*2+(visibleTabCount()-1)*space.xs+6;
+  const headerLayoutKey=computed(()=>`${Math.round(safeArea().top)}:${touchSlot()}:${fontScalePercent()}:${inMobileTaskDetail()?1:0}:${separateTabs()?1:0}`);
+  const estimatedHeaderHeight=computed(()=>mobileGlassTopOffset(safeArea().top,2)+(separateTabs()?touchSlot()+mobileFloatingHeaderPadBottom:0));
   const measuredHeader=signal<{key:string;height:number}|null>(null);
   const bottomMaskHeight=()=>safeArea().bottom+mobileGlassBottomFadeTail;
   const floatingTopInset=computed(()=>{
@@ -149,57 +143,59 @@ export function RepoInspector(p:{
   });
   const floatingBottomInset=computed(()=>mobileGlass() && !keyboardOpen()?bottomMaskHeight():0);
 
-  const diffTabTask=()=>{
-    const tid=r.activeInspector()?.task;
-    if(!tid)return undefined;
-    const task=r.sessionTasksById().get(tid);
-    return task && !!task.enabled && isTaskDiffable(task)?tid:undefined;
-  };
+  const tabWidth=signal(0);
+  const tabTitle=()=>tab()==='tasks'?'任务记录':tab()==='board'?'公告板':tab()==='diff'?'代码改动':tab()==='canvas'?'画布':'Git';
 
   function InspectorTabs(opt:{align?:'center';glass?:boolean}){
-    const iconOnly=!!opt.glass;
-    const visibleTabCount=()=>(showHistoryTabs()?3:0)+(showCanvasTab()?1:0)+(showGitTab()?1:0);
-    const denseGlass=()=>iconOnly && visibleTabCount()>=5;
+    const iconOnly=()=>!!opt.glass || tabWidth()<visibleTabCount()*64*textScale();
+    const denseGlass=()=>!!opt.glass && visibleTabCount()>=5;
     const tabIconSize=()=>denseGlass()?16:undefined;
-    const tabClass=()=>denseGlass()?'px-1':undefined;
+    const tabClass=()=>iconOnly()?'px-1':undefined;
     return <AppTabs
       variant="segmented"
       compact={!opt.glass}
       glass={opt.glass}
-      align={denseGlass()?'stretch':opt.align}
-      equal={denseGlass()}
+      align={denseGlass() || (!opt.glass && iconOnly())?'stretch':opt.align}
+      equal={opt.glass?denseGlass():iconOnly()}
       style={denseGlass()?{maxWidth:5*touchSlot()+space.lg+6,alignSelf:'center'}:undefined}
       orientation="horizontal"
       accessibilityLabel="仓库检查器">
       <If when={showHistoryTabs()}>
-        <AppTab label="任务记录" icon={iconOnly?'tree':undefined} iconOnly={iconOnly} iconSize={tabIconSize()} class={tabClass()}
-          accessibilityLabel="任务记录" selected={tab()==='tasks'} onPress={()=>{hapticSelection();r.openInspector({kind:'tasks'});}}/>
+        <AppTab label="任务记录" icon={iconOnly()?'tree':undefined} iconOnly={iconOnly()} iconSize={tabIconSize()} class={tabClass()}
+          tooltip={iconOnly()?tooltip('任务记录'):undefined} accessibilityLabel="任务记录" selected={tab()==='tasks'} onPress={()=>{
+            if(tab()==='tasks' && !r.activeInspector()?.task)return;
+            hapticSelection();
+            if(detailTask() && prevItem()?.kind==='tasks' && !prevItem()?.task)r.stepBackInspector();
+            else r.openInspector({kind:'tasks'});
+          }}/>
       </If>
       <If when={showHistoryTabs()}>
-        <AppTab label="公告板" icon={iconOnly?'chat':undefined} iconOnly={iconOnly} iconSize={tabIconSize()} class={tabClass()}
-          accessibilityLabel="公告板" selected={tab()==='board'}
+        <AppTab label="公告板" icon={iconOnly()?'chat':undefined} iconOnly={iconOnly()} iconSize={tabIconSize()} class={tabClass()}
+          tooltip={iconOnly()?tooltip('公告板'):undefined} accessibilityLabel="公告板" selected={tab()==='board'}
           dot={boardAttentionDot()} dotActivity={boardAttentionDot()==='warning'?'waiting':'static'}
-          onPress={()=>{hapticSelection();r.openInspector({kind:'board'});}}/>
+          onPress={()=>{if(tab()==='board')return;hapticSelection();r.openInspector({kind:'board'},{push:!!detailTask()});}}/>
       </If>
       <If when={showHistoryTabs()}>
-        <AppTab label="代码改动" icon={iconOnly?'fileDiff':undefined} iconOnly={iconOnly} iconSize={tabIconSize()} class={tabClass()}
-          accessibilityLabel="代码改动" selected={tab()==='diff'} onPress={()=>{
+        <AppTab label="代码改动" icon={iconOnly()?'fileDiff':undefined} iconOnly={iconOnly()} iconSize={tabIconSize()} class={tabClass()}
+          tooltip={iconOnly()?tooltip('代码改动'):undefined} accessibilityLabel="代码改动" selected={tab()==='diff'} onPress={()=>{
+          if(tab()==='diff')return;
           hapticSelection();
-          const task=diffTabTask();
-          r.openInspector(task?{kind:'diff',task}:{kind:'diff'});
+          const task=r.activeInspector()?.task;
+          if(task!==undefined)r.openInspector({kind:'diff',task},{push:true});
+          else r.openInspector({kind:'diff'});
         }}/>
       </If>
       <If when={showCanvasTab()}>
-        <AppTab label="画布" icon={iconOnly?'files':undefined} iconOnly={iconOnly} iconSize={tabIconSize()} class={tabClass()}
-          accessibilityLabel="画布" selected={tab()==='canvas'} onPress={()=>{
+        <AppTab label="画布" icon={iconOnly()?'files':undefined} iconOnly={iconOnly()} iconSize={tabIconSize()} class={tabClass()}
+          tooltip={iconOnly()?tooltip('画布'):undefined} accessibilityLabel="画布" selected={tab()==='canvas'} onPress={()=>{
           hapticSelection();
           const cur=r.activeInspector();
           r.openCanvasInspector(cur?.kind==='canvas'?cur.canvasId:undefined);
         }}/>
       </If>
       <If when={showGitTab()}>
-        <AppTab label="Git" icon={iconOnly?'branch':undefined} iconOnly={iconOnly} iconSize={tabIconSize()} class={tabClass()}
-          accessibilityLabel="Git" selected={tab()==='git'} onPress={()=>{
+        <AppTab label="Git" icon={iconOnly()?'branch':undefined} iconOnly={iconOnly()} iconSize={tabIconSize()} class={tabClass()}
+          tooltip={iconOnly()?tooltip('Git'):undefined} accessibilityLabel="Git" selected={tab()==='git'} onPress={()=>{
           hapticSelection();
           const cur=r.activeInspector();
           r.openGitInspector(cur?.kind==='git' && cur.gitSection?{section:cur.gitSection}:undefined);
@@ -210,6 +206,14 @@ export function RepoInspector(p:{
 
   function UndockedHeaderContent(opt:{glass:boolean}){
     const isTouch=opt.glass || r.mobile;
+    const back=actionRef();
+    const detailId=computed(()=>detailTask()?.id);
+    effect(()=>{
+      if(isTouch || !detailId())return;
+      let active=true;
+      queueMicrotask(()=>{if(active)back.focus();});
+      return ()=>{active=false;};
+    });
     const slotSize=()=>isTouch?touchSlot():controlMetrics.md.iconSize;
     const wrap=(testID:string,node:JSX.Element)=>opt.glass
       ? <View testID={testID} class="items-center justify-center rounded-full overflow-hidden"
@@ -219,9 +223,10 @@ export function RepoInspector(p:{
       : node;
     return <>
       {wrap('mobile-inspector-back-island',
-        <Action icon="back" centered touch={isTouch} variant="ghost" label={inMobileTaskDetail()?detailBackLabel():rootBackLabel()} onPress={r.stepBackInspector}/>)}
-      <If when={inMobileTaskDetail()} else={
-        <View class="flex-1 items-center justify-center" style={{minWidth:0,...(opt.glass?{pointerEvents:'box-none'}:{})}}>
+        <Action icon={hasPrev() || inMobileTaskDetail()?'back':'close'} centered touch={isTouch} variant="ghost" label={backLabel()} onBind={back.bind} onPress={r.stepBackInspector}/>)}
+      <If when={inMobileTaskDetail() || separateTabs()} else={
+        <View class="flex-1 items-center justify-center" style={{minWidth:0,...(opt.glass?{pointerEvents:'box-none'}:{})}}
+          onLayout={e=>tabWidth.set(e.bounds.size.width)}>
           <InspectorTabs align="center" glass={opt.glass}/>
         </View>
       }>
@@ -236,7 +241,7 @@ export function RepoInspector(p:{
               style={{minHeight:touchSlot(),maxWidth:'100%',...mobileGlassIslandSurface()}}>
               <Text role="header" accessibilityLevel={2} class={`${typeClass.title} text-foreground`}
                 style={{textAlign:'center',numberOfLines:1,textOverflow:'ellipsis'}}>
-                任务详情
+                {inMobileTaskDetail()?'任务详情':tabTitle()}
               </Text>
             </View>
           </If>
@@ -280,7 +285,10 @@ export function RepoInspector(p:{
         <View class={'flex-row items-center gap-2 px-3 py-1 border-b border-border/70 '+(sidebar()?'bg-sidebar':'bg-card')}
           onAuxClick={e=>{if(e.button==='middle')r.closeInspector();}}
           style={{minHeight:sidebar()?chatLayout.toolbar:chatLayout.inspectorHeader}}>
-          <View class="flex-1" style={{minWidth:0}}>
+          <If when={hasPrev() && !detailTask() && !p.expanded}>
+            <IconButton size="md" icon="back" label={backLabel()} onPress={r.stepBackInspector}/>
+          </If>
+          <View class="flex-1" style={{minWidth:0}} onLayout={e=>tabWidth.set(e.bounds.size.width)}>
             <InspectorTabs/>
           </View>
           <Toolbar axis="horizontal" accessibilityLabel="检查器操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
@@ -288,7 +296,7 @@ export function RepoInspector(p:{
               <IconButton size="md" icon={p.expanded?'contract':'expand'}
                 label={p.expanded?'退出宽屏审查':'展开宽屏审查'}
                 hint={p.expanded?'退出宽屏审查 (Esc)':'宽屏审查，显示文件列表'}
-                onPress={()=>p.expanded?r.closeWideDiff():r.openWideDiff(r.activeInspector()?.file,diffTabTask())}/>
+                onPress={()=>p.expanded?r.closeWideDiff():r.openWideDiff(r.activeInspector()?.file,r.activeInspector()?.task)}/>
             </If>
             <IconButton size="md" icon="close" label="关闭检查器" onPress={()=>r.closeInspector()}/>
           </Toolbar>
@@ -335,6 +343,11 @@ export function RepoInspector(p:{
           }}>
           <UndockedHeaderContent glass/>
         </View>
+        <If when={separateTabs()}>
+          <View style={{paddingHorizontal:space.md,paddingBottom:mobileFloatingHeaderPadBottom,pointerEvents:'box-none'}}>
+            <InspectorTabs align="center" glass/>
+          </View>
+        </If>
       </View>
     </If>
     <View class="flex-1" style={{

@@ -28,8 +28,30 @@ export function splitPathParts(path:string):{name:string;dir:string}{
   return {name:normalized.slice(i+1),dir:normalized.slice(0,i+1)};
 }
 
+export function taskDiffUnavailableReason(task:TaskRow|undefined):string{
+  if(!task)return '当前会话中找不到此任务。';
+  if(!task.enabled)return '任务已替换，无法查看原任务的改动。';
+  if(taskWorkspace(getTaskSpec(task).workspace)==='readonly')return '只读任务不产生代码改动。';
+  if(!task.dir && !task.artifact)return '此任务暂无可审查的工作区或交付产物。';
+  return '';
+}
+
 export function isTaskDiffable(task:TaskRow):boolean{
-  return taskWorkspace(getTaskSpec(task).workspace)!=='readonly' && (!!task.dir || !!task.artifact);
+  return !taskDiffUnavailableReason(task);
+}
+
+export function inspectorBackLabel(repo:RepoStore):string{
+  const prev=repo.previousInspector();
+  if(!prev){
+    const item=repo.activeInspector();
+    if(item?.kind==='tasks' && item.task)return repo.mainView()==='canvas'?'返回画布':'返回对话';
+    return '关闭检查器';
+  }
+  if(prev.kind==='tasks')return prev.task?'返回任务详情':'返回任务列表';
+  if(prev.kind==='board')return '返回公告板';
+  if(prev.kind==='canvas')return '返回画布';
+  if(prev.kind==='git')return '返回 Git';
+  return '返回代码改动';
 }
 
 const MAX_PREFETCH_CACHE=256;
@@ -99,7 +121,7 @@ export function diffableTasksFor(repo:{
     return repo.enabledSessionTasks().filter(isTaskDiffable);
   }
   return (repo.snapshot()?.tasks??[])
-    .filter(t=>t.requirement===repo.requirement() && !!t.enabled && isTaskDiffable(t))
+    .filter(t=>t.requirement===repo.requirement() && isTaskDiffable(t))
     .sort((a,b)=>a.ordinal-b.ordinal);
 }
 
@@ -153,13 +175,9 @@ export function diffTaskId(
   diffableTasks=()=>diffableTasksFor(repo)
 ){
   const explicit=repo.activeInspector()?.task;
-  let tasks:TaskRow[]|undefined;
-  if(explicit){
-    tasks=diffableTasks();
-    if(tasks.some(t=>t.id===explicit))return explicit;
-  }
+  if(explicit!==undefined)return diffableTasks().find(t=>t.id===explicit)?.id;
   if(repo.selectedRequirement()?.candidate)return undefined;
-  tasks??=diffableTasks();
+  const tasks=diffableTasks();
   return (tasks.find(t=>t.state==='running')??tasks.at(-1))?.id;
 }
 
@@ -478,6 +496,13 @@ export function TaskStatusHint(p:{task:TaskRow;title:string;current?:boolean;det
   const size=mobileTouchSize()??(p.execution?22:24);
   const muted=computed(()=>!!p.muted || !p.task.enabled);
   const stage=()=>taskStage(p.task);
+  if(!p.detail && !p.execution){
+    return <View class="flex-row items-center gap-1" style={{minWidth:0,maxWidth:'100%'}}>
+      <StatusDot tone={muted()?'muted':taskTone(p.task.state)} activity="static"/>
+      <Text class={`${typeClass.caption} ${muted()?'text-muted-foreground':stageToneClass(p.task.state)}`}
+        style={{minWidth:0,flexShrink:1}}>{stage()}</Text>
+    </View>;
+  }
   const description=()=>{
     const sleepText=formatTaskSleepSummary(p.task);
     if(sleepText && sleepText!==stage())return stage()+'\n'+sleepText;
@@ -485,14 +510,14 @@ export function TaskStatusHint(p:{task:TaskRow;title:string;current?:boolean;det
   };
   return <StatusHint label={p.title} description={description()} style={{flexShrink:p.detail?1:0,minWidth:0}}
     trigger={<View class="flex-row items-center justify-center gap-1" style={{
-      minWidth:size,minHeight:size,opacity:muted()?0.55:1
+      minWidth:size,minHeight:size,opacity:muted() && !p.detail?0.55:1
     }}>
       <If when={p.execution} else={<TaskStatusMark task={p.task} muted={muted()} current={p.current}/>}>
         <ExecutionTaskMark task={p.task} muted={muted()} current={p.current}/>
       </If>
       <If when={p.detail}>
-        <Text class={`${typeClass.caption} ${stageToneClass(p.task.state)}`}
-          style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{stage()}</Text>
+        <Text class={`${typeClass.caption} ${muted()?'text-muted-foreground':stageToneClass(p.task.state)}`}
+          style={{minWidth:0,flexShrink:1}}>{stage()}</Text>
       </If>
     </View>}/>;
 }
@@ -763,25 +788,23 @@ export function InspectorAttentionBanner(p:{
                 : '任务休眠等待你回应'}
             </Text>
           </View>
-          <View class="gap-1">
-            <Each of={attention().sleepingForUser} key={t=>t.id}>
-              {task=><Text class={`${typeClass.caption} text-foreground/90`} style={{numberOfLines:2,textOverflow:'ellipsis',userSelect:'text'}}>
-                {getTaskSpec(task()).title+'：'+formatTaskSleepSummary(task())}
-              </Text>}
-            </Each>
-          </View>
-          <View class="flex-row flex-wrap items-center gap-2">
-            <If when={!p.inBoard}>
-              <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="前往公告板"
-                onPress={()=>r.openBoardInspector()}/>
-            </If>
-            <If when={singleSleepingForUser()}>
-              {target=><Action variant="secondary" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="唤醒"
-                busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),target().id)}
-                busyLabel="唤醒中"
-                onPress={()=>void r.wakeTask(target().id)}/>}
-            </If>
-          </View>
+          <If when={p.inBoard}>
+            <View class="gap-1">
+              <Each of={attention().sleepingForUser} key={t=>t.id}>
+                {task=><Text class={`${typeClass.caption} text-foreground/90`} style={{numberOfLines:2,textOverflow:'ellipsis',userSelect:'text'}}>
+                  {getTaskSpec(task()).title+'：'+formatTaskSleepSummary(task())}
+                </Text>}
+              </Each>
+            </View>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <If when={singleSleepingForUser()}>
+                {target=><Action variant="secondary" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="唤醒"
+                  busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),target().id)}
+                  busyLabel="唤醒中"
+                  onPress={()=>void r.wakeTask(target().id)}/>}
+              </If>
+            </View>
+          </If>
         </View>
       </If>
     </View>

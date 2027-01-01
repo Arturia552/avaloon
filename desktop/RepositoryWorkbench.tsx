@@ -1310,8 +1310,9 @@ export function RepositoryWorkbench(p:{
         <AppSheet side="right" fullScreen={false} surface="card" open={inspectorSheetOpen()}
           popupStyle={{maxWidth:480}}
           onOpenChange={e=>{
-            if(e.open)return;
-            r.closeInspector();
+            if(e.open || !inspectorSheetOpen())return;
+            if(e.reason==='cancel')r.stepBackInspector();
+            else r.closeInspector();
           }} accessibilityLabel="检查器">
           <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}
             pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}

@@ -10,7 +10,7 @@ import {createComposerPredictConfigStore} from './composerPredictStore';
 import {askSourceQuestion,type CodeReference,type SourceSelection} from './diffReference';
 import {createGitStore,type GitStore} from './gitStore';
 import {
-  getSessionBoardAttention,isControlAction,isRequirementHandedOff
+  canWakeSleepingTask,getSessionBoardAttention,getTaskSpec,isControlAction,isRequirementHandedOff,isTaskAction,isTaskActive,type TaskAction
 } from './repoSelectors';
 import {messageDelta} from './repoSnapshot';
 import type {
@@ -224,14 +224,21 @@ export function createRepoStore(options:{
   }
 
   async function runAction(item:WorkItem,fn:()=>Promise<void>,onError=(message:string)=>setStatus(message)){
-    const control=isControlAction(item.action);
-    if(options.readOnly?.() || working().some(w=>sameWork(w,item)) || (!control && busy(item.root,item.id)))return false;
+    const taskAction=isTaskAction(item.action)?item.action:null;
+    if(taskAction){
+      if(item.root!==activeRepo() || item.id!==requirement() || !item.task
+        || !canRunTaskAction(taskAction,sessionTasksById().get(item.task)))return false;
+    }else if(options.readOnly?.() || working().some(w=>sameWork(w,item)) || (!isControlAction(item.action) && busy(item.root,item.id)))return false;
+    const detail=taskAction && item.task===nav.activeInspector()?.task?taskDetailKey():'';
+    if(detail)taskActionError.set(null);
     working.set([...working(),item]);
     try{
       await fn();
       return true;
     }catch(e){
-      onError(formatAccessError(e));
+      const message=formatAccessError(e);
+      if(!detail || !taskAction)onError(message);
+      else if(!closed && detail===taskDetailKey())taskActionError.set({action:taskAction,message});
       return false;
     }finally{
       working.set(working().filter(w=>w!==item));
@@ -523,6 +530,32 @@ export function createRepoStore(options:{
     for(const task of list)map.set(task.id,task);
     return map;
   });
+  function taskAccessIssue(task:TaskRow){
+    if(isDisconnected())return '连接已断开，请在重新连接后操作。';
+    if(readOnly())return '当前会话只读，请在有写入权限的设备上操作。';
+    const current=sessionTasksById().get(task.id),req=selectedRequirement(),snap=snapshot();
+    if(closed || !activeRepo() || !req || snap?.repo.root!==activeRepo() || snap.cached || isLightweightSnapshot(snap)
+      || !current?.enabled || !task.enabled || task.requirement!==req.id || current.current_attempt!==task.current_attempt
+      || current.state!==task.state || current.definition!==task.definition || current.spec?.workspace!==task.spec?.workspace)
+      return '任务状态已更新，请刷新后核对。';
+    const state=req.executionState??req.state;
+    if(state==='deleting')return '正在清理工作区。';
+    if(state==='delivering' || state==='delivery_interrupted')return '请先核对工作区的交付结果。';
+    return '';
+  }
+  function canRunTaskAction(action:TaskAction,task:TaskRow|undefined){
+    if(!task || taskAccessIssue(task))return false;
+    const req=selectedRequirement()!;
+    if(['merged','applied'].includes(req.executionState??req.state))return false;
+    if(working().some(w=>w.root===activeRepo() && w.id===requirement()
+      && (isTaskAction(w.action)?w.task===task.id:!isControlAction(action))))return false;
+    switch(action){
+      case 'stop-task':return isTaskActive(task.state);
+      case 'wake-task':return canWakeSleepingTask(task,req);
+      case 'retry':return ['failed','stopped','resume_failed'].includes(task.state);
+      case 'new-task-session':return task.state==='resume_failed' && (getTaskSpec(task).workspace!=='direct' || !!options.confirm);
+    }
+  }
   const sessionBoardPosts=computed(()=>{
     const rid=requirement();
     if(!rid)return [] as BoardPost[];
@@ -745,6 +778,12 @@ export function createRepoStore(options:{
   });
   streamController=stream;
 
+  const taskDetailKey=computed(()=>{
+    const entry=nav.activeInspector();
+    const task=entry?.kind==='tasks' && entry.task?sessionTasksById().get(entry.task):undefined;
+    return task?.enabled?JSON.stringify([activeRepo(),requirement(),task.id,task.current_attempt,task.state]):'';
+  });
+  const taskActionError=linkedSignal<{action:TaskAction;message:string}|null>(()=>{void taskDetailKey();return null;});
   const coordinatorActions=createCoordinatorActionsController({
     request,
     mobile,
@@ -765,6 +804,8 @@ export function createRepoStore(options:{
     selectedRequirement,
     savedMessages,
     sessionTasksById,
+    canRunTaskAction,
+    activeInspector:nav.activeInspector,
     activeQuestion,
     questionKey,
     reviewerEnabled,
@@ -819,6 +860,7 @@ export function createRepoStore(options:{
     selectedRequirement,
     enabledSessionTasks,
     sessionTasksById,
+    activeInspector:nav.activeInspector,
     readOnly,
     repoReadOnly,
     repoBusy,
@@ -913,7 +955,7 @@ export function createRepoStore(options:{
     repos,expandedRepos,activeRepo,snapshots,repoFor,searchSessions,messageSearch:nav.messageSearch,agentCatalog,predictConfig,git,
     askSourceQuestion:(input:SourceSelection & {question:string})=>askSourceQuestion(request,input),
     snapshot,repo,requirement,selectedRequirement,messages,liveStream:stream.activeLiveStream,liveStreamFor:stream.liveStreamFor,wasStreamedMessage:stream.wasStreamedMessage,queuedMessages,interrupting,activeQuestion,questionKey,
-    sessionTasks,enabledSessionTasks,sessionTasksById,
+    sessionTasks,enabledSessionTasks,sessionTasksById,canRunTaskAction,taskAccessIssue,taskActionError,
     candidateCardState,setCandidateCardState,candidateReviewState,setCandidateReviewState,
     sessionHandedOff,reclaimSession:coordinatorActions.reclaimSession,
     hasSessionTasks,hasSessionBoardPosts,hasSessionCanvases,
@@ -935,6 +977,7 @@ export function createRepoStore(options:{
     syncStageCanvases:nav.syncStageCanvases,evaluateCanvasAutoPresent:nav.evaluateCanvasAutoPresent,evaluateCanvasBridgeMessage:nav.evaluateCanvasBridgeMessage,deriveCanvasStageStatus:nav.deriveCanvasStageStatus,
     removeRepo:snapshotSync.removeRepo,toggleRepoExpanded:snapshotSync.toggleRepoExpanded,selectRequirement:nav.selectRequirement,startNewRequirement:nav.startNewRequirement,refresh:snapshotSync.refresh,refreshWorkspace:snapshotSync.refreshWorkspace,
     sendCoordinator:coordinatorActions.sendCoordinator,sendDiscussion:coordinatorActions.sendDiscussion,promoteQueuedMessage:coordinatorActions.promoteQueuedMessage,recallQueuedMessage:coordinatorActions.recallQueuedMessage,deleteQueuedMessage:coordinatorActions.deleteQueuedMessage,confirmDiscussion:coordinatorActions.confirmDiscussion,planDiscussion:coordinatorActions.planDiscussion,submitFindings:coordinatorActions.submitFindings,wakeTask:coordinatorActions.wakeTask,
+    directBusy:directOps.directBusy,directRollbackError:directOps.directRollbackError,commitTargetValid:directOps.commitTargetValid,
     rollbackDirectTask:directOps.rollbackDirectTask,promoteDirectTasks:directOps.promoteDirectTasks,directRollbackConflict:directOps.directRollbackConflict,clearDirectRollbackConflict:directOps.clearDirectRollbackConflict,directPromoteError:directOps.directPromoteError,clearDirectPromoteError:directOps.clearDirectPromoteError,
     commitWorkspaceDialog:directOps.commitWorkspaceDialog,commitWorkspaceError:directOps.commitWorkspaceError,clearCommitWorkspaceError:directOps.clearCommitWorkspaceError,commitWorkspaceMode:directOps.commitWorkspaceMode,openCommitWorkspaceDialog:directOps.openCommitWorkspaceDialog,closeCommitWorkspaceDialog:directOps.closeCommitWorkspaceDialog,commitWorkspace:directOps.commitWorkspace,
     setSkipVerification:coordinatorActions.setSkipVerification,reviewerEnabled,setReviewerEnabled:coordinatorActions.setReviewerEnabled,reviewerConfig,setReviewerConfig:coordinatorActions.setReviewerConfig,manage:coordinatorActions.manage,diff:coordinatorActions.diff,reveal:coordinatorActions.reveal,removeWorktree:coordinatorActions.removeWorktree,pruneWorktrees:coordinatorActions.pruneWorktrees,

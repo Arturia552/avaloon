@@ -55,6 +55,7 @@ export type CommitWorkspaceDialogState={
   root:string;
   requirement?:string;
   initialPaths?:string[];
+  task?:{id:string;attempt:string|null};
   initialMessage?:string;
   allowMergeCandidate?:boolean;
 };
@@ -62,6 +63,7 @@ export type OpenCommitWorkspaceOptions={
   root?:string;
   requirement?:string;
   initialPaths?:string[];
+  task?:{id:string;attempt:string|null};
   initialMessage?:string;
   allowMergeCandidate?:boolean;
 };
