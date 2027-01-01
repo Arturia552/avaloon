@@ -32,7 +32,7 @@ export function dismissToast(id:string){
 }
 
 /** Global toast notification host pausing auto-dismiss timers while backgrounded or hovered. */
-export function AppToaster(p:{mobileHeaderHeight?:number}){
+export function AppToaster(){
   const hostId=++hostSeq;
   activeHosts.push(hostId);
   cleanup(()=>{
@@ -80,7 +80,7 @@ export function AppToaster(p:{mobileHeaderHeight?:number}){
     const insets=safeArea();
     const available=Math.max(0,windowSize().width-insets.left-insets.right-space.lg*2);
     return {
-      top:(p.mobileHeaderHeight || mobileFloatingHeaderOffset(insets.top))+space.sm,
+      top:mobileFloatingHeaderOffset(insets.top)+space.sm,
       right:insets.right+space.lg,
       width:available>0?Math.min(320,available):320,
       maxWidth:available>0?available:'90%',

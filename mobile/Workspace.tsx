@@ -1,4 +1,4 @@
-import {batch,cleanup,computed,effect,lifecycle,linkedSignal,network,safeArea,signal,Storage,Text,untracked,View,type JSX,type Signal} from 'nsh';
+import {batch,cleanup,computed,effect,lifecycle,linkedSignal,network,safeArea,signal,Storage,Text,untracked,View,type JSX} from 'nsh';
 import type {createApkUpdate} from './apkUpdate';
 import {WorkbenchApp,type WorkbenchNavigation} from '../desktop/WorkbenchApp';
 import type {MobileSidebarSearch} from '../desktop/components/RepoSidebar';
@@ -695,7 +695,6 @@ export function createWorkspaceConnection(options:{
 
 export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:RemoteClientFactory;cache:Promise<OfflineCache>;remembered:()=>boolean;link:()=>NotificationLink|null;consume:(link:NotificationLink)=>void;
   shares:TextShares;
-  headerHeight:Signal<number>;
   onBinding?:(binding:Binding)=>void;
   cacheFor?:(pc:string)=>Promise<OfflineCache>;
   pairedBindings?:()=>Binding[];onSwitchPc?:(pc:string,target?:{root?:string;req?:string})=>void;
@@ -994,7 +993,6 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
 
   return <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column',position:'relative'}}>
     <WorkbenchApp request={request} repo={repo} mobileMachineId={pc()} mobileSearch={mobileSearch} apkSettings={p.apk?.render} apkStatusDot={p.apk?.statusDot} remoteSettings={p.remoteSettings} remoteStatus={p.remoteStatus}
-      mobileHeaderHeight={p.headerHeight}
       mobileSessionActions={{
         canHandoff:activeSessionHeaderVisible,
         openHandoff:()=>openHandoff(currentHandoffError()?.mode??'handoff'),
@@ -1015,7 +1013,7 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
       {err=><View testID="workspace-handoff-error-banner"
         style={{
           position:'absolute',
-          top:(p.headerHeight() || mobileFloatingHeaderOffset(safeArea().top))+space.sm,
+          top:mobileFloatingHeaderOffset(safeArea().top)+space.sm,
           left:space.md,
           right:space.md,
           zIndex:26,

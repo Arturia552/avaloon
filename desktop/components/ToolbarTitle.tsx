@@ -1,12 +1,11 @@
 import {computed,linkedSignal,platform,safeAreaInsets,signal,Text,untracked,View,windowSize} from 'nsh';
 import {Button} from 'nsh/base';
-import {AppPopover,AppScroll,chatType,focusRingClass,Glyph,hapticSelection,layoutSpace,mobileTouchSize,pressScale,pressTransition,space} from '../../shared/ui';
+import {AppPopover,AppScroll,chatType,focusRingClass,hapticSelection,layoutSpace,mobileTouchSize,pressScale,pressTransition,space} from '../../shared/ui';
 
 /** Single-line toolbar heading; desktop relies on native hover expansion and uses a popover for multiline titles, while mobile detects ellipsis truncation. */
-export function ToolbarTitle(p:{title:string;testID?:string}){
+export function ToolbarTitle(p:{title:string}){
   const titleStyle=chatType.title;
   const hasNewline=()=>/[\r\n]/.test(p.title);
-  const preview=()=>platform.desktop?p.title:p.title.replace(/[\r\n]+/g,' ').trim();
   const width=platform.desktop?null:signal(0);
   const naturalWidth=platform.desktop?null:signal(0);
   const truncated=computed(()=>width && naturalWidth
@@ -14,19 +13,26 @@ export function ToolbarTitle(p:{title:string;testID?:string}){
     : hasNewline());
   const open=linkedSignal(()=>{
     void truncated();
-    if(!platform.desktop)void p.title;
     return false;
   });
   const insets=safeAreaInsets();
   const touch=mobileTouchSize();
+  const triggerHitSlop=touch
+    ? {
+      top:Math.max(space.xs,Math.ceil((touch-titleStyle.lineHeight)/2)),
+      bottom:Math.max(space.xs,Math.ceil((touch-titleStyle.lineHeight)/2)),
+      left:space.xs,
+      right:space.xs
+    }
+    : undefined;
 
   return <View style={{minWidth:0}} onLayout={width?e=>{
     const w=e.bounds.size.width;
     if(w>0 && Math.abs(w-untracked(width))>0.5)width.set(w);
   }:undefined}>
     <If when={truncated()} else={
-      <Text testID={p.testID} role="header" accessibilityLevel={1} class="text-foreground"
-        style={{...titleStyle,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{preview()}</Text>
+      <Text role="header" accessibilityLevel={1} class="text-foreground"
+        style={{...titleStyle,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{p.title}</Text>
     }>
       <AppPopover open={open()} onOpenChange={e=>{
         const next=e.open && truncated();
@@ -38,15 +44,12 @@ export function ToolbarTitle(p:{title:string;testID?:string}){
         style={{minWidth:0,maxWidth:'100%'}}
         trigger={
           <Button accessibilityLabel={p.title} accessibilityHint="查看完整标题" expanded={open()} hasPopup
+            hitSlop={triggerHitSlop}
             activeStyle={pressScale()}
             class={'bg-transparent rounded-md hover:bg-muted/60 active:bg-muted '+focusRingClass}
-            style={{minWidth:touch??0,minHeight:touch,maxWidth:'100%',flexDirection:touch?'row':undefined,
-              alignItems:touch?'center':'flex-start',gap:touch?space.xs:undefined,...pressTransition()}}>
-            <Text testID={p.testID} role="header" accessibilityLevel={1} class="text-foreground"
-              style={{...titleStyle,minWidth:0,flexShrink:touch?1:undefined,numberOfLines:1,textOverflow:'ellipsis'}}>{preview()}</Text>
-            <If when={!!touch}>
-              <Glyph name={open()?'chevronUp':'chevronDown'} size={14} tone="muted" animate={false}/>
-            </If>
+            style={{minWidth:0,maxWidth:'100%',alignItems:'flex-start',...pressTransition()}}>
+            <Text role="header" accessibilityLevel={1} class="text-foreground"
+              style={{...titleStyle,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{p.title}</Text>
           </Button>
         }>
         <AppScroll style={{maxHeight:windowSize().height/2}} contentClass={layoutSpace.rowPad}>
@@ -62,7 +65,7 @@ export function ToolbarTitle(p:{title:string;testID?:string}){
           onLayout={e=>{
             const w=e.bounds.size.width;
             if(naturalWidth && w>=0 && Math.abs(w-untracked(naturalWidth))>0.5)naturalWidth.set(w);
-          }}>{preview()}</Text>
+          }}>{p.title}</Text>
       </View>
     </If>
   </View>;
