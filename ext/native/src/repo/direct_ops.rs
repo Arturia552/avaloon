@@ -67,8 +67,8 @@ pub(super) struct PromoteOutcome {
 
 struct DirectTaskRecord {
     id: String,
-    plan_key: String,
     title: String,
+    commit_draft: Option<String>,
     attempt: String,
     before_tree: String,
     after_tree: String,
@@ -157,7 +157,7 @@ fn verify_tree_exists(repo_root: &Path, tree: &str, label: &str) -> Result<()> {
 
 fn load_direct_task_record(db: &Connection, s: &str, row: &Value) -> Result<DirectTaskRecord> {
     let task_id = field(row, "id")?.to_owned();
-    let plan_key = field(row, "plan_key")?.to_owned();
+    let plan_key = field(row, "plan_key")?;
     let workspace = row["workspace"].as_str().unwrap_or("worktree");
     ensure!(workspace == "direct", "仅主工作区直改任务支持此操作");
     ensure!(row["state"] == "artifact_ready", "直改任务尚未完成，暂不可操作");
@@ -170,7 +170,7 @@ fn load_direct_task_record(db: &Connection, s: &str, row: &Value) -> Result<Dire
         .as_str()
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .unwrap_or(&plan_key)
+        .unwrap_or(plan_key)
         .to_owned();
 
     let (snapshot_id, snap): (i64, Value) = db
@@ -218,8 +218,8 @@ fn load_direct_task_record(db: &Connection, s: &str, row: &Value) -> Result<Dire
 
     Ok(DirectTaskRecord {
         id: task_id,
-        plan_key,
         title,
+        commit_draft: snap["commitDraft"].as_str().map(str::to_owned),
         attempt,
         before_tree,
         after_tree,
@@ -405,60 +405,12 @@ pub(super) fn rollback_direct_task(
     })
 }
 
-fn sanitize_commit_fragment(raw: &str) -> String {
-    let cleaned = raw
-        .replace(commit::SEPARATOR, "")
-        .replace("```", "")
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>();
-    cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end_matches(['。', '.', '！', '!', '？', '?'])
-        .trim()
-        .to_owned()
-}
-
-fn build_promote_commit_message(items: &[PreparedPromotion]) -> Result<String> {
-    let candidate = if items.len() == 1 {
-        let prefix = "转正直改任务：";
-        let fragment = sanitize_commit_fragment(&items[0].record.title);
-        if fragment.is_empty() {
-            "转正直改任务改动".to_owned()
-        } else {
-            let max_tail = commit::TITLE_LIMIT.saturating_sub(prefix.chars().count());
-            let tail: String = fragment.chars().take(max_tail).collect();
-            let tail = tail
-                .trim_end_matches(['。', '.', '！', '!', '？', '?'])
-                .trim_end();
-            if tail.is_empty() {
-                "转正直改任务改动".to_owned()
-            } else {
-                format!("{prefix}{tail}")
-            }
-        }
-    } else {
-        let title = format!("转正 {} 项直改任务改动", items.len());
-        let mut body_lines = Vec::with_capacity(items.len());
-        for item in items {
-            let key = sanitize_commit_fragment(&item.record.plan_key);
-            let name = sanitize_commit_fragment(&item.record.title);
-            if !key.is_empty() && !name.is_empty() {
-                body_lines.push(format!("- {key}: {name}"));
-            } else if !name.is_empty() {
-                body_lines.push(format!("- {name}"));
-            }
-        }
-        if body_lines.is_empty() {
-            title
-        } else {
-            format!("{title}\n\n{}", body_lines.join("\n"))
-        }
+fn build_promote_commit_message(items: &[PreparedPromotion], paths: &[&str]) -> String {
+    let draft = match items {
+        [item] => item.record.commit_draft.as_deref().unwrap_or_default(),
+        _ => "",
     };
-    commit::validate(&candidate)?;
-    Ok(candidate)
+    commit::message(draft, paths, commit::Operation::Update)
 }
 
 fn parse_promote_task_refs(b: &Value) -> Result<Vec<String>> {
@@ -643,13 +595,14 @@ pub(super) fn promote_direct(
     for item in &prepared {
         project::apply_patch_to_index(&dir, &item.patch)?;
     }
-    let staged = git(&dir, &["diff", "--cached", "--name-only"])?;
-    ensure!(
-        !staged.trim().is_empty(),
-        "所选直改任务相对基线没有可提交的净改动"
-    );
+    let staged = git(
+        &dir,
+        &["diff", "--cached", "--name-only", "--no-renames", "-z"],
+    )?;
+    let paths = staged.split_terminator('\0').collect::<Vec<_>>();
+    ensure!(!paths.is_empty(), "所选直改任务相对基线没有可提交的净改动");
 
-    let commit_msg = build_promote_commit_message(&prepared)?;
+    let commit_msg = build_promote_commit_message(&prepared, &paths);
     git(&dir, &["commit", "-m", &commit_msg])?;
     let sha = git(&dir, &["rev-parse", "HEAD"])?;
 

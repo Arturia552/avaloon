@@ -1115,6 +1115,66 @@ pub(super) fn task_analysis_paused(r: &Value) -> bool {
     r["state"] == "paused" && !awaiting_merge_command(r)
 }
 
+fn squash_draft(
+    st: &State,
+    s: &str,
+    attempt: &str,
+    root: &Path,
+    head: &str,
+    sha: &str,
+    messages: &str,
+) -> Result<String> {
+    let diff = project::git_bytes(
+        root,
+        &[
+            "--no-replace-objects",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=none",
+            head,
+            sha,
+            "--",
+        ],
+        None,
+    )?;
+    let prompt = crate::prompts::squash_commit_prompt(&String::from_utf8_lossy(&diff), messages);
+    let agents = st.read_snapshot(|db| crate::SessionRef::Repository(s).read_agents(db))?;
+    let mut capture = process::UsageCapture::from_agent_config(&agents.lead).with_purpose("merge");
+    let scratch = tempfile::tempdir()?;
+    let cancel = Cancellation::default();
+    let deadline = cancel.clone();
+    let timer = process::runtime()?.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        deadline.cancel();
+    });
+    let result = st.agent.call(
+        agents.lead,
+        process::Invocation {
+            dir: scratch.path(),
+            system_prompt: None,
+            prompt: &prompt,
+            schema: None,
+            images: &[],
+        },
+        &cancel,
+        |event| {
+            capture.observe_raw(event);
+        },
+    );
+    timer.abort();
+    timeline::persist_usage_capture(
+        st,
+        s,
+        attempt,
+        &capture,
+        result.is_ok(),
+        cancel.is_cancelled(),
+    );
+    result
+}
+
 fn merge_target(st: &State, root: &str, s: &str, r: &Value) -> Result<DeliveredCommit> {
     let meta = refresh_meta(st, root)?;
     st.notify(root);
@@ -1160,37 +1220,77 @@ fn merge_target(st: &State, root: &str, s: &str, r: &Value) -> Result<DeliveredC
         "工作区有未提交改动"
     );
     let range = format!("{head}..{sha}");
-    let commit_count = git(
-        repo_root,
-        &["--no-replace-objects", "rev-list", "--reverse", &range],
-    )?
-    .lines()
-    .filter(|line| !line.trim().is_empty())
-    .count();
-    if commit_count <= 1 {
-        git(
-            repo_root,
-            &["--no-replace-objects", "merge", "--ff-only", sha],
-        )?;
-        return Ok(DeliveredCommit {
-            base: Some(head.to_owned()),
-            sha: sha.to_owned(),
-        });
-    }
-    let subjects: Vec<String> = git(
+    let rev = r["rev"].as_i64().context("缺少候选版本")?;
+    let attempt = r["candidate_run"]
+        .as_str()
+        .filter(|run| !run.is_empty())
+        .map(|run| format!("build:{run}"));
+    let log_bytes = project::git_bytes(
         repo_root,
         &[
             "--no-replace-objects",
             "log",
             "--reverse",
-            "--format=%s",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "--format=%B",
+            "-z",
             &range,
+            "--",
         ],
-    )?
-    .lines()
-    .map(str::to_owned)
-    .collect();
-    let message = commit::build_squash_message(r["goal"].as_str(), &subjects)?;
+        None,
+    )?;
+    let messages = String::from_utf8_lossy(&log_bytes);
+    let messages = messages.strip_suffix('\0').context("缺少候选提交")?;
+    let files = project::git_bytes(
+        repo_root,
+        &[
+            "--no-replace-objects",
+            "diff",
+            "--name-status",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            head,
+            sha,
+            "--",
+        ],
+        None,
+    )?;
+    let files = String::from_utf8_lossy(&files);
+    let message = if messages.contains('\0') {
+        let draft = squash_draft(
+            st,
+            s,
+            attempt.as_deref().unwrap_or("merge"),
+            repo_root,
+            head,
+            sha,
+            messages,
+        )
+        .unwrap_or_default();
+        let current = refresh_meta(st, root)?;
+        ensure!(
+            current["branch"] == meta["branch"]
+                && current["head"] == head
+                && current["changes"].as_array().is_some_and(Vec::is_empty),
+            "生成提交信息期间目标分支或工作区已变化，请重新交付"
+        );
+        commit::message_from_diff(&draft, &files)
+    } else {
+        let message = commit::message_from_diff(messages, &files);
+        if message == messages.trim_end_matches('\n') {
+            git(
+                repo_root,
+                &["--no-replace-objects", "merge", "--ff-only", sha],
+            )?;
+            return Ok(DeliveredCommit {
+                base: Some(head.to_owned()),
+                sha: sha.to_owned(),
+            });
+        }
+        message
+    };
     let tree = git(
         repo_root,
         &[
@@ -1201,11 +1301,6 @@ fn merge_target(st: &State, root: &str, s: &str, r: &Value) -> Result<DeliveredC
         ],
     )?;
     let squash_sha = project::commit_tree(repo_root, &tree, head, &message)?;
-    let rev = r["rev"].as_i64().context("缺少候选版本")?;
-    let attempt = r["candidate_run"]
-        .as_str()
-        .filter(|run| !run.is_empty())
-        .map(|run| format!("build:{run}"));
     st.write(root, |db| {
         log(
             db,
@@ -1279,6 +1374,7 @@ pub(crate) fn cleanup_delivery(
 struct TestReview {
     /// 确应删除的过时、重复或临时测试用例列表；全部保留时为空数组。
     remove: Vec<TestCaseRange>,
+    commit: Option<String>,
 }
 
 /// 待删除测试用例的 1-based 闭区间行号与首尾行文本锚点。
@@ -1411,10 +1507,31 @@ fn apply_test_review(
     let mut add_args = vec!["--literal-pathspecs", "add", "--"];
     add_args.extend(edits.iter().map(|(path, _)| path.as_str()));
     git(dir, &add_args)?;
-    git(
+    let staged = git(
         dir,
-        &["commit", "-m", commit::validate(commit::TEST_SELECTION)?],
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--",
+        ],
     )?;
+    if staged.is_empty() {
+        return Ok(head);
+    }
+    let paths: Vec<_> = staged.split_terminator('\0').collect();
+    ensure!(
+        paths.iter().all(|path| blobs.contains(path)),
+        "测试审查修改了选定范围之外的文件"
+    );
+    let message = commit::message(
+        review.commit.as_deref().unwrap_or_default(),
+        &paths,
+        commit::Operation::RemoveTests,
+    );
+    git(dir, &["commit", "-m", &message])?;
     git(dir, &["rev-parse", "HEAD"])
 }
 

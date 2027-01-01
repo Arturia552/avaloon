@@ -695,7 +695,7 @@ pub(super) async fn finalize_direct_attempt(
     tid: &str,
     attempt: &str,
     baseline: DirectBaseline,
-    summary: String,
+    reply: String,
     cancel: &Cancellation,
 ) -> Result<()> {
     let DirectBaseline {
@@ -740,6 +740,7 @@ pub(super) async fn finalize_direct_attempt(
             &after_tree,
             scope_paths.as_deref(),
         )?;
+        let (summary, draft) = commit::split_reply(&reply);
         st.write(&root, |db| {
             ensure!(!cancel.is_cancelled(), "任务已停止");
             let mut event = json!({
@@ -749,6 +750,9 @@ pub(super) async fn finalize_direct_attempt(
             });
             if let Some(paths) = &scope_paths {
                 event["paths"] = json!(paths);
+            }
+            if !changed_files.is_empty() && !draft.trim().is_empty() {
+                event["commitDraft"] = json!(draft);
             }
             log(db, &s, Some(&tid), Some(&attempt), &event)?;
             let inserted_id = db.last_insert_rowid();

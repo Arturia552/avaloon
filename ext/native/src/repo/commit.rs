@@ -1,20 +1,22 @@
 use super::*;
-use crate::{AgentConfig, prompts};
 
 pub(crate) const SEPARATOR: &str = "---COMMIT---";
 pub(crate) const CORRECTIONS: &str = "---CORRECTIONS---";
 pub(crate) const TITLE_LIMIT: usize = 72;
+pub(crate) const TYPES: &[&str] = &[
+    "feat", "fix", "refactor", "perf", "docs", "test", "style", "build", "ci", "chore", "revert",
+];
 
 pub(super) const TEST_SELECTION: &str = "按审查结果移除候选测试用例";
 pub(super) const SIMPLIFICATION: &str = "简化候选改动";
-const DEFAULT_SQUASH_TITLE: &str = "合并候选改动";
-const PLACEHOLDER_GOALS: &[&str] = &["新仓库会话", "未命名会话"];
 
-fn starts_with_cjk(text: &str) -> bool {
-    matches!(
-        text.chars().next(),
-        Some('\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
-    )
+pub(super) enum Operation {
+    Add,
+    Delete,
+    Update,
+    Simplify,
+    RemoveTests,
+    Edit,
 }
 
 fn trim_trailing_punct(text: &str) -> &str {
@@ -23,111 +25,158 @@ fn trim_trailing_punct(text: &str) -> &str {
     })
 }
 
-fn sanitize_fragment(raw: &str) -> String {
-    let without_markers = raw.replace(SEPARATOR, " ").replace("```", " ");
-    let cleaned: String = without_markers
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    trim_trailing_punct(&collapsed).to_owned()
-}
-
-pub(super) fn build_squash_message(goal: Option<&str>, subjects: &[String]) -> Result<String> {
-    let cleaned_goal = goal
-        .map(sanitize_fragment)
-        .filter(|s| !s.is_empty() && !PLACEHOLDER_GOALS.contains(&s.as_str()));
-
-    let mut cleaned_subjects = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in subjects {
-        let cleaned = sanitize_fragment(raw);
-        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
-            cleaned_subjects.push(cleaned);
-        }
-    }
-
-    let mut title = cleaned_goal
-        .or_else(|| {
-            cleaned_subjects
-                .iter()
-                .find(|s| s.as_str() != SIMPLIFICATION && s.as_str() != TEST_SELECTION)
-                .cloned()
-        })
-        .or_else(|| cleaned_subjects.first().cloned())
-        .unwrap_or_else(|| DEFAULT_SQUASH_TITLE.to_owned());
-
-    if !starts_with_cjk(&title) {
-        title = format!("合并：{title}");
-    }
-    let truncated: String = title.chars().take(TITLE_LIMIT).collect();
-    let trimmed = trim_trailing_punct(&truncated);
-    let title = if trimmed.is_empty() {
-        DEFAULT_SQUASH_TITLE.to_owned()
-    } else {
-        trimmed.to_owned()
-    };
-
-    let message = if cleaned_subjects.is_empty()
-        || (cleaned_subjects.len() == 1 && cleaned_subjects[0] == title)
-    {
-        title
-    } else {
-        let body = cleaned_subjects
-            .iter()
-            .map(|subject| format!("- {subject}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("{title}\n\n{body}")
-    };
-    validate(&message)?;
-    Ok(message)
-}
-
 pub(super) fn validate(text: &str) -> Result<&str> {
+    static HEADER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"\A([a-z]+)(?:\([a-zA-Z][a-zA-Z0-9]*(?:[._/-][a-zA-Z0-9]+)*\))?: (\p{Han}.*)\z",
+        )
+        .expect("valid commit header")
+    });
     let text = text.trim_end_matches('\n');
-    ensure!(!text.is_empty(), "缺少提交文本");
     let (title, rest) = text.split_once('\n').unwrap_or((text, ""));
-    ensure!(starts_with_cjk(title), "提交标题须以中文开头");
     ensure!(
         title.chars().count() <= TITLE_LIMIT,
         "提交标题超过 {TITLE_LIMIT} 个字符"
     );
+    let header = HEADER
+        .captures(title)
+        .context("提交标题须为 type(scope): 中文描述")?;
+    let kind = &header[1];
+    ensure!(TYPES.contains(&kind), "不支持的提交类型");
     ensure!(
-        title.trim_end() == title && !title.ends_with(['。', '.', '！', '!', '？', '?']),
+        trim_trailing_punct(title) == title,
         "提交标题末尾不能有空白或句末标点"
     );
     ensure!(
         rest.is_empty()
-            || rest
-                .strip_prefix('\n')
-                .is_some_and(|body| !body.starts_with('\n') && !body.trim().is_empty()),
-        "提交标题和正文之间须空一行"
+            || rest.strip_prefix('\n').is_some_and(|body| {
+                body.split('\n').all(|line| {
+                    line.strip_prefix("- ")
+                        .is_some_and(|item| !item.trim().is_empty())
+                })
+            }),
+        "正文须与标题空一行并以 - 分点说明"
     );
     ensure!(
         !text.contains(SEPARATOR)
+            && !text.contains(CORRECTIONS)
             && !text.contains("```")
             && !text.chars().any(|c| c.is_control() && c != '\n'),
         "提交文本不能包含分隔符、代码围栏或控制字符"
     );
+    ensure!(
+        !std::iter::once(&header[2])
+            .chain(rest.lines().filter_map(|line| line.strip_prefix("- ")))
+            .any(|line| matches!(line, SIMPLIFICATION | TEST_SELECTION)
+                || line.starts_with("转正直改任务")),
+        "提交文本不能包含内部操作记录"
+    );
     Ok(text)
 }
 
-#[derive(Debug)]
-pub(crate) struct Pause {
-    pub(crate) summary: String,
-    pub(crate) reason: String,
-}
-
-impl fmt::Display for Pause {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.reason)
+fn primary_scope(paths: &[&str]) -> Option<String> {
+    let mut counts = HashMap::new();
+    for path in paths {
+        let module = path
+            .split('/')
+            .find(|part| !matches!(*part, "src" | "packages" | "crates" | "apps" | "ext"))
+            .unwrap_or(path);
+        let scope = module
+            .trim_start_matches('.')
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .to_ascii_lowercase();
+        let scope = if scope.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            scope
+                .chars()
+                .take(24)
+                .collect::<String>()
+                .trim_end_matches('-')
+                .to_owned()
+        } else {
+            "repo".to_owned()
+        };
+        *counts.entry(scope).or_insert(0) += 1;
     }
+    counts
+        .into_iter()
+        .find_map(|(scope, count)| (count > paths.len() / 2).then_some(scope))
 }
 
-impl std::error::Error for Pause {}
+pub(super) fn message(draft: &str, paths: &[&str], operation: Operation) -> String {
+    let draft = draft.replace("\r\n", "\n");
+    let scope = primary_scope(paths)
+        .map(|s| format!("({s})"))
+        .unwrap_or_default();
+    if let Ok(valid) = validate(&draft) {
+        let (kind, rest) = valid.split_once(':').expect("validated header");
+        if kind.contains('(') || scope.is_empty() {
+            return valid.to_owned();
+        }
+        let scoped = format!("{kind}{scope}:{rest}");
+        if validate(&scoped).is_ok() {
+            return scoped;
+        }
+    }
+    let kind = match operation {
+        Operation::Simplify => "refactor",
+        Operation::RemoveTests => "test",
+        _ if !paths.is_empty()
+            && paths
+                .iter()
+                .all(|p| p.ends_with(".md") || p.starts_with("docs/")) =>
+        {
+            "docs"
+        }
+        _ => "chore",
+    };
+    let verb = match operation {
+        Operation::Add => "新增",
+        Operation::Delete => "删除",
+        Operation::Simplify => "简化",
+        Operation::RemoveTests => "移除测试用例",
+        Operation::Update | Operation::Edit => "更新",
+    };
+    let mut names = paths
+        .iter()
+        .take(2)
+        .map(|p| p.rsplit('/').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("、")
+        .replace(SEPARATOR, "")
+        .replace(CORRECTIONS, "")
+        .replace("```", "");
+    names.retain(|c| !c.is_control());
+    let target = match paths.len() {
+        0 => return "chore: 无净改动".to_owned(),
+        1 | 2 => names,
+        count => format!("{names} 等 {count} 个文件"),
+    };
+    let title = format!("{kind}{scope}: {verb} {target}");
+    let title = title.chars().take(TITLE_LIMIT).collect::<String>();
+    validate(trim_trailing_punct(&title))
+        .unwrap_or("chore(repo): 更新仓库文件")
+        .to_owned()
+}
 
-fn split_reply(reply: &str) -> (&str, &str) {
+pub(super) fn message_from_diff(draft: &str, name_status: &str) -> String {
+    let fields = name_status.split_terminator('\0');
+    let mut statuses = fields.clone().step_by(2);
+    let operation = match statuses.next() {
+        Some("A") if statuses.all(|s| s == "A") => Operation::Add,
+        Some("D") if statuses.all(|s| s == "D") => Operation::Delete,
+        _ => Operation::Update,
+    };
+    let paths = fields.skip(1).step_by(2).collect::<Vec<_>>();
+    message(draft, &paths, operation)
+}
+
+pub(super) fn split_reply(reply: &str) -> (&str, &str) {
     split_section(reply, SEPARATOR)
 }
 
@@ -174,16 +223,13 @@ pub(super) fn take_reports(reply: &mut String) -> HashMap<i64, Value> {
 }
 
 pub(crate) fn finish_task(
-    st: &State,
-    worker: &AgentConfig,
     dir: &Path,
     before: &str,
     reply: &str,
     cancel: &Cancellation,
-    mut on_usage: impl FnMut(Value) + Send,
 ) -> Result<String> {
     let reply = reply.replace("\r\n", "\n");
-    let (summary, message) = split_reply(&reply);
+    let (summary, draft) = split_reply(&reply);
     let git = |args: &[&str]| project::git_cancellable(dir, args, cancel);
     let excluded = before
         .split('\0')
@@ -193,50 +239,18 @@ pub(crate) fn finish_task(
     let mut args = vec!["add", "-A", "--", "."];
     args.extend(excluded.iter().map(String::as_str));
     git(&args)?;
-    let files = git(&["diff", "--cached", "--name-only"])?;
-    if files.is_empty() {
-        return Ok(summary.to_owned());
+    let files = git(&[
+        "diff",
+        "--cached",
+        "--name-status",
+        "--no-renames",
+        "-z",
+        "--",
+    ])?;
+    if !files.is_empty() {
+        let text = message_from_diff(draft, &files);
+        git(&["commit", "-m", &text])?;
     }
-    let corrected;
-    let message = match validate(message) {
-        Ok(text) => text,
-        Err(error) => {
-            let prompt = prompts::commit_correction_prompt(&reply, &files, &error.to_string());
-            let pause = |e: anyhow::Error| Pause {
-                summary: summary.to_owned(),
-                reason: format!("提交文本修正一次后仍无法提交，任务已暂停。{e:#}"),
-            };
-            let scratch = tempfile::tempdir()
-                .context("无法创建修正工作区")
-                .map_err(pause)?;
-            let mut normalizer = process::UsageNormalizer::from_agent_config(worker);
-            corrected = st
-                .agent
-                .call(
-                    worker.clone(),
-                    process::Invocation {
-                        dir: scratch.path(),
-                        system_prompt: None,
-                        prompt: &prompt,
-                        schema: None,
-                        images: &[],
-                    },
-                    cancel,
-                    |event| {
-                        if let Some(norm) = normalizer.as_mut()
-                            && let Some(usage) =
-                                norm.normalize_counted_usage(event, "commit_correction")
-                        {
-                            on_usage(usage);
-                        }
-                    },
-                )
-                .map_err(pause)?
-                .replace("\r\n", "\n");
-            validate(&corrected).map_err(pause)?
-        }
-    };
-    git(&["commit", "-m", message])?;
     Ok(summary.to_owned())
 }
 
@@ -245,21 +259,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_squash_message_sanitizes_illegal_markers_and_control_chars() -> Result<()> {
-        let raw_goal = "  ---COMMIT--- 修复\t```rust\n构建\x07问题```  。! ";
-        let subjects = vec![
-            "---COMMIT---".into(),
-            "```rust\n实现功能\x07```。".into(),
-            "清理\x00冗余   空格\r\n\t代码？".into(),
-        ];
-        let msg = build_squash_message(Some(raw_goal), &subjects)?;
+    fn local_message_sanitizes_illegal_markers_and_control_chars() -> Result<()> {
+        let paths = ["src/board/---COMMIT---events\x07```.rs"];
+        let msg = message(
+            "修复\t```rust\n构建\x07问题```。",
+            &paths,
+            Operation::Update,
+        );
         assert!(!msg.contains(SEPARATOR));
         assert!(!msg.contains("```"));
         assert!(!msg.chars().any(|c| c.is_control() && c != '\n'));
-        assert_eq!(
-            msg,
-            "修复 rust 构建 问题\n\n- rust 实现功能\n- 清理 冗余 空格 代码"
-        );
+        assert_eq!(msg, "chore(board): 更新 events.rs");
         validate(&msg)?;
         Ok(())
     }

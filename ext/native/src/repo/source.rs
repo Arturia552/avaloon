@@ -335,13 +335,26 @@ pub(crate) fn source_write(st: &Arc<State>, body: &Value, _device: Option<&str>)
                     "diff",
                     "--cached",
                     "--name-only",
+                    "--no-renames",
+                    "-z",
                     "--",
                     &norm_path,
                 ],
             )?;
-            if !staged.trim().is_empty() {
-                let commit_msg = format!("Manual edit: {norm_path}");
-                project::git(&cand_dir, &["commit", "-m", &commit_msg])?;
+            if !staged.is_empty() {
+                let paths: Vec<_> = staged.split_terminator('\0').collect();
+                let message = commit::message("", &paths, commit::Operation::Edit);
+                project::git(
+                    &cand_dir,
+                    &[
+                        "--literal-pathspecs",
+                        "commit",
+                        "-m",
+                        &message,
+                        "--",
+                        &norm_path,
+                    ],
+                )?;
                 project::git(&cand_dir, &["rev-parse", "HEAD"])?
             } else {
                 old_sha.clone()

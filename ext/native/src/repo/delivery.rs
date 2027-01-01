@@ -389,7 +389,7 @@ impl Simplification {
             run_res.is_ok(),
             cancel.is_cancelled(),
         );
-        run_res?;
+        let reply = run_res?.replace("\r\n", "\n");
         ensure!(
             git(&["rev-parse", "HEAD"])? == head,
             "简化工作区 HEAD 已改变"
@@ -408,13 +408,14 @@ impl Simplification {
         if edited.is_empty() {
             return Ok(None);
         }
+        let paths: Vec<_> = edited.split_terminator('\0').collect();
         ensure!(
-            edited
-                .split_terminator('\0')
-                .all(|path| allowed.contains(path)),
+            paths.iter().all(|path| allowed.contains(path)),
             "简化修改了候选范围之外的文件"
         );
-        git(&["commit", "-m", commit::validate(commit::SIMPLIFICATION)?])?;
+        let (_, draft) = commit::split_reply(&reply);
+        let message = commit::message(draft, &paths, commit::Operation::Simplify);
+        git(&["commit", "-m", &message])?;
         let sha = git(&["rev-parse", "HEAD"])?;
         // Check the final commit too, including changes made by commit hooks.
         let committed = git(&[

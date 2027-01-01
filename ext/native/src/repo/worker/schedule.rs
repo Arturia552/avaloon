@@ -2138,7 +2138,6 @@ async fn finalize_worktree_attempt(
     start_head: String,
     task_base_head: String,
     fresh_without_reuse: bool,
-    worker: &crate::AgentConfig,
     reply: String,
     cancel: &Cancellation,
 ) -> Result<String> {
@@ -2148,20 +2147,11 @@ async fn finalize_worktree_attempt(
         base
     };
     let summary = {
-        let st = Arc::clone(st);
-        let s = s.to_owned();
-        let tid = tid.to_owned();
-        let attempt = attempt.to_owned();
-        let worker = worker.clone();
         let dir = dir.to_path_buf();
         let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            commit::finish_task(&st, &worker, &dir, &before, &reply, &cancel, |event| {
-                let _ = st.write_silent(|db| log(db, &s, Some(&tid), Some(&attempt), &event));
-            })
-        })
-        .await
-        .context("提交任务改动任务异常退出")??
+        tokio::task::spawn_blocking(move || commit::finish_task(&dir, &before, &reply, &cancel))
+            .await
+            .context("提交任务改动任务异常退出")??
     };
     let sha = project::git_cancellable_async(dir, &["rev-parse", "HEAD"], cancel).await?;
     {
@@ -2295,7 +2285,6 @@ async fn finalize_attempt_output(
     dir: &Path,
     base: &str,
     spec_workspace: TaskWorkspace,
-    worker: &crate::AgentConfig,
     workspace: WorkerWorkspace,
     fresh_without_reuse: bool,
     has_inputs: bool,
@@ -2406,7 +2395,6 @@ async fn finalize_attempt_output(
                 start_head,
                 task_base_head,
                 fresh_without_reuse,
-                worker,
                 reply,
                 cancel,
             )
@@ -2677,7 +2665,6 @@ async fn run_scheduled_task(
         dir,
         base,
         spec.workspace,
-        worker,
         workspace,
         fresh_without_reuse,
         prompt_state.has_inputs,

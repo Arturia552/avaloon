@@ -2,7 +2,12 @@ use super::*;
 
 #[test]
 fn merge_squashes_multi_commit_candidate_including_simplification_into_single_commit() -> Result<()> {
-    let (_tmp, repo, root, base, st) = init_empty_delivery_repo()?;
+    const MESSAGE: &str = "feat: 新增两个示例文件";
+    let (_tmp, repo, root, base, mut st) = init_empty_delivery_repo()?;
+    Arc::get_mut(&mut st)
+        .expect("fresh state is unique")
+        .agent
+        .mock = Some(Box::new(|_, _, _| Ok(MESSAGE.into())));
 
     fs::write(repo.join("a.txt"), "v1\n")?;
     git(&repo, &["add", "a.txt"])?;
@@ -52,10 +57,7 @@ fn merge_squashes_multi_commit_candidate_including_simplification_into_single_co
     assert_eq!(git(&repo, &["rev-parse", "HEAD^{tree}"])?, cand_tree);
     assert_eq!(fs::read_to_string(repo.join("a.txt"))?, "v2-simplified\n");
     assert_eq!(fs::read_to_string(repo.join("b.txt"))?, "b1\n");
-    assert_eq!(
-        git(&repo, &["log", "-1", "--format=%B", "HEAD"])?,
-        format!("交付统一压缩\n\n- 实现功能A\n- 补充功能B\n- {}", commit::SIMPLIFICATION)
-    );
+    assert_eq!(git(&repo, &["log", "-1", "--format=%B", "HEAD"])?, MESSAGE);
 
     st.read(|db| {
         let r = session(db, "s_multi")?;

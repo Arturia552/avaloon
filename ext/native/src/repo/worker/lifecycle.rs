@@ -1145,25 +1145,6 @@ pub(super) fn finish_task_attempt_detailed(
                 ("artifact_ready", "已完成".to_owned(), sha, None)
             }
         }
-        Err(ref e) if let Some(pause) = e.downcast_ref::<commit::Pause>() => {
-            board::clear_sleep_state(db, s, task)?;
-            log(
-                db,
-                s,
-                Some(task),
-                Some(attempt),
-                &json!({"kind":"summary","text":pause.summary}),
-            )?;
-            if !board::has_attempt_handoff_post(db, s, task, attempt)? {
-                record_worker_summary_observation(db, s, task, attempt, &pause.summary);
-            }
-            (
-                "resume_failed",
-                "提交文本待修正".to_owned(),
-                None,
-                Some(e.to_string()),
-            )
-        }
         Err(e) if resuming => {
             board::clear_sleep_state(db, s, task)?;
             pause_resume(
