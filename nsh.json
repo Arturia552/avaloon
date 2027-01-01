@@ -1,7 +1,7 @@
 {
   "id": "dev.avaloon.desktop",
   "name": "Avaloon",
-  "version": "0.0.25",
+  "version": "0.0.26",
   "build": 21,
   "theme": "shared/theme.json",
   "capabilities": {
