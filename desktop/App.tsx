@@ -3,7 +3,7 @@ import {Application,Tray,Window,type WindowRef} from 'nsh/desktop';
 import {createDesktopTrayController,WorkbenchApp,type WorkbenchNavigation} from './WorkbenchApp';
 import {desktopRequest} from './client';
 import {createWindowsUpdate,WindowsUpdateTitleBarButton} from './windowsUpdate';
-import {RemotePanel,remoteRequest} from './RemotePanel';
+import {createRemotePanel,remoteRequest} from './RemotePanel';
 import * as workbenchNative from 'avaloon-native';
 import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalClientEngine,TerminalKeyEncoder,TextEngine,Workbench} from 'avaloon-native';
 import {
@@ -124,6 +124,7 @@ function App(){
     fetchPeers:()=>request<RemotePeerSummary[]|{peers?:RemotePeerSummary[]}>('/peers/list',{}),
     setTray:cfg=>Tray.set(cfg),
     quit:()=>Application.quit(),
+    beforeClose:()=>navigation?.beforeClose()??Promise.resolve(true),
     onHideWindow:()=>{
       window=undefined;
       mainMinimized.set(false);
@@ -210,7 +211,7 @@ function App(){
             <Text class={captionClass} style={{maxWidth:520,textAlign:'center'}}>{err instanceof Error && err.message ? err.message : String(err)}</Text>
             <Action variant="primary" centered label="重新加载" onPress={reset}/>
           </View>}>
-            <WorkbenchApp request={request} remoteSettings={()=><RemotePanel/>} layoutStorage={layoutStorage}
+            <WorkbenchApp request={request} createRemoteSettings={createRemotePanel} layoutStorage={layoutStorage}
               windowsUpdate={windowsUpdate} onQuit={trayCtrl.quit} onNavigation={nav=>{navigation=nav;}}/>
           </ErrorBoundary>
         </View>

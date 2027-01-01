@@ -1,4 +1,5 @@
 import {batch,cleanup,computed,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type JSX} from 'nsh';
+import {Tabs} from 'nsh/base';
 import {Menu as DesktopMenu,isAvailable as desktopAvailable} from 'nsh/desktop';
 import {authAccountFingerprint,isAuthLoginActive,type AuthLoginMethod,type AuthProviderId,type AuthStatusSnapshot,type ProviderAuthStatus} from '../shared/auth';
 import type {NotificationLink,RemotePeerSummary} from '../shared/remote-protocol';
@@ -6,7 +7,7 @@ import type {RequestFn} from '../shared/request';
 import {
   APP_SHEET_DETENTS,AppDialog,AppScroll,AppSheet,AppSheetHeader,AppTab,AppTabs,AppToaster,ConfirmDialogHost,FontScaleSettings,IconButton,MobileEdgeDrawer,ResizablePanel,SplitGroup,
   chatLayout,chatType,confirmAlert,confirmAlertOpen,createMobileEdgeOpenResponder,createMobileStageDepth,createRetainedValue,dialogStyles,
-  hapticSelection,layoutSpace,pushToast,space,textScale,type SemanticTone
+  hapticSelection,headingClass,layoutSpace,pushToast,radius,space,textScale,type SemanticTone
 } from '../shared/ui';
 import {SystemPanel,type RuntimeMachineOption} from './SystemPanel';
 import {WindowsUpdateSettings,type UpdateStatusDot,type WindowsUpdate} from './windowsUpdate';
@@ -27,6 +28,7 @@ import {createQuotaStore,type QuotaStore,type QuotaTarget} from './store/quotaSt
 
 export type {LayoutStorage};
 export type SettingsTab='runtime'|'remote';
+type RemoteSettingsState={saving:boolean;dirty:boolean};
 export type OpenAuthLoginOptions={
   provider:AuthProviderId;
   machineId?:string;
@@ -35,6 +37,7 @@ export type OpenAuthLoginOptions={
 };
 export type WorkbenchNavigation={
   back:()=>boolean;
+  beforeClose:()=>Promise<boolean>;
   openSessions:()=>void;
   open:(link:NotificationLink,current:()=>boolean)=>Promise<void>;
   openSettings:(tab?:SettingsTab)=>void;
@@ -326,6 +329,7 @@ export function WorkbenchApp(p:{
   windowsUpdate?:WindowsUpdate;
   apkStatusDot?:()=>UpdateStatusDot|undefined;
   remoteSettings?:(close:()=>void)=>JSX.Element;
+  createRemoteSettings?:(options:{onStateChange?:(state:RemoteSettingsState)=>void})=>()=>JSX.Element;
   remoteStatus?:()=>{name:string;status:string;tone:SemanticTone};
   sessionToolbarAction?:()=>JSX.Element;
   mobileSessionActions?:MobileSessionActions;
@@ -396,7 +400,7 @@ export function WorkbenchApp(p:{
 
   const tabs=computed<readonly SettingsTab[]>(()=>{
     const list:SettingsTab[]=['runtime'];
-    if(p.remoteSettings)list.push('remote');
+    if(p.remoteSettings || p.createRemoteSettings)list.push('remote');
     return list;
   });
   const updateStatusDot=computed<UpdateStatusDot|undefined>(()=>
@@ -415,6 +419,26 @@ export function WorkbenchApp(p:{
   });
   const settingsTitle=()=>multiTab()?'设置':'运行环境';
   const shortSettingsTabs=()=>compact() && width()<space.gutter+tabs().length*(32+4*chatType.body.fontSize*textScale());
+  const remoteState=signal<RemoteSettingsState>({saving:false,dirty:false});
+  const remoteContent=signal<(()=>JSX.Element)|null>(null);
+  const remoteVisit=signal(0);
+  const savingSettings=()=>settingsTab()==='remote' && remoteState().saving;
+  const guardDismissal=()=>settingsTab()==='remote' && (remoteState().saving || remoteState().dirty);
+  let confirmingDiscard=false;
+
+  // Keep form state and requests alive across Dialog/Sheet changes, including the exit animation.
+  effect(()=>{
+    const create=p.createRemoteSettings;
+    if(!create || displayTab()!=='remote'){
+      remoteContent.set(null);
+      return;
+    }
+    const visit=remoteVisit();
+    const render=untracked(()=>create({onStateChange:state=>{
+      if(!closed && visit===untracked(remoteVisit) && untracked(settingsTab)==='remote')remoteState.set(state);
+    }}));
+    remoteContent.set(render);
+  });
 
   const onActivate=()=>{batch(()=>{drawer.set(false);if(mobile)terminalOpen.set(false);});};
   const localRepo:RepoStore=p.repo??createRepoStore({request:p.request,readOnly:p.readOnly,onActivate,notify:pushToast,confirm:confirmAlert});
@@ -548,7 +572,7 @@ export function WorkbenchApp(p:{
     const machines=[
       {id:'local',name:'本机',remote:false},
       ...peerStore.onlineOwnerPeers().filter(peer=>!!peerStore.peerStoreFor(peer.pcId))
-        .map(peer=>({id:peer.pcId,name:peer.name,remote:true}))
+        .map(peer=>({id:peer.pcId,name:peer.name || peer.pcId,remote:true}))
     ];
     const id=runtimeMachineId();
     if(!machines.some(m=>m.id===id)){
@@ -733,24 +757,59 @@ export function WorkbenchApp(p:{
     notifyAuthTransition(key,untracked(()=>authStore.provider(providerId)));
   }
 
-  function openSettings(tab:SettingsTab='runtime',keepDrawer=false){
+  async function changeSettings(tab:SettingsTab|null,keepDrawer=false){
+    const current=settingsTab();
+    if(current===tab)return true;
+    if(current==='remote' && !mobile){
+      if(savingSettings() || confirmingDiscard || confirmAlertOpen())return false;
+      if(remoteState().dirty){
+        confirmingDiscard=true;
+        try{
+          const answer=await confirmAlert({
+            title:'放弃未保存的网络配置？',
+            description:'离开后，本次对远程访问网络配置的修改将丢失。',
+            actions:[
+              {id:'cancel',label:'继续编辑',role:'cancel'},
+              {id:'discard',label:'放弃修改',role:'destructive'}
+            ]
+          });
+          if(answer.action!=='discard' || closed || settingsTab()!==current || savingSettings())return false;
+        }finally{
+          confirmingDiscard=false;
+        }
+      }
+    }
     batch(()=>{
-      if(!settingsOpen()){
+      if(!current){
         const id=activeQuotaKey();
         runtimeMachinePref.set({id,name:resolveQuotaTarget(id).machineName || '本机',remote:mobile || id!=='local'});
       }
-      if(!keepDrawer)drawer.set(false);
+      if(tab && !keepDrawer)drawer.set(false);
+      if(tab==='remote')remoteVisit.update(n=>n+1);
+      remoteState.set({saving:false,dirty:false});
       settingsTab.set(tab);
     });
+    return true;
+  }
+  function openSettings(tab:SettingsTab='runtime',keepDrawer=false){
+    void changeSettings(tab,keepDrawer);
+  }
+  function selectSettingsTab(tab:SettingsTab){
+    if(!settingsOpen() || settingsTab()===tab || savingSettings())return;
+    hapticSelection();
+    openSettings(tab,true);
   }
   function openSidebarSettings(tab:SettingsTab){
     openSettings(tab,mobile && compact());
   }
   function closeSettings(){
-    settingsTab.set(null);
+    void changeSettings(null);
+  }
+  function handleSettingsCancel(){
+    if(guardDismissal())closeSettings();
   }
 
-  const openRemote=p.remoteSettings?()=>openSettings('remote'):undefined;
+  const openRemote=p.remoteSettings || p.createRemoteSettings?()=>openSettings('remote'):undefined;
   const mobileDrawerOpen=mobile?computed(()=>compact() && drawer()):undefined;
   const leftDrawerProgress=signal(0);
   const mobilePreviewOpen=linkedSignal(()=>{
@@ -787,8 +846,8 @@ export function WorkbenchApp(p:{
     });
   }
 
-  function toggleRail(){
-    settingsTab.set(null);
+  async function toggleRail(){
+    if(settingsOpen() && !await changeSettings(null))return;
     if(compact()){
       setDrawer(!drawer());
     }else if(wideReview()){
@@ -898,8 +957,10 @@ export function WorkbenchApp(p:{
   };
 
   const navigation:WorkbenchNavigation={
+    beforeClose:()=>changeSettings(null),
     openSessions:()=>{if(compact())setDrawer(true);else if(wideReview())reviewRailOpen.set(true);else folded.set(false);},
     back(){
+      if(confirmAlertOpen())return true;
       const cur=activeStore();
       if(authModal())closeAuthLogin();
       else if(mobileComposerSheets.closeTop())return true;
@@ -922,6 +983,9 @@ export function WorkbenchApp(p:{
       return true;
     },
     async open(link,current){
+      if(!mobile && settingsOpen()){
+        if(!current() || !await changeSettings(null) || closed || !current())return;
+      }
       if(link.kind==='repo'){
         if(peerStore && link.pc && peerStore.peers().some(peer=>peer.pcId===link.pc)){
           await peerStore.selectMachineRequirement(link.pc,link.root,link.req);
@@ -940,7 +1004,7 @@ export function WorkbenchApp(p:{
         drawer.set(false);
         terminalOpen.set(false);
         searchOpen.set(false);
-        closeSettings();
+        if(mobile)closeSettings();
         retroTarget.set(null);
         memoryDialog.set(null);
         peerStore?.closeHandoffDialog();
@@ -1060,42 +1124,67 @@ export function WorkbenchApp(p:{
 
   const settingsContent=(dialog=false,inSheet=false)=>{
     const mobileSheet=inSheet && mobile;
+    const navStyle=dialog?{minHeight:36,justifyContent:'flex-start' as const,gap:space.sm,borderRadius:radius.md}:undefined;
+    const categories=()=><>
+      <AppTab label={shortSettingsTabs()?'环境':'运行环境'} accessibilityLabel="运行环境" selected={displayTab()==='runtime'}
+        icon={dialog?'system':undefined} style={navStyle} disabled={savingSettings()} class="disabled:opacity-50"
+        dot={updateStatusDot()?.tone} dotActivity={updateStatusDot()?.activity} dotPulse={updateStatusDot()?.pulse}
+        onPress={()=>selectSettingsTab('runtime')}/>
+      <AppTab label={shortSettingsTabs()?'远程':'远程访问'} accessibilityLabel="远程访问" selected={displayTab()==='remote'}
+        icon={dialog?'remote':undefined} style={navStyle} onPress={()=>selectSettingsTab('remote')}/>
+    </>;
+    const closeButton=()=><IconButton size={inSheet?'sm':'md'} touch={mobile} icon="close"
+      label={'关闭'+settingsTitle()} disabled={savingSettings()} onPress={closeSettings}/>;
     return <>
       <View class="border-b border-border/60" style={{flexShrink:0}}>
         <If when={inSheet} else={
           <View class={dialog?undefined:'flex-row items-center justify-between px-4'}
             style={dialog?dialogStyles.header:{minHeight:chatLayout.toolbar}}>
             <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>{settingsTitle()}</Text>
-            <IconButton size="md" touch={mobile} icon="close" label={'关闭'+settingsTitle()} onPress={closeSettings}/>
+            {closeButton()}
           </View>
         }>
-          <AppSheetHeader showClose title={settingsTitle()} closeLabel={'关闭'+settingsTitle()} onClose={closeSettings}/>
+          <AppSheetHeader showClose={mobile} title={settingsTitle()} closeLabel={'关闭'+settingsTitle()} onClose={closeSettings}
+            trailing={mobile?undefined:closeButton()}/>
         </If>
-        <If when={multiTab()}>
-          <View class={dialog?'pb-3':'px-4 pb-3'} style={dialog?dialogStyles.body:undefined}>
+        <If when={!dialog && multiTab()}>
+          <View class="px-4 pb-3">
             <AppTabs variant="segmented" orientation="horizontal" accessibilityLabel="设置分类"
               glass={mobileSheet}
               align={inSheet?'stretch':undefined} equal={inSheet}>
-              <AppTab label={shortSettingsTabs()?'环境':'运行环境'} accessibilityLabel="运行环境" selected={displayTab()==='runtime'}
-                dot={updateStatusDot()?.tone} dotActivity={updateStatusDot()?.activity} dotPulse={updateStatusDot()?.pulse}
-                onPress={()=>{if(settingsTab()!=='runtime'){hapticSelection();settingsTab.set('runtime');}}}/>
-              <If when={!!p.remoteSettings}>
-                <AppTab label={shortSettingsTabs()?'远程':'远程访问'} accessibilityLabel="远程访问" selected={displayTab()==='remote'}
-                  onPress={()=>{if(settingsTab()!=='remote'){hapticSelection();settingsTab.set('remote');}}}/>
-              </If>
+              {categories()}
             </AppTabs>
           </View>
         </If>
       </View>
-      <AppScroll style={{flexGrow:1,flexShrink:1,minHeight:0}}>
-        <View class={dialog?'pt-3 pb-5':`${layoutSpace.sheetPad} ${mobile?'pt-4':'pt-3'}`}
-          style={dialog?dialogStyles.body:undefined}>
-          <If when={displayTab()!==null}>
-            <>
-              <If when={displayTab()==='runtime'}>
+      <View class={dialog?'flex-row':undefined} style={{flexGrow:1,flexShrink:1,minHeight:0}}>
+        <If when={dialog && multiTab()}>
+          <View class="shrink-0 bg-sidebar border-r border-border p-3" style={{width:Math.round(160+40*(textScale()-1))}}>
+            <Tabs orientation="vertical" accessibilityLabel="设置分类" class={`flex-col ${layoutSpace.tightGap}`}
+              indicatorClass="inset-x-0 rounded-lg bg-accent">
+              {categories()}
+            </Tabs>
+          </View>
+        </If>
+        <Each of={tabs().filter(tab=>tab===displayTab())}>{tab=>
+          <AppScroll style={{flexGrow:1,flexShrink:1,minHeight:0,minWidth:0}}>
+            <View class={dialog?'pt-3 pb-5':`${layoutSpace.sheetPad} ${mobile?'pt-4':'pt-3'}`}
+              style={dialog?dialogStyles.body:undefined}>
+              <If when={tab()==='runtime'}>
                 <View class={layoutSpace.sectionGap}>
-                  <If when={platform.os!=='web'}><FontScaleSettings/></If>
-                  <If when={p.windowsUpdate}>{update=><WindowsUpdateSettings update={update()} compact={compact()}/>}</If>
+                  <If when={!mobile && (platform.os!=='web' || !!p.windowsUpdate)} else={
+                    <If when={platform.os!=='web'}><FontScaleSettings/></If>
+                  }>
+                    <View class={layoutSpace.inlineGap}>
+                      <Text class={`px-1 ${headingClass}`} role="header" accessibilityLevel={3}>本机应用</Text>
+                      <View class={`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}>
+                        <If when={platform.os!=='web'}><FontScaleSettings embedded/></If>
+                        <If when={p.windowsUpdate}>{update=>
+                          <WindowsUpdateSettings update={update()} compact={compact()} embedded/>
+                        }</If>
+                      </View>
+                    </View>
+                  </If>
                   {p.apkSettings?.(true)}
                   <SystemPanel
                     root={()=>runtimeStore()?.activeRepo()??''}
@@ -1134,13 +1223,13 @@ export function WorkbenchApp(p:{
                       refreshSeq={systemRefreshSeq}/>}</If>}/>
                 </View>
               </If>
-              <If when={displayTab()==='remote'}>
-                {p.remoteSettings?.(closeSettings)}
+              <If when={tab()==='remote'}>
+                {remoteContent()?.()??p.remoteSettings?.(closeSettings)}
               </If>
-            </>
-          </If>
-        </View>
-      </AppScroll>
+            </View>
+          </AppScroll>
+        }</Each>
+      </View>
     </>;
   };
 
@@ -1325,7 +1414,7 @@ export function WorkbenchApp(p:{
     list.push({
       id:'settings',
       label:settingsTitle(),
-      description:p.remoteSettings
+      description:openRemote
         ? (hasWindowsUpdate?'运行环境、检查更新与远程访问':'运行环境与远程访问')
         : (hasWindowsUpdate?'查看引擎版本与检查更新':'查看引擎版本'),
       icon:'settings',
@@ -1355,7 +1444,7 @@ export function WorkbenchApp(p:{
     onOpenSearch={!mobile?()=>searchOpen.set(true):undefined}
     onToggleRail={commands.toggleRail.run}
     onCloseDrawer={()=>drawer.set(false)}
-    onRemoteSettings={p.remoteSettings?()=>openSidebarSettings('remote'):undefined}
+    onRemoteSettings={openRemote?()=>openSidebarSettings('remote'):undefined}
     remoteStatus={p.remoteStatus}
     updateStatusDot={updateStatusDot}/>;
 
@@ -1387,10 +1476,10 @@ export function WorkbenchApp(p:{
 
   const settingsDialogHeight=()=>{
     const vh=windowSize().height || 780;
-    const pad=mobile?space.xxl:space.lg;
-    const maxH=Math.max(240,Math.floor((vh-pad*2)*0.85));
-    return Math.min(mobile?540:720,Math.max(240,Math.min(vh-96,maxH)));
+    if(mobile)return Math.min(540,Math.max(240,Math.min(vh-96,Math.floor((vh-space.xxl*2)*0.85))));
+    return Math.min(Math.round(720+160*(textScale()-1)),Math.floor((vh-space.gutter)*0.92));
   };
+  const settingsDialogWidth=()=>Math.min(width()-space.gutter,mobile?620:Math.min(880,Math.round(840+80*(textScale()-1))));
 
   const repositoryWorkspace=()=><View class="flex-1"
       importantForAccessibility={mobile && !!mobileDrawerOpen?.()?'no-hide-descendants':'auto'}
@@ -1441,12 +1530,13 @@ export function WorkbenchApp(p:{
 
     <If when={compact()} else={
       <AppDialog open={settingsOpen()} testID="settings-dialog" accessibilityLabel={settingsTitle()} padding={mobile?space.xxl:undefined}
+        closeOnEscape={!guardDismissal()} closeOnBackdropPress={!guardDismissal()} onCancel={handleSettingsCancel}
         onOpenChange={e=>{if(!e.open)closeSettings();}}
         onClose={retainedTab.clear}
         cardStyle={{
-          width:Math.min(620,Math.max(320,width()-space.gutter)),
+          width:settingsDialogWidth(),
           ...(mobile?{minHeight:settingsDialogHeight()}:{height:settingsDialogHeight()}),
-          maxHeight:'85%',
+          maxHeight:mobile?'85%':'100%',
           overflow:'hidden',
           flexDirection:'column'
         }}>
@@ -1455,6 +1545,8 @@ export function WorkbenchApp(p:{
     }>
       <AppSheet side="bottom" surface="canvas" avoidKeyboard open={settingsOpen()} accessibilityLabel={settingsTitle()}
         detents={APP_SHEET_DETENTS.tall}
+        closeOnEscape={!guardDismissal()} closeOnBackdropPress={!guardDismissal()} closeOnSwipe={!guardDismissal()}
+        onCancel={handleSettingsCancel}
         onOpenChange={e=>{if(!e.open)closeSettings();}}
         onClose={retainedTab.clear}>
         {settingsContent(false,true)}

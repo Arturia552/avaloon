@@ -16,7 +16,7 @@ import {formatRelativeAge,type QuotaProviderId} from '../shared/quota';
 import {
   Action,AppMenu,AppMenuItem,AppMenuSeparator,AppScroll,AppSelect,AppTab,AppTabs,Collapsible,IconButton,
   SkeletonBlock,StatusDot,captionClass,codeFont,color,confirmAlert,createDelayedReveal,dialogStyles,
-  hapticNotify,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,pushToast,radius,spring,tabular,typeClass,typeScale
+  hapticNotify,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,pushToast,radius,space,spring,tabular,textScale,tooltip,typeClass,typeScale
 } from '../shared/ui';
 import {GitHubAuthCard} from './components/GitHubAuthCard';
 import {QuotaDetailBody,QuotaProviderDetail} from './components/QuotaPanel';
@@ -97,28 +97,40 @@ function RuntimeMachineSwitcher(p:{
 }){
   const list=()=>p.machines??[];
   const current=()=>p.selectedMachine || list()[0]?.id || 'local';
+  const width=signal(0);
+  const segmented=computed(()=>{
+    const count=list().length;
+    if(count<2 || count>3)return false;
+    const longest=Math.max(...list().map(m=>Array.from(m.name).length));
+    const tabWidth=(width()-space.sm-(count-1)*space.xs)/count;
+    return tabWidth>=space.lg+longest*typeScale.caption.fontSize*textScale();
+  });
   function select(id:string){
     if(!id || id===current())return;
     hapticSelection();
     p.onSelectMachine?.(id);
   }
-  return <If when={list().length>1 && !!p.onSelectMachine}>
-    <View testID="runtime-machine-switcher" style={{minWidth:0}}>
-      <If when={list().length<=3} else={
-        <AppSelect compact accessibilityLabel="目标机器"
-          items={list().map(m=>({value:m.id,title:m.name}))}
-          value={current()}
-          minWidth={160}
-          onChange={e=>select(e.value??'')}/>
-      }>
-        <AppTabs variant="segmented" compact equal orientation="horizontal" accessibilityLabel="目标机器">
-          <Each of={list()} key={m=>m.id}>
-            {m=><AppTab label={m().name} accessibilityLabel={m().name} selected={current()===m().id} onPress={()=>select(m().id)}/>}
-          </Each>
-        </AppTabs>
-      </If>
-    </View>
-  </If>;
+  return <View testID="runtime-machine-switcher" class="flex-1" style={{minWidth:0}}
+    onLayout={e=>{
+      const next=e.bounds.size.width;
+      if(next>0 && Math.abs(next-untracked(width))>0.5)width.set(next);
+    }}>
+    <If when={segmented()} else={
+      <AppSelect compact accessibilityLabel="目标机器"
+        items={list().map(m=>({value:m.id,title:m.name}))}
+        value={current()}
+        tooltip={tooltip(list().find(m=>m.id===current())?.name)}
+        minWidth={Math.max(200,width())}
+        renderItem={item=><Text class={`${typeClass.label} text-foreground`} style={{minWidth:0,flexShrink:1}}>{item.title}</Text>}
+        onChange={e=>select(e.value??'')}/>
+    }>
+      <AppTabs variant="segmented" compact equal orientation="horizontal" accessibilityLabel="目标机器">
+        <Each of={list()} key={m=>m.id}>
+          {m=><AppTab label={m().name} tooltip={tooltip(m().name)} selected={current()===m().id} onPress={()=>select(m().id)}/>}
+        </Each>
+      </AppTabs>
+    </If>
+  </View>;
 }
 
 function EngineStatus(p:{label:string;tone:BadgeTone}){
@@ -479,7 +491,8 @@ export function SystemPanel(p:SystemProps){
   const authSupported=()=>!!p.auth && p.auth.supported();
   const authOffline=()=>Boolean(p.offline || p.auth?.offline() || p.quota?.offline());
   const machineName=()=>p.remoteMachineName || (p.remote?'当前 PC':'本机');
-  const envTitle=()=>effectiveTargetKey()==='local'?'本机环境':machineName()+' 环境';
+  const hasMachineSwitcher=()=>!p.remote && (p.machines?.length??0)>1 && !!p.onSelectMachine;
+  const envTitle=()=>hasMachineSwitcher()?'环境详情':effectiveTargetKey()==='local'?'本机环境':machineName()+' 环境';
   const activeTasks=()=>Math.max(info()?.active??0,p.activeTasks?.()??0);
 
   function engineStatus(id:QuotaProviderId,cli:CliStatus):CliStatus{
@@ -661,8 +674,6 @@ export function SystemPanel(p:SystemProps){
     }
   }
 
-  const hasMachineSwitcher=()=>!p.remote && (p.machines?.length??0)>1 && !!p.onSelectMachine;
-
   function refreshSystem(){
     if(p.offline || sysLoading())return;
     void refetchSystem();
@@ -673,11 +684,9 @@ export function SystemPanel(p:SystemProps){
 
   return <View class={layoutSpace.sectionGap}>
     <If when={hasMachineSwitcher()}>
-      <View class={sectionClass}>
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <Text role="header" accessibilityLevel={3} class={headingClass}>目标机器</Text>
-          <Text class={captionClass} style={{minWidth:0,flexShrink:1}}>{machineName()}</Text>
-        </View>
+      <View class={`flex-row items-center rounded-[10px] border border-border bg-card ${layoutSpace.rowPad} ${layoutSpace.cardGap}`}
+        style={{position:'sticky',top:0}}>
+        <Text role="header" accessibilityLevel={3} class={headingClass} style={{flexShrink:0}}>目标机器</Text>
         <RuntimeMachineSwitcher machines={p.machines} selectedMachine={p.selectedMachine} onSelectMachine={p.onSelectMachine}/>
       </View>
     </If>

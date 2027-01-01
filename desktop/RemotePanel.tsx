@@ -1,4 +1,4 @@
-import {batch,cleanup,Clipboard,effect,Image,platform,reduceMotion,signal,Text,untracked,View} from 'nsh';
+import {batch,cleanup,Clipboard,computed,effect,Image,platform,reduceMotion,signal,Text,untracked,View} from 'nsh';
 import {Button} from 'nsh/base';
 import {Application} from 'nsh/desktop';
 import {Workbench,type Operation} from 'avaloon-native';
@@ -130,7 +130,25 @@ function peerLinkMeta(peer:RemotePeerSummary):{
 
 type ConnectPairResponse=Partial<OutboundPendingState> & {status?:'pending'};
 
-export function RemotePanel(){
+type RemotePanelProps={onStateChange?:(state:{saving:boolean;dirty:boolean})=>void};
+
+function networkConfig(status?:RemoteStatus){
+  return {
+    pcName:status?.pcName?.trim()??'',
+    tunnelDomain:status?.tunnelDomain?.trim()??'',
+    tunnelToken:'',
+    tunnelPort:String(status?.tunnelPort??DEFAULT_TUNNEL_PORT),
+    directPort:String(status?.directPort??DEFAULT_DIRECT_PORT),
+    allowCgnatDirect:status?.allowCgnatDirect??true,
+    cloudflaredPath:status?.cloudflaredPath?.trim()??''
+  };
+}
+
+export function RemotePanel(p:RemotePanelProps={}){
+  return createRemotePanel(p)();
+}
+
+export function createRemotePanel(p:RemotePanelProps={}){
   const status=signal<RemoteStatus|null>(null),loadError=signal(''),refreshing=signal(false);
   const operations=signal<Record<string,{key:string;deviceId?:string}>>({});
   const errors=signal<Record<string,string>>({});
@@ -150,11 +168,9 @@ export function RemotePanel(){
       op.deviceId===deviceId && !(edits.includes(scope) && edits.includes(other)));
   }
 
-  const domain=signal(''),token=signal(''),portInput=signal(String(DEFAULT_TUNNEL_PORT)),customPath=signal(''),name=signal('');
-  const directPortInput=signal(String(DEFAULT_DIRECT_PORT));
-  const allowCgnatDirect=signal(true);
+  const baseline=signal(networkConfig()),draft=signal(networkConfig());
   const configOpen=signal(false),tunnelOpen=signal(false);
-  const advancedOpen=signal(false);
+  const showAdvanced=signal(false);
   const login=signal<boolean|null>(null);
   const readingLogin=signal(false);
 
@@ -167,21 +183,52 @@ export function RemotePanel(){
   const peerNameDrafts=signal<Record<string,string>>({});
   const mappings=signal<Record<string,{local:string;remote:string}>>({});
 
-  let configTouched=false,closed=false,revision=0,refreshQueued=false;
+  let closed=false,revision=0,refreshQueued=false;
+  const changes=computed(()=>{
+    const saved=baseline(),input=draft();
+    const fields:Partial<typeof saved>={
+      pcName:input.pcName.trim(),tunnelDomain:input.tunnelDomain.trim(),tunnelToken:input.tunnelToken.trim(),
+      cloudflaredPath:input.cloudflaredPath.trim(),allowCgnatDirect:input.allowCgnatDirect,
+      tunnelPort:input.tunnelPort.trim() || String(DEFAULT_TUNNEL_PORT),
+      directPort:input.directPort.trim() || String(DEFAULT_DIRECT_PORT)
+    };
+    for(const key of Object.keys(saved) as (keyof typeof saved)[]){
+      if(fields[key]===saved[key])delete fields[key];
+    }
+    return fields;
+  });
+  const tunnelChanged=()=>changes().tunnelDomain!==undefined || changes().tunnelToken!==undefined;
+  const advancedChanged=()=>changes().directPort!==undefined || changes().tunnelPort!==undefined ||
+    changes().allowCgnatDirect!==undefined || changes().cloudflaredPath!==undefined;
+  const changedSections=()=>[
+    changes().pcName!==undefined?'PC 名称':'',
+    tunnelChanged()?'跨网访问':'',
+    advancedChanged()?'高级网络':''
+  ].filter(Boolean).join('、');
+  const configTouched=()=>Object.keys(changes()).length>0;
+  const showSave=()=>{
+    const current=status();
+    return !!current && (!current.enabled || configTouched() || !current.directEndpoints?.length || current.tunnel?.state==='error');
+  };
 
-  function syncConfig(next:RemoteStatus){
-    domain.set(next.tunnelDomain??'');
-    portInput.set(String(next.tunnelPort??DEFAULT_TUNNEL_PORT));
-    directPortInput.set(String(next.directPort??DEFAULT_DIRECT_PORT));
-    allowCgnatDirect.set(next.allowCgnatDirect??true);
-    customPath.set(next.cloudflaredPath??'');
-    name.set(next.pcName??'');
+  function reportState(){
+    untracked(()=>p.onStateChange?.({saving:busy('config'),dirty:configTouched()}));
   }
 
-  function editConfig(change:()=>void){
-    if(busy('config'))return;
-    configTouched=true;
-    change();
+  function syncConfig(next:RemoteStatus){
+    const saved=networkConfig(next);
+    baseline.set(saved);
+    draft.set(saved);
+  }
+
+  function editConfig(change:Partial<ReturnType<typeof networkConfig>>){
+    if(closed || busy('config'))return;
+    const wasDirty=configTouched();
+    batch(()=>{
+      draft.update(prev=>({...prev,...change}));
+      if(errors().config)errors.update(prev=>({...prev,config:''}));
+    });
+    if(wasDirty!==configTouched())reportState();
   }
 
   async function refresh(){
@@ -190,7 +237,7 @@ export function RemotePanel(){
       refreshQueued=true;
       return;
     }
-    const current=revision;
+    const current=revision,previousDraft=draft();
     refreshing.set(true);
     if(!status())loadError.set('');
     try{
@@ -205,7 +252,7 @@ export function RemotePanel(){
         if(previous?.outboundPending?.sessionId!==next.outboundPending?.sessionId){
           errors.update(prev=>({...prev,outbound:''}));
         }
-        if(!configTouched)syncConfig(next);
+        if(previousDraft===draft() && !configTouched())syncConfig(next);
         loadError.set('');
         status.set(next);
       });
@@ -248,6 +295,7 @@ export function RemotePanel(){
     queueMicrotask(()=>{
       if(!active || closed)return;
       untracked(()=>{
+        reportState();
         void refresh();
         void readLogin();
       });
@@ -257,15 +305,17 @@ export function RemotePanel(){
 
   async function run(scope:string,key:string,action:()=>Promise<void>,deviceId?:string){
     if(closed || locked(scope,deviceId))return;
+    const errorScope=scope==='config' && key==='disable'?'disable':scope;
     // 写入前发出的读取失效，最后一个并发写入结束后再读取完整状态。
     if(scope!=='login')revision++;
     batch(()=>{
       operations.update(prev=>({...prev,[scope]:{key,deviceId}}));
-      errors.update(prev=>({...prev,[scope]:''}));
+      errors.update(prev=>({...prev,[errorScope]:''}));
     });
+    if(scope==='config')reportState();
     try{await action();}
     catch(e){
-      if(!closed)errors.update(prev=>({...prev,[scope]:formatAccessError(e)}));
+      if(!closed)errors.update(prev=>({...prev,[errorScope]:formatAccessError(e)}));
     }finally{
       if(!closed){
         operations.update(prev=>{
@@ -273,6 +323,7 @@ export function RemotePanel(){
           delete next[scope];
           return next;
         });
+        if(scope==='config')reportState();
         if(scope!=='login')void refresh();
       }
     }
@@ -284,38 +335,27 @@ export function RemotePanel(){
 
   function configure(enabled:boolean){
     const before=status();
-    if(!before || (!enabled && !before.enabled))return;
-    const tunnelToken=token().trim();
-    const body=!enabled?{enabled}:{
-      enabled,
-      pcName:name().trim(),
-      tunnelDomain:domain().trim(),
-      ...(tunnelToken?{tunnelToken}:{}),
-      tunnelPort:portInput().trim() || DEFAULT_TUNNEL_PORT,
-      directPort:directPortInput().trim() || DEFAULT_DIRECT_PORT,
-      allowCgnatDirect:allowCgnatDirect(),
-      cloudflaredPath:customPath().trim()
-    };
+    if(!before || locked('config'))return;
+    if(enabled ? !showSave() : !before.enabled)return;
+    const savingChanges=enabled && configTouched();
+    const body=enabled?{enabled,...changes()}:{enabled};
     return run('config',!enabled?'disable':before.enabled?'reconnect':'enable',async()=>{
       const updated=await remoteRequest('remoteConfigure',body);
       if(closed)return;
-      const lanFailed=enabled && !updated.directEndpoints?.length && !updated.tunnelDomain;
+      const lanFailed=updated.enabled && !updated.directEndpoints?.length && !updated.tunnelDomain;
       batch(()=>{
-        const {devices,onlineDevices,peers,introductions,outboundPending}=status()!;
-        patchStatus({...updated,devices,onlineDevices,peers,introductions,outboundPending});
-        errors.update(prev=>({...prev,inbound:''}));
-        if(enabled && !lanFailed){
-          configTouched=false;
-          token.set('');
-          syncConfig(updated);
-        }
+        const {devices,peers,introductions,outboundPending}=status()!;
+        patchStatus({...updated,devices,peers,introductions,outboundPending});
+        errors.update(prev=>({...prev,inbound:'',disable:'',config:''}));
+        if(enabled || !configTouched())syncConfig(updated);
         configOpen.set(lanFailed);
       });
       if(lanFailed){
-        errors.update(prev=>({...prev,config:'局域网监听失败。请检查端口占用后保存并重连'}));
+        pushToast(savingChanges?'配置已保存，局域网监听失败':'局域网监听失败，请检查直连端口','warning');
         return;
       }
-      pushToast(!enabled?'已关闭远程访问':before.enabled?'已保存配置':'已开启远程访问',enabled?'success':'default');
+      const message=!before.enabled?'已开启远程访问':savingChanges?'已保存配置':'已请求重新连接';
+      pushToast(enabled?message:'已关闭远程访问',enabled?'success':'default');
     });
   }
 
@@ -577,7 +617,7 @@ export function RemotePanel(){
     }</If>;
   }
 
-  return <View class={layoutSpace.sectionGapDesktop}>
+  return ()=><View class={layoutSpace.sectionGapDesktop}>
     <If when={status()} else={<If when={loadError()} else={
       <If when={showInitialSkeleton()}>
         <View testID="remote-panel-loading" accessibilityLabel="正在读取远程设置" accessibilityLiveRegion="polite" class={layoutSpace.sectionGapDesktop}>
@@ -653,7 +693,7 @@ export function RemotePanel(){
       const showTunnel=()=>tunnelOpen() || hasTunnel();
       const showBinaryStatus=()=>(showConfig() && showTunnel()) || (hasTunnel() && !tunnelBinary().available) || !!errors().install || binaryInstalling() || !!tunnelInstallError() || !!tunnelError();
       const canInvite=()=>data().enabled && (tunnelOnline() || lanReady());
-      const showAdvanced=()=>advancedOpen() || outboundPending()!==null;
+      const saveInAdvanced=()=>showAdvanced() && advancedChanged();
       const summary=()=>{
         const parts=[(data().pcName??'').trim(),savedDomain()].filter(Boolean);
         if(tunnelOnline() && tunnelActiveConnections()>0){
@@ -663,41 +703,32 @@ export function RemotePanel(){
       };
       const inviteToken=()=>data().invite?.pairToken ?? data().pairToken ?? '';
 
-      return <>
-        <If when={introductions().length>0}>
-          <View class="gap-2">
-            <View class="px-1">
-              <Text role="header" accessibilityLevel={3} class={headingClass}>待确认推荐</Text>
-            </View>
-            <View testID="peer-intro-banner" class={`${sectionClass} ${layoutSpace.cardGap}`}>
-              <View class="gap-1">
-                <View class="flex-row items-center gap-2">
-                  <StatusDot tone="warning"/>
-                  <Text role="header" accessibilityLevel={4} class={headingClass}>自有 PC 推荐的设备</Text>
-                </View>
-                <Text class={captionClass} style={dialogStyles.description}>确认信任后即可连接，无需扫码。</Text>
+      function NetworkSave(){
+        return <View class="gap-2 pt-3">
+          <Failure scope="config"/>
+          <View class="flex-row flex-wrap items-center justify-end gap-2">
+            <If when={configTouched() || data().enabled}>
+              <View class="flex-1 gap-1" style={{minWidth:160}}>
+                <If when={configTouched()}>
+                  <Text accessibilityLiveRegion="polite" class={`${typeClass.label} text-warning`}>{'未保存：'+changedSections()}</Text>
+                </If>
+                <If when={data().enabled}>
+                  <Text class={captionClass}>
+                    {data().invite || data().pending?'重连会断开当前连接并取消本机邀请和待授权请求。':'重连会断开当前连接。'}
+                  </Text>
+                </If>
               </View>
-              <Each of={introductions()} key={item=>item.peerPc}>
-                {(intro,index)=>{
-                  const scope=()=>'intro:'+intro().peerPc;
-                  return <View class={index()?'gap-2 border-t border-border/60 pt-3':'gap-2'}>
-                    <View class={rowClass}>
-                      <View selectable class="flex-1 gap-1" style={{minWidth:160}}>
-                        <Text class="text-foreground" style={dialogStyles.label}>{intro().peerName}</Text>
-                        <Text class={captionClass} style={codeFont}>{'设备指纹：'+intro().peerPk.slice(0,16)}</Text>
-                      </View>
-                      <Action variant={introductions().length>1?'tonal':'primary'} size="sm" centered
-                        disabled={locked(scope(),intro().peerPc)} busy={busy(scope())} busyLabel="连接中"
-                        label="信任并连接" onPress={()=>void acceptIntroduction(intro())}/>
-                    </View>
-                    <Failure scope={scope()}/>
-                  </View>;
-                }}
-              </Each>
-            </View>
+            </If>
+            <Action variant={data().pending?'secondary':'primary'} centered disabled={locked('config')}
+              busy={operation('config')==='enable' || operation('config')==='reconnect'}
+              busyLabel={data().enabled?(configTouched()?'保存中':'重连中'):'开启中'}
+              label={data().enabled?(configTouched()?'保存并重连':'重新连接'):(configTouched()?'保存并开启远程访问':'开启远程访问')}
+              onPress={()=>void configure(true)}/>
           </View>
-        </If>
+        </View>;
+      }
 
+      return <>
         <View class="gap-2">
           <View class="flex-row flex-wrap items-center justify-between gap-2 px-1">
             <Text role="header" accessibilityLevel={3} class={headingClass}>访问状态</Text>
@@ -730,19 +761,17 @@ export function RemotePanel(){
                 <If when={!!summary()}>
                   <Text class={captionClass} style={tabular}>{summary()}</Text>
                 </If>
-                <Text class={captionClass} style={dialogStyles.description}>
-                  同一局域网免域名直连；跨网访问可按需配置 Cloudflare Tunnel。
-                </Text>
+                <If when={!data().enabled}>
+                  <Text class={captionClass}>局域网可直接访问，跨网需配置 Cloudflare Tunnel。</Text>
+                </If>
               </View>
               <If when={data().enabled}>
                 <View class="flex-row flex-wrap items-center gap-2">
-                  <If when={canInvite() || !configOpen()}>
-                    <Action variant="ghost" size="sm" centered
-                      expanded={showConfig()}
-                      label={configOpen()?'收起配置':'编辑配置'}
-                      trailingIcon={configOpen()?'chevronUp':'chevronDown'}
-                      disabled={busy('config')} onPress={()=>configOpen.set(!configOpen())}/>
-                  </If>
+                  <Action variant="ghost" size="sm" centered
+                    expanded={showConfig()}
+                    label={configOpen()?'收起配置':'编辑配置'}
+                    trailingIcon={configOpen()?'chevronUp':'chevronDown'}
+                    disabled={busy('config')} onPress={()=>configOpen.set(!configOpen())}/>
                   <Action variant="danger-chip" size="sm" centered disabled={locked('config')}
                     busy={operation('config')==='disable'} busyLabel="正在关闭"
                     label="关闭远程访问" onPress={()=>void configure(false)}/>
@@ -750,8 +779,9 @@ export function RemotePanel(){
               </If>
             </View>
 
-            <If when={!!errors().config && !showConfig() && !showAdvanced()}>
-              <View class="pt-2"><Failure scope="config"/></View>
+            <Failure scope="disable"/>
+            <If when={data().enabled && !lanReady()}>
+              <Text class="text-destructive pt-2" style={typeScale.caption}>请检查高级设置中的直连端口后重连。</Text>
             </If>
             <If when={!!tunnelError()}>
               <View testID="tunnel-error-banner" class={`mt-3 rounded-lg bg-destructive/10 ${layoutSpace.rowPad} flex-row items-center gap-2`}
@@ -823,12 +853,12 @@ export function RemotePanel(){
               <View class="pt-3 mt-3 border-t border-border/60 gap-3">
                 <View class="gap-2">
                   <Text class="text-foreground" style={dialogStyles.label}>PC 名称</Text>
-                  <AppInput accessibilityLabel="PC 名称" readonly={busy('config')} value={name()} onChange={e=>editConfig(()=>name.set(e.value))}/>
+                  <AppInput accessibilityLabel="PC 名称" readonly={busy('config')} value={draft().pcName} onChange={e=>editConfig({pcName:e.value})}/>
                 </View>
                 <If when={!hasTunnel()}>
                   <View class="items-start">
                     <Action variant="ghost" size="sm" expanded={showTunnel()} disabled={busy('config')}
-                      label="配置跨网访问" trailingIcon={showTunnel()?'chevronUp':'chevronDown'}
+                      label={tunnelChanged() && !showTunnel()?'跨网访问未保存':'配置跨网访问'} trailingIcon={showTunnel()?'chevronUp':'chevronDown'}
                       onPress={()=>tunnelOpen.set(!tunnelOpen())}/>
                   </View>
                 </If>
@@ -837,26 +867,23 @@ export function RemotePanel(){
                     <View class="gap-2">
                       <Text class="text-foreground" style={dialogStyles.label}>Cloudflare Tunnel 域名（可选）</Text>
                       <AppInput autoCorrect={false} spellCheck={false} accessibilityLabel="Cloudflare Tunnel 域名" placeholder="例如 pc.example.com"
-                        readonly={busy('config')} value={domain()} onChange={e=>editConfig(()=>domain.set(e.value))}/>
+                        readonly={busy('config')} value={draft().tunnelDomain} onChange={e=>editConfig({tunnelDomain:e.value})}/>
                     </View>
                     <View class="gap-2">
                       <Text class="text-foreground" style={dialogStyles.label}>Tunnel Token</Text>
                       <AppInput masked autoCorrect={false} spellCheck={false} accessibilityLabel="Tunnel Token"
                         placeholder={hasTunnelToken()?'留空沿用已保存的 Token':'配置域名时必填，来自 Cloudflare Zero Trust'}
-                        readonly={busy('config')} value={token()} onChange={e=>editConfig(()=>token.set(e.value))}/>
+                        readonly={busy('config')} value={draft().tunnelToken} onChange={e=>editConfig({tunnelToken:e.value})}/>
                     </View>
                   </View>
                 }/>
-                <Failure scope="config"/>
-                <View style={dialogStyles.actions}>
-                  <Action variant={data().pending?'secondary':'primary'} centered disabled={locked('config')}
-                    busy={operation('config')==='enable' || operation('config')==='reconnect'}
-                    busyLabel={data().enabled?'保存中':'开启中'}
-                    label={data().enabled?'保存并重连':'开启远程访问'}
-                    onPress={()=>void configure(true)}/>
-                </View>
               </View>
             }/>
+            <If when={saveInAdvanced()} else={
+              <If when={showSave()} else={<Failure scope="config"/>}><NetworkSave/></If>
+            }>
+              <Text class={`${typeClass.caption} text-warning pt-2`}>{'未保存：'+changedSections()+'。请在高级设置中一并保存。'}</Text>
+            </If>
           </View>
         </View>
 
@@ -865,28 +892,26 @@ export function RemotePanel(){
             <Text role="header" accessibilityLevel={3} class={headingClass}>配对与授权</Text>
           </View>
           <View class={`${sectionClass} ${layoutSpace.cardGap}`}>
-            <View class="flex-row flex-wrap items-center justify-between gap-3">
-              <View class="flex-1 gap-1" style={{minWidth:180}}>
-                <Text class={captionClass} style={dialogStyles.description}>
-                  {data().pending?'核对两端 6 位校验码后确认授权。'
-                    :!canInvite()?'开启远程访问且网络就绪后可生成邀请。'
-                    :data().invite?(inviteHasMobileQr()?'手机扫码，其他 PC 粘贴下方配对口令。':'其他 PC 粘贴下方配对口令；同局域网手机可直接发起配对。')
-                    :tunnelOnline()?'生成一次性邀请，用于配对手机或其他 PC。'
-                    :'同局域网手机可在「附近的 PC」申请配对；跨机 PC 可生成配对口令。'}
+            <If when={!data().pending}>
+              <View class={rowClass}>
+                <Text class={`flex-1 ${captionClass}`} style={{minWidth:160}}>
+                  {!canInvite()?'开启远程访问并连接网络后可生成邀请。'
+                    :data().invite?(inviteHasMobileQr()?'手机扫码，其他 PC 使用配对口令。':'在其他 PC 上粘贴配对口令。')
+                    :tunnelOnline()?'邀请手机或其他 PC 访问本机。':'同一局域网的手机可从 "附近的 PC" 申请配对。'}
                 </Text>
+                <If when={!data().invite}>
+                  <Action variant={canInvite() && !showSave()?'primary':'secondary'} centered
+                    disabled={locked('inbound') || !canInvite()}
+                    busy={operation('inbound')==='remotePair'} busyLabel="生成中"
+                    label={tunnelOnline()?'生成配对邀请':'生成 PC 配对口令'} onPress={()=>void command('remotePair')}/>
+                </If>
               </View>
-              <If when={!data().invite && !data().pending}>
-                <Action variant={canInvite() && !showConfig()?'primary':'secondary'} centered
-                  disabled={locked('inbound') || !canInvite()}
-                  busy={operation('inbound')==='remotePair'} busyLabel="生成中"
-                  label={tunnelOnline()?'生成配对邀请':'生成 PC 配对口令'} onPress={()=>void command('remotePair')}/>
-              </If>
-            </View>
+            </If>
 
             <Failure scope="inbound"/>
             <Each of={data().pending?[data().pending!]:[]} key={request=>request.transcript}>{pending=>{
               const mode=()=>pendingDeviceMode(pending());
-              return <View testID="pairing-approval-card" class={pairingClass}>
+              return <View testID="pairing-approval-card" class={layoutSpace.cardGap}>
                 <View class="gap-1">
                   <View class="flex-row items-center gap-2">
                     <View style={{flexShrink:0}}><StatusDot tone="warning" activity="waiting" intensity="strong"/></View>
@@ -969,55 +994,110 @@ export function RemotePanel(){
                 </View>
               </View>
             </View>}</If>
+            <View class={pairingClass}>
+              <If when={outboundPending()} else={
+                <View class="gap-2">
+                  <Text class="text-foreground" style={dialogStyles.label}>连接其他 PC</Text>
+                  <View class={rowClass}>
+                    <AppInput masked autoCorrect={false} spellCheck={false} class="flex-1" style={{minWidth:160}} accessibilityLabel="配对口令"
+                      placeholder="粘贴其他 PC 的配对口令"
+                      submitBehavior="submit" onSubmit={()=>void connectByToken()}
+                      readonly={busy('outbound')} value={pairInput()} onChange={e=>{if(!busy('outbound'))pairInput.set(e.value);}}/>
+                    <Action variant="secondary" centered
+                      disabled={locked('outbound') || !pairInput().trim()}
+                      busy={operation('outbound')==='connectPair'} busyLabel="正在连接"
+                      label="连接" onPress={()=>void connectByToken()}/>
+                  </View>
+                </View>
+              }>
+                {out=><View testID="outbound-sas-card" class={layoutSpace.cardGap}>
+                  <View class={rowClass}>
+                    <View class="flex-row items-center gap-2 flex-1" style={{minWidth:160}}>
+                      <StatusDot tone="warning" activity="waiting" intensity="strong"/>
+                      <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0}}>
+                        {'等待确认 - '+out().peerName}
+                      </Text>
+                    </View>
+                    <View class="shrink-0">
+                      <Action variant="ghost" size="sm" centered disabled={locked('outbound',out().peerId)} busy={operation('outbound')==='cancelOutbound'}
+                        busyLabel="正在取消" label="取消配对" onPress={()=>void cancelOutbound()}/>
+                    </View>
+                  </View>
+                  <View class="rounded-md bg-sidebar/55 px-4 py-3 items-center">
+                    <Text accessibilityLabel={'配对校验码 '+out().code.split('').join(' ')}
+                      class={`${typeClass.display} text-foreground`}
+                      style={{...codeFont,...tabular,letterSpacing:5}}>
+                      {formatSas(out().code)}
+                    </Text>
+                  </View>
+                  <Text class={captionClass}>请在目标 PC 核对校验码，一致后再授权。</Text>
+                </View>}
+              </If>
+              <If when={errors().outbound}>{message=>
+                <Text accessibilityLiveRegion="polite" class="text-destructive" style={typeScale.caption}>
+                  {(lanTarget()?'无法配对 '+lanTarget()+'。':'')+message()}
+                </Text>
+              }</If>
+            </View>
+            <If when={lanReady() && lanPeers().length>0}>
+              <View testID="lan-discovery-list" class="gap-2">
+                <Text class="text-foreground" style={dialogStyles.label}>局域网内的 PC</Text>
+                <Each of={lanPeers()} key={item=>item.pcId}>
+                  {(lan,index)=><View class={index()?rowClass+' border-t border-border/60 pt-2':rowClass}>
+                    <View selectable class="flex-1 gap-1" style={{minWidth:160}}>
+                      <Text class="text-foreground" style={dialogStyles.label}>{lan().name}</Text>
+                      <Text class={captionClass} style={codeFont}>
+                        {lan().endpoint+(lan().pkFingerprint?' - '+lan().pkFingerprint:'')}
+                      </Text>
+                    </View>
+                    <Action variant="secondary" size="sm" centered
+                      disabled={locked('outbound',lan().pcId) || !!outboundPending()}
+                      busy={operation('outbound')==='lanPair:'+lan().pcId} busyLabel="正在配对"
+                      label="申请配对" onPress={()=>void pairLanPeer(lan())}/>
+                  </View>}
+                </Each>
+              </View>
+            </If>
+            <If when={introductions().length>0}>
+              <View testID="peer-intro-banner" class={pairingClass}>
+                <View class="flex-row items-center gap-2">
+                  <StatusDot tone="warning"/>
+                  <Text class="flex-1 text-foreground" style={{...dialogStyles.label,minWidth:0}}>自有 PC 推荐的设备</Text>
+                </View>
+                <Each of={introductions()} key={item=>item.peerPc}>
+                  {(intro,index)=>{
+                    const scope=()=>'intro:'+intro().peerPc;
+                    return <View class={index()?'gap-2 border-t border-border/60 pt-3':'gap-2'}>
+                      <View class={rowClass}>
+                        <View selectable class="flex-1 gap-1" style={{minWidth:160}}>
+                          <Text class="text-foreground" style={dialogStyles.label}>{intro().peerName}</Text>
+                          <Text class={captionClass} style={codeFont}>{'设备指纹：'+intro().peerPk.slice(0,16)}</Text>
+                        </View>
+                        <Action variant="tonal" size="sm" centered
+                          disabled={locked(scope(),intro().peerPc)} busy={busy(scope())} busyLabel="连接中"
+                          label="信任并连接" onPress={()=>void acceptIntroduction(intro())}/>
+                      </View>
+                      <Failure scope={scope()}/>
+                    </View>;
+                  }}
+                </Each>
+              </View>
+            </If>
           </View>
         </View>
 
         <View class="gap-2">
-          <View class="px-1">
-            <Text role="header" accessibilityLevel={3} class={headingClass}>多机联动</Text>
+          <View class="flex-row flex-wrap items-center justify-between gap-2 px-1">
+            <Text role="header" accessibilityLevel={3} class={headingClass}>设备管理</Text>
+            <If when={data().devices.length>0}>
+              <Text class={captionClass} style={{...dialogStyles.description,...tabular}}>
+                {data().onlineDevices.length+' / '+data().devices.length+' 在线'}
+              </Text>
+            </If>
           </View>
           <View testID="multi-pc-panel" class={`${sectionClass} ${layoutSpace.cardGap}`}>
-            <View testID="lan-discovery-list" class="gap-2">
-              <View class="gap-1">
-                <Text role="header" accessibilityLevel={4} class={headingClass}>局域网内的 PC</Text>
-                <If when={!(lanReady() && lanPeers().length>0)}>
-                  <Text class={captionClass} style={dialogStyles.description}>
-                    {!data().enabled?'开启远程访问后自动发现同局域网 PC。'
-                      :!lanReady() || data().lanDiscovery===false?'当前无法发现局域网 PC，可在下方高级设置中粘贴配对口令。'
-                      :'未发现待配对的局域网 PC，跨网可在下方高级设置中粘贴口令。'}
-                  </Text>
-                </If>
-              </View>
-              <If when={lanReady() && lanPeers().length>0}>
-                <View class="gap-2">
-                  <Each of={lanPeers()} key={item=>item.pcId}>
-                    {(lan,index)=><View class={index()?rowClass+' border-t border-border/60 pt-2':rowClass}>
-                      <View selectable class="flex-1 gap-1" style={{minWidth:160}}>
-                        <Text class="text-foreground" style={dialogStyles.label}>{lan().name}</Text>
-                        <Text class={captionClass} style={codeFont}>
-                          {lan().endpoint+(lan().pkFingerprint?' - '+lan().pkFingerprint:'')}
-                        </Text>
-                      </View>
-                      <Action variant="secondary" size="sm" centered
-                        disabled={locked('outbound',lan().pcId) || !!outboundPending()}
-                        busy={operation('outbound')==='lanPair:'+lan().pcId} busyLabel="正在配对"
-                        label="申请配对" onPress={()=>void pairLanPeer(lan())}/>
-                    </View>}
-                  </Each>
-                </View>
-              </If>
-            </View>
-
-            <If when={!!outboundPending()}>
-              <Text class={captionClass}>已有配对请求，请在高级设置中核对或取消。</Text>
-            </If>
-            <If when={lanTarget() && errors().outbound}>{message=>
-              <Text accessibilityLiveRegion="polite" class="text-destructive" style={typeScale.caption}>
-                {'无法配对 '+lanTarget()+'。'+message()}
-              </Text>
-            }</If>
             <If when={peers().length>0}>
-              <View testID="paired-peers-list" class="gap-2 border-t border-border/60 pt-3">
+              <View testID="paired-peers-list" class="gap-2">
                 <Text role="header" accessibilityLevel={4} class={headingClass}>已配对 PC</Text>
                 <Each of={peers()} key={item=>item.pcId}>
                   {(peer,index)=>{
@@ -1168,24 +1248,8 @@ export function RemotePanel(){
                 </Each>
               </View>
             </If>
-          </View>
-        </View>
-
-        <View class="gap-2">
-          <View class="flex-row flex-wrap items-center justify-between gap-2 px-1">
-            <Text role="header" accessibilityLevel={3} class={headingClass}>已授权设备</Text>
             <If when={data().devices.length>0}>
-              <Text class={captionClass} style={{...dialogStyles.description,...tabular}}>
-                {data().onlineDevices.length+' / '+data().devices.length+' 在线'}
-              </Text>
-            </If>
-          </View>
-          <View class={`${sectionClass} ${layoutSpace.cardGap}`}>
-            <If when={data().devices.length>0} else={
-              <EmptyState compact align="start" icon="remote" class="p-0"
-                title="尚未授权任何设备"
-                description="配对手机或其他 PC 后，已授权设备会在这里显示。"/>
-            }>
+              <Text role="header" accessibilityLevel={4} class={headingClass}>已授权设备</Text>
               <Each of={data().devices} key={device=>device.id}>{(device,index)=>{
                 const online=()=>data().onlineDevices.includes(device().id);
                 const scope=()=>'device:'+device().id;
@@ -1208,27 +1272,28 @@ export function RemotePanel(){
                 </View>;
               }}</Each>
             </If>
+            <If when={!peers().length && !data().devices.length}>
+              <EmptyState compact align="start" icon="remote" class="p-0" title="暂无已配对设备"/>
+            </If>
           </View>
         </View>
 
         <View class="gap-2">
-          <View class="px-1">
-            <Text role="header" accessibilityLevel={3} class={headingClass}>高级设置</Text>
-          </View>
           <View class={sectionClass}>
             <Button testID="remote-advanced-toggle"
-              accessibilityLabel="高级网络与后台运行"
+              accessibilityLabel="高级设置"
               expanded={showAdvanced()}
-              disabled={outboundPending()!==null}
-              onPress={()=>{if(!outboundPending())advancedOpen.set(!advancedOpen());}}
-              class={'w-full flex-row items-center justify-between gap-3 rounded-lg bg-transparent hover:bg-muted/55 active:bg-accent/65 disabled:opacity-90 '+focusRingClass}
-              activeStyle={outboundPending()?undefined:pressScale()}
+              disabled={busy('config')}
+              onPress={()=>showAdvanced.set(!showAdvanced())}
+              class={'w-full flex-row items-center justify-between gap-3 rounded-lg bg-transparent hover:bg-muted/55 active:bg-accent/65 disabled:opacity-50 '+focusRingClass}
+              activeStyle={busy('config')?undefined:pressScale()}
               style={{minHeight:36,...pressTransition()}}>
               <View class="flex-1 gap-1" style={{minWidth:0}}>
-                <Text class={headingClass}>高级网络与后台运行</Text>
-                <Text class={captionClass} style={dialogStyles.description}>
-                  手动口令连接、直连与隧道端口、虚拟内网直连及后台运行
-                </Text>
+                <Text role="header" accessibilityLevel={3} class={headingClass}>高级设置</Text>
+                <Text class={captionClass}>端口、虚拟内网直连、cloudflared 路径和后台运行</Text>
+                <If when={advancedChanged() && !showAdvanced()}>
+                  <Text class={`${typeClass.caption} text-warning`}>高级网络未保存，请在访问状态中保存。</Text>
+                </If>
               </View>
               <View style={{
                 flexShrink:0,
@@ -1251,124 +1316,73 @@ export function RemotePanel(){
               </View>
             </If>
             <Failure scope="preventSleep"/>
-            <If when={!showAdvanced() && !lanTarget()}><Failure scope="outbound"/></If>
 
             <Collapsible open={showAdvanced()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
               <View class="pt-3 mt-3 border-t border-border/60 gap-3">
-                <If when={!lanTarget()}><Failure scope="outbound"/></If>
-                <If when={outboundPending()} else={
-                  <View class="gap-2">
-                    <Text class="text-foreground" style={dialogStyles.label}>粘贴其他 PC 的配对口令</Text>
-                    <View class="flex-row flex-wrap items-center gap-2">
-                      <AppInput autoCorrect={false} spellCheck={false} class="flex-1" style={{minWidth:180}} accessibilityLabel="配对口令"
-                        placeholder="avaloon1:pc.example.com#076147 或 avaloon://pair?..."
-                        submitBehavior="submit" onSubmit={()=>void connectByToken()}
-                        readonly={busy('outbound')} value={pairInput()} onChange={e=>{if(!busy('outbound'))pairInput.set(e.value);}}/>
-                      <Action variant="primary" centered
-                        disabled={locked('outbound') || !pairInput().trim()}
-                        busy={operation('outbound')==='connectPair'} busyLabel="正在连接"
-                        label="连接" onPress={()=>void connectByToken()}/>
-                    </View>
+                <View class="gap-2">
+                  <Text class="text-foreground" style={dialogStyles.label}>局域网直连端口</Text>
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <AppInput testID="direct-port-input" autoCorrect={false} spellCheck={false}
+                      style={{width:112,fontFamily:codeFont.fontFamily,...tabular}}
+                      accessibilityLabel="局域网直连端口"
+                      placeholder={String(DEFAULT_DIRECT_PORT)}
+                      readonly={busy('config')} value={draft().directPort}
+                      onChange={e=>editConfig({directPort:e.value})}/>
+                    <Text class={`flex-1 ${captionClass}`} style={{...dialogStyles.description,minWidth:180}}>
+                      默认 41821，填 0 自动分配，冲突时自动回退。
+                    </Text>
                   </View>
-                }>
-                  {out=><View testID="outbound-sas-card" class={layoutSpace.cardGap}>
-                    <View class={rowClass}>
-                      <View class="flex-row items-center gap-2 flex-1" style={{minWidth:160}}>
-                        <StatusDot tone="warning" activity="waiting" intensity="strong"/>
-                        <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0}}>
-                          {'等待确认 - '+out().peerName}
-                        </Text>
-                      </View>
-                      <View class="shrink-0">
-                        <Action variant="ghost" size="sm" centered disabled={locked('outbound',out().peerId)} busy={operation('outbound')==='cancelOutbound'}
-                          busyLabel="正在取消" label="取消配对" onPress={()=>void cancelOutbound()}/>
-                      </View>
-                    </View>
-                    <View class="rounded-md bg-sidebar/55 px-4 py-3 items-center">
-                      <Text accessibilityLabel={'配对校验码 '+out().code.split('').join(' ')}
-                        class={`${typeClass.display} text-foreground`}
-                        style={{...codeFont,...tabular,letterSpacing:5}}>
-                        {formatSas(out().code)}
-                      </Text>
-                    </View>
-                    <Text class={captionClass} style={dialogStyles.description}>在目标 PC 的远程设置中核对 6 位校验码。一致后再授权。</Text>
-                  </View>}
-                </If>
-
-                <View class="border-t border-border/60 pt-3 gap-3">
-                  <View class="gap-2">
-                    <Text class="text-foreground" style={dialogStyles.label}>局域网直连端口</Text>
-                    <View class="flex-row flex-wrap items-center gap-2">
-                      <AppInput testID="direct-port-input" autoCorrect={false} spellCheck={false}
-                        style={{width:112,fontFamily:codeFont.fontFamily,...tabular}}
-                        accessibilityLabel="局域网直连端口"
-                        placeholder={String(DEFAULT_DIRECT_PORT)}
-                        readonly={busy('config')} value={directPortInput()}
-                        onChange={e=>editConfig(()=>directPortInput.set(e.value))}/>
-                      <Text class={`flex-1 ${captionClass}`} style={{...dialogStyles.description,minWidth:180}}>
-                        默认 41821，填 0 自动分配，冲突时自动回退。
-                      </Text>
-                    </View>
-                  </View>
-
-                  <If when={lanReady()}>
-                    <View selectable class="gap-1">
-                      <Text class="text-foreground" style={dialogStyles.label}>本机直连地址</Text>
-                      <Each of={data().directEndpoints}>
-                        {endpoint=><Text class={captionClass} style={codeFont}>{endpoint()}</Text>}
-                      </Each>
-                    </View>
-                  </If>
-                  <View testID="allow-cgnat-direct-switch" class="pt-1">
-                    <AppSwitch
-                      disabled={busy('config')}
-                      checked={allowCgnatDirect()}
-                      accessibilityLabel="允许虚拟内网直连"
-                      onChange={e=>editConfig(()=>allowCgnatDirect.set(e.checked))}>
-                      <View class="flex-1 gap-1" style={{minWidth:0}}>
-                        <Text class="text-foreground" style={dialogStyles.label}>允许虚拟内网直连</Text>
-                        <Text class={captionClass} style={dialogStyles.description}>
-                          支持 Tailscale、ZeroTier 等虚拟内网地址（100.64.0.0/10）；关闭则仅走局域网或隧道。
-                        </Text>
-                      </View>
-                    </AppSwitch>
-                  </View>
-
-                  <View class="gap-2">
-                    <Text class="text-foreground" style={dialogStyles.label}>本机回环端口</Text>
-                    <View class="flex-row flex-wrap items-center gap-2">
-                      <AppInput autoCorrect={false} spellCheck={false} style={{width:112,fontFamily:codeFont.fontFamily,...tabular}} accessibilityLabel="本机回环端口"
-                        placeholder={String(DEFAULT_TUNNEL_PORT)}
-                        readonly={busy('config')} value={portInput()} onChange={e=>editConfig(()=>portInput.set(e.value))}/>
-                      <View testID="tunnel-origin-hint" class="flex-1 flex-row flex-wrap items-center justify-between gap-2"
-                        style={{minWidth:180}}>
-                        <View class="flex-1 gap-1" style={{minWidth:120}}>
-                          <Text class={captionClass}>Cloudflare Public Hostname 回源地址</Text>
-                          <Text class="text-foreground" style={{...typeScale.caption,...codeFont}}>
-                            {liveOriginUrl()}
-                          </Text>
-                        </View>
-                        <Action variant="chip" size="sm" centered leadingIcon="copy" label="复制回源地址"
-                          onPress={()=>void copyText(liveOriginUrl(),'回源地址')}/>
-                      </View>
-                    </View>
-                  </View>
-                  <View class="gap-2">
-                    <Text class="text-foreground" style={dialogStyles.label}>自定义 cloudflared 路径（可选）</Text>
-                    <AppInput autoCorrect={false} spellCheck={false} accessibilityLabel="自定义 cloudflared 路径"
-                      placeholder="留空自动使用托管版本或系统 PATH"
-                      readonly={busy('config')} value={customPath()} onChange={e=>editConfig(()=>customPath.set(e.value))}/>
-                  </View>
-                  <If when={data().enabled && !showConfig()}>
-                    <Failure scope="config"/>
-                    <View style={dialogStyles.actions}>
-                      <Action variant="secondary" size="sm" centered disabled={locked('config')}
-                        busy={operation('config')==='reconnect'} busyLabel="保存中"
-                        label="应用网络配置"
-                        onPress={()=>void configure(true)}/>
-                    </View>
-                  </If>
                 </View>
+
+                <If when={lanReady()}>
+                  <View selectable class="gap-1">
+                    <Text class="text-foreground" style={dialogStyles.label}>本机直连地址</Text>
+                    <Each of={data().directEndpoints}>
+                      {endpoint=><Text class={captionClass} style={codeFont}>{endpoint()}</Text>}
+                    </Each>
+                  </View>
+                </If>
+                <View testID="allow-cgnat-direct-switch" class="pt-1">
+                  <AppSwitch
+                    disabled={busy('config')}
+                    checked={draft().allowCgnatDirect}
+                    accessibilityLabel="允许虚拟内网直连"
+                    onChange={e=>editConfig({allowCgnatDirect:e.checked})}>
+                    <View class="flex-1 gap-1" style={{minWidth:0}}>
+                      <Text class="text-foreground" style={dialogStyles.label}>允许虚拟内网直连</Text>
+                      <Text class={captionClass} style={dialogStyles.description}>
+                        支持 Tailscale、ZeroTier 等虚拟内网地址（100.64.0.0/10）；关闭则仅走局域网或隧道。
+                      </Text>
+                    </View>
+                  </AppSwitch>
+                </View>
+
+                <View class="gap-2">
+                  <Text class="text-foreground" style={dialogStyles.label}>本机回环端口</Text>
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <AppInput autoCorrect={false} spellCheck={false} style={{width:112,fontFamily:codeFont.fontFamily,...tabular}} accessibilityLabel="本机回环端口"
+                      placeholder={String(DEFAULT_TUNNEL_PORT)}
+                      readonly={busy('config')} value={draft().tunnelPort} onChange={e=>editConfig({tunnelPort:e.value})}/>
+                    <View testID="tunnel-origin-hint" class="flex-1 flex-row flex-wrap items-center justify-between gap-2"
+                      style={{minWidth:180}}>
+                      <View class="flex-1 gap-1" style={{minWidth:120}}>
+                        <Text class={captionClass}>Cloudflare Public Hostname 回源地址</Text>
+                        <Text class="text-foreground" style={{...typeScale.caption,...codeFont}}>
+                          {liveOriginUrl()}
+                        </Text>
+                      </View>
+                      <Action variant="chip" size="sm" centered leadingIcon="copy" label="复制回源地址"
+                        onPress={()=>void copyText(liveOriginUrl(),'回源地址')}/>
+                    </View>
+                  </View>
+                </View>
+                <View class="gap-2">
+                  <Text class="text-foreground" style={dialogStyles.label}>自定义 cloudflared 路径（可选）</Text>
+                  <AppInput autoCorrect={false} spellCheck={false} accessibilityLabel="自定义 cloudflared 路径"
+                    placeholder="留空自动使用托管版本或系统 PATH"
+                    readonly={busy('config')} value={draft().cloudflaredPath} onChange={e=>editConfig({cloudflaredPath:e.value})}/>
+                </View>
+                <If when={saveInAdvanced()}><NetworkSave/></If>
 
                 <View class="border-t border-border/60 pt-3 gap-2">
                   <View class="gap-1">

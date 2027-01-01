@@ -620,7 +620,7 @@ export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetail
 
 const cardClass=`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`;
 
-export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean}){
+export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean;embedded?:boolean}){
   const u=p.update;
   const compact=()=>!!p.compact;
   const notesOpen=linkedSignal(()=>{void u.release();return false;});
@@ -657,11 +657,13 @@ export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean})
   });
 
   return <View testID="windows-update-settings">
-    <View testID="windows-update-overview-card" class={cardClass}>
+    <View testID="windows-update-overview-card" class={p.embedded?`pt-3 border-t border-border/60 ${layoutSpace.inlineGap}`:cardClass}>
       <View class={compact()?layoutSpace.cardGap:'flex-row items-start justify-between gap-3'}>
         <View class="gap-1 flex-1" style={{minWidth:0}}>
           <View class="flex-row flex-wrap items-center gap-2">
-            <Text role="header" accessibilityLevel={3} class={headingClass}>Avaloon Windows 版</Text>
+            <Text role="header" accessibilityLevel={p.embedded?4:3} class={p.embedded?`${typeClass.label} text-foreground`:headingClass}>
+              {p.embedded?'版本更新':'Avaloon Windows 版'}
+            </Text>
             <If when={u.release()} else={
               <View class="px-2 py-1 rounded-md bg-muted/75" style={{flexShrink:0}}>
                 <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={tabular}>

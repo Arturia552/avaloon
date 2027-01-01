@@ -2,7 +2,7 @@ import {setFontScale,signal,Storage,Text,View} from 'nsh';
 import {Action,IconButton} from './Button';
 import {AppSwitch} from './Primitives';
 import {pushToast} from './Toast';
-import {chatType,fontScalePercent,headingClass,isMobilePlatform,layoutSpace,mobileMinimalCardSurface,tabular} from './tokens';
+import {chatType,fontScalePercent,headingClass,isMobilePlatform,layoutSpace,mobileMinimalCardSurface,tabular,typeClass} from './tokens';
 
 const key='app-font-scale';
 const min=80,max=150,step=10;
@@ -28,17 +28,18 @@ function save(percent:number|null){
   ).catch(()=>{pushToast('无法保存应用字号，重启后可能恢复原设置','warning');});
 }
 
-export function FontScaleSettings(){
+export function FontScaleSettings(p:{embedded?:boolean}={}){
   const touch=isMobilePlatform();
+  const rowClass=`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`;
+  const cardClass=touch?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`;
   const adjust=(delta:number)=>save(Math.max(min,Math.min(max,fontScalePercent()+delta)));
-  return <View testID="app-font-scale"
-    class={touch?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}
-    style={touch?mobileMinimalCardSurface():undefined}>
-    <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
-      <Text role="header" accessibilityLevel={3} class={headingClass}>应用字号</Text>
+  return <View testID="app-font-scale" class={p.embedded?rowClass:cardClass}
+    style={touch && !p.embedded?mobileMinimalCardSurface():undefined}>
+    <View class={rowClass}>
+      <Text role="header" accessibilityLevel={p.embedded?4:3} class={p.embedded?`${typeClass.label} text-foreground`:headingClass}>应用字号</Text>
       <AppSwitch label="跟随系统" checked={followSystem()} onChange={e=>e.checked?save(null):adjust(0)}/>
     </View>
-    <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+    <View class={rowClass}>
       <View class={touch?'flex-row items-center gap-1 p-1':'flex-row items-center gap-1 p-1 rounded-[10px] bg-sidebar/55 border border-border/70'}
         style={touch?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
         <IconButton size="sm" touch={touch} icon="minus" label="减小应用字号" disabled={fontScalePercent()<=min} onPress={()=>adjust(-step)}/>
