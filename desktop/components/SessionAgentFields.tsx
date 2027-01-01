@@ -28,12 +28,6 @@ export function formatQuietBarAgentSummary(selection:AgentSelection){
   return triggerSummary(selection.lead,true).text;
 }
 
-export function quietBarTouchHitSlop(visualHeight:number,target:number|undefined=mobileTouchSize()){
-  if(!target)return undefined;
-  const y=Math.max(0,Math.ceil((target-visualHeight)/2));
-  return {top:y,bottom:y,left:2,right:2};
-}
-
 type OptionSource={agentCatalog:RepoStore['agentCatalog'];root:string;existing?:boolean};
 type SessionRole='主代理'|'子代理'|'审查员';
 
@@ -50,7 +44,6 @@ export function SessionAgentFields(p:OptionSource & {
   embedded?:boolean;
   topBar?:boolean;
   topBarStacked?:boolean;
-  topBarBottomInteractive?:boolean;
   open?:boolean;
   onOpenChange?:(open:boolean)=>void;
   hideTrigger?:boolean;
@@ -74,7 +67,7 @@ export function SessionAgentFields(p:OptionSource & {
   };
   const stackedTopBar=()=>!!p.topBar && !!p.topBarStacked;
   const compactPill=()=>!!p.existing && !p.topBar && !quietBar();
-  const quietBarHeight=()=>p.embedded?(mobileTouchSize()??44):touch?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight;
+  const quietBarHeight=()=>p.embedded?mobileControlMetrics.md.minHeight:touch?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight;
   const triggerClass=()=>stackedTopBar()
     ? ('flex-row items-center gap-1 pl-0 pr-1 bg-transparent hover:bg-muted/60 active:bg-accent/65 '+focusRingClass)
     : p.topBar
@@ -86,34 +79,13 @@ export function SessionAgentFields(p:OptionSource & {
           : ('flex-row items-center justify-center gap-1 px-2 hover:bg-muted active:bg-accent '+focusRingClass);
   const triggerStyle=()=>({
     minHeight:stackedTopBar()?20:p.topBar?(mobileTouchSize()??44):quietBar()?quietBarHeight():compactPill()?(p.compact?28:26):p.compact?36:32,
-    minWidth:stackedTopBar()?0:p.topBar || p.embedded?(mobileTouchSize()??44):0,
+    minWidth:stackedTopBar()?0:p.topBar?(mobileTouchSize()??44):0,
     alignSelf:p.topBar?'flex-start' as const:undefined,
     maxWidth:'100%' as const,
     borderRadius:stackedTopBar()?radius.sm:quietBar()?radius.md:compactPill()?999:radius.composerInner,
     flexShrink:1,
     ...pressTransition()
   });
-  const triggerHitSlop=()=>{
-    if(p.embedded)return undefined;
-    if(touch && stackedTopBar()){
-      const target=mobileTouchSize()??44;
-      const visual=21;
-      const extra=Math.max(0,target-visual);
-      const top=Math.max(10,Math.ceil(extra/2));
-      const bottom=p.topBarBottomInteractive?2:Math.max(10,extra-top);
-      return {top,bottom,left:4,right:8};
-    }
-    if(touch && quietBar()){
-      return quietBarTouchHitSlop(quietBarHeight());
-    }
-    if(compactPill() && (touch || p.compact)){
-      const target=mobileTouchSize()??36;
-      const visual=p.compact?28:26;
-      const pad=Math.min(6,Math.max(4,Math.ceil((target-visual)/2)));
-      return {top:pad,bottom:pad,left:2,right:2};
-    }
-    return undefined;
-  };
 
   const showReviewer=()=>!!p.onReviewerChange;
   const reviewerDisabled=()=>p.disabled || !!p.reviewerDisabled || !!p.reviewerBusy;
@@ -273,12 +245,11 @@ export function SessionAgentFields(p:OptionSource & {
     }
 
     return <View class={s.inSheet?`${narrowSheet()?'px-3':'px-4'} py-2`:'border-t border-border/70 pt-3'}
-      style={s.inSheet?mobileMinimalCardSurface():undefined}>
+      style={s.inSheet?mobileMinimalCardSurface({level:'row'}):undefined}>
       <Button ref={view=>{roleButtons[s.role]=view;}} disabled={reviewer?reviewerDisabled():p.disabled}
         busy={saving()} accessibilityLabel={s.role+'，'+status()+'，配置模型'} onPress={enter}
         class={'flex-row items-center justify-between gap-2 px-2 rounded-lg hover:bg-muted/65 active:bg-accent disabled:opacity-50 '+focusRingClass}
-        style={{marginHorizontal:-space.sm,minHeight:mobileTouchSize()??32,minWidth:0,...pressTransition()}}
-        activeStyle={pressScale()}>
+        style={{marginHorizontal:-space.sm,minHeight:touch?mobileControlMetrics.md.minHeight:32,minWidth:0,...pressTransition()}}>
         <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
           <Glyph name={reviewer?'review':'branch'} size={16} tone="muted"/>
           <Text class={`${typeClass.heading} text-foreground`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{s.role}</Text>
@@ -322,9 +293,8 @@ export function SessionAgentFields(p:OptionSource & {
               <If when={canInherit()}>
                 <View class="mt-3 pt-2 border-t border-border/70">
                   <Button disabled={disabled()} accessibilityLabel="恢复沿用主代理" onPress={()=>{hapticSelection();change(null);}}
-                    activeStyle={disabled()?undefined:pressScale()}
                     class={'flex-row items-center gap-2 px-2 rounded-lg hover:bg-muted active:bg-accent disabled:opacity-50 '+focusRingClass}
-                    style={{minHeight:mobileTouchSize()??36,...pressTransition()}}>
+                    style={{minHeight:36,...pressTransition()}}>
                     <Glyph name="reuse" size={16} tone="lead"/>
                     <Text class={`${typeClass.label} text-lead-ink`}>恢复沿用主代理</Text>
                   </Button>
@@ -360,7 +330,6 @@ export function SessionAgentFields(p:OptionSource & {
       trigger={<Button testID={triggerTestID()}
         disabled={p.disabled} expanded={open()} hasPopup accessibilityLabel="模型与代理设置"
         accessibilityHint={triggerHintText()}
-        hitSlop={triggerHitSlop()}
         class={triggerClass()}
         classList={{
           'bg-transparent hover:bg-muted/70 active:bg-accent/75':!open() && quietBar(),
@@ -381,7 +350,7 @@ export function SessionAgentFields(p:OptionSource & {
         <Button testID={triggerTestID()}
           disabled={p.disabled} expanded={open()} hasPopup accessibilityLabel="模型与代理设置"
           accessibilityHint={triggerHintText()}
-          hitSlop={triggerHitSlop()} onPress={openPicker}
+          onPress={openPicker}
           class={triggerClass()}
           classList={{
             'bg-transparent hover:bg-muted/70 active:bg-accent/75':!open() && quietBar(),

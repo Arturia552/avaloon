@@ -2,7 +2,7 @@ import {Animated,createAnimatedValue,effect,platform,reduceMotion,Text,untracked
 import {Button} from 'nsh/base';
 import {
   AppCheckbox,Glyph,Radio,RadioGroup,StatusDot,
-  captionClass,controlMetrics,discussionPillActiveSurface,discussionPillHoverSurface,discussionPillSurface,focusRingClass,hapticSelection,layoutSpace,mobileControlMetrics,mobileTouchSize,pressScale,pressTransition,space,spring,typeClass,typeScale,
+  captionClass,controlMetrics,discussionPillActiveSurface,discussionPillHoverSurface,discussionPillSurface,focusRingClass,hapticSelection,layoutSpace,mobileControlMetrics,pressTransition,space,spring,typeClass,typeScale,
   scaledLineHeight,type SemanticTone
 } from '../../shared/ui';
 import {recommendationForOption,type ChoiceQuestion} from '../../shared/chat';
@@ -37,13 +37,7 @@ export function DiscussionSummary(p:{id?:string;round:DiscussionRound;current:bo
   const detailMode=():'summary'|'question'=>hasSummary()?'summary':'question';
   const actionLabel=()=>(hasSummary()?'查看摘要 · ':'查看详情 · ')+title();
   const compact=()=>!!p.compact || !platform.desktop;
-  const height=()=>platform.desktop?controlMetrics.sm.minHeight:mobileControlMetrics.md.minHeight;
-  const hitSlop=()=>{
-    const touch=mobileTouchSize();
-    if(!touch)return 4;
-    const y=Math.max(4,Math.ceil((touch-height())/2));
-    return {top:y,bottom:y,left:6,right:6};
-  };
+  const height=()=>platform.desktop?controlMetrics.sm.minHeight:mobileControlMetrics.sm.minHeight;
 
   const openDetail=(mode:'summary'|'question')=>{
     hapticSelection();
@@ -94,7 +88,7 @@ export function DiscussionSummary(p:{id?:string;round:DiscussionRound;current:bo
   }>
     <Button testID={pillId()}
       accessibilityLabel={actionLabel()}
-      hitSlop={hitSlop()}
+      hitSlop={platform.desktop?4:undefined}
       onPress={()=>openDetail(detailMode())}
       class={'flex-row items-center rounded-full '+focusRingClass}
       hoverStyle={discussionPillHoverSurface(tone())}
@@ -109,8 +103,8 @@ export function DiscussionSummary(p:{id?:string;round:DiscussionRound;current:bo
 export function QuestionOptions(p:{compact?:boolean;question:()=>ChoiceQuestion;selected:()=>number[];disabled:()=>boolean;toggle:(index:number)=>void}){
   const isMobile=!platform.desktop;
   const optionClass=()=>isMobile
-    ? `group flex-row items-center ${layoutSpace.cardGap} px-4 py-3 rounded-xl bg-secondary/70 active:bg-accent checked:bg-accent disabled:opacity-45 ${focusRingClass}`
-    : `group flex-row items-start ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-lg bg-muted/65 hover:bg-muted active:bg-accent checked:bg-accent disabled:opacity-45 ${focusRingClass}`;
+    ? `group flex-row items-center ${layoutSpace.cardGap} px-3 py-2 rounded-xl bg-secondary/70 active:bg-accent disabled:opacity-45 ${focusRingClass}`
+    : `group flex-row items-start ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-lg bg-muted/65 hover:bg-muted active:bg-accent disabled:opacity-45 ${focusRingClass}`;
   function optionText(opt:()=>string,idx:()=>number,checked:()=>boolean){
     const recommendation=()=>recommendationForOption(p.question(),idx());
     return <View class="flex-1 gap-1" style={{minWidth:0}}>
@@ -167,8 +161,7 @@ export function QuestionOptions(p:{compact?:boolean;question:()=>ChoiceQuestion;
           return <Radio checked={checked()} disabled={p.disabled()} accessibilityLabel={opt()}
             onChange={e=>{if(e.checked){hapticSelection();p.toggle(idx());}}}
             class={optionClass()}
-            activeStyle={p.disabled()?undefined:pressScale()}
-            style={{minHeight:mobileTouchSize()??controlMetrics.lg.minHeight,...pressTransition()}}>
+            style={{minHeight:isMobile?mobileControlMetrics.md.minHeight:controlMetrics.lg.minHeight,...pressTransition()}}>
             <View style={{height:isMobile?undefined:scaledLineHeight(typeScale.label),justifyContent:'center',flexShrink:0}}>
               <View class={isMobile?'w-[18px] h-[18px] rounded-full items-center justify-center':'w-4 h-4 rounded-full items-center justify-center'}
                 classList={{'border-primary':checked(),'border-muted-foreground':!checked()}}

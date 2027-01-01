@@ -1,6 +1,6 @@
 import {Animated,batch,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,Image,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {hasNonWorktreeWorkspace,shouldShowWorkspaceBadge,taskWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
-import {Action,EmptyState,Glyph,StatusDot,StatusHint,captionClass,codeFont,color,easeOutCurve,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,spring,statusToneColor,tabular,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
+import {Action,EmptyState,Glyph,StatusDot,StatusHint,captionClass,codeFont,color,easeOutCurve,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,motion,spring,statusToneColor,tabular,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
 import {auroraMotion} from '../../shared/ui/auroraMotion';
 import {CoordinatorAction} from './CoordinatorAction';
 import {
@@ -493,7 +493,7 @@ export function taskStage(task:TaskRow){
 }
 
 export function TaskStatusHint(p:{task:TaskRow;title:string;current?:boolean;detail?:boolean;muted?:boolean;execution?:boolean}){
-  const size=mobileTouchSize()??(p.execution?22:24);
+  const size=platform.desktop?(p.execution?22:24):mobileControlMetrics.sm.minHeight;
   const muted=computed(()=>!!p.muted || !p.task.enabled);
   const stage=()=>taskStage(p.task);
   if(!p.detail && !p.execution){
@@ -659,7 +659,7 @@ export function InspectorEmptyCard(p:{
       actionBusy={p.refreshing}/>
     <If when={planned().length>0}>
       <View class={mobileCard()?`${layoutSpace.rowPad} gap-2`:`rounded-lg bg-card ${layoutSpace.rowPad} gap-2`}
-        style={mobileCard()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
+        style={mobileCard()?mobileMinimalCardSurface({level:'inset'}):undefined}>
         <View class="flex-row items-center justify-between gap-2">
           <Text role="header" accessibilityLevel={3} class={`${typeClass.caption} font-medium text-foreground`}>计划任务</Text>
           <Text class={captionClass} style={tabular}>{planned().length+' 项'}</Text>
@@ -699,9 +699,9 @@ export function InspectorAttentionBanner(p:{
   const cardSurface=(tone:'danger'|'warning')=>{
     if(mobileSurface()){
       return tone==='danger'
-        ? mobileMinimalCardSurface({tone:'danger',radius:16})
+        ? mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})
         : {
-          ...mobileMinimalCardSurface({tone:'muted',radius:16}),
+          ...mobileMinimalCardSurface({level:'inset',radius:16}),
           backgroundColor:color.tintWarning,
           borderWidth:1,
           borderColor:color.tintWarningBorder

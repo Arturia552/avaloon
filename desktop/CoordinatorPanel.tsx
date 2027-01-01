@@ -11,7 +11,7 @@ import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skil
 import {
   Action,AgentStatus,AgentWelcome,AppInput,AppProgress,AppScroll,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,isMotionLifecycleActive,PillButton,
   StatusDot,Toolbar,type AgentState,type ControlSize,
-  captionClass,chatType,codeFont,color,controlMetrics,easeOutCurve,floatingBottomBackdropSurface,floatingBottomFadeTail,focusRingClass,formatDuration,formatMessageTime,hapticImpact,hapticNotify,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressTransition,
+  captionClass,chatType,codeFont,color,controlMetrics,easeOutCurve,floatingBottomBackdropSurface,floatingBottomFadeTail,focusRingClass,formatDuration,formatMessageTime,hapticImpact,hapticNotify,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,motion,pressTransition,
   radius,scaledLineHeight,softShadow,space,spring,syncLayoutHeight,tabular,textScale,tooltip,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
 import {Message,promoteCodeBlockToCanvas} from './WorkbenchUI';
@@ -257,19 +257,19 @@ function DiscussionActions(p:{repo:RepoStore;message:RepoMessage;start:boolean;c
               hint="填写修改意见" disabled={disabled()} onPress={r.focusComposer}/>
           </>
         }>
-          <Action size={r.mobile?'lg':'md'} shape="card" variant="primary" centered touch={r.mobile} fullWidth={p.compact}
+          <Action size="md" shape="card" variant="primary" centered touch={r.mobile} fullWidth={p.compact}
             label="生成执行计划"
             disabled={disabled()} busy={r.actionBusy('plan-discussion')}
             busyLabel="正在生成计划" onPress={()=>void r.planDiscussion(messageId)}/>
-          <Action size={r.mobile?'lg':'md'} variant="ghost" centered touch={r.mobile} fullWidth={p.compact} label="继续讨论"
+          <Action size="md" variant="ghost" centered touch={r.mobile} fullWidth={p.compact} label="继续讨论"
             hint="补充说明" disabled={disabled()} onPress={r.focusComposer}/>
         </If>
       }>
-        <Action size={r.mobile?'lg':'md'} shape="card" variant="primary" centered touch={r.mobile} fullWidth={p.compact}
+        <Action size="md" shape="card" variant="primary" centered touch={r.mobile} fullWidth={p.compact}
           label={status()==='confirmed'?'按计划开始开发':'确认摘要并开始开发'}
           disabled={disabled()} busy={r.actionBusy('start')}
           busyLabel="正在启动开发" onPress={()=>void r.confirmDiscussion(messageId,true)}/>
-        <Action size={r.mobile?'lg':'md'} variant="ghost" centered touch={r.mobile} fullWidth={p.compact} label="提出修改"
+        <Action size="md" variant="ghost" centered touch={r.mobile} fullWidth={p.compact} label="提出修改"
           hint="填写修改意见" disabled={disabled()} onPress={r.focusComposer}/>
       </If>
     </Toolbar>;
@@ -303,7 +303,7 @@ export function requirementStatusLabel(req:Requirement|null|undefined,currentDis
 export function taskRowButtonClass(mobile:boolean,compact:boolean):string{
   const layout=compact?'flex-col justify-center':'flex-row items-center gap-3';
   const hover=mobile?'':' hover:bg-muted/50';
-  return `flex-1 ${layout} rounded-lg selected:bg-accent active:bg-accent/60 ${focusRingClass}${hover}`;
+  return `flex-1 ${layout} rounded-lg active:bg-accent/60 ${focusRingClass}${hover}`;
 }
 
 function summarizeCoordinatorError(raw:string):{title:string;detail:string}{
@@ -865,7 +865,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const panelWidth=signal(0);
   const boardWidth=signal(0);
   const narrowTaskRow=computed(()=>r.mobile || boardWidth()<=540*textScale());
-  const taskRowHeight=()=>Math.ceil((narrowTaskRow()?56:48)*textScale());
+  const taskRowHeight=()=>Math.ceil((r.mobile?48:narrowTaskRow()?56:48)*textScale());
   const threadHeight=signal(0);
   const composerDockHeight=computed(()=>measuredComposerHeight() || ((r.mobile?104:124)+composerBottomInset()));
   const composerBreathingGap=space.md;
@@ -1130,7 +1130,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     const t=computed(()=>row().plan);
     const delivery=()=>t().delivery??'';
     return <View class={r.mobile?layoutSpace.rowPad:`${layoutSpace.rowPad} rounded-lg bg-sidebar/55 border border-border/60`}
-      style={r.mobile?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
+      style={r.mobile?mobileMinimalCardSurface({level:'inset'}):undefined}>
       <Text testID={'plan-task-delivery-'+t().key} class={captionClass}>{delivery()}</Text>
     </View>;
   }
@@ -1145,7 +1145,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     const open=()=>row().open;
     const preview=computed(()=>(t().delivery??'').trimStart().split(/[\r\n]/,1)[0]?.trimEnd());
     return <View class={r.mobile?'':'rounded-[10px] bg-card border border-border'}
-      style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({tone:'default',radius:16,shadow:false}):{})}}>
+      style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({level:'row'}):{})}}>
       <If when={!!preview()} else={
         <View class={`flex-row items-start ${layoutSpace.inlineGap} ${r.mobile?'':'rounded-[9px] '}${layoutSpace.rowPad}`} style={{minWidth:0}}>
           <Text class="shrink-0 text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16}}>
@@ -1164,7 +1164,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           accessibilityLabel={(open()?'收起':'展开')+'计划项 '+t().title}
           accessibilityHint={(open()?'收起':'展开')+'交付说明'}
           expanded={open()}
-          hitSlop={r.mobile?{top:2,bottom:2,left:4,right:4}:undefined}
           onPress={()=>togglePlanTask(t().key)}
           class={`flex-row items-start ${layoutSpace.inlineGap} ${r.mobile?'rounded-[16px]':'rounded-[9px]'} ${layoutSpace.rowPad} ${focusRingClass}`}
           classList={r.mobile
@@ -1173,7 +1172,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
               'bg-muted/50 hover:bg-muted/75 active:bg-muted':open(),
               'bg-transparent hover:bg-muted/50 active:bg-muted/75':!open()
             }}
-          style={{minWidth:0,...(r.mobile?{minHeight:mobileTouchSize()??44}:undefined),...pressTransition()}}>
+          style={{minWidth:0,...pressTransition()}}>
           <Text class="shrink-0 text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16}}>
             {(idx()+1)+'.'}
           </Text>
@@ -1302,7 +1301,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
               </If>
               <If when={!skipFullVerification()} else={
                 <View class={cardActionRow}>
-                  <CoordinatorAction repo={r} action="merge" variant="primary" size={r.mobile?'lg':'md'} fullWidth={p.compact()} centered touch={r.mobile}
+                  <CoordinatorAction repo={r} action="merge" variant="primary" size="md" fullWidth={p.compact()} centered touch={r.mobile}
                     label={platform.os==='android'?'免验证并合并':'跳过验证并合并'} disabled={mergeQuestionDisabled()}/>
                 </View>
               }>
@@ -1310,10 +1309,10 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
                   style={codeFont}
                   onChange={e=>commandDraft.set({key:commandKey(),text:e.value})}/>
                 <View class={cardActionRow}>
-                  <Action shape="card" variant="primary" size={r.mobile?'lg':'md'} fullWidth={p.compact()} centered touch={r.mobile} label="验证通过后合并"
+                  <Action shape="card" variant="primary" size="md" fullWidth={p.compact()} centered touch={r.mobile} label="验证通过后合并"
                     busy={r.actionBusy('test-and-merge')} busyLabel="正在验证并合并" disabled={r.busy() || mergeQuestionDisabled() || !testCommand().trim()}
                     onPress={()=>void r.sendCoordinator('test-and-merge',testCommand())}/>
-                  <SkipVerificationAndMerge repo={r} candidate={q().mergeCandidate} size={r.mobile?'lg':'md'} fullWidth={p.compact()} touch={r.mobile}
+                  <SkipVerificationAndMerge repo={r} candidate={q().mergeCandidate} size="md" fullWidth={p.compact()} touch={r.mobile}
                     label={platform.os==='android'?'免验证并合并':'跳过验证并合并'} disabled={mergeQuestionDisabled()}/>
                 </View>
               </If>
@@ -1323,7 +1322,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       </If>
       <If when={kind()==='plan'}>
         <View testID="repo-plan-card" class={r.mobile?layoutSpace.rowPad:`rounded-[10px] bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}
-          style={r.mobile?mobileMinimalCardSurface({tone:'muted',radius:16,shadow:false}):undefined}>
+          style={r.mobile?mobileMinimalCardSurface({level:'inset',radius:16}):undefined}>
           <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
             <Text class="text-foreground" style={{...chatType.role,minWidth:0}}>执行计划</Text>
             <Text class={`shrink-0 ${captionClass}`} style={tabular}>{planned().length+' 项任务'}</Text>
@@ -1333,7 +1332,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       <If when={kind()==='planActions'}>
         <If when={discussionPlan()} else={
           <View class={cardActionRow}>
-            <CoordinatorAction repo={r} action="start" size={r.mobile?'lg':'md'} centered={p.compact()} fullWidth={p.compact()} touch={r.mobile} label="按计划开始开发" variant="primary" disabled={req()?.state==='planning'}/>
+            <CoordinatorAction repo={r} action="start" size="md" centered={p.compact()} fullWidth={p.compact()} touch={r.mobile} label="按计划开始开发" variant="primary" disabled={req()?.state==='planning'}/>
           </View>
         }>
           <If when={lastMessage()}>{msg=><DiscussionActions repo={r} message={msg()} start compact={p.compact()}/>}</If>
@@ -1345,7 +1344,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             const parsed=()=>summarizeCoordinatorError(err());
             return <View style={{minWidth:0}}>
               <View accessibilityLiveRegion="polite" class={r.mobile?layoutSpace.cardPadMobile:`${layoutSpace.cardPad} rounded-[10px] bg-destructive/10`}
-                style={r.mobile?mobileMinimalCardSurface({tone:'danger',radius:16}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
+                style={r.mobile?mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
                 <View class="flex-row items-start gap-2" style={{minWidth:0}}>
                   <View class="shrink-0 mt-0.5"><AgentStatus state="error" size={16}/></View>
                   <Text class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
@@ -1387,7 +1386,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       const spare=height-threadPaddingTop()-fixed-76;
       const row=taskRowHeight();
       const content=Math.max(row*work().length,rowsHeight());
-      return Math.floor(Math.min(content,4*row,height*0.42,Math.max(row,spare)));
+      return Math.floor(Math.min(content,(r.mobile?5:4)*row,height*0.42,Math.max(row,spare)));
     });
     const expanded=computed(()=>boardOpen() && !keyboardOpen());
     const drag=linkedSignal<number|null>(()=>{void expanded();void keyboardOpen();void boardPhase();return null;});
@@ -1461,7 +1460,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         <Collapsible open={expanded() || drag()!==null} reveal={drag()===null && !keyboardOpen()} revealSpring={spring.fluid}
           onLayout={e=>bodyHeight.set(e.bounds.size.height)} content={
             <View ref={v=>{clip=v;}} class="overflow-hidden" style={{height:drag()??limit()}}>
-              <AppScroll testID="repo-task-list" keyboardShouldPersistTaps="handled" bounces={false} style={{height:limit(),flexShrink:0}}>
+              <AppScroll testID="repo-task-list" keyboardShouldPersistTaps="handled" bounces={false}
+                scrollbar={r.mobile?rowsHeight()>limit():undefined} style={{height:limit(),flexShrink:0}}>
                 <View onLayout={syncLayoutHeight(rowsHeight)} style={{paddingHorizontal:narrowTaskRow()?space.xs:space.sm}}>
                   <Each of={work()} key={task=>task.id}>
                     {task=><View style={{minWidth:0,minHeight:taskRowHeight()}}>
@@ -1489,15 +1489,15 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       }</If>;
     }
     const openDetail=()=>r.openInspector({kind:'tasks',task:t().id});
+    const targeted=()=>r.draftTask()?.id===t().id;
     const targetTask=()=>{
-      if(r.readOnly() || !t().enabled || r.draftTask()?.id===t().id)return;
+      if(r.readOnly() || !t().enabled || targeted())return;
       hapticImpact('light');
       r.selectDraftTask(t());
     };
     const followUpTask=()=>{
       if(r.readOnly() || !t().enabled)return;
-      hapticImpact('light');
-      r.selectDraftTask(t());
+      targetTask();
       if(!r.mobile)r.focusComposer();
     };
     const detailOpen=()=>{
@@ -1573,10 +1573,10 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         <View role="button" focusable accessibilityLabel={'查看任务 '+def().title} accessibilityHint={sleepSummary() || taskStage(t())}
           accessibilityState={{selected:detailOpen()}} onPress={openDetail} onLongPress={targetTask}
           class={taskRowButtonClass(r.mobile,narrowTaskRow())}
-          style={{minWidth:0,minHeight:mobileTouchSize()??(narrowTaskRow()?40:38)}}>
+          style={{minWidth:0,minHeight:narrowTaskRow()?40:38,...pressTransition()}}>
           <View class="flex-row items-center gap-2" classList={{'flex-1':!narrowTaskRow()}} style={{minWidth:0}}>
-            <Text class="text-foreground"
-              style={{...typeScale.label,fontWeight:active() || failed()?600:500,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{def().title}</Text>
+            <Text class={targeted()?'text-action-soft-foreground':'text-foreground'}
+              style={{...typeScale.label,fontWeight:active() || failed() || targeted() || detailOpen()?600:500,minWidth:0,flexShrink:1,numberOfLines:r.mobile?2:1,textOverflow:'ellipsis'}}>{def().title}</Text>
             <TaskWorkspaceBadge workspace={def().workspace} mixed={tasksHaveMixedWorkspace()} testID={'task-workspace-'+t().id}/>
           </View>
           <View class={narrowTaskRow()?'flex-row items-center gap-2':'flex-row items-center gap-3'}
@@ -1594,14 +1594,13 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         </View>
       </View>
       <If when={!r.readOnly() && !!t().enabled}>
-        <IconButton size={narrowTaskRow()?'lg':'md'} touch={r.mobile} icon="chat"
-          label="追问此任务"
-          hint={'追问此任务：'+def().title}
-          selected={r.draftTask()?.id===t().id}
+        <IconButton size={!r.mobile && narrowTaskRow()?'lg':'md'} touch={r.mobile} round={r.mobile} icon="chat"
+          label={'追问任务 '+def().title}
+          selected={targeted()}
           onPress={followUpTask}/>
       </If>
       <View class="items-center" style={{
-        minWidth:r.readOnly()?0:mobileTouchSize()??controlMetrics[narrowTaskRow()?'lg':'md'].iconSize,
+        minWidth:r.mobile || r.readOnly()?0:controlMetrics[narrowTaskRow()?'lg':'md'].iconSize,
         maxWidth:'100%',
         width:narrowTaskRow() && state()==='resume_failed'?'100%':undefined
       }}>
@@ -1836,7 +1835,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             onSending={handleSending}/>
         </View>
         <If when={!isMobileEmpty() && showScrollPill()}>
-          <View testID="thread-scroll-pill" class="absolute items-center justify-center" style={{left:0,right:0,bottom:composerDockHeight()+space.md,minHeight:mobileTouchSize(),zIndex:18,pointerEvents:'box-none'}}>
+          <View testID="thread-scroll-pill" class="absolute items-center justify-center" style={{left:0,right:0,bottom:composerDockHeight()+space.md,zIndex:18,pointerEvents:'box-none'}}>
             <View style={reduceMotion()?undefined:{opacity:pillOpacity,transform:[{translateY:pillLift},{scale:pillScale}]}}>
               <If when={unread()>0} else={
                 <IconButton round elevated size={r.mobile?'lg':'md'} touch={r.mobile} icon="down" tone="default"

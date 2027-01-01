@@ -1,7 +1,7 @@
 import {inputModality,safeAreaInsets,signal,Text,untracked,View,windowSize,type JSX,type ViewStyle} from 'nsh';
 import {HoverCard,type HoverCardProps,type Placement} from 'nsh/base';
 import {AppScroll} from './Primitives';
-import {chatType,focusRingClass,layoutSpace,mobileTouchSize,popupEdgeStyle,popupSurface,space,tabular,textScale,typeScale} from './tokens';
+import {chatType,focusRingClass,layoutSpace,popupEdgeStyle,popupSurface,space,tabular,textScale,typeScale} from './tokens';
 
 function edgeForPlacement(placement?:Placement):'top'|'bottom'|'left'|'right'{
   if(placement==='top')return 'bottom';
@@ -22,8 +22,6 @@ export interface StatusHintProps{
 export function StatusHint(p:StatusHintProps){
   const open=signal(false);
   const insets=safeAreaInsets();
-  const touch=mobileTouchSize();
-  const hitSlop=touch?signal<{top:number;bottom:number;left:number;right:number}|undefined>(undefined):undefined;
   const margin=space.md;
   const placement=():Placement=>p.placement??'top';
   const edgeStyle=()=>popupEdgeStyle(edgeForPlacement(placement()));
@@ -52,19 +50,6 @@ export function StatusHint(p:StatusHintProps){
       <View role="button" focusable class={'rounded-md '+focusRingClass}
         accessibilityLabel={p.label} accessibilityDescription={p.description}
         accessibilityValue={progressValue()} accessibilityState={{expanded:open(),hasPopup:true}}
-        hitSlop={hitSlop?.()} onLayout={touch && hitSlop?e=>{
-          const {width,height}=e.bounds.size;
-          if(width<=0 || height<=0){
-            if(untracked(hitSlop)!==undefined)hitSlop.set(undefined);
-            return;
-          }
-          const x=Math.min(12,Math.max(0,Math.ceil((touch-width)/2)));
-          const y=Math.min(12,Math.max(0,Math.ceil((touch-height)/2)));
-          const next=x>0 || y>0 ? {top:y,bottom:y,left:x,right:x} : undefined;
-          const prev=untracked(hitSlop);
-          if(prev===next || (prev && next && prev.top===next.top && prev.bottom===next.bottom && prev.left===next.left && prev.right===next.right))return;
-          hitSlop.set(next);
-        }:undefined}
         onKeyDown={e=>{
           if(!e.repeat && !e.isComposing && (e.key==='Enter' || e.key===' ')){
             keyboardFocused=true;

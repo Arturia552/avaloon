@@ -1,7 +1,7 @@
 import {effect,keymap,platform,Text,View,type InputRef} from 'nsh';
 import {Button} from 'nsh/base';
 import type {ChatSkill} from '../../shared/skills';
-import {AppInput,Glyph,color,focusRingClass,hapticImpact,mobileTouchSize,pressScale,pressTransition,skillBadgeSurface,space,tooltip,typeClass,typeScale,type InputProps,type TypeMetric} from '../../shared/ui';
+import {AppInput,Glyph,color,focusRingClass,hapticImpact,mobileControlMetrics,pressScale,pressTransition,skillBadgeSurface,space,tooltip,typeClass,typeScale,type InputProps,type TypeMetric} from '../../shared/ui';
 import {SkillStarIcon} from './SkillBadge';
 
 export type ParsedLeadingSkills={skills:ChatSkill[];prefix:string;body:string};
@@ -23,52 +23,57 @@ function formatPredictionPlaceholder(text?:string|null):string{
   return text.replace(/\s*\n+\s*/g,' ').trim();
 }
 
-/** Renders removable chips for leading `$skill` tokens parsed from composer text. */
+export function ComposerContextTag(p:{
+  kind:'task'|'skill';
+  label:string;
+  compact?:()=>boolean;
+  disabled?:boolean;
+  onRemove?:()=>void;
+}){
+  const isCompact=()=>!!p.compact?.() || !platform.desktop;
+  const touch=!platform.desktop;
+  const closeSize=()=>touch?mobileControlMetrics.sm.minHeight:isCompact()?20:18;
+  const closeSlop=()=>touch?undefined:isCompact()
+    ? {top:4,bottom:4,left:2,right:4}
+    : {top:3,bottom:3,left:2,right:2};
+  const task=()=>p.kind==='task';
+  const removeLabel=()=>(task()?'取消追问 ':'移除技能 ')+p.label;
+  return <View testID={task()?'composer-task-tag':undefined} class="flex-row items-center rounded-full"
+    style={{
+      ...skillBadgeSurface({variant:'composer'}),
+      maxWidth:'100%',minHeight:isCompact()?28:24,
+      paddingLeft:isCompact()?space.md:space.sm,
+      paddingRight:p.onRemove?space.xs:space.md,gap:space.xs
+    }}>
+    <If when={task()} else={<SkillStarIcon size={isCompact()?12:11}/>}>
+      <Glyph name="tree" size={isCompact()?14:12} tone="lead" animate={false}/>
+    </If>
+    <Text class="text-lead-ink" style={{
+      minWidth:0,flexShrink:1,...(isCompact()?typeScale.label:typeScale.caption),
+      fontWeight:500,numberOfLines:1,textOverflow:task()?'ellipsis-middle':'ellipsis'
+    }}>{p.label}</Text>
+    <If when={!!p.onRemove}>
+      <Button accessibilityLabel={removeLabel()} tooltip={tooltip(removeLabel())} disabled={p.disabled}
+        class={'items-center justify-center rounded-full hover:bg-lead-ink/15 active:bg-lead-ink/25 disabled:opacity-45 '+focusRingClass}
+        activeStyle={pressScale(true)}
+        style={{width:closeSize(),height:closeSize(),flexShrink:0,...pressTransition(true)}}
+        hitSlop={closeSlop()}
+        onPress={()=>{hapticImpact('light');p.onRemove?.();}}>
+        <Glyph name="close" size={isCompact()?11:10} tone="lead"/>
+      </Button>
+    </If>
+  </View>;
+}
+
 export function ComposerSkillTags(p:{
   skills:()=>ChatSkill[];
   compact?:()=>boolean;
   onRemove:(name:string)=>void;
 }){
-  const isCompact=()=>!!p.compact?.() || !platform.desktop;
-  const touch=mobileTouchSize();
-  const closeSize=()=>touch??(isCompact()?20:18);
-  const closeSlop=()=>touch?undefined:isCompact()
-    ? {top:4,bottom:4,left:2,right:4}
-    : {top:3,bottom:3,left:2,right:2};
   return <If when={p.skills().length>0}>
     <View testID="composer-skill-tags" class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
       <Each of={p.skills()} key={s=>s.name}>
-        {skill=><View class="flex-row items-center rounded-full"
-          style={{
-            ...skillBadgeSurface({variant:'composer'}),
-            maxWidth:'100%',
-            minHeight:isCompact()?28:24,
-            paddingLeft:isCompact()?space.md:space.sm,
-            paddingRight:space.xs,
-            gap:space.xs
-          }}>
-          <SkillStarIcon size={isCompact()?12:11}/>
-          <Text class="text-lead-ink"
-            style={{
-              minWidth:0,flexShrink:1,
-              ...(isCompact()?typeScale.label:typeScale.caption),
-              fontWeight:500,
-              numberOfLines:1,textOverflow:'ellipsis'
-            }}>
-            {skill().name}
-          </Text>
-          <Button accessibilityLabel={'移除技能 '+skill().name} tooltip={tooltip('移除 '+skill().name)}
-            class={'items-center justify-center rounded-full hover:bg-lead-ink/15 active:bg-lead-ink/25 '+focusRingClass}
-            activeStyle={pressScale(true)}
-            style={{width:closeSize(),height:closeSize(),flexShrink:0,...pressTransition(true)}}
-            hitSlop={closeSlop()}
-            onPress={()=>{
-              hapticImpact('light');
-              p.onRemove(skill().name);
-            }}>
-            <Glyph name="close" size={isCompact()?11:10} tone="lead"/>
-          </Button>
-        </View>}
+        {skill=><ComposerContextTag kind="skill" compact={p.compact} label={skill().name} onRemove={()=>p.onRemove(skill().name)}/>}
       </Each>
     </View>
   </If>;

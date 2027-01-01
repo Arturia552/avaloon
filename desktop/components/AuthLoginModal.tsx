@@ -856,7 +856,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
   }
 
   function mutedSubCardStyle(){
-    return isMobile()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined;
+    return isMobile()?mobileMinimalCardSurface({level:'inset'}):undefined;
   }
 
   function renderErrorCard(){
@@ -871,7 +871,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
               ? `${layoutSpace.rowPad} ${layoutSpace.inlineGap}`
               : `rounded-[10px] bg-destructive/10 ${layoutSpace.cardPadDesktop} ${layoutSpace.inlineGap}`}
             style={isMobile()
-              ? mobileMinimalCardSurface({tone:'danger',radius:14})
+              ? mobileMinimalCardSurface({level:'inset',tone:'danger'})
               : {borderRadius:radius.sheet,borderWidth:1,borderColor:color.tintDangerBorder}}>
             <View class={`flex-row items-start ${layoutSpace.inlineGap}`}>
               <View class="mt-1 shrink-0"><StatusDot tone="danger"/></View>

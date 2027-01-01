@@ -1,19 +1,18 @@
 import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,fontScale,keyboardFrame,keymap,lifecycle,linkedSignal,motions,Overlay,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type InputRef,type JSX,type Signal,type ViewRef} from 'nsh';
 import {Button} from 'nsh/base';
 import {draftAttachmentName} from '../../shared/chat';
-import {confirmAlert} from '../../shared/ui';
 import {
   applyPickedSkill,hasLeadingSkillMention,inferCaret,removeSkillMention,skillAtCaret,skillCatalogTtlMs,splitLeadingSkills,type ChatSkill,type SkillWorkflow
 } from '../../shared/skills';
 import {
-  Action,AppMenu,AppMenuItem,AppOverlay,AppScroll,Glyph,PrismComposerShell,Spinner,StatusHint,chatLayout,codeFont,color,controlMetrics,easeOutCurve,floatingComposerSurface,focusRingClass,hapticImpact,hapticNotify,hapticSelection,mobileControlMetrics,mobileGlassIslandSurface,mobileTouchSize,motion,pressScale,pressTransition,primaryTouchShadow,radius,space,spring,springLayout,tabular,textScale,tooltip,typeClass,typeScale,type TypeMetric
+  Action,AppMenu,AppMenuItem,AppOverlay,AppScroll,Glyph,IconButton,PrismComposerShell,Spinner,StatusHint,chatLayout,codeFont,color,confirmAlert,controlMetrics,easeOutCurve,floatingComposerSurface,focusRingClass,hapticImpact,hapticNotify,hapticSelection,mobileControlMetrics,mobileGlassIslandSurface,mobileTouchSize,motion,pressScale,pressTransition,primaryTouchShadow,radius,space,spring,springLayout,tabular,textScale,tooltip,typeClass,typeScale,type TypeMetric
 } from '../../shared/ui';
 import {SkillPicker} from '../SkillPicker';
 import {ComposerAttachments,ComposerUploadStatus} from './ComposerAttachments';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {ComposerSettingsBar,createComposerSettingsBarState} from './ComposerSettingsBar';
 import {NativeQueueTray} from './NativeQueueTray';
-import {ComposerSkillTags,SkillInput} from './SkillInput';
+import {ComposerContextTag,ComposerSkillTags,SkillInput} from './SkillInput';
 import type {SentDraft} from '../store/repo/drafts';
 import {createComposerPredictController} from '../store/composerPredictStore';
 import {parseCodeReferenceTarget} from '../store/diffReference';
@@ -236,11 +235,15 @@ export function RepoComposer(p:{
   const optionLabels=()=>selectedOptions().map(item=>item.label);
   const isCompactChip=()=>r.mobile || p.compact();
   const touchSize=mobileTouchSize()??44;
-  const chipCloseSize=()=>r.mobile?touchSize:isCompactChip()?22:18;
+  const chipCloseSize=()=>r.mobile?mobileControlMetrics.sm.minHeight:isCompactChip()?22:18;
   const chipCloseSlop=()=>r.mobile?undefined:isCompactChip()
     ? {top:4,bottom:4,left:2,right:4}
     : {top:3,bottom:3,left:2,right:2};
   const draftTask=()=>r.draftTask();
+  function removeTask(){
+    if(r.readOnly())return;
+    r.removeDraftTask();
+  }
   const hasDraft=computed(()=>!!r.draftValue().trim() || attachments().length>0 || codeRefs().length>0 || optionLabels().length>0);
   const nativeLive=computed(()=>{
     if(!r.requirement())return false;
@@ -311,9 +314,14 @@ export function RepoComposer(p:{
   });
   const mobileKeyboardOpen=computed(()=>r.mobile && keyboardFrame().height>0);
   const questionTarget=()=>selectedOptions().length?req()?.question?.targetTaskId:undefined;
+  const followUpTitle=computed(()=>{
+    const task=!questionTarget()?draftTask():undefined;
+    return task?.title || task?.id;
+  });
   const trayTarget=computed(()=>{
     const id=questionTarget();
-    if(!id || id===draftTask()?.id)return draftTask();
+    if(!id)return draftTask();
+    if(id===draftTask()?.id)return draftTask();
     const task=r.sessionTasksById().get(id);
     return {id,title:task?getTaskSpec(task).title:id};
   });
@@ -325,7 +333,7 @@ export function RepoComposer(p:{
     + parsedLeading().skills.length
   );
   const previewLimit=r.mobile?1:3;
-  const trayFoldable=computed(()=>mobileKeyboardOpen()?trayCount()>0:trayCount()>previewLimit+1);
+  const trayFoldable=computed(()=>mobileKeyboardOpen()?trayCount()>(followUpTitle()?1:0):trayCount()>previewLimit+1);
   const trayExpanded=linkedSignal(()=>{
     void r.draftKey();
     void mobileKeyboardOpen();
@@ -333,7 +341,7 @@ export function RepoComposer(p:{
     return false;
   });
   const trayCollapsed=()=>trayFoldable() && !trayExpanded();
-  const trayPreview=()=>trayCollapsed()?(mobileKeyboardOpen()?0:previewLimit):trayCount();
+  const trayPreview=()=>trayCollapsed()?(mobileKeyboardOpen() && !followUpTitle()?0:previewLimit):trayCount();
   const optionLimit=()=>Math.max(0,trayPreview()-(trayTarget()?1:0));
   const refLimit=()=>Math.max(0,optionLimit()-selectedOptions().length);
   const fileLimit=()=>Math.max(0,refLimit()-codeRefs().length);
@@ -394,15 +402,17 @@ export function RepoComposer(p:{
   const mobileSettingsBasis=computed(()=>{
     if(!r.mobile || !nativeDualSend() || stopAction())return 0;
     const scale=textScale();
-    return (settings.showAgent()?touchSize+space.gutter*scale:0)
-      +(settings.showExecutionOptions()?touchSize+(settings.executionOptionsSummary().active?space.lg*scale:0):0);
+    return (settings.showAgent()?mobileControlMetrics.md.minHeight+space.gutter*scale:0)
+      +(settings.showExecutionOptions()?mobileControlMetrics.md.minHeight+(settings.executionOptionsSummary().active?space.lg*scale:0):0);
   });
-  const mobilePlaceholder=()=>nativeLive()?'输入消息（默认排队）':inactive()?'输入消息或问题':'继续补充或调整';
+  const mobilePlaceholder=()=>followUpTitle()
+    ? nativeLive()?'追问此任务（默认排队）':'追问此任务'
+    : nativeLive()?'输入消息（默认排队）':inactive()?'输入消息或问题':'继续补充或调整';
 
   function TrayContext(){
     return <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
       <If when={targetTitle()}>
-        <Text class={`${typeClass.caption} flex-1 font-medium text-task-ink`}
+        <Text class={`${typeClass.caption} flex-1 font-medium text-action-soft-foreground`}
           style={{minWidth:4*typeScale.caption.fontSize*textScale(),numberOfLines:1,textOverflow:'ellipsis'}}>{targetTitle()}</Text>
       </If>
       <If when={trayCounts().length>0}>
@@ -732,7 +742,7 @@ export function RepoComposer(p:{
         r.bindComposer(el,pos=>{workflowSkill.set(null);dismissedSkillStart.set(null);focusAt(pos);},triggerInterruptShortcut);
         scheduleAutoFocus(untracked(()=>p.autoFocusRequest?.()??0),el);
       }}
-      accessibilityLabel="输入消息"
+      accessibilityLabel={followUpTitle()?'追问任务 '+followUpTitle():'输入消息'}
       placeholder={r.mobile
         ? mobilePlaceholder()
         : nativeLive()?'输入消息（Enter 排队，'+interruptShortcutLabel()+' 打断发送）':inactive()?'输入消息或问题':'继续补充或调整'}
@@ -812,14 +822,14 @@ export function RepoComposer(p:{
       }>
         <View testID="composer-native-send-controls" class="flex-row flex-wrap items-center justify-end shrink-0"
           style={{maxWidth:'100%',gap:r.mobile?space.xs:space.sm}}>
-          <Action variant="tonal" size={!r.mobile && p.compact()?'sm':'md'} shape="composer" centered touch={r.mobile}
+          <Action variant="tonal" size={r.mobile?'lg':p.compact()?'sm':'md'} shape="composer" centered touch={r.mobile}
             disabled={sendDisabled()}
             busy={interruptSending()} busyLabel="打断中"
             label="打断发送"
             hint={r.mobile?undefined:'打断回复并发送 ('+interruptShortcutLabel()+')'}
             onPress={()=>void sendMessage('interrupt')}/>
           <View style={reduceMotion()?undefined:{transform:[{scale:sendScale}]}}>
-            <Action variant="primary" size={!r.mobile && p.compact()?'sm':'md'} shape="composer" centered touch={r.mobile}
+            <Action variant="primary" size={r.mobile?'lg':p.compact()?'sm':'md'} shape="composer" centered touch={r.mobile}
               disabled={sendDisabled()}
               busy={queueSending()} busyLabel="入队中"
               label="排队"
@@ -829,7 +839,7 @@ export function RepoComposer(p:{
         </View>
       </If>
     }>
-      <Action variant="danger" centered touch={r.mobile} shape="composer"
+      <Action variant="danger" size={r.mobile?'lg':'md'} centered touch={r.mobile} shape="composer"
         icon="stop"
         label={stopAction()==='stop-analysis'?'停止分析':'停止会话'}
         disabled={controlsBusy() || composing()}
@@ -855,7 +865,7 @@ export function RepoComposer(p:{
         <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}
           style={{flexGrow:1,flexShrink:1,flexBasis:180,minWidth:0}}>{err()}</Text>
         <If when={recoveryLabel()}>{label=>
-          <Action variant="tonal" size={r.mobile?'lg':'sm'} touch={r.mobile} label={label()}
+          <Action variant="tonal" size="sm" touch={r.mobile} label={label()}
             disabled={controlsBusy() || composing() || (retryAvailable() && (sendDisabled() || pickerOpen()))}
             onPress={()=>void recoverMessage()}/>
         }</If>
@@ -874,7 +884,7 @@ export function RepoComposer(p:{
             alignSelf:'flex-start',
             maxWidth:'100%',
             minWidth:0,
-            minHeight:touchSize,
+            minHeight:mobileControlMetrics.md.minHeight,
             paddingLeft:space.xs,
             paddingRight:space.xs,
             gap:space.xs,
@@ -887,7 +897,7 @@ export function RepoComposer(p:{
             onPress={()=>{hapticImpact('light');acceptPrediction();}}
             class={'flex-row items-center gap-2 pl-2 pr-1 py-1 rounded-full active:bg-accent/70 '+focusRingClass}
             activeStyle={pressScale()}
-            style={{flexShrink:1,minWidth:touchSize,minHeight:touchSize,...pressTransition()}}>
+            style={{flexShrink:1,minWidth:0,minHeight:mobileControlMetrics.md.minHeight,...pressTransition()}}>
             <View accessible={false} style={{flexShrink:0}}>
               <Glyph name="skill" size={13} tone="lead"/>
             </View>
@@ -908,7 +918,7 @@ export function RepoComposer(p:{
             onPress={()=>{hapticSelection();dismissPrediction();}}
             class={'items-center justify-center rounded-full active:bg-accent '+focusRingClass}
             activeStyle={pressScale(true)}
-            style={{width:touchSize,height:touchSize,flexShrink:0,...pressTransition(true)}}>
+            style={{width:mobileControlMetrics.md.minHeight,height:mobileControlMetrics.md.minHeight,flexShrink:0,...pressTransition(true)}}>
             <Glyph name="close" size={12} tone="muted"/>
           </Button>
         </View>}
@@ -957,23 +967,9 @@ export function RepoComposer(p:{
                 class="flex-1" contentClass="flex-row flex-wrap items-center gap-1 p-1"
                 style={{maxHeight:trayMaxHeight(),minHeight:0,minWidth:0}} keyboardShouldPersistTaps="handled">
                 <If when={trayTarget()}>
-                  {task=><View testID="composer-task-tag" class="flex-row items-center gap-1 rounded-lg bg-task-avatar/85 pl-2 pr-1"
-                    style={{maxWidth:'100%',minHeight:isCompactChip()?28:24}}>
-                    <View style={{flexShrink:0}}><Glyph name="tree" size={13} tone="muted"/></View>
-                    <Text class={`${typeClass.caption} font-medium text-task-ink`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{questionTarget()?'回复 '+task().title:task().title}</Text>
-                    <If when={!questionTarget()}>
-                      <Button accessibilityLabel={'移除任务 '+task().title}
-                        tooltip={tooltip('移除任务 '+task().title)}
-                        disabled={r.readOnly()}
-                        hitSlop={chipCloseSlop()}
-                        onPress={()=>{if(!r.readOnly()){hapticImpact('light');r.removeDraftTask();}}}
-                        class={'items-center justify-center rounded-full hover:bg-task-ink/15 active:bg-task-ink/25 disabled:opacity-45 '+focusRingClass}
-                        activeStyle={pressScale(true)}
-                        style={{width:chipCloseSize(),height:chipCloseSize(),flexShrink:0,...pressTransition(true)}}>
-                        <Glyph name="close" size={isCompactChip()?11:10} tone="muted"/>
-                      </Button>
-                    </If>
-                  </View>}
+                  {task=><ComposerContextTag kind="task" compact={p.compact} disabled={r.readOnly()}
+                    label={(questionTarget()?'回复 ':'')+(task().title || task().id)}
+                    onRemove={questionTarget()?undefined:removeTask}/>}
                 </If>
                 <If when={optionLimit()>0 && selectedOptions().length>0}>
                   <View testID="repo-composer-choice-row" class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
@@ -1011,7 +1007,7 @@ export function RepoComposer(p:{
                       </View>}
                     </Each>
                     <If when={!!p.onClearOptions && selectedOptions().length>1 && optionLimit()>=selectedOptions().length}>
-                      <Action variant="ghost" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile} shape="composer"
+                      <Action variant="ghost" size="sm" compact={!r.mobile} centered touch={r.mobile} shape="composer"
                         label="清空选项" disabled={r.busy()} onPress={p.onClearOptions}/>
                     </If>
                   </View>
@@ -1055,8 +1051,7 @@ export function RepoComposer(p:{
                               }
                             }}
                             class={'px-1 py-1 rounded hover:bg-hit active:bg-hit '+focusRingClass}
-                            activeStyle={pressScale()}
-                            style={{flexShrink:1,minWidth:r.mobile?touchSize:0,minHeight:r.mobile?touchSize:undefined,justifyContent:'center',...pressTransition()}}>
+                            style={{flexShrink:1,minWidth:0,minHeight:r.mobile?mobileControlMetrics.sm.minHeight:undefined,justifyContent:'center',...pressTransition()}}>
                             <Text class="text-link font-medium" style={{...codeFont,...typeScale.caption,numberOfLines:1,textOverflow:'ellipsis'}}>
                               {item().label}
                             </Text>
@@ -1088,9 +1083,8 @@ export function RepoComposer(p:{
                 accessibilityLabel={(trayCollapsed()?'展开已附内容，':'收起已附内容，')+traySummary()}
                 onPress={()=>{hapticSelection();springLayout('fluid');trayExpanded.set(!trayExpanded());}}
                 class={'flex-row shrink-0 items-center gap-1 px-2 py-1 rounded-lg hover:bg-muted active:bg-accent '+focusRingClass}
-                classList={{'w-full bg-secondary/85':!trayPreview()}}
-                activeStyle={pressScale()}
-                style={{minHeight:r.mobile?touchSize:controlMetrics.sm.minHeight,maxWidth:'100%',...pressTransition()}}>
+                classList={{'w-full':!trayPreview()}}
+                style={{minHeight:r.mobile?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight,maxWidth:'100%',...pressTransition()}}>
                 <If when={!trayPreview()}>
                   <View class="flex-1" style={{minWidth:0}}><TrayContext/></View>
                 </If>
@@ -1135,8 +1129,8 @@ export function RepoComposer(p:{
             <SendControls/>
           </View>
         </>}>
-          <View focusable={false} onPress={()=>{if(!editing())composerInput?.focus();}}
-            style={{paddingHorizontal:space.xs,paddingVertical:space.sm,minHeight:touchSize,justifyContent:'center'}}>
+          <View class="justify-center" focusable={false} onPress={()=>{if(!editing())composerInput?.focus();}}
+            style={{minWidth:0,paddingHorizontal:space.xs,paddingVertical:trayCount()?0:space.sm,minHeight:trayCount()?undefined:touchSize}}>
             <Input/>
           </View>
           <View class="flex-row flex-wrap items-center" style={{rowGap:space.xs}}>

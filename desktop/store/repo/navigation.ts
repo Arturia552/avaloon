@@ -436,6 +436,21 @@ export function createNavigationController(deps:NavigationDeps){
     await selectRequirement(root,'');
   }
 
+  async function openUnloadedSidebarRepo(root:string,create:boolean,current:()=>boolean){
+    const visit=navigation;
+    const gen=getConnectionGen();
+    await deps.loadRepoMeta(root);
+    if(isClosed() || visit!==navigation || gen!==getConnectionGen() || !current() || !repos().includes(root))return false;
+    const snapshot=snapshots()[root];
+    if(!snapshot)return false;
+    if(!create && snapshot.requirements.length){
+      expandedRepos.set({...expandedRepos(),[root]:true});
+      return false;
+    }
+    await activateRequirement(root,'',false);
+    return true;
+  }
+
   function openWorkspaces(root:string){
     workspacesError.set('');
     workspacesRepo.set(root);
@@ -633,6 +648,7 @@ export function createNavigationController(deps:NavigationDeps){
     activateRequirement,
     openNotification,
     startNewRequirement,
+    openUnloadedSidebarRepo,
     openInspector,
     closeInspector,
     openWideDiff,

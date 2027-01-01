@@ -3,7 +3,7 @@ import {Button} from 'nsh/base';
 import {MobileNative} from 'avaloon-mobile-native';
 import type {LanDiscoveredPeer} from '../shared/remote-protocol';
 import {
-  Action,AppInput,AppScroll,Collapsible,EmptyState,Spinner,StatusDot,StatusHint,captionClass,codeFont,createDelayedReveal,focusRingClass,hapticImpact,headingClass,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,pairingCodeType,pressScale,pressTransition,space,spring,tabular,textScale,typeClass
+  Action,AppInput,AppScroll,Collapsible,EmptyState,Spinner,StatusDot,StatusHint,captionClass,codeFont,createDelayedReveal,focusRingClass,hapticImpact,headingClass,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,mobileTouchSize,motion,pairingCodeType,pressScale,pressTransition,space,spring,tabular,textScale,typeClass
 } from '../shared/ui';
 import {MobileActivity} from './MobileActivity';
 import {parsePairingToken} from './pairing';
@@ -296,7 +296,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
         <Text class={`${captionClass} text-center`}>两端六位数字一致后，在 PC 上授权。</Text>
         <StatusHint label="等待 PC 授权" description="数字不一致时，请拒绝授权并重新配对。"
           style={{alignSelf:'center'}} trigger={
-            <View class={`flex-row items-center justify-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileTouchSize()??44}}>
+            <View class={`flex-row items-center justify-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileControlMetrics.sm.minHeight}}>
               <StatusDot tone="warning" activity="waiting" intensity="strong"/>
               <Text accessibilityLiveRegion="polite" class={captionClass}>等待 PC 授权</Text>
             </View>

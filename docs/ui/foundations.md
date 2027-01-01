@@ -89,6 +89,7 @@
 | `layoutSpace.sectionGapMobile` | `gap-4` | 16 | 手机分区间垂直间距 |
 | `layoutSpace.sectionGap` | 桌面 `gap-3` / 手机 `gap-4` | 12 / 16 | 按 `platform.desktop` 自动切换的分区间距 |
 | `layoutSpace.rowPad` | `px-3 py-2` | 12 / 8 | 列表行、设备行与设置项内边距 |
+| `layoutSpace.compactRowPad` | `px-2 py-1` | 8 / 4 | 操作记录、文件行和折叠标题内边距。阅读正文和卡片外层保留各自的分区留白 |
 | `layoutSpace.sheetPad` | `px-4 pb-4` | 16 / 16 | 手机底部抽屉与弹层内容区内边距 |
 | `layoutSpace.inlineGap` | `gap-2` | 8 | 行内图标、标签与相邻按钮间距 |
 | `layoutSpace.tightGap` | `gap-1` | 4 | 标题与说明文案、紧邻徽章的紧凑间距 |
@@ -99,7 +100,8 @@
 | --- | --- | --- |
 | 桌面分组卡 | `rounded-[10px] border border-border bg-card` + `layoutSpace.cardPadDesktop` + `layoutSpace.cardGap` | 普通分组靠细边和留白。候选等重点卡片可加 `boxShadow:softShadow()` |
 | 桌面卡内次级区 | `rounded-lg bg-sidebar/55 border border-border/70` + `layoutSpace.rowPad` | 命令、证据和辅助配置退后一层。并列行优先用间隔或分隔线 |
-| 手机内容卡 | `style={mobileMinimalCardSurface()}` 配 `layoutSpace.cardPadMobile` | 默认 20 圆角和轻投影，浅色无描边，深色或 `shadow:false` 时补细边。内嵌块可传 `{tone:'muted',radius:14}` |
+| 手机独立卡片 | `mobileMinimalCardSurface()` 配 `layoutSpace.cardPadMobile` | 默认 20 圆角和轻投影，适用于候选交付等独立内容 |
+| 手机列表和内嵌内容 | `mobileMinimalCardSurface({level:'row'})` 或 `{level:'inset'}` | 重复行默认 16 圆角，内嵌块默认 14 圆角和次级底色。两者默认无投影。危险提示单独传 `tone:'danger'`，不改变所在层级 |
 | 局部错误 | 桌面 `bg-destructive/10` 配 `borderWidth:1`、`borderColor:color.tintDangerBorder`，手机 `mobileMinimalCardSurface({tone:'danger'})` | 保留错误说明和恢复入口，限制着色范围 |
 | 菜单与浮层 | `menuSurface(minWidth)`、`popupSurface()`、`elevatedShadow()` | 优先让共享组件提供。桌面弹出面为 `popover` 配细边，手机菜单用 `paper` 和顶部 24 圆角 |
 | 模态层 | `AppDialog` 内置 `dialogSurface()` 和 `dialogShadow()` | 桌面 `surface-subtle`、细边、内高光与 `dialog-scrim`，手机 `paper` 与 `scrim` |

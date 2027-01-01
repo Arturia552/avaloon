@@ -1,8 +1,8 @@
 import {Animated,cleanup,computed,createAnimatedValue,effect,linkedSignal,List,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type Signal} from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  AgentStatus,captionClass,chatType,codeFont,focusRingClass,Glyph,hapticImpact,isMotionActive,isMotionLifecycleActive,mobileTouchSize,motion,
-  pressScale,pressTransition,scaledLineHeight,space,springLayout,tabular,typeScale
+  AgentStatus,captionClass,chatType,codeFont,focusRingClass,Glyph,hapticImpact,isMotionActive,isMotionLifecycleActive,motion,
+  pressTransition,scaledLineHeight,space,springLayout,tabular,typeScale
 } from '../../shared/ui';
 import type {AnalysisStep} from '../store/repoTypes';
 import {groupAnalysisSteps,type AnalysisDetail,type AnalysisGroup} from './coordinatorThinkingModel';
@@ -15,14 +15,7 @@ const markerSize=13;
 const connectorGap=Math.ceil(markerSize/2);
 const connector={position:'absolute',left:(markerSize-1)/2,width:1,pointerEvents:'none'} as const;
 const stepType={fontSize:typeScale.label.fontSize,lineHeight:typeScale.label.lineHeight};
-const rowEstimate=()=>Math.max(mobile?40:0,scaledLineHeight(stepType)+space.sm);
-
-function rowHitSlop(){
-  const target=mobileTouchSize();
-  if(!target)return;
-  const extra=Math.ceil((target-rowEstimate())/2);
-  return extra>0?{top:extra,bottom:extra}:undefined;
-}
+const rowEstimate=()=>Math.max(mobile?28:0,scaledLineHeight(stepType)+space.sm);
 
 function LiveSummary(p:{id:string;text:string}){
   type SummaryTransition={outgoing:string;seq:number};
@@ -189,10 +182,10 @@ export function CoordinatorThinking(p:{
       <If when={mobile && !nested() && (item().key!==groups().at(-1)?.key || (multiple() && row().expanded))}>
         <View accessible={false} class="bg-border" style={{...connector,top:rowEstimate()/2+connectorGap,bottom:0}}/>
       </If>
-      <Button testID={id()} class={toggleClass} expanded={row().expanded} hitSlop={rowHitSlop()}
+      <Button testID={id()} class={toggleClass} expanded={row().expanded}
         accessibilityLabel={item().summary}
         accessibilityHint={(row().expanded?'收起':'展开')+(multiple()?'操作列表':'操作详情')}
-        onPress={()=>toggle(item())} activeStyle={pressScale()}
+        onPress={()=>toggle(item())}
         style={{minWidth:0,...(mobile?{height:rowEstimate()}:{paddingVertical:space.xs}),...pressTransition()}}>
         <ThinkingMark running={item().running} error={item().error} nested={nested()}/>
         <Text class={'flex-1 '+(item().error?'text-destructive':highlighted()?'text-foreground':'text-muted-foreground')}
@@ -241,8 +234,8 @@ export function CoordinatorThinking(p:{
     <Button testID={p.id+'-toggle'} class={toggleClass} disabled={!stepCount()} expanded={open()}
       accessibilityLabel={['协调员',title(),summary(),p.duration,stepCount()?count():''].filter(Boolean).join(' ')}
       accessibilityHint={stepCount()?(open()?'收起思考过程':'展开思考过程'):undefined}
-      onPress={()=>toggle()} activeStyle={pressScale()}
-      style={{minWidth:0,minHeight:mobileTouchSize(),paddingVertical:space.xs,...pressTransition()}}>
+      onPress={()=>toggle()}
+      style={{minWidth:0,paddingVertical:space.xs,...pressTransition()}}>
       <If when={p.live} else={
         <If when={p.interrupted} else={<Glyph name="skill" size={markerSize} tone="muted"/>}>
           <Glyph name="stop" size={11} tone="warning"/>

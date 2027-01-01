@@ -44,6 +44,7 @@ export const layoutSpace={
   sectionGapMobile:'gap-4',
   sectionGap:platform.desktop?'gap-3':'gap-4',
   rowPad:'px-3 py-2',
+  compactRowPad:'px-2 py-1',
   sheetPad:'px-4 pb-4',
   inlineGap:'gap-2',
   tightGap:'gap-1'
@@ -55,7 +56,7 @@ export const chatLayout={toolbar:52,inspectorHeader:44,column:780,gutter:space.g
 export const fontScalePercent=()=>Math.round(fontScale()*100);
 // Reserve extra layout space for large text without shrinking touch targets.
 export const textScale=()=>Math.max(1,fontScale());
-/** Platform minimum touch target size on mobile, or undefined on desktop. */
+/** Height of large mobile controls, or undefined on desktop. */
 export const mobileTouchSize=()=>platform.desktop?undefined:platform.os==='android'?48:44;
 /** Corner radius tokens in points. */
 export const radius={sm:6,md:8,control:7,sheet:10,popup:12,dialog:14,composer:18,composerPill:24,composerInner:12,bubble:16} as const;
@@ -77,8 +78,8 @@ export const controlMetrics:Record<ControlSize,ButtonMetric>={
 
 /** Mobile button sizing metrics by control size. */
 export const mobileControlMetrics:Record<ControlSize,ButtonMetric>={
-  sm:{minHeight:28,get iconSize(){return mobileTouchSize()??44;},glyphSize:15,fontSize:12,lineHeight:16,padX:10,padY:4,radius:radius.control},
-  md:{minHeight:36,get iconSize(){return mobileTouchSize()??44;},glyphSize:16,fontSize:13,lineHeight:18,padX:12,padY:6,radius:radius.md},
+  sm:{minHeight:28,iconSize:28,glyphSize:15,fontSize:12,lineHeight:16,padX:10,padY:4,radius:radius.control},
+  md:{minHeight:36,iconSize:36,glyphSize:16,fontSize:13,lineHeight:18,padX:12,padY:6,radius:radius.md},
   lg:{get minHeight(){return mobileTouchSize()??44;},get iconSize(){return mobileTouchSize()??44;},glyphSize:18,fontSize:15,lineHeight:22,padX:16,padY:10,radius:radius.sheet}
 };
 
@@ -391,8 +392,8 @@ export const textAction={
   fontWeight:500,selectedWeight:600,
   ink:{link:'link',neutral:'muted-foreground',selected:'foreground',danger:'destructive',disabled:'muted-foreground'},
   linkHover:'group-hover:text-link-hover',
-  linkSurface:'hover:bg-hit/75 active:bg-hit selected:bg-hit',
-  neutralSurface:'hover:bg-accent active:bg-accent selected:bg-card'
+  linkSurface:'hover:bg-hit/75 active:bg-hit',
+  neutralSurface:'hover:bg-accent active:bg-accent'
 } as const;
 /** Card sheet container utility classes. */
 export const sheetClass=`bg-card rounded-[10px] ${layoutSpace.cardPadMobile}`;
@@ -815,10 +816,11 @@ export function mobileGlassTabIndicatorSurface():ViewStyle{
 }
 
 /** Clean minimal floating card surface for mobile sheets and panels. */
-export function mobileMinimalCardSurface(options?:{tone?:MobileMinimalCardTone;radius?:number;shadow?:boolean}):ViewStyle{
-  const tone=options?.tone??'default';
-  const borderRadius=options?.radius??20;
-  const shadow=options?.shadow!==false;
+export function mobileMinimalCardSurface(options?:{level?:'card'|'row'|'inset';tone?:MobileMinimalCardTone;radius?:number;shadow?:boolean}):ViewStyle{
+  const level=options?.level??'card';
+  const tone=options?.tone??(level==='inset'?'muted':'default');
+  const borderRadius=options?.radius??(level==='card'?20:level==='row'?16:14);
+  const shadow=options?.shadow??(level==='card');
   const dark=colorScheme()==='dark';
   if(tone==='danger'){
     return {

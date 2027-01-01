@@ -37,7 +37,7 @@ export function CoordinatorAction(p:{repo:RepoStore;action:keyof typeof waits;ta
     void p.repo.sendCoordinator(p.action,'',p.task?.id);
   };
   return <If when={p.iconOnly?p.icon:undefined} else={
-    <Action size={p.size??(chip()?'sm':'md')} shape={chip()?'default':'card'} label={p.label} hint={p.hint} variant={p.variant} icon={p.icon} leadingIcon={p.leadingIcon}
+    <Action size={p.size??(chip()?'sm':'md')} shape={p.variant==='secondary' || p.variant==='primary'?'card':'default'} label={p.label} hint={p.hint} variant={p.variant} icon={p.icon} leadingIcon={p.leadingIcon}
       centered={p.centered} touch={p.touch??p.repo.mobile} compact={p.compact} fullWidth={p.fullWidth}
       disabled={isDisabled()} busy={isBusy()} busyLabel={busyLabel()}
       onPress={run}/>
@@ -59,7 +59,7 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
   const recover=()=>p.task.state==='resume_failed';
   const inlineChip=()=>!!p.inlineCompact && !p.detail && !recover();
   const inlineRecover=()=>!!p.inlineCompact && !p.detail && recover();
-  const size=()=>p.detail?(p.touch?'lg':'md'):(p.touch?'md':'sm');
+  const size=()=>p.detail || p.touch?'md':'sm';
   const workspace=computed(()=>getTaskSpec(p.task).workspace);
   const redoLabel=()=>workspace()==='direct'?'新建执行会话重做':workspace()==='readonly'?'在当前目录只读重做':'新建工作区重做';
   const followUp=()=>{
@@ -83,7 +83,7 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
         </If>
         <If when={stop()}>
           <CoordinatorAction repo={r} action="stop-task" task={p.task} variant="danger"
-            iconOnly={!p.detail} icon={p.detail?undefined:'stop'} size={p.detail?size():p.inlineCompact?'lg':'md'}
+            iconOnly={!p.detail} icon={p.detail?undefined:'stop'} size={!p.detail && p.inlineCompact && !p.touch?'lg':'md'}
             centered touch={p.touch} fullWidth={p.detail && p.touch} label="停止此任务"/>
         </If>
         <If when={retry() || recover()}>
@@ -149,10 +149,10 @@ function TaskActionFeedback(p:{repo:RepoStore;task:TaskRow}){
       </Text>
       <Text class={`${typeClass.caption} text-muted-foreground`}>请核对任务状态后重试。</Text>
       <View class={cardActionRow}>
-        <Action variant="secondary" size={r.mobile?'lg':'sm'} centered touch={r.mobile} label="刷新任务状态"
+        <Action variant="secondary" size={r.mobile?'md':'sm'} centered touch={r.mobile} label="刷新任务状态"
           disabled={r.disconnected()} busy={refreshing()} busyLabel="正在刷新" onPress={()=>void refresh()}/>
         <If when={summary()!==message()}>
-          <Action variant="subtle" size={r.mobile?'lg':'sm'} centered touch={r.mobile} expanded={expanded()}
+          <Action variant="subtle" size="sm" centered touch={r.mobile} expanded={expanded()}
             label={expanded()?'收起错误原文':'查看错误原文'} onPress={()=>expanded.set(!expanded())}/>
         </If>
       </View>
@@ -196,12 +196,12 @@ export function CandidateActions(p:{
   return <If when={p.commitWorkspace} else={
     <If when={lead()}>{item=>
       <CoordinatorAction repo={r} action={item().action} label={item().label}
-        disabled={item().disabled} size={r.mobile?'lg':'md'} centered
+        disabled={item().disabled} size="md" centered
         variant={item().action==='merge' && demoteMerge()?'secondary':'primary'}/>
     }</If>
   }>
     <Action testID={p.expanded?'candidate-commit-workspace':'candidate-collapsed-commit-workspace'}
-      variant="primary" shape="card" size={r.mobile?'lg':'md'} touch={r.mobile} centered
+      variant="primary" shape="card" size="md" touch={r.mobile} centered
       leadingIcon="check" label="提交本地改动" disabled={r.busy()}
       busy={r.actionBusy('commit-workspace')} busyLabel="正在提交改动"
       onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:true})}/>
@@ -276,7 +276,7 @@ export function getRestartSleepingRecoveryState(
 function restartSleepingCardSurface(mobileGlass?:boolean){
   if(mobileGlass || !platform.desktop){
     return {
-      ...mobileMinimalCardSurface({tone:'muted',radius:16}),
+      ...mobileMinimalCardSurface({level:'inset',radius:16}),
       backgroundColor:color.tintWarning,
       borderWidth:1,
       borderColor:color.tintWarningBorder

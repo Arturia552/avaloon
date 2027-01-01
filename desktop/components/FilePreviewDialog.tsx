@@ -236,7 +236,7 @@ function FilePreviewContent(p:{
           class={`${platform.desktop?`rounded-[10px] bg-destructive/10 ${layoutSpace.cardPadDesktop}`:layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}
           style={platform.desktop
             ? {borderWidth:1,borderColor:color.tintDangerBorder}
-            : mobileMinimalCardSurface({tone:'danger',radius:16})}>
+            : mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})}>
           <View class={`flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
             <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone="danger"/></View>
             <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>

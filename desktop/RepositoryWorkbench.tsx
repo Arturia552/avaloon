@@ -663,7 +663,7 @@ export function RepositoryWorkbench(p:{
     const a11yLabel=()=>item.detail?`${item.label}，${item.detail}`:item.label;
     return <Button disabled={item.disabled} accessibilityLabel={a11yLabel()} accessibilityHint={item.hint}
       class={`flex-row items-center ${layoutSpace.cardGap} ${layoutSpace.rowPad} hover:bg-muted active:bg-muted/80 disabled:opacity-45 ${focusRingClass}`}
-      style={{minHeight:mobileIslandSize(),borderRadius:itemRadius(),...pressTransition()}} activeStyle={pressScale()}
+      style={{minHeight:mobileIslandSize(),borderRadius:itemRadius(),...pressTransition()}} activeStyle={{opacity:0.78}}
       onPress={()=>{hapticSelection();batch(()=>{moreOpen.set(false);item.onPress();});}}>
       <View style={{flexShrink:0}}><Glyph name={item.icon} size={18}/></View>
       <Text class="text-foreground" style={{...typeScale.heading,fontWeight:500,minWidth:0,flexShrink:1}}>{item.label}</Text>
@@ -686,7 +686,7 @@ export function RepositoryWorkbench(p:{
     }}
       placement="bottom" align="end" offset={space.xs} margin={margin} surface="glass" width={width()} padding={0}
       popupStyle={{borderRadius:mobileIslandSize()/2,transformOrigin:'100% 0%'}}
-      trigger={<Action variant="ghost" size="lg" centered touch icon="more" label="更多" expanded={showMore() && moreOpen()}
+      trigger={<Action variant="ghost" size="lg" centered touch icon="more" label="更多" hasPopup expanded={showMore() && moreOpen()}
         dot={mobileMoreDot()} dotTestID="mobile-header-more-dot"/>}>
       <AppScroll style={{minHeight:0,maxHeight:maxHeight(),flexShrink:1}}>
         <View testID="mobile-more-menu" class="p-2">
@@ -900,7 +900,7 @@ export function RepositoryWorkbench(p:{
     const renderStatusNotice=()=><View accessibilityLiveRegion="polite"
       class={`${layoutSpace.rowPad} ${layoutSpace.inlineGap}`}
       style={r.mobile
-        ? mobileMinimalCardSurface({tone:'danger',radius:16})
+        ? mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})
         : {borderRadius:radius.sheet,backgroundColor:color.tintDanger,borderWidth:1,borderColor:color.tintDangerBorder,boxShadow:softShadow()}}>
       <View class="flex-row items-center justify-between gap-2">
         <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
@@ -1127,7 +1127,6 @@ export function RepositoryWorkbench(p:{
                         tooltip={tooltip('管理 Git 分支 '+branchContext())}
                         onPress={()=>{hapticSelection();r.openGitInspector({section:'branches'});}}
                         class={'flex-row items-center gap-1 px-1 rounded-md hover:bg-muted/70 active:bg-muted '+focusRingClass}
-                        activeStyle={pressScale()}
                         style={{flexShrink:1,minWidth:0,minHeight:20,...pressTransition()}}>
                         <Glyph name="branch" size={12} tone="muted"/>
                         <If when={r.isRemotePeer}>
@@ -1151,7 +1150,6 @@ export function RepositoryWorkbench(p:{
                           tooltip={tooltip('查看本地改动')}
                           onPress={()=>{hapticSelection();r.openGitInspector({section:'changes'});}}
                           class={'flex-row items-center px-1 rounded-md hover:bg-muted/70 active:bg-muted '+focusRingClass}
-                          activeStyle={pressScale()}
                           style={{flexShrink:0,minHeight:20,...pressTransition()}}>
                           <Text class={captionClass} style={{...tabular,numberOfLines:1}}>
                             {localChangeCount()+' 项改动'}

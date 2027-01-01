@@ -1,6 +1,6 @@
-import {Animated,createAnimatedValue,effect,Image,reduceMotion,Text,View,type CompositeAnimation} from 'nsh';
+import {Animated,createAnimatedValue,effect,Image,platform,reduceMotion,Text,View,type CompositeAnimation} from 'nsh';
 import {Button} from 'nsh/base';
-import {Action,AppProgress,Glyph,controlMetrics,focusRingClass,hapticImpact,layoutSpace,mobileTouchSize,motion,pressScale,pressTransition,radius,softShadow,space,spring,tabular,tooltip,typeClass} from '../../shared/ui';
+import {Action,AppProgress,Glyph,controlMetrics,focusRingClass,hapticImpact,layoutSpace,mobileControlMetrics,motion,pressScale,pressTransition,radius,softShadow,space,spring,tabular,tooltip,typeClass} from '../../shared/ui';
 import {
   buildDraftAttachmentViewModel,buildDraftPreviewRequest,
   type OpenPreviewFn
@@ -43,8 +43,8 @@ export function ComposerAttachments(p:{
     if(req)p.onPreview(req.images,req.initialIndex);
   }
   const thumbSize=()=>p.compact()?68:60;
-  const touch=mobileTouchSize();
-  const badgeSize=()=>touch??(p.compact()?22:20);
+  const touch=!platform.desktop;
+  const badgeSize=()=>touch?mobileControlMetrics.sm.minHeight:p.compact()?22:20;
   const badgeInset=()=>p.compact()?space.sm:space.xs;
   const touchSlop=()=>touch?undefined:p.compact()
     ? {top:4,bottom:4,left:2,right:4}
@@ -83,7 +83,7 @@ export function ComposerAttachments(p:{
               <View class="flex-row items-center gap-1 bg-secondary"
                 style={{
                   maxWidth:'100%',
-                  minHeight:touch??(p.compact()?28:controlMetrics.sm.minHeight),
+                  minHeight:touch?mobileControlMetrics.sm.minHeight:p.compact()?28:controlMetrics.sm.minHeight,
                   paddingLeft:space.sm,paddingRight:space.xs,
                   borderRadius:radius.composerInner,
                   ...chipMotion()
@@ -107,7 +107,7 @@ export function ComposerAttachments(p:{
                 class="flex-row items-center gap-1 bg-secondary border border-border/70"
                 style={{
                   maxWidth:touch?'100%':p.compact()?252:276,
-                  minHeight:touch??(p.compact()?40:36),
+                  minHeight:p.compact()?40:36,
                   paddingHorizontal:space.xs,
                   borderRadius:radius.composerInner,
                   ...chipMotion()
@@ -118,8 +118,7 @@ export function ComposerAttachments(p:{
                   tooltip={tooltip(vm().accessibilityLabel)}
                   onPress={()=>openDraftPreview(file())}
                   class={'flex-1 flex-row items-center gap-2 px-1 py-1 rounded-lg hover:bg-accent/70 active:bg-accent '+focusRingClass}
-                  activeStyle={pressScale()}
-                  style={{minWidth:touch??0,minHeight:touch,...pressTransition()}}>
+                  style={{minWidth:0,...pressTransition()}}>
                   <View class="items-center justify-center rounded-lg bg-action-soft"
                     style={{width:p.compact()?30:26,height:p.compact()?30:26,flexShrink:0}}>
                     <Glyph name={vm().icon} size={p.compact()?15:14} tone="action-soft"/>

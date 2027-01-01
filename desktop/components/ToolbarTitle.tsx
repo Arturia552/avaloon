@@ -1,6 +1,6 @@
 import {computed,linkedSignal,platform,safeAreaInsets,signal,Text,untracked,View,windowSize} from 'nsh';
 import {Button} from 'nsh/base';
-import {AppPopover,AppScroll,chatType,focusRingClass,hapticSelection,layoutSpace,mobileTouchSize,pressScale,pressTransition,space} from '../../shared/ui';
+import {AppPopover,AppScroll,chatType,focusRingClass,hapticSelection,layoutSpace,pressTransition,space} from '../../shared/ui';
 
 /** Single-line toolbar heading; desktop relies on native hover expansion and uses a popover for multiline titles, while mobile detects ellipsis truncation. */
 export function ToolbarTitle(p:{title:string}){
@@ -16,15 +16,6 @@ export function ToolbarTitle(p:{title:string}){
     return false;
   });
   const insets=safeAreaInsets();
-  const touch=mobileTouchSize();
-  const triggerHitSlop=touch
-    ? {
-      top:Math.max(space.xs,Math.ceil((touch-titleStyle.lineHeight)/2)),
-      bottom:Math.max(space.xs,Math.ceil((touch-titleStyle.lineHeight)/2)),
-      left:space.xs,
-      right:space.xs
-    }
-    : undefined;
 
   return <View style={{minWidth:0}} onLayout={width?e=>{
     const w=e.bounds.size.width;
@@ -44,8 +35,6 @@ export function ToolbarTitle(p:{title:string}){
         style={{minWidth:0,maxWidth:'100%'}}
         trigger={
           <Button accessibilityLabel={p.title} accessibilityHint="查看完整标题" expanded={open()} hasPopup
-            hitSlop={triggerHitSlop}
-            activeStyle={pressScale()}
             class={'bg-transparent rounded-md hover:bg-muted/60 active:bg-muted '+focusRingClass}
             style={{minWidth:0,maxWidth:'100%',alignItems:'flex-start',...pressTransition()}}>
             <Text role="header" accessibilityLevel={1} class="text-foreground"

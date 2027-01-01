@@ -14,7 +14,7 @@ import {DesktopDialogContext} from './Dialog';
 import {Glyph,type SymbolName} from './Icon';
 import {iconDefs} from './icons.generated';
 import {
-  captionClass,codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,headingClass,layoutSpace,menuSurface,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,radius,softShadow,space,spring,statusToneColor,tabular,textScale,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
+  captionClass,codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,headingClass,layoutSpace,menuSurface,mobileControlMetrics,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,radius,softShadow,space,spring,statusToneColor,tabular,textScale,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
 } from './tokens';
 
 export {
@@ -221,7 +221,7 @@ export type AppTabProps=TabProps & {
 
 /** Individual tab item inheriting layout and style variant from AppTabs. */
 export function AppTab(p:AppTabProps){
-  const [local,rest]=split(p,['label','icon','iconSize','iconOnly','leading','trailing','tabular','selected','variant','compact','equal','glass','dot','dotPulse','dotActivity','class','style','hitSlop','accessibilityLabel']);
+  const [local,rest]=split(p,['label','icon','iconSize','iconOnly','leading','trailing','tabular','selected','variant','compact','equal','glass','dot','dotPulse','dotActivity','class','style','accessibilityLabel']);
   const tabs=TabsCtx();
   const segmented=()=>(local.variant??tabs.variant())==='segmented';
   const compact=()=>local.compact??tabs.compact();
@@ -231,23 +231,17 @@ export function AppTab(p:AppTabProps){
   const iconOnly=()=>!!local.iconOnly && !!local.icon;
   const touchTarget=mobileTouchSize();
   const minHeight=()=>{
-    if(!segmented())return touchTarget??32;
+    if(!segmented())return touchTarget && !compact()?36:32;
     if(glassSegmented())return (touchTarget??44)-8;
     if(compactSegmented())return touchTarget?26:22;
     return touchTarget?32:24;
   };
   const iconMinWidth=()=>{
     if(glassSegmented())return touchTarget??44;
-    if(!segmented())return touchTarget??36;
-    return touchTarget??(compactSegmented()?28:34);
+    if(!segmented())return 36;
+    return compactSegmented()?28:34;
   };
   const resolvedIconSize=()=>local.iconSize??(iconOnly()?(glassSegmented()?18:compactSegmented()?15:16):(compactSegmented()?13:14));
-  const tabHitSlop=()=>{
-    if(local.hitSlop!==undefined)return local.hitSlop;
-    if(!touchTarget || !segmented())return undefined;
-    const y=Math.ceil((touchTarget-minHeight())/2);
-    return {top:y,bottom:y,left:0,right:0};
-  };
   const tabClass=()=>{
     if(iconOnly()){
       if(!segmented())return 'px-2 rounded-t-md ';
@@ -268,7 +262,7 @@ export function AppTab(p:AppTabProps){
   };
   const labelType=()=>segmented() && (!touchTarget || compactSegmented())?typeScale.caption:typeScale.label;
   const labelWeight=():500|600=>local.selected?600:500;
-  return <Tab {...rest} selected={local.selected} hitSlop={tabHitSlop()} accessibilityLabel={local.accessibilityLabel??local.label}
+  return <Tab {...rest} selected={local.selected} accessibilityLabel={local.accessibilityLabel??local.label}
     activeStyle={pressScale(iconOnly())}
     class={'group flex-row items-center justify-center '+(iconOnly()?'':layoutSpace.tightGap+' ')+tabClass()
       +(equal()?'flex-1 ':'')+focusRingClass+' '+(local.class??'')}
@@ -278,7 +272,7 @@ export function AppTab(p:AppTabProps){
       <>
         <If when={local.leading}>{node=><View class="shrink-0">{node()}</View>}</If>
         <If when={local.icon}>{icon=><View class="shrink-0">
-          <Glyph name={icon()} size={resolvedIconSize()} selected={!!local.selected} tone={local.selected?'default':'muted'} animate={false}/>
+          <Glyph name={icon()} size={resolvedIconSize()} navigation selected={!!local.selected} tone={local.selected?'default':'muted'} animate={false}/>
         </View>}</If>
         <Text
           style={{
@@ -298,7 +292,7 @@ export function AppTab(p:AppTabProps){
       </>
     }>
       <View class="relative items-center justify-center shrink-0" style={{width:resolvedIconSize(),height:resolvedIconSize()}}>
-        <If when={local.icon}>{icon=><Glyph name={icon()} size={resolvedIconSize()} selected={!!local.selected} tone={local.selected?'default':'muted'} animate={false}/>}</If>
+        <If when={local.icon}>{icon=><Glyph name={icon()} size={resolvedIconSize()} navigation selected={!!local.selected} tone={local.selected?'default':'muted'} animate={false}/>}</If>
         <If when={local.dot}>{dot=><View accessible={false} style={{position:'absolute',top:-2,right:-3,pointerEvents:'none'}}>
           <StatusDot tone={dot()} pulse={local.dotPulse} activity={local.dotActivity}/>
         </View>}</If>
@@ -315,7 +309,7 @@ export interface AppCheckboxProps extends Omit<CheckboxProps,'indicator'|'indica
   align?:'center'|'start';
   /** Uses an enlarged 18pt indicator box for compact touch pickers. */
   compact?:boolean;
-  /** Applies platform minimum touch height to the checkbox row. */
+  /** Applies mobile control sizing to the checkbox row. */
   touch?:boolean;
 }
 
@@ -324,7 +318,7 @@ export function AppCheckbox(p:AppCheckboxProps){
   const [local,rest]=split(p,['label','align','compact','touch','class','style','onChange','children']);
   const startAlign=()=>local.align==='start';
   const dialog=DesktopDialogContext();
-  const minHeight=()=>local.touch?(mobileTouchSize()??44):dialog?dialogStyles.control.minHeight:undefined;
+  const minHeight=()=>local.touch?(local.compact?mobileControlMetrics.sm.minHeight:mobileControlMetrics.md.minHeight):dialog?dialogStyles.control.minHeight:undefined;
   const baseStyle=():ViewStyle=>({
     ...(minHeight()?{minHeight:minHeight()}:{}),
     ...pressTransition()
@@ -332,8 +326,7 @@ export function AppCheckbox(p:AppCheckboxProps){
   return <Checkbox {...rest}
     accessibilityLabel={rest.accessibilityLabel??local.label}
     onChange={e=>{hapticSelection();local.onChange?.(e);}}
-    activeStyle={rest.disabled?undefined:pressScale()}
-    class={'flex-row '+(startAlign()?'items-start ':'items-center ')+layoutSpace.inlineGap+' px-2 py-2 rounded-lg hover:bg-muted/70 checked:bg-accent/75 disabled:opacity-45 '+focusRingClass+(local.class?' '+local.class:'')}
+    class={'flex-row '+(startAlign()?'items-start ':'items-center ')+layoutSpace.inlineGap+' '+(local.compact?layoutSpace.compactRowPad:'px-2 py-2')+' rounded-lg hover:bg-muted/70 active:bg-accent/60 disabled:opacity-45 '+focusRingClass+(local.class?' '+local.class:'')}
     style={local.style?[baseStyle(),local.style]:baseStyle()}
     indicatorClass={(startAlign()?'mt-0.5 ':'')+(local.compact?'w-[18px] h-[18px] ':'w-4 h-4 ')+'rounded items-center justify-center border border-muted-foreground checked:border-primary checked:bg-primary indeterminate:border-primary indeterminate:bg-primary'}
     indicator={rest.indeterminate
@@ -347,6 +340,7 @@ export function AppCheckbox(p:AppCheckboxProps){
 export interface RadioOptionProps{
   checked:boolean;
   disabled?:boolean;
+  compact?:boolean;
   label:string;
   onSelect:()=>void;
 }
@@ -356,10 +350,10 @@ export function RadioOption(p:RadioOptionProps){
   const dialog=DesktopDialogContext();
   return <Radio checked={p.checked} disabled={p.disabled} accessibilityLabel={p.label}
     onChange={e=>{if(!p.disabled && e.checked){hapticSelection();p.onSelect();}}}
-    activeStyle={p.disabled?undefined:pressScale()}
-    class={'group flex-row items-center '+layoutSpace.inlineGap+' px-3 py-1 '
-      +(dialog?dialogFieldClass+' checked:border-primary ':'rounded-(--radius) bg-muted/80 disabled:opacity-50 ')+'hover:bg-muted checked:bg-accent '+focusRingClass}
-    style={{minHeight:dialog?dialogStyles.control.minHeight:mobileTouchSize()??32,...pressTransition()}}>
+    activeStyle={p.disabled || p.compact?undefined:pressScale()}
+    class={'group flex-row items-center '+layoutSpace.inlineGap+(p.compact?' py-1 rounded-md disabled:opacity-50 active:bg-accent/60 ':' px-3 py-1 ')
+      +(p.compact?'':dialog?dialogFieldClass+' checked:border-primary ':'rounded-(--radius) bg-muted/80 disabled:opacity-50 ')+'hover:bg-muted '+focusRingClass}
+    style={{minHeight:p.compact?mobileControlMetrics.sm.minHeight:dialog?dialogStyles.control.minHeight:platform.desktop?32:mobileControlMetrics.md.minHeight,...pressTransition()}}>
     <View accessible={false} class="w-3.5 h-3.5 shrink-0 rounded-full items-center justify-center"
       classList={{'border-primary':p.checked,'border-muted-foreground':!p.checked}}
       style={{borderWidth:1.5}}>
@@ -386,19 +380,9 @@ export interface AppSwitchProps{
 export function AppSwitch(p:AppSwitchProps){
   const touch=!platform.desktop;
   const compactTouch=()=>touch && !!p.compact;
-  const hasLabel=()=>p.children!=null || !!p.label;
-  const switchHitSlop=()=>{
-    if(!touch)return {top:2,bottom:2,left:0,right:0};
-    const target=mobileTouchSize()??44;
-    const trackH=compactTouch()?20:24;
-    const trackW=compactTouch()?36:44;
-    const y=Math.max(6,Math.ceil((target-trackH)/2));
-    const x=hasLabel()?0:Math.max(2,Math.ceil((target-trackW)/2));
-    return {top:y,bottom:y,left:x,right:x};
-  };
   const thumbMotion=()=>reduceMotion()?'':' transition-transform';
   return <Switch disabled={p.disabled} checked={p.checked} accessibilityLabel={p.accessibilityLabel??p.label}
-    hitSlop={switchHitSlop()}
+    hitSlop={touch?undefined:{top:2,bottom:2,left:0,right:0}}
     onChange={e=>{hapticSelection();p.onChange(e);}}
     class={'flex-row items-center '+layoutSpace.inlineGap+' disabled:opacity-50 '+focusRingClass}
     trackClass={compactTouch()
@@ -527,6 +511,7 @@ export function StatusDot(p:StatusDotProps){
 
 /** Props for AppSelect. */
 export type AppSelectProps=Omit<SelectProps,'popupStyle'|'popupStartingStyle'|'popupEndingStyle'|'itemClass'> & {
+  variant?:'field'|'toolbar';
   minWidth?:number;
   maxWidth?:number;
   compact?:boolean;
@@ -534,36 +519,26 @@ export type AppSelectProps=Omit<SelectProps,'popupStyle'|'popupStartingStyle'|'p
 
 /** Styled dropdown select control with themed popup surface and spring motion. */
 export function AppSelect(p:AppSelectProps){
-  const [local,rest]=split(p,['minWidth','maxWidth','compact','class','style','placement','trigger','backdropClass','itemStyle','searchStyle']);
+  const [local,rest]=split(p,['variant','minWidth','maxWidth','compact','class','style','placement','trigger','backdropClass','itemStyle','searchStyle']);
   const touch=mobileTouchSize();
   const dialog=DesktopDialogContext();
   const field=dialog?dialogFieldClass:'rounded-lg border border-input bg-card disabled:opacity-50';
   const searchField=dialog?dialogFieldClass:'bg-card border border-input focus:border-ring rounded-md';
-  const minHeight=()=>local.compact?(touch?34:28):dialog?dialogStyles.control.minHeight:touch??32;
-  const baseStyle=():ViewStyle=>({minHeight:minHeight(),...pressTransition()});
-  const triggerHitSlop=()=>{
-    if(!local.compact || !touch)return undefined;
-    const y=Math.max(4,Math.ceil((touch-34)/2));
-    return {top:y,bottom:y,left:0,right:0};
-  };
-  const clipTrigger=()=>!!triggerHitSlop() && /\boverflow-hidden\b/.test(local.class??'');
-  const hostExtraClass=()=>{
-    const cls=local.class??'';
-    return clipTrigger()?cls.replace(/\boverflow-hidden\b/g,' ').replace(/\s+/g,' ').trim():cls;
-  };
+  const toolbar=()=>local.variant==='toolbar';
+  const compact=()=>toolbar() || !!local.compact;
+  const minHeight=()=>compact()?(touch?34:28):dialog?dialogStyles.control.minHeight:touch??32;
+  const baseStyle=():ViewStyle=>({
+    minHeight:minHeight(),
+    ...(toolbar() && touch?{borderRadius:radius.dialog}:{}),
+    ...pressTransition()
+  });
+  const triggerClass=()=>toolbar()
+    ? 'px-2 overflow-hidden rounded-lg disabled:opacity-50 '+(touch?'bg-surface-subtle':'bg-secondary/75')
+    : (compact()?'px-2 py-1 ':'px-3 py-1 ')+field;
   const renderTrigger=()=>{
     const custom=local.trigger;
-    const slop=triggerHitSlop();
-    if(custom!=null){
-      return slop
-        ? <View hitSlop={slop} class={'flex-row items-center self-stretch'+(clipTrigger()?' overflow-hidden':'')}
-            style={{minWidth:0,flexShrink:1,flexGrow:1}}>
-            {custom}
-          </View>
-        : custom;
-    }
-    return <View hitSlop={slop}
-      class={`flex-row items-center justify-between ${local.compact?layoutSpace.tightGap:layoutSpace.inlineGap}${slop?' self-stretch':''}${clipTrigger()?' overflow-hidden':''}`}
+    if(custom!=null)return custom;
+    return <View class={`flex-row items-center justify-between ${compact()?layoutSpace.tightGap:layoutSpace.inlineGap}`}
       style={{minWidth:0,flexShrink:1,flexGrow:1}}>
       <Text class={`${typeClass.label} text-foreground`}
         style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -594,15 +569,15 @@ export function AppSelect(p:AppSelectProps){
   const baseSearchStyle=()=>({placeholderColor:color.muted,...(touch?{minHeight:touch}:{})});
   return <Select {...rest} placement={local.placement??'bottom'}
     backdropClass={local.backdropClass??'bg-scrim'}
-    class={`flex-row items-center ${local.compact?layoutSpace.tightGap:layoutSpace.inlineGap} `+(local.compact?'px-2 py-1 ':'px-3 py-1 ')+field+' hover:bg-muted active:bg-accent '+focusRingClass+(hostExtraClass()?' '+hostExtraClass():'')}
+    class={`flex-row items-center ${compact()?layoutSpace.tightGap:layoutSpace.inlineGap} `+triggerClass()+' hover:bg-muted active:bg-accent '+focusRingClass+(local.class?' '+local.class:'')}
     style={local.style?[baseStyle(),local.style]:baseStyle()}
     popupStyle={popupStyle()}
     popupStartingStyle={edgeStyle()}
     popupEndingStyle={edgeStyle()}
     searchClass={`${searchField} px-2 py-1 ${typeClass.label} text-foreground placeholder:text-muted-foreground mb-1`}
     searchStyle={local.searchStyle?[baseSearchStyle(),local.searchStyle]:baseSearchStyle()}
-    itemClass={`flex-row items-center justify-between ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-md ${typeClass.label} text-foreground hover:bg-muted focus:bg-muted selected:bg-accent selected:font-semibold`}
-    itemStyle={local.itemStyle?(touch?[{minHeight:touch},local.itemStyle]:local.itemStyle):(touch?{minHeight:touch}:undefined)}
+    itemClass={`flex-row items-center justify-between ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-md ${typeClass.label} text-foreground hover:bg-muted active:bg-accent selected:text-action-soft-foreground selected:font-semibold `+(touch?focusRingClass:'focus:outline-1 focus:outline-ring')}
+    itemStyle={local.itemStyle}
     trigger={renderTrigger()}/>;
 }
 
@@ -831,12 +806,6 @@ export function RemoteStatusPill(p:RemoteStatusPillProps){
     ()=>p.remote?.(),
     ()=>{if(!reduceMotion())void enter.play({...motions.fadeInDown,spring:spring.snappy});}
   );
-  const touch=mobileTouchSize();
-  const pillHitSlop=()=>{
-    if(!touch)return {top:6,bottom:6,left:2,right:2};
-    const y=Math.max(6,Math.ceil((touch-28)/2));
-    return {top:y,bottom:y,left:2,right:2};
-  };
   const label=()=>(info()?.name?info()!.name+' · ':'')+(info()?.status??'');
   const pill=()=><View accessibilityLiveRegion="polite" accessibilityLabel={p.onPress?undefined:label()}
     class={`flex-row items-center ${layoutSpace.tightGap} px-3 rounded-full bg-secondary/90`}
@@ -852,7 +821,7 @@ export function RemoteStatusPill(p:RemoteStatusPillProps){
   return <If when={visible()}>
     <View class="shrink-0" style={enter.style}>
       <If when={!!p.onPress} else={pill()}>
-        <Button accessibilityLabel={label()} accessibilityHint="打开远程访问设置" hitSlop={pillHitSlop()}
+        <Button accessibilityLabel={label()} accessibilityHint="打开远程访问设置" hitSlop={platform.desktop?{top:6,bottom:6,left:2,right:2}:undefined}
           onPress={p.onPress}
           class={'rounded-full hover:opacity-85 active:opacity-75 '+focusRingClass}
           activeStyle={pressScale()}
@@ -1000,7 +969,7 @@ export function EmptyState(p:EmptyStateProps){
         <Action
           label={p.actionLabel??''}
           variant={p.actionVariant??'secondary'}
-          size={p.compact && platform.desktop?'sm':'md'}
+          size={p.compact?'sm':'md'}
           touch={!platform.desktop}
           centered={centered()}
           busy={p.actionBusy}

@@ -1,11 +1,11 @@
-import {batch,cleanup,computed,effect,linkedSignal,platform,resource,signal,Text,untracked,View,type JSX} from 'nsh';
+import {batch,cleanup,computed,effect,linkedSignal,platform,reduceMotion,resource,signal,Text,untracked,View,type JSX} from 'nsh';
 import {Button} from 'nsh/base';
 import type {GitChangeStatus,GitDiffResponse,GitStatusEntry,GitStatusResponse} from '../../../shared/git';
 import {formatAccessError} from '../../../shared/request';
 import {
-  Action,AppInput,AppScroll,EmptyState,IconButton,ResizablePanel,SplitGroup,StatusDot,
+  Action,AppInput,AppScroll,Collapsible,EmptyState,IconButton,ResizablePanel,SplitGroup,StatusDot,
   captionClass,codeFont,confirmAlert,focusRingClass,hapticImpact,hapticNotify,hapticSelection,
-  headingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,pushToast,space,tabular,typeClass
+  headingClass,layoutSpace,mobileControlMetrics,pressTransition,pushToast,space,spring,tabular,typeClass
 } from '../../../shared/ui';
 import type {RepoStore} from '../../store/repoStore';
 import {deferEffect} from '../../defer';
@@ -62,6 +62,7 @@ export function GitChangesView(p:{
   const isTouch=()=>r.mobile || !platform.desktop;
   const listWidth=signal(300);
   const commitMessage=linkedSignal(()=>{void p.root;return '';});
+  const commitOpen=linkedSignal(()=>{void p.root;return !r.mobile;});
   const busyKey=signal('');
   const actionError=signal('');
   const diffTick=signal(0);
@@ -268,7 +269,7 @@ export function GitChangesView(p:{
         refreshBranches:true,
         refreshHistory:true,
         refreshGithub:true,
-        onSuccess:()=>{commitMessage.set('');}
+        onSuccess:()=>{commitMessage.set('');if(r.mobile)commitOpen.set(false);}
       }
     );
   }
@@ -287,24 +288,23 @@ export function GitChangesView(p:{
     const stageBusy=computed(()=>busyKey()==='stage:'+entry().path);
     const unstageBusy=computed(()=>busyKey()==='unstage:'+entry().path);
     const discardBusy=computed(()=>busyKey()==='discard:'+entry().path);
-    const touchMinH=()=>isTouch()?(mobileTouchSize()??44):34;
+    const touchMinH=()=>isTouch()?mobileControlMetrics.md.minHeight:34;
 
-    return <View class={`flex-row items-center ${layoutSpace.tightGap} rounded-lg px-2 py-1`}
-      classList={{'bg-accent':active(),'hover:bg-muted/70':!active()}}
+    return <View class={`flex-row items-center ${layoutSpace.tightGap} rounded-lg ${r.mobile?'':'px-2 py-1 hover:bg-muted/70'}`}
       style={{minWidth:0,minHeight:touchMinH()}}>
       <Button accessibilityLabel={`查看 ${SCOPE_LABELS[scope]} 文件 ${entry().path}`}
         selected={active()}
         onPress={()=>selectEntry(entry(),scope)}
         class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} py-1 rounded-md `+focusRingClass}
-        activeStyle={pressScale()}
+        activeStyle={{opacity:0.78}}
         style={{minWidth:0,minHeight:isTouch()?touchMinH():touchMinH()-4,...pressTransition()}}>
-        <View class={`shrink-0 px-2 py-1 rounded-md ${badge().bg}`}>
+        <View class={r.mobile?"shrink-0 w-4 items-center":`shrink-0 px-2 py-1 rounded-md ${badge().bg}`}>
           <Text class={`${typeClass.micro} font-semibold ${badge().text}`} style={codeFont}>
             {badge().short}
           </Text>
         </View>
         <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
-          <Text class={`${typeClass.label} text-foreground`}
+          <Text class={typeClass.label+' '+(active()?'text-action-soft-foreground':'text-foreground')}
             style={{...codeFont,fontWeight:active()?600:400,minWidth:0,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
             {parts().name || entry().path}
           </Text>
@@ -317,7 +317,7 @@ export function GitChangesView(p:{
         </View>
       </Button>
       <View class={`shrink-0 flex-row items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
-        <If when={entry().status!=='D' && !isDir()}>
+        <If when={!r.mobile && entry().status!=='D' && !isDir()}>
           <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="fileCode" iconSize={13}
             label={'查看全文 '+entry().path} hint="查看全文"
             onPress={()=>r.openFilePreview(entry().path,undefined,{workspaceOnly:true})}/>
@@ -335,7 +335,7 @@ export function GitChangesView(p:{
             busy={stageBusy()} disabled={writeBlocked()}
             onPress={()=>stageEntry(entry())}/>
         </If>
-        <If when={scope==='unstaged' || scope==='untracked'}>
+        <If when={!r.mobile && (scope==='unstaged' || scope==='untracked')}>
           <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="trash" iconSize={13} danger
             label={(scope==='untracked'?'删除未跟踪文件 ':'丢弃改动 ')+entry().path}
             hint={scope==='untracked'?'删除文件':'丢弃改动'}
@@ -367,7 +367,7 @@ export function GitChangesView(p:{
               class={`${typeClass.heading} ${opts.tone==='danger'?'text-destructive':'text-foreground'}`}>
               {opts.title}
             </Text>
-            <View class="px-2 py-1 rounded-md bg-muted/80">
+            <View class={r.mobile?undefined:'px-2 py-1 rounded-md bg-muted/80'}>
               <Text class={`${typeClass.micro} text-muted-foreground font-medium`} style={tabular}>
                 {String(opts.items().length)}
               </Text>
@@ -388,85 +388,102 @@ export function GitChangesView(p:{
     const st=()=>p.status();
     const hasUnstagedOrUntracked=computed(()=>(st()?.unstagedCount??0)+(st()?.untrackedCount??0)>0);
     return <View testID="git-commit-card"
-      class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.cardGap}`}
+      class={r.mobile?'px-4 py-2':gitCardClass(p.mobileGlass,p.compact)}
       style={{minWidth:0,...gitCardStyle(p.mobileGlass)}}>
-      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
-        <Text role="header" accessibilityLevel={3} class={headingClass}>提交改动</Text>
-        <If when={st()}>
-          {s=><Text class={captionClass} style={tabular}>
-            {`已暂存 ${s().stagedCount} · 未暂存 ${s().unstagedCount} · 未跟踪 ${s().untrackedCount}`}
-          </Text>}
-        </If>
-      </View>
-
-      <If when={!!st()?.detached}>
-        <GitNoticeBanner testID="git-commit-detached" tone="warning" compact={p.compact} mobileGlass={p.mobileGlass}
-          text="当前处于游离 HEAD，请先切换到本地分支后再提交。"
-          actionLabel="切换分支" onAction={p.onOpenBranches}/>
-      </If>
-
-      <If when={!!st()?.hasConflicts}>
-        <GitNoticeBanner testID="git-commit-conflicts" tone="danger" compact={p.compact} mobileGlass={p.mobileGlass}
-          text={`存在 ${st()!.conflictCount} 个合并冲突，请解决并暂存后再提交。`}/>
-      </If>
-
-      <If when={!st()?.detached && !st()?.hasConflicts && (!!st()?.merging || !!st()?.rebasing)}>
-        <GitNoticeBanner tone="warning" compact={p.compact} mobileGlass={p.mobileGlass}
-          text={st()?.merging?'正在合并中，请先完成或中止合并。':'正在变基中，请先完成或中止变基。'}/>
-      </If>
-
-      <AppInput testID="git-commit-message" multiline
-        accessibilityLabel="提交说明"
-        placeholder="输入提交说明"
-        readonly={writeBlocked() || !st()?.canCommit}
-        value={commitMessage()}
-        onChange={e=>{
-          commitMessage.set(e.value);
-          if(actionError())actionError.set('');
-        }}
-        style={{minHeight:68,maxHeight:140}}/>
-
-      <If when={!!st()?.canCommit && (st()?.stagedCount??0)===0 && !!st()?.hasChanges}>
-        <Text class={captionClass}>
-          暂存区为空，可直接一键暂存并提交，或先暂存指定文件。
-        </Text>
-      </If>
-
-      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
-        <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{maxWidth:'100%'}}>
-          <If when={(st()?.stagedCount??0)>0} else={
-            <Action size={isTouch()?'md':'sm'} variant="primary" touch={isTouch()}
-              leadingIcon="check" label="一键暂存并提交"
-              disabled={!canCommitAll()}
-              busy={busyKey()==='commit-all'} busyLabel="提交中"
-              onPress={()=>void submitCommit(true)}/>
-          }>
-            <Action size={isTouch()?'md':'sm'} variant="primary" touch={isTouch()}
-              leadingIcon="check" label={`提交已暂存 (${st()!.stagedCount})`}
-              disabled={!canCommitStaged()}
-              busy={busyKey()==='commit'} busyLabel="提交中"
-              onPress={()=>void submitCommit(false)}/>
-            <If when={hasUnstagedOrUntracked()}>
-              <Action size={isTouch()?'md':'sm'} variant="secondary" touch={isTouch()}
-                label="暂存全部并提交"
-                disabled={!canCommitAll()}
-                busy={busyKey()==='commit-all'} busyLabel="提交中"
-                onPress={()=>void submitCommit(true)}/>
+      <View class={r.mobile?layoutSpace.inlineGap:layoutSpace.cardGap}>
+        <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+          <Text role="header" accessibilityLevel={3} class={headingClass}>提交改动</Text>
+          <If when={r.mobile} else={
+            <If when={st()}>
+              {s=><Text class={captionClass} style={tabular}>
+                {`已暂存 ${s().stagedCount} · 未暂存 ${s().unstagedCount} · 未跟踪 ${s().untrackedCount}`}
+              </Text>}
             </If>
+          }>
+            <Text class={`flex-1 ${captionClass}`} style={{minWidth:0,...tabular}}>
+              {commitMessage().trim() && !commitOpen()?'已填写说明':'已暂存 '+(st()?.stagedCount??0)}
+            </Text>
+            <Action size="sm" touch centered variant="ghost" expanded={commitOpen()}
+              label={commitOpen()?'收起':commitMessage().trim()?'继续编辑':'填写说明'}
+              trailingIcon={commitOpen()?'chevronUp':'chevronDown'} disabled={!!busyKey()}
+              onPress={()=>commitOpen.set(!commitOpen())}/>
           </If>
         </View>
-        <If when={hasUnstagedOrUntracked()}>
-          <Action size={isTouch()?'md':'sm'} variant="ghost" compact={!isTouch()} touch={isTouch()}
-            leadingIcon="plus" label="全部暂存"
-            disabled={writeBlocked()} busy={busyKey()==='stage-all'} busyLabel="暂存中"
-            onPress={stageAll}/>
+
+        <If when={!!st()?.detached}>
+          <GitNoticeBanner testID="git-commit-detached" tone="warning" compact={p.compact} mobileGlass={p.mobileGlass}
+            text="当前处于游离 HEAD，请先切换到本地分支后再提交。"
+            actionLabel="切换分支" onAction={p.onOpenBranches}/>
+        </If>
+
+        <If when={!!st()?.hasConflicts}>
+          <GitNoticeBanner testID="git-commit-conflicts" tone="danger" compact={p.compact} mobileGlass={p.mobileGlass}
+            text={`存在 ${st()!.conflictCount} 个合并冲突，请解决并暂存后再提交。`}/>
+        </If>
+
+        <If when={!st()?.detached && !st()?.hasConflicts && (!!st()?.merging || !!st()?.rebasing)}>
+          <GitNoticeBanner tone="warning" compact={p.compact} mobileGlass={p.mobileGlass}
+            text={st()?.merging?'正在合并中，请先完成或中止合并。':'正在变基中，请先完成或中止变基。'}/>
         </If>
       </View>
+
+      <Collapsible open={commitOpen()} reveal={r.mobile && !reduceMotion()} revealSpring={spring.fluid} content={
+        <View class={r.mobile?'pt-2 gap-2':'pt-3 gap-3'}>
+          <AppInput testID="git-commit-message" multiline
+            accessibilityLabel="提交说明"
+            placeholder="输入提交说明"
+            readonly={writeBlocked() || !st()?.canCommit}
+            value={commitMessage()}
+            onChange={e=>{
+              commitMessage.set(e.value);
+              if(actionError())actionError.set('');
+            }}
+            style={{minHeight:68,maxHeight:140}}/>
+
+          <If when={!r.mobile && !!st()?.canCommit && (st()?.stagedCount??0)===0 && !!st()?.hasChanges}>
+            <Text class={captionClass}>
+              暂存区为空，可直接一键暂存并提交，或先暂存指定文件。
+            </Text>
+          </If>
+
+          <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+            <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{maxWidth:'100%'}}>
+              <If when={(st()?.stagedCount??0)>0} else={
+                <Action size={isTouch()?'md':'sm'} variant="primary" touch={isTouch()}
+                  leadingIcon={r.mobile?undefined:'check'} label={r.mobile?'暂存全部并提交':'一键暂存并提交'}
+                  disabled={!canCommitAll()}
+                  busy={busyKey()==='commit-all'} busyLabel="提交中"
+                  onPress={()=>void submitCommit(true)}/>
+              }>
+                <Action size={isTouch()?'md':'sm'} variant="primary" touch={isTouch()}
+                  leadingIcon={r.mobile?undefined:'check'} label={`提交已暂存 (${st()!.stagedCount})`}
+                  disabled={!canCommitStaged()}
+                  busy={busyKey()==='commit'} busyLabel="提交中"
+                  onPress={()=>void submitCommit(false)}/>
+                <If when={hasUnstagedOrUntracked()}>
+                  <Action size={isTouch()?'md':'sm'} variant="secondary" touch={isTouch()}
+                    label="暂存全部并提交"
+                    disabled={!canCommitAll()}
+                    busy={busyKey()==='commit-all'} busyLabel="提交中"
+                    onPress={()=>void submitCommit(true)}/>
+                </If>
+              </If>
+            </View>
+            <If when={hasUnstagedOrUntracked() && (!r.mobile || !!unstagedEntries().length && !!untrackedEntries().length)}>
+              <Action size={isTouch()?'md':'sm'} variant="ghost" compact={!isTouch()} touch={isTouch()}
+                leadingIcon="plus" label="全部暂存"
+                disabled={writeBlocked()} busy={busyKey()==='stage-all'} busyLabel="暂存中"
+                onPress={stageAll}/>
+            </If>
+          </View>
+        </View>
+      }/>
     </View>;
   }
 
   function renderListPane(){
-    return <AppScroll testID="git-changes-list" class="flex-1" style={{minWidth:0,minHeight:0}}
+    return <AppScroll testID="git-changes-list" keyboardShouldPersistTaps={r.mobile?'handled':undefined} class="flex-1"
+      style={{minWidth:0,minHeight:0,display:r.mobile && !p.wideSplit() && selected()?'none':undefined}}
       contentStyle={{
         paddingBottom:(p.mobileGlass?(p.bottomInset?.()??0):0)+space.xl,
         gap:space.md
@@ -505,7 +522,7 @@ export function GitChangesView(p:{
             items:stagedEntries,
             tone:'default',
             headerActions:()=><View class={`flex-row flex-wrap items-center ${layoutSpace.tightGap}`}>
-              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
+              <Action size="sm" compact={!isTouch()} variant="ghost" touch={isTouch()}
                 leadingIcon="minus" label="全部取消暂存"
                 disabled={writeBlocked()} busy={busyKey()==='unstage-all'} busyLabel="取消中"
                 onPress={unstageAll}/>
@@ -519,11 +536,11 @@ export function GitChangesView(p:{
             items:unstagedEntries,
             tone:'default',
             headerActions:()=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
-              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
+              <Action size="sm" compact={!isTouch()} variant="ghost" touch={isTouch()}
                 leadingIcon="plus" label="全部暂存"
                 disabled={writeBlocked()} busy={busyKey()==='stage-unstaged'} busyLabel="暂存中"
                 onPress={()=>stageGroup('stage-unstaged',unstagedEntries())}/>
-              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="danger-text" touch={isTouch()}
+              <Action size="sm" compact={!isTouch()} variant="danger-text" touch={isTouch()}
                 label="丢弃全部"
                 disabled={writeBlocked()} busy={busyKey()==='discard-unstaged'} busyLabel="丢弃中"
                 onPress={()=>void confirmDiscardPaths(unstagedEntries().map(e=>e.path),false)}/>
@@ -537,11 +554,11 @@ export function GitChangesView(p:{
             items:untrackedEntries,
             tone:'default',
             headerActions:()=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
-              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
+              <Action size="sm" compact={!isTouch()} variant="ghost" touch={isTouch()}
                 leadingIcon="plus" label="全部暂存"
                 disabled={writeBlocked()} busy={busyKey()==='stage-untracked'} busyLabel="暂存中"
                 onPress={()=>stageGroup('stage-untracked',untrackedEntries())}/>
-              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="danger-text" touch={isTouch()}
+              <Action size="sm" compact={!isTouch()} variant="danger-text" touch={isTouch()}
                 label="全部删除"
                 disabled={writeBlocked()} busy={busyKey()==='discard-untracked'} busyLabel="删除中"
                 onPress={()=>void confirmDiscardPaths(untrackedEntries().map(e=>e.path),true)}/>
@@ -600,19 +617,19 @@ export function GitChangesView(p:{
             </View>
             <View class={`shrink-0 flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
               <If when={canPreviewFile()}>
-                <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="secondary" touch={isTouch()}
+                <Action size="sm" compact={!isTouch()} variant="secondary" touch={isTouch()}
                   leadingIcon="fileCode" label="查看全文"
                   onPress={()=>r.openFilePreview(cur().path,undefined,{workspaceOnly:true})}/>
               </If>
               <If when={cur().scope==='staged' && !!matchedEntry()}>
-                <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
+                <Action size="sm" compact={!isTouch()} variant="ghost" touch={isTouch()}
                   leadingIcon="minus" label="取消暂存"
                   busy={busyKey()==='unstage:'+cur().path} busyLabel="取消中"
                   disabled={writeBlocked()}
                   onPress={()=>unstageEntry(matchedEntry()!)}/>
               </If>
               <If when={cur().scope!=='staged' && !!matchedEntry()}>
-                <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="tonal" touch={isTouch()}
+                <Action size="sm" compact={!isTouch()} variant="tonal" touch={isTouch()}
                   leadingIcon="plus" label={cur().scope==='conflict'?'标记解决':'暂存'}
                   busy={busyKey()==='stage:'+cur().path}
                   busyLabel={cur().scope==='conflict'?'处理中':'暂存中'}
@@ -620,7 +637,7 @@ export function GitChangesView(p:{
                   onPress={()=>stageEntry(matchedEntry()!)}/>
               </If>
               <If when={cur().scope==='unstaged' || cur().scope==='untracked'}>
-                <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="trash" danger
+                <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="trash" danger
                   label={cur().scope==='untracked'?'删除未跟踪文件':'丢弃改动'}
                   busy={busyKey()==='discard:'+cur().path}
                   disabled={writeBlocked()}
@@ -641,7 +658,7 @@ export function GitChangesView(p:{
             mobileGlass={p.mobileGlass}
             bottomInset={p.bottomInset}
             onRetry={()=>diffTick.update(n=>n+1)}
-            onOpenFullFile={canPreviewFile()?path=>r.openFilePreview(path,undefined,{workspaceOnly:true}):undefined}/>
+            onOpenFullFile={!r.mobile && canPreviewFile()?path=>r.openFilePreview(path,undefined,{workspaceOnly:true}):undefined}/>
         </>}
       </If>
     </View>;
@@ -649,9 +666,10 @@ export function GitChangesView(p:{
 
   return <View testID="git-changes-view" class="flex-1" style={{minWidth:0,minHeight:0}}>
     <If when={p.wideSplit()} else={
-      <If when={!!selected()} else={renderListPane()}>
-        {renderDetailPane(true)}
-      </If>
+      <>
+        <If when={r.mobile || !selected()}>{renderListPane()}</If>
+        <If when={!!selected()}>{renderDetailPane(true)}</If>
+      </>
     }>
       <SplitGroup axis="horizontal" class="flex-1" subtleHandle
         handleAccessibilityLabel="调整改动文件列表宽度" onReset={()=>listWidth.set(300)}

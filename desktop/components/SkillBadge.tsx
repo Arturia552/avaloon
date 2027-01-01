@@ -2,7 +2,7 @@ import {platform,reduceMotion,Text,View} from 'nsh';
 import {Button} from 'nsh/base';
 import type {ChatSkill} from '../../shared/skills';
 import {
-  Glyph,easeOutCurve,focusRingClass,hapticImpact,mobileTouchSize,motion,pressTransition,
+  Glyph,easeOutCurve,focusRingClass,hapticImpact,motion,pressTransition,
   skillBadgeActiveSurface,skillBadgeHoverSurface,skillBadgeSurface,skillDetailCardSurface,space,typeClass,typeScale
 } from '../../shared/ui';
 
@@ -20,18 +20,11 @@ export function SkillBadge(p:{
 }){
   const compact=()=>!!p.compact || !platform.desktop;
   const height=()=>compact()?28:24;
-  const hitSlop=()=>{
-    const touch=mobileTouchSize();
-    if(!touch)return undefined;
-    const y=Math.max(4,Math.ceil((touch-height())/2));
-    return {top:y,bottom:y,left:4,right:4};
-  };
   return <Button
     accessibilityLabel={p.skill.name}
     accessibilityHint={p.skill.description||undefined}
     expanded={p.expanded}
     selected={p.expanded}
-    hitSlop={hitSlop()}
     class={'flex-row items-center rounded-full '+focusRingClass}
     hoverStyle={skillBadgeHoverSurface(p.expanded)}
     activeStyle={skillBadgeActiveSurface(p.expanded)}
@@ -99,17 +92,12 @@ export function InlineSkillBadge(p:{
   onPress:()=>void;
 }){
   const compact=()=>!platform.desktop;
-  const hitSlop=()=>{
-    const touch=mobileTouchSize();
-    return touch?{top:4,bottom:4,left:2,right:2}:undefined;
-  };
   return <View copyText={'$'+p.skill.name} style={{maxWidth:'100%',verticalAlign:'baseline'}}>
     <Button
       accessibilityLabel={p.skill.name}
       accessibilityHint={p.skill.description||undefined}
       expanded={p.expanded}
       selected={p.expanded}
-      hitSlop={hitSlop()}
       class={'flex-row items-center rounded-full '+focusRingClass}
       hoverStyle={skillBadgeHoverSurface(p.expanded)}
       activeStyle={skillBadgeActiveSurface(p.expanded)}

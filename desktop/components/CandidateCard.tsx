@@ -1,9 +1,9 @@
-import {computed,reduceMotion,Text,View,type AnimatedValue,type ViewStyle} from 'nsh';
+import {computed,platform,reduceMotion,Text,View,type AnimatedValue,type ViewStyle} from 'nsh';
 import {Button} from 'nsh/base';
 import {activityTitle,isAgentOperation} from '../../shared/tasks';
 import {
   Action,AppProgress,Collapsible,EvidenceScanBeam,Glyph,IconButton,StatusDot,
-  captionClass,chatType,codeFont,controlMetrics,focusRingClass,formatDuration,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,softShadow,
+  captionClass,chatType,codeFont,controlMetrics,focusRingClass,formatDuration,layoutSpace,mobileMinimalCardSurface,mobileControlMetrics,pressTransition,softShadow,
   spring,tabular,typeClass,type SemanticTone
 } from '../../shared/ui';
 import {
@@ -75,8 +75,7 @@ function ConflictFiles(p:{paths:string[];resolved?:boolean;openDiff:CandidateCar
       <Each of={p.paths} key={path=>path}>{path=>
         <Button accessibilityLabel={'查看'+label()+' '+path()} onPress={()=>p.openDiff(path())}
           class={`flex-row items-center gap-1 px-2 py-1 rounded-md hover:bg-muted active:bg-accent ${focusRingClass}`}
-          activeStyle={pressScale()}
-          style={{minHeight:mobileTouchSize()??controlMetrics.sm.minHeight,minWidth:mobileTouchSize()??0,maxWidth:'100%',...pressTransition()}}>
+          style={{minHeight:platform.desktop?controlMetrics.sm.minHeight:mobileControlMetrics.sm.minHeight,minWidth:0,maxWidth:'100%',...pressTransition()}}>
           <Glyph name="fileDiff" size={12} tone="link"/>
           <Text class={`${typeClass.caption} text-link`} style={{...codeFont,flexShrink:1,minWidth:0}}>{path()}</Text>
         </Button>
@@ -327,7 +326,7 @@ export function CandidateCard(p:CandidateCardProps){
           <Text class={captionClass} style={tabular}>{primaryElapsedText()}</Text>
         </If>
         <If when={hasCandidate()}>
-          <Action variant={r.mobile?'ghost':'chip'} size={r.mobile?'lg':'sm'} compact={!r.mobile} centered touch={r.mobile}
+          <Action variant={r.mobile?'ghost':'chip'} size="sm" compact={!r.mobile} centered touch={r.mobile}
             leadingIcon="fileDiff" label="查看改动" hint={p.compact?undefined:'宽屏查看改动'}
             onPress={()=>p.openDiff()}/>
         </If>
@@ -350,7 +349,7 @@ export function CandidateCard(p:CandidateCardProps){
               <View class="flex-row items-center gap-2">
                 <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`}
                   style={{minWidth:0}}>{err().title}</Text>
-                <IconButton size="md" touch={r.mobile} icon="close" label="关闭交付错误提示" onPress={r.clearDeliveryError}/>
+                <IconButton size={r.mobile?'sm':'md'} touch={r.mobile} icon="close" label="关闭交付错误提示" onPress={r.clearDeliveryError}/>
               </View>
               <If when={!!err().hint && (!blocked() || expanded())}>
                 <Text class={captionClass}>{err().hint}</Text>
@@ -379,7 +378,7 @@ export function CandidateCard(p:CandidateCardProps){
           <View class={cardActionRow} style={{minWidth:0,justifyContent:'flex-end'}}>
             <If when={canExpand()}>
               <View style={{marginRight:'auto',maxWidth:'100%'}}>
-                <Action variant="ghost" size={r.mobile?'lg':'md'} centered touch={r.mobile}
+                <Action variant="ghost" size={r.mobile?'sm':'md'} centered touch={r.mobile}
                   expanded={expanded()} trailingIcon={expanded()?'chevronUp':'chevronDown'}
                   label={expandLabel()}
                   hint={expanded()?'收起候选详情与次要操作':'展开候选详情与次要操作'}
@@ -391,7 +390,7 @@ export function CandidateCard(p:CandidateCardProps){
                 expanded={expanded()} reviewSelected={hasSelection()}/>
             }>
               <If when={execution()==='building'}>
-                <CoordinatorAction repo={r} action="stop" variant="danger-text" size={r.mobile?'lg':'md'} centered
+                <CoordinatorAction repo={r} action="stop" variant="danger-text" size="md" centered
                   leadingIcon="stop" label="停止整合"/>
               </If>
             </If>
@@ -412,7 +411,7 @@ export function CandidateCard(p:CandidateCardProps){
                   <Collapsible open={showDeliveryDetail()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
                     <Text class={captionClass} style={{...codeFont,userSelect:'text'}}>{err().detail}</Text>
                   }>
-                    <Action variant="ghost" size={r.mobile?'lg':'sm'} touch={r.mobile} expanded={showDeliveryDetail()}
+                    <Action variant="ghost" size="sm" touch={r.mobile} expanded={showDeliveryDetail()}
                       label={showDeliveryDetail()?'收起日志':'查看日志'}
                       onPress={()=>setShowDeliveryDetail(!showDeliveryDetail())}/>
                   </Collapsible>
@@ -427,19 +426,19 @@ export function CandidateCard(p:CandidateCardProps){
             <If when={!isProcessing() && (isDeliveryInterrupted() || hasHandoffActions() || canRefreshWorkspace())}>
               <View class={cardActionRow} style={{minWidth:0}}>
                 <If when={isDeliveryInterrupted()}>
-                  <CoordinatorAction repo={r} action="verify" label="重试验证" variant="secondary" size={r.mobile?'lg':'sm'} centered
+                  <CoordinatorAction repo={r} action="verify" label="重试验证" variant="secondary" size={r.mobile?'md':'sm'} centered
                     disabled={!hasCandidate() || r.disconnected() || r.discussing()}/>
                 </If>
                 <If when={ready()}>
                   <CoordinatorAction repo={r} action="simplify" label="简化改动" disabled={!canSimplifyCandidate(req())}
-                    variant="secondary" size={r.mobile?'lg':'sm'} centered/>
+                    variant="secondary" size={r.mobile?'md':'sm'} centered/>
                   <If when={!visibleReview()}>
                     <CoordinatorAction repo={r} action="review" label="AI 审查" disabled={!canReviewCandidate(req())}
-                      variant="secondary" size={r.mobile?'lg':'sm'} centered/>
+                      variant="secondary" size={r.mobile?'md':'sm'} centered/>
                   </If>
                 </If>
                 <If when={canRefreshWorkspace()}>
-                  <Action variant="ghost" size={r.mobile?'lg':'sm'} centered touch={r.mobile}
+                  <Action variant="ghost" size={r.mobile?'md':'sm'} centered touch={r.mobile}
                     leadingIcon="refresh" label="刷新工作区"
                     disabled={r.busy()} busy={r.actionBusy('refresh-workspace')} busyLabel="正在刷新工作区"
                     onPress={()=>void r.refreshWorkspace()}/>

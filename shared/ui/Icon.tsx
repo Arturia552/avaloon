@@ -59,6 +59,7 @@ export interface GlyphProps{
   strokeWidth?:number;
   hovered?:boolean;
   selected?:boolean;
+  navigation?:boolean;
   /** Disable hover/check animation wiring when the caller knows this glyph is static. */
   animate?:boolean;
 }
@@ -146,12 +147,13 @@ export function Glyph(p:GlyphProps){
   return <Canvas accessible={false} style={{width:p.size??18,height:p.size??18,pointerEvents:'none',flexShrink:0}} draw={cx=>{
     const def:IconDef=iconDefs[p.name];
     const size=p.size??18;
-    const highlighted=!!p.hovered || !!p.selected;
+    const highlighted=!!p.hovered || (!!p.navigation && !!p.selected);
     const accent=highlighted && (!p.tone || p.tone==='default' || p.tone==='muted');
     const ink=p.ink??(accent?color.accent:toneColor(p.tone));
     const currentPhase=activeName?.()?getPhase():undefined;
     cx.scale(size/24,size/24);
-    cx.lineWidth=p.strokeWidth??def.weight??((size<16?2.1:size<=18?1.95:size===20?1.85:1.75)+(platform.desktop?0:.1));
+    const weight=def.weight??((size<16?2.1:size<=18?1.95:size===20?1.85:1.75)+(platform.desktop?0:.1));
+    cx.lineWidth=p.strokeWidth??(p.selected?weight+.45:weight);
     cx.strokeStyle=ink;cx.fillStyle=ink;cx.lineCap='round';cx.lineJoin='round';
     const whole=!def.detail || ['spin','reverse','rotate','send','down'].includes(def.motion);
     if(currentPhase && whole)move(cx,def.motion,currentPhase);
@@ -159,7 +161,7 @@ export function Glyph(p:GlyphProps){
       const path=getPath(key,d);
       if(def.fill)cx.fill(path);
       else if(highlighted && d.endsWith('Z')){
-        cx.globalAlpha=p.selected?.23:.13;
+        cx.globalAlpha=p.navigation && p.selected ? .23 : .13;
         cx.fill(path);
         cx.globalAlpha=1;
       }

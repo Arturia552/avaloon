@@ -128,8 +128,17 @@ export function RepoInspector(p:{
   const mobileGlass=()=>r.mobile && !p.docked;
   const keyboardOpen=computed(()=>keyboardFrame().height>0);
   const visibleTabCount=()=>(showHistoryTabs()?3:0)+(showCanvasTab()?1:0)+(showGitTab()?1:0);
-  const separateTabs=()=>mobileGlass() && !inMobileTaskDetail()
-    && windowSize().width<(visibleTabCount()+2)*touchSlot()+space.md*2+space.sm*2+(visibleTabCount()-1)*space.xs+6;
+  const headerMode=computed(()=>{
+    if(!mobileGlass() || inMobileTaskDetail())return 'regular';
+    const count=visibleTabCount();
+    // Include both action borders and the tab track's border and padding.
+    const slots=(count+2)*touchSlot()+4;
+    const width=windowSize().width-safeArea().left-safeArea().right;
+    if(width>=slots+2*(space.md+space.sm)+(count-1)*space.xs+8)return 'regular';
+    return width>=slots+4*space.xs+4?'compact':'stacked';
+  });
+  const separateTabs=()=>headerMode()==='stacked';
+  const compactHeader=()=>headerMode()==='compact';
   const headerLayoutKey=computed(()=>`${Math.round(safeArea().top)}:${touchSlot()}:${fontScalePercent()}:${inMobileTaskDetail()?1:0}:${separateTabs()?1:0}`);
   const estimatedHeaderHeight=computed(()=>mobileGlassTopOffset(safeArea().top,2)+(separateTabs()?touchSlot()+mobileFloatingHeaderPadBottom:0));
   const measuredHeader=signal<{key:string;height:number}|null>(null);
@@ -158,7 +167,9 @@ export function RepoInspector(p:{
       glass={opt.glass}
       align={denseGlass() || (!opt.glass && iconOnly())?'stretch':opt.align}
       equal={opt.glass?denseGlass():iconOnly()}
-      style={denseGlass()?{maxWidth:5*touchSlot()+space.lg+6,alignSelf:'center'}:undefined}
+      style={opt.glass && compactHeader()
+        ? {gap:0,paddingHorizontal:1}
+        : denseGlass()?{maxWidth:5*touchSlot()+space.lg+8,alignSelf:'center'}:undefined}
       orientation="horizontal"
       accessibilityLabel="仓库检查器">
       <If when={showHistoryTabs()}>
@@ -189,6 +200,7 @@ export function RepoInspector(p:{
       <If when={showCanvasTab()}>
         <AppTab label="画布" icon={iconOnly()?'files':undefined} iconOnly={iconOnly()} iconSize={tabIconSize()} class={tabClass()}
           tooltip={iconOnly()?tooltip('画布'):undefined} accessibilityLabel="画布" selected={tab()==='canvas'} onPress={()=>{
+          if(tab()==='canvas')return;
           hapticSelection();
           const cur=r.activeInspector();
           r.openCanvasInspector(cur?.kind==='canvas'?cur.canvasId:undefined);
@@ -197,6 +209,7 @@ export function RepoInspector(p:{
       <If when={showGitTab()}>
         <AppTab label="Git" icon={iconOnly()?'branch':undefined} iconOnly={iconOnly()} iconSize={tabIconSize()} class={tabClass()}
           tooltip={iconOnly()?tooltip('Git'):undefined} accessibilityLabel="Git" selected={tab()==='git'} onPress={()=>{
+          if(tab()==='git')return;
           hapticSelection();
           const cur=r.activeInspector();
           r.openGitInspector(cur?.kind==='git' && cur.gitSection?{section:cur.gitSection}:undefined);
@@ -342,9 +355,8 @@ export function RepoInspector(p:{
           style={{
             paddingTop:safeArea().top+mobileFloatingHeaderPadTop,
             paddingBottom:mobileFloatingHeaderPadBottom,
-            paddingLeft:space.md,
-            paddingRight:space.md,
-            gap:space.sm,
+            paddingHorizontal:compactHeader()?space.xs:space.md,
+            gap:compactHeader()?space.xs:space.sm,
             pointerEvents:'box-none'
           }}>
           <UndockedHeaderContent glass/>

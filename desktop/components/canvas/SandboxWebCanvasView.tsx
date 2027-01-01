@@ -12,7 +12,7 @@ import {
 import {bytesToBase64} from '../../../shared/chat';
 import {
   Action,AppScroll,AppTab,AppTabs,IconButton,Spinner,Toolbar,
-  captionClass,color,createDelayedReveal,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,softShadow,space,tabular,typeClass
+  captionClass,color,createDelayedReveal,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,pushToast,radius,softShadow,space,tabular,typeClass
 } from '../../../shared/ui';
 
 export type SandboxWebCanvasViewProps=SandboxCanvasProps & {
@@ -700,7 +700,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
 
   return <View testID="canvas-sandbox-root" class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0,minWidth:0}}>
     <If when={!p.hideToolbar}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/70 bg-card" style={{minHeight:mobileTouchSize()??36,minWidth:0}}>
+      <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/70 bg-card" style={{minHeight:36,minWidth:0}}>
         <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,flexShrink:1}}>
           <If when={canSwitchViewport()}>
             <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="沙箱视口切换">
@@ -749,7 +749,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
           : `mx-3 mt-2 ${layoutSpace.rowPad} flex-row flex-wrap items-center justify-between gap-2`}
         style={platform.desktop
           ? {borderBottomColor:color.tintDangerBorder}
-          : mobileMinimalCardSurface({tone:'danger',radius:16})}>
+          : mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})}>
         <Text class={`${typeClass.caption} text-destructive flex-1`} style={{minWidth:0}}>
           运行错误：{err()}
         </Text>

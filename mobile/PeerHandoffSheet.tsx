@@ -3,7 +3,7 @@ import {
   APP_SHEET_DETENTS,Action,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,
   EmptyState,IconButton,RadioGroup,RadioOption,SkeletonBlock,StatusDot,StatusHint,
   captionClass,chatType,codeFont,createDelayedReveal,hapticNotify,headingClass,layoutSpace,
-  mobileMinimalCardSurface,mobileTouchSize,
+  mobileMinimalCardSurface,mobileControlMetrics,
   pushToast,textScale,typeClass
 } from '../shared/ui';
 import {isRequirementHandedOff,type RepoStore,type Requirement} from '../desktop/store/repoStore';
@@ -55,7 +55,7 @@ export function readRequirementHandoff(req:Requirement|undefined):{handoffToPc:s
 function HandoffStatus(p:{name:string;reclaiming:boolean}){
   return <StatusHint label={p.reclaiming?'正在迁回当前 PC':'已迁至 '+p.name}
     description={p.reclaiming?'取回会话记录和最新改动。':'当前 PC 只读，可在目标 PC 继续或迁回。'}
-    trigger={<View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileTouchSize()??44}}>
+    trigger={<View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileControlMetrics.sm.minHeight}}>
       <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:Math.round(144*textScale())}}>
         <View class="shrink-0"><StatusDot tone="warning" activity={p.reclaiming?'running':'static'}/></View>
         <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0}}>{'已迁至 '+p.name}</Text>
@@ -367,7 +367,7 @@ export function PeerHandoffSheet(p:{
               </If>
             </View>
             <If when={availablePeers().length>0 && !!p.peersError?.()}>
-              <View class={`${layoutSpace.rowPad} flex-row items-center ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
+              <View class={`${layoutSpace.rowPad} flex-row items-center ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})}>
                 <View class="shrink-0"><StatusDot tone="danger"/></View>
                 <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{p.peersError?.()}</Text>
               </View>
@@ -479,7 +479,7 @@ export function PeerHandoffSheet(p:{
           </If>
 
           <If when={activeHandoffError()}>
-            {err=><View testID="peer-handoff-error" class={`${layoutSpace.rowPad} flex-row items-start ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
+            {err=><View testID="peer-handoff-error" class={`${layoutSpace.rowPad} flex-row items-start ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})}>
               <View class="pt-1" style={{flexShrink:0}}><StatusDot tone="danger"/></View>
               <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
                 <Text class={`${typeClass.label} text-destructive`} style={{minWidth:0}}>{formatHandoffErrorTitle(err())}</Text>
@@ -490,7 +490,7 @@ export function PeerHandoffSheet(p:{
           </If>
 
           <If when={submitting()}>
-            <View class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad}`} style={mobileMinimalCardSurface({tone:'muted',radius:16,shadow:false})}>
+            <View class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad}`} style={mobileMinimalCardSurface({level:'inset',radius:16})}>
               <View class="shrink-0"><StatusDot tone="primary" activity="running"/></View>
               <Text accessibilityLiveRegion="polite" class={`flex-1 ${captionClass}`} style={{minWidth:0}}>
                 {activeMode()==='handoff'?'可先收起面板，迁移将在后台继续。':'可先收起面板，投递将在后台继续。'}

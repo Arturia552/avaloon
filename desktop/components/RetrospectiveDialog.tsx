@@ -440,7 +440,7 @@ const containerCardClass=(compact:boolean)=>compact
 const nestedItemClass=(compact:boolean,extra='')=>compact
   ? `${layoutSpace.rowPad}${extra?' '+extra:''}`
   : `${layoutSpace.rowPad} rounded-lg bg-sidebar/55 border border-border/70${extra?' '+extra:''}`;
-const nestedItemStyle=(compact:boolean)=>compact?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined;
+const nestedItemStyle=(compact:boolean)=>compact?mobileMinimalCardSurface({level:'inset'}):undefined;
 
 function MetricCard(p:{label:string;value:string;sub:string;compact?:boolean}){
   return <View class={`flex-1 ${cardClass(!!p.compact,'gap-1')}`}

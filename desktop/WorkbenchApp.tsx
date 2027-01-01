@@ -5,9 +5,9 @@ import {authAccountFingerprint,isAuthLoginActive,type AuthLoginMethod,type AuthP
 import type {NotificationLink,RemotePeerSummary} from '../shared/remote-protocol';
 import type {RequestFn} from '../shared/request';
 import {
-  APP_SHEET_DETENTS,AppDialog,AppScroll,AppSheet,AppSheetHeader,AppTab,AppTabs,AppToaster,ConfirmDialogHost,FontScaleSettings,IconButton,MobileEdgeDrawer,ResizablePanel,SplitGroup,
+  APP_SHEET_DETENTS,AppDialog,AppScroll,AppSheet,AppSheetHeader,AppTab,AppTabs,AppToaster,ConfirmDialogHost,FontScaleSettings,IconButton,MobileEdgeDrawer,MotionScope,ResizablePanel,SplitGroup,
   chatLayout,chatType,confirmAlert,confirmAlertOpen,createMobileEdgeOpenResponder,createMobileStageDepth,createRetainedValue,dialogStyles,
-  hapticSelection,headingClass,layoutSpace,pushToast,radius,space,textScale,type SemanticTone
+  hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,pushToast,radius,space,textScale,type SemanticTone
 } from '../shared/ui';
 import {SystemPanel,type RuntimeMachineOption} from './SystemPanel';
 import {WindowsUpdateSettings,type UpdateStatusDot,type WindowsUpdate} from './windowsUpdate';
@@ -355,6 +355,9 @@ export function WorkbenchApp(p:{
   const searchOpen=signal(false);
   const sidebarSearch=createSidebarSearch();
   const settingsTab=signal<SettingsTab|null>(null);
+  const visitedSettings=signal<SettingsTab[]>([]);
+  const accountMenu=signal<AuthProviderId|null>(null);
+  const patSaving=signal(false);
   const runtimeMachinePref=signal<RuntimeMachineOption|null>(null);
   const systemRefreshSeq=signal(0);
   const authModal=signal<{
@@ -424,15 +427,15 @@ export function WorkbenchApp(p:{
   const remoteState=signal<RemoteSettingsState>({saving:false,dirty:false});
   const remoteContent=signal<(()=>JSX.Element)|null>(null);
   const remoteVisit=signal(0);
-  const savingSettings=()=>settingsTab()==='remote' && remoteState().saving;
-  const guardDismissal=()=>settingsTab()==='remote' && (remoteState().saving || remoteState().dirty);
+  const savingSettings=()=>patSaving() || settingsTab()==='remote' && remoteState().saving;
+  const guardDismissal=()=>!!accountMenu() || savingSettings() || (settingsTab()==='remote' && remoteState().dirty);
   let confirmingDiscard=false;
 
   // Keep form state and requests alive across Dialog/Sheet changes, including the exit animation.
   effect(()=>{
     const create=p.createRemoteSettings;
     if(!create || displayTab()!=='remote'){
-      remoteContent.set(null);
+      if(untracked(remoteContent))remoteContent.set(null);
       return;
     }
     const visit=remoteVisit();
@@ -762,6 +765,11 @@ export function WorkbenchApp(p:{
   async function changeSettings(tab:SettingsTab|null,keepDrawer=false){
     const current=settingsTab();
     if(current===tab)return true;
+    if(patSaving())return false;
+    if(accountMenu()){
+      accountMenu.set(null);
+      return false;
+    }
     if(current==='remote' && !mobile){
       if(savingSettings() || confirmingDiscard || confirmAlertOpen())return false;
       if(remoteState().dirty){
@@ -789,6 +797,10 @@ export function WorkbenchApp(p:{
       if(tab && !keepDrawer)drawer.set(false);
       if(tab==='remote')remoteVisit.update(n=>n+1);
       remoteState.set({saving:false,dirty:false});
+      if(mobile && tab){
+        if(!current)visitedSettings.set([tab]);
+        else if(!visitedSettings().includes(tab))visitedSettings.set([...visitedSettings(),tab]);
+      }
       settingsTab.set(tab);
     });
     return true;
@@ -1155,7 +1167,7 @@ export function WorkbenchApp(p:{
         icon={dialog?'system':undefined} style={navStyle} disabled={savingSettings()} class="disabled:opacity-50"
         dot={updateStatusDot()?.tone} dotActivity={updateStatusDot()?.activity} dotPulse={updateStatusDot()?.pulse}
         onPress={()=>selectSettingsTab('runtime')}/>
-      <AppTab label={shortSettingsTabs()?'远程':'远程访问'} accessibilityLabel="远程访问" selected={displayTab()==='remote'}
+      <AppTab label={shortSettingsTabs()?'远程':'远程访问'} accessibilityLabel="远程访问" disabled={patSaving()} class="disabled:opacity-50" selected={displayTab()==='remote'}
         icon={dialog?'remote':undefined} style={navStyle} onPress={()=>selectSettingsTab('remote')}/>
     </>;
     const closeButton=()=><IconButton size={inSheet?'sm':'md'} touch={mobile} icon="close"
@@ -1169,11 +1181,11 @@ export function WorkbenchApp(p:{
             {closeButton()}
           </View>
         }>
-          <AppSheetHeader showClose={mobile} title={settingsTitle()} closeLabel={'关闭'+settingsTitle()} onClose={closeSettings}
+          <AppSheetHeader showClose={mobile} closeDisabled={savingSettings()} title={settingsTitle()} closeLabel={'关闭'+settingsTitle()} onClose={closeSettings}
             trailing={mobile?undefined:closeButton()}/>
         </If>
         <If when={!dialog && multiTab()}>
-          <View class="px-4 pb-3">
+          <View class={mobile?"px-4 pb-2":"px-4 pb-3"}>
             <AppTabs variant="segmented" orientation="horizontal" accessibilityLabel="设置分类"
               glass={mobileSheet}
               align={inSheet?'stretch':undefined} equal={inSheet}>
@@ -1191,68 +1203,72 @@ export function WorkbenchApp(p:{
             </Tabs>
           </View>
         </If>
-        <Each of={tabs().filter(tab=>tab===displayTab())}>{tab=>
-          <AppScroll style={{flexGrow:1,flexShrink:1,minHeight:0,minWidth:0}}>
-            <View class={dialog?'pt-3 pb-5':`${layoutSpace.sheetPad} ${mobile?'pt-4':'pt-3'}`}
-              style={dialog?dialogStyles.body:undefined}>
-              <If when={tab()==='runtime'}>
-                <View class={layoutSpace.sectionGap}>
-                  <If when={!mobile && (platform.os!=='web' || !!p.windowsUpdate)} else={
-                    <If when={platform.os!=='web'}><FontScaleSettings/></If>
-                  }>
-                    <View class={layoutSpace.inlineGap}>
-                      <Text class={`px-1 ${headingClass}`} role="header" accessibilityLevel={3}>本机应用</Text>
-                      <View class={`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}>
-                        <If when={platform.os!=='web'}><FontScaleSettings embedded/></If>
-                        <If when={p.windowsUpdate}>{update=>
-                          <WindowsUpdateSettings update={update()} compact={compact()} embedded/>
-                        }</If>
+        <Each of={mobile && displayTab()?visitedSettings():tabs().filter(tab=>tab===displayTab())} key={tab=>tab}>{tab=>
+          <MotionScope active={()=>settingsOpen() && displayTab()===tab()}>
+            <AppScroll style={{display:tab()===displayTab()?undefined:'none',flexGrow:1,flexShrink:1,minHeight:0,minWidth:0}}
+              keyboardShouldPersistTaps={mobile?'handled':undefined}
+              contentStyle={mobile?{width:'100%'}:undefined}>
+              <View class={dialog?'pt-3 pb-5':`${layoutSpace.sheetPad} pt-3`}
+                style={dialog?dialogStyles.body:undefined}>
+                <If when={tab()==='runtime'}>
+                  <View class={layoutSpace.sectionGap}>
+                    <If when={platform.os!=='web' || !!p.windowsUpdate}>
+                      <View class={layoutSpace.inlineGap}>
+                        <Text class={`px-1 ${headingClass}`} role="header" accessibilityLevel={3}>本机应用</Text>
+                        <View class={mobile?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}
+                          style={mobile?mobileMinimalCardSurface():undefined}>
+                          <If when={platform.os!=='web'}><FontScaleSettings embedded/></If>
+                          {p.apkSettings?.(true)}
+                          <If when={p.windowsUpdate}>{update=>
+                            <WindowsUpdateSettings update={update()} compact={compact()} embedded/>
+                          }</If>
+                        </View>
                       </View>
-                    </View>
-                  </If>
-                  {p.apkSettings?.(true)}
-                  <SystemPanel
-                    root={()=>runtimeStore()?.activeRepo()??''}
-                    targetKey={runtimeMachineId}
-                    request={runtimeRequest()}
-                    remote={mobile}
-                    remoteMachineName={runtimeTargetName()}
-                    offline={runtimeOffline()}
-                    compact={compact()}
-                    hideAppVersion={!!p.windowsUpdate}
-                    quota={systemPanelQuota()}
-                    auth={authTargetMachineId()===runtimeMachineId()?authStore:undefined}
-                    activeTasks={runtimeActiveTasks}
-                    refreshSeq={systemRefreshSeq}
-                    machines={runtimeMachines()}
-                    selectedMachine={runtimeMachineId()}
-                    onSelectMachine={id=>{
-                      const machine=runtimeMachines().find(m=>m.id===id);
-                      if(machine)runtimeMachinePref.set(machine);
-                    }}
-                    loginModalOpenFor={id=>{
-                      const modal=authModal();
-                      return !!modal && modal.provider===id && modal.machineId===runtimeMachineId();
-                    }}
-                    onOpenLogin={(id,opts)=>openAuthLogin({provider:id,machineId:runtimeMachineId(),switchAccount:opts?.switchAccount})}
-                    onAuthMutated={handleSystemAuthMutated}
-                    afterEngines={()=><If when={runtimeStore()}>{store=><ComposerPredictSettings
-                      repo={store()}
-                      open={settingsOpen() && activeTab()==='runtime'}
-                      inSheet={mobileSheet}
+                    </If>
+                    <SystemPanel
+                      accountMenu={accountMenu} patSaving={patSaving}
+                      root={()=>runtimeStore()?.activeRepo()??''}
+                      targetKey={runtimeMachineId}
+                      request={runtimeRequest()}
                       remote={mobile}
-                      compact={compact()}
+                      remoteMachineName={runtimeTargetName()}
                       offline={runtimeOffline()}
-                      machineName={runtimeTargetName()}
-                      hideMachineBadge
-                      refreshSeq={systemRefreshSeq}/>}</If>}/>
-                </View>
-              </If>
-              <If when={tab()==='remote'}>
-                {remoteContent()?.()??p.remoteSettings?.(closeSettings)}
-              </If>
-            </View>
-          </AppScroll>
+                      compact={compact()}
+                      hideAppVersion={!!p.windowsUpdate}
+                      quota={systemPanelQuota()}
+                      auth={authTargetMachineId()===runtimeMachineId()?authStore:undefined}
+                      activeTasks={runtimeActiveTasks}
+                      refreshSeq={systemRefreshSeq}
+                      machines={runtimeMachines()}
+                      selectedMachine={runtimeMachineId()}
+                      onSelectMachine={id=>{
+                        const machine=runtimeMachines().find(m=>m.id===id);
+                        if(machine)runtimeMachinePref.set(machine);
+                      }}
+                      loginModalOpenFor={id=>{
+                        const modal=authModal();
+                        return !!modal && modal.provider===id && modal.machineId===runtimeMachineId();
+                      }}
+                      onOpenLogin={(id,opts)=>openAuthLogin({provider:id,machineId:runtimeMachineId(),switchAccount:opts?.switchAccount})}
+                      onAuthMutated={handleSystemAuthMutated}
+                      afterEngines={()=><If when={runtimeStore()}>{store=><ComposerPredictSettings
+                        repo={store()}
+                        open={settingsOpen() && activeTab()==='runtime'}
+                        inSheet={mobileSheet}
+                        remote={mobile}
+                        compact={compact()}
+                        offline={runtimeOffline()}
+                        machineName={runtimeTargetName()}
+                        hideMachineBadge
+                        refreshSeq={systemRefreshSeq}/>}</If>}/>
+                  </View>
+                </If>
+                <If when={tab()==='remote'}>
+                  {remoteContent()?.()??p.remoteSettings?.(closeSettings)}
+                </If>
+              </View>
+            </AppScroll>
+          </MotionScope>
         }</Each>
       </View>
     </>;
@@ -1579,7 +1595,7 @@ export function WorkbenchApp(p:{
         {settingsContent(!mobile)}
       </AppDialog>
     }>
-      <AppSheet side="bottom" surface="canvas" avoidKeyboard open={settingsOpen()} accessibilityLabel={settingsTitle()}
+      <AppSheet side="bottom" surface="canvas" open={settingsOpen()} accessibilityLabel={settingsTitle()}
         detents={APP_SHEET_DETENTS.tall}
         closeOnEscape={!guardDismissal()} closeOnBackdropPress={!guardDismissal()} closeOnSwipe={!guardDismissal()}
         onCancel={handleSettingsCancel}

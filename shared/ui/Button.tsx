@@ -4,7 +4,7 @@ import {DesktopDialogContext} from './Dialog';
 import {Glyph,type SymbolName} from './Icon';
 import {Spinner,TopProgressBar} from './Primitives';
 import {
-  codeFontFamily,color,controlMetrics,dialogStyles,focusRingClass,hapticSelection,isMobilePlatform,layoutSpace,mobileControlMetrics,mobileGlassIslandSurface,mobileTouchSize,motion,pressScale,pressTransition,primaryPressedShadow,primaryShadow,primaryTouchShadow,radius,softShadow,space,springCurve,
+  codeFontFamily,color,controlMetrics,dialogStyles,focusRingClass,hapticSelection,isMobilePlatform,layoutSpace,mobileControlMetrics,mobileGlassIslandSurface,motion,pressScale,pressTransition,primaryPressedShadow,primaryShadow,primaryTouchShadow,radius,softShadow,space,springCurve,
   scaledLineHeight,supportsDesktopBackdropBlur,tabular,textAction,toneBgClass,typeClass,typeScale,type ControlSize,type IconTone,type SemanticTone
 } from './tokens';
 
@@ -48,7 +48,7 @@ export interface ActionProps{
   variant?:ActionVariant;
   /** Control size scale. */
   size?:ControlSize;
-  /** Keep compact visual height and use hitSlop for touch targets instead of stretching width/height. */
+  /** Use the compact frame and icon spacing. */
   compact?:boolean;
   /** Optional shape preset for composer-embedded controls. */
   shape?:ActionShape;
@@ -115,41 +115,30 @@ function hasGetter(obj:object,key:string):boolean{
 
 type ButtonMetric=typeof controlMetrics.md;
 
-function buttonMetric(p:Pick<ActionProps,'size'|'compact'|'touch'|'shape'>,fallback:ControlSize,inDialog:boolean):ButtonMetric{
+function buttonMetric(p:Pick<ActionProps,'size'|'compact'|'touch'>,fallback:ControlSize,inDialog:boolean):ButtonMetric{
   const size=p.size??fallback;
-  if(p.compact)return {
+  if(p.compact && !p.touch)return {
     ...controlMetrics.sm,radius:radius.control,
-    iconSize:mobileTouchSize()??(p.touch?44:controlMetrics.sm.iconSize),
-    fontSize:p.touch || !platform.desktop?mobileControlMetrics.sm.fontSize:controlMetrics.sm.fontSize
+    fontSize:!platform.desktop?mobileControlMetrics.sm.fontSize:controlMetrics.sm.fontSize
   };
-  if(p.shape==='composer'){
-    const target=mobileTouchSize()??44;
-    return p.touch?{...controlMetrics[size],minHeight:target,iconSize:target}:controlMetrics[size];
-  }
   if(p.touch)return mobileControlMetrics[size];
   return inDialog && size==='md'?dialogStyles.control:controlMetrics[size];
 }
 
 function buttonFrame(m:ButtonMetric,iconOnly:boolean,minWidth?:number):ViewStyle{
   if(iconOnly)return {
-    boxSizing:'border-box',width:m.minHeight,height:m.minHeight,flexShrink:0,
-    marginHorizontal:(m.iconSize-m.minHeight)/2
+    boxSizing:'border-box',width:m.iconSize,height:m.iconSize,flexShrink:0
   };
   // Leave room for a 1px border on either side as the text scales.
   const available=(m.minHeight-scaledLineHeight(m))/2-1;
   return {
-    boxSizing:'border-box',maxWidth:'100%',minWidth:Math.max(minWidth??0,mobileTouchSize()??m.iconSize),minHeight:m.minHeight,
+    boxSizing:'border-box',maxWidth:'100%',minWidth:Math.max(minWidth??0,m.iconSize),minHeight:m.minHeight,
     paddingHorizontal:m.padX,paddingVertical:Math.max(0,Math.min(m.padY,available))
   };
 }
 
-function buttonHitSlop(m:ButtonMetric,iconOnly:boolean,touch?:boolean,horizontal=2){
-  const target=mobileTouchSize()??(touch?44:undefined);
-  if(!target)return iconOnly && m.minHeight===controlMetrics.sm.minHeight?{top:3,bottom:3,left:2,right:2}:undefined;
-  if(m.minHeight>=target)return undefined;
-  const y=Math.ceil((target-m.minHeight)/2);
-  const x=iconOnly?y:horizontal;
-  return {top:y,bottom:y,left:x,right:x};
+function compactIconHitSlop(m:ButtonMetric){
+  return platform.desktop && m.minHeight===controlMetrics.sm.minHeight?{top:3,bottom:3,left:2,right:2}:undefined;
 }
 
 function ActionGlyph(p:{icon:SymbolName;busy?:boolean;size:number;tone:IconTone;ink?:string;hover:GlyphHover;selected?:boolean;animate?:boolean}){
@@ -200,7 +189,7 @@ function ActionLabel(p:{
   </If>;
 }
 
-/** Styled semantic button supporting icons, busy spinners, touch hitSlop, and focus restoration. */
+/** Styled semantic button supporting icons, busy spinners, and focus restoration. */
 export function Action(p:ActionProps){
   const disabled=computed(()=>!!p.disabled || !!p.busy);
   const hasIconProp=hasGetter(p,'icon') || !!p.icon
@@ -254,18 +243,18 @@ export function Action(p:ActionProps){
   const inDialog=DesktopDialogContext();
   const dialogButton=()=>inDialog && !p.touch && !p.icon && !p.compact && (p.shape??'default')==='default';
   const metric=computed(()=>buttonMetric(p,'md',inDialog));
-  const useExpandedSurface=()=>p.selected===undefined && !disabled();
+  const menuOpen=()=>!!p.hasPopup && !!p.expanded && !disabled();
   const textInk=()=>{
     if(disabled())return textAction.ink.disabled;
     if(isDanger())return textAction.ink.danger;
     if(isSubtle())return textAction.ink.link;
-    return p.selected || p.expanded?textAction.ink.selected:textAction.ink.neutral;
+    return p.selected?textAction.ink.selected:textAction.ink.neutral;
   };
   const textTone=():IconTone=>{
     if(disabled())return 'muted';
     if(isDanger())return 'danger';
     if(isSubtle())return 'link';
-    return p.selected || p.expanded?'default':'muted';
+    return p.selected?'default':'muted';
   };
   const accessibleLabel=()=>p.busy && p.busyLabel?p.busyLabel:(p.accessibilityLabel??p.label);
   const labelStyle=():TextStyle=>({
@@ -283,13 +272,14 @@ export function Action(p:ActionProps){
     if(isPrimary())return 'action';
     if(isTonal())return 'action-soft';
     if(isDanger())return 'danger';
-    if(isGhost() && !p.selected && !p.expanded)return 'muted';
+    if(p.selected)return 'action-soft';
+    if(isGhost() && !menuOpen())return 'muted';
     return 'default';
   };
 
   return <Button testID={p.testID} onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} ref={bind} accessibilityLabel={accessibleLabel()} accessibilityHint={p.hint} accessibilityLiveRegion={cardBusy()?'polite':undefined}
     tooltip={p.icon?tooltip(p.hint||p.label):undefined} disabled={disabled()} busy={p.busy}
-    selected={p.selected} expanded={p.expanded} hasPopup={p.hasPopup} hitSlop={buttonHitSlop(metric(),!!p.icon,p.touch,p.fullWidth?0:2)} onPress={invoke}
+    selected={p.selected} expanded={p.expanded} hasPopup={p.hasPopup} hitSlop={p.icon?compactIconHitSlop(metric()):undefined} onPress={invoke}
     class={'flex-row items-center justify-center '+focusRingClass}
     classList={{
       'relative':showBar() || (!!p.icon && !!p.dot),
@@ -302,33 +292,29 @@ export function Action(p:ActionProps){
       ...(isText()?{
         'group bg-transparent border-0':true,
         [textAction.linkSurface]:!disabled() && isSubtle(),
-        [textAction.neutralSurface]:!disabled() && !isSubtle(),
-        'aria-expanded:bg-hit':useExpandedSurface() && isSubtle(),
-        'aria-expanded:bg-card':useExpandedSurface() && !isSubtle()
+        [textAction.neutralSurface]:!disabled() && !isSubtle()
       }:{
         'disabled:bg-muted':card()?!p.busy:!isGhost(),
         'disabled:opacity-50':!isGhost() && !card() && !p.busy,
         'disabled:opacity-100':card() || !!p.busy,
         'disabled:bg-accent disabled:border-ring':cardBusy(),
         'border border-border':card() && !isPrimary() && !isTonal(),
-        'bg-muted/65 hover:bg-muted active:bg-accent selected:bg-accent':card() && !isPrimary() && !isTonal() && !disabled(),
+        'bg-muted/65 hover:bg-muted active:bg-accent':card() && !isPrimary() && !isTonal() && !disabled(),
         'disabled:opacity-45':isGhost() && !p.busy,
         'bg-action hover:bg-action-hover active:bg-action-active':isPrimary() && !disabled(),
-        'bg-action-soft hover:bg-action-soft-hover active:bg-action-soft-active selected:bg-action-soft-active':isTonal() && !disabled(),
+        'bg-action-soft hover:bg-action-soft-hover active:bg-action-soft-active':isTonal() && !disabled(),
         'border border-input':dialogButton() && (isSecondary() || isSolidDanger()),
-        'bg-card hover:bg-muted active:bg-accent selected:bg-accent':dialogButton() && isSecondary() && !disabled(),
+        'bg-card hover:bg-muted active:bg-accent':dialogButton() && isSecondary() && !disabled(),
         'bg-card hover:bg-destructive/10 active:bg-destructive/15':dialogButton() && isSolidDanger() && !disabled(),
-        'bg-secondary hover:bg-muted active:bg-accent selected:bg-accent':!dialogButton() && isSecondary() && !card() && !disabled(),
-        'bg-transparent hover:bg-accent active:bg-accent selected:bg-card':isGhost(),
-        'aria-expanded:bg-card':useExpandedSurface() && isGhost(),
-        'aria-expanded:bg-action-soft-active':useExpandedSurface() && isTonal(),
-        'aria-expanded:bg-accent':useExpandedSurface() && !isPrimary() && !isTonal() && !isGhost() && !isDangerChip() && !isSolidDanger(),
+        'bg-secondary hover:bg-muted active:bg-accent':!dialogButton() && isSecondary() && !card() && !disabled(),
+        'bg-transparent hover:bg-accent active:bg-accent':isGhost(),
+        'aria-expanded:bg-accent/40':isGhost() && menuOpen(),
         'bg-destructive/10 hover:bg-destructive/15 active:bg-destructive/20':isDangerChip() || (!dialogButton() && isSolidDanger() && !card() && !disabled()),
-        'bg-secondary/75 hover:bg-muted active:bg-accent selected:bg-accent':isQuietChip(),
-        'bg-muted/85 hover:bg-accent active:bg-accent selected:bg-accent':!card() && !isPrimary() && !isTonal() && !isSecondary() && !isGhost() && !isDangerChip() && !isQuietChip() && !isSolidDanger()
+        'bg-secondary/75 hover:bg-muted active:bg-accent':isQuietChip(),
+        'bg-muted/85 hover:bg-accent active:bg-accent':!card() && !isPrimary() && !isTonal() && !isSecondary() && !isGhost() && !isDangerChip() && !isQuietChip() && !isSolidDanger()
       })
     }}
-    activeStyle={disabled()?undefined:isPrimary()?(p.touch || !platform.desktop?pressScale(!!p.icon):{...pressScale(!!p.icon),boxShadow:primaryPressedShadow}):pressScale(!!p.icon)}
+    activeStyle={disabled()?undefined:isPrimary() && platform.desktop && !p.touch?{boxShadow:primaryPressedShadow}:p.fullWidth || isText()?undefined:pressScale(!!p.icon)}
     style={{
       ...buttonFrame(metric(),!!p.icon,p.minWidth),
       boxShadow:isPrimary() && !disabled()?(p.touch || !platform.desktop?primaryTouchShadow:primaryShadow):undefined,
@@ -338,7 +324,7 @@ export function Action(p:ActionProps){
     <If when={p.icon} else={
       <>
         <If when={p.leadingIcon}>{icon=><View class="shrink-0">
-          <ActionGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} icon={icon()} size={metric().glyphSize} tone={glyphTone()} busy={p.busy} animate={platform.desktop}/>
+          <ActionGlyph hover={hover} selected={!disabled() && p.selected} icon={icon()} size={metric().glyphSize} tone={glyphTone()} busy={p.busy} animate={platform.desktop}/>
         </View>}</If>
         <ActionLabel
           label={p.label}
@@ -347,17 +333,17 @@ export function Action(p:ActionProps){
           class={isText()?'text-'+textInk():undefined}
           classList={isText()?{[textAction.linkHover]:textInk()===textAction.ink.link}:{
             'text-center':card(),
-            'text-muted-foreground':!cardBusy() && (disabled() || (isGhost() && !p.selected && !p.expanded && !isDanger())),
-            'text-foreground':cardBusy() || (!disabled() && !isPrimary() && !isTonal() && !isDanger() && !isQuietChip() && (!isGhost() || !!p.selected || !!p.expanded)),
+            'text-muted-foreground':!cardBusy() && (disabled() || (isGhost() && !p.selected && !menuOpen())),
+            'text-foreground':cardBusy() || (!disabled() && !p.selected && !isPrimary() && !isTonal() && !isDanger() && !isQuietChip() && (!isGhost() || menuOpen())),
             'text-action-foreground':!disabled() && isPrimary(),
-            'text-action-soft-foreground':!disabled() && isTonal(),
+            'text-action-soft-foreground':!disabled() && (isTonal() || (!!p.selected && !isPrimary() && !isDanger())),
             'text-destructive':!disabled() && !isPrimary() && !isTonal() && isDanger(),
-            'text-foreground/85':!disabled() && isQuietChip()
+            'text-foreground/85':!disabled() && isQuietChip() && !p.selected
           }}
           textStyle={labelStyle()}/>
-        <If when={p.trailingIcon}>{icon=><View class="shrink-0"><Glyph hovered={hover.active()} selected={!disabled() && (p.selected || p.expanded)} name={icon()} size={metric().glyphSize} tone={glyphTone()} animate={platform.desktop}/></View>}</If>
+        <If when={p.trailingIcon}>{icon=><View class="shrink-0"><Glyph hovered={hover.active()} selected={!disabled() && p.selected} name={icon()} size={metric().glyphSize} tone={glyphTone()} animate={platform.desktop}/></View>}</If>
       </>
-    }>{icon=><ActionGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} icon={icon()} size={metric().glyphSize} tone={glyphTone()} busy={p.busy} animate={platform.desktop}/>}</If>
+    }>{icon=><ActionGlyph hover={hover} selected={!disabled() && p.selected} icon={icon()} size={metric().glyphSize} tone={glyphTone()} busy={p.busy} animate={platform.desktop}/>}</If>
     <If when={showBar()}><ButtonProgress/></If>
     <If when={p.icon?p.dot:undefined}>{dot=><View testID={p.dotTestID} accessible={false} class={'absolute w-[7px] h-[7px] rounded-full '+toneBgClass(dot())+(metric().minHeight>=controlMetrics.lg.minHeight?' top-[7px] right-[7px]':' top-1 right-1')}/>}</If>
   </Button>;
@@ -401,14 +387,14 @@ export function IconButton(p:IconButtonProps){
   const mobileSurface=isMobilePlatform();
   const surfaceClass=()=>{
     if(p.elevated)return mobileSurface?'':'bg-card/90 hover:bg-card active:bg-accent';
-    if(p.danger)return 'hover:bg-destructive/12 active:bg-destructive/18 selected:bg-destructive/15';
-    return 'hover:bg-muted active:bg-accent selected:bg-accent';
+    if(p.danger)return 'hover:bg-destructive/12 active:bg-destructive/18';
+    return 'hover:bg-muted active:bg-accent'+(p.hasPopup?' aria-expanded:bg-accent/40':'');
   };
-  const glyphTone=():SemanticTone=>p.tone??(p.danger?'danger':(p.selected || p.expanded)?'default':'muted');
+  const glyphTone=():IconTone=>p.tone??(p.danger?'danger':p.selected?'action-soft':p.hasPopup && p.expanded?'default':'muted');
   const showBadge=()=>p.badge!==undefined && p.badge!==0 && p.badge!=='';
   return <Button testID={p.testID} focusable={p.focusable} onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} accessibilityLabel={p.label} accessibilityHint={p.hint} tooltip={tooltip(p.hint??p.label)}
     selected={p.selected} expanded={p.expanded} hasPopup={p.hasPopup} disabled={disabled()} busy={p.busy}
-    hitSlop={buttonHitSlop(metric(),true,p.touch)}
+    hitSlop={compactIconHitSlop(metric())}
     onPress={()=>{if(disabled())return;if(p.haptic)hapticSelection();p.onPress?.();}}
     class={'items-center justify-center relative '+(p.busy?'':'disabled:opacity-40 ')+surfaceClass()+' '+focusRingClass}
     hoverStyle={p.elevated && !mobileSurface?{boxShadow:softShadow()}:undefined}
@@ -423,7 +409,7 @@ export function IconButton(p:IconButtonProps){
         : {}),
       ...pressTransition(true)
     }}>
-    <If when={p.busy} else={<Glyph hovered={hover.active()} selected={!p.disabled && (p.selected || p.expanded)} name={p.icon} size={glyphSize()} tone={glyphTone()} ink={glyphTone()==='primary'?color.accent:undefined} animate={canAnimate}/>}>
+    <If when={p.busy} else={<Glyph hovered={hover.active()} selected={!p.disabled && p.selected} name={p.icon} size={glyphSize()} tone={glyphTone()} ink={glyphTone()==='primary'?color.accent:undefined} animate={canAnimate}/>}>
       <Spinner size={glyphSize()} tone={p.danger?'danger':'muted'} ink={!p.danger && p.tone==='primary'?color.accent:undefined}/>
     </If>
     <If when={!showBadge()?p.dot:undefined}>{dot=><View accessible={false} class={'absolute w-[7px] h-[7px] rounded-full '+toneBgClass(dot())+(metric().minHeight>=controlMetrics.lg.minHeight?' top-[7px] right-[7px]':' top-1 right-1')}/>}</If>
@@ -453,7 +439,7 @@ export function PillButton(p:PillButtonProps){
   const inDialog=DesktopDialogContext();
   const metric=computed(()=>buttonMetric(p,'md',inDialog));
   const mobileSurface=isMobilePlatform();
-  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} busy={p.busy} disabled={p.busy} accessibilityLabel={p.label} onPress={()=>p.onPress?.()} hitSlop={buttonHitSlop(metric(),false,p.touch,6)??4}
+  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} busy={p.busy} disabled={p.busy} accessibilityLabel={p.label} onPress={()=>p.onPress?.()} hitSlop={platform.desktop?4:undefined}
     class={`relative flex-row items-center justify-center ${layoutSpace.inlineGap} rounded-2xl `+(mobileSurface?'':'bg-card/85 hover:bg-card active:bg-accent ')+focusRingClass}
     hoverStyle={mobileSurface?undefined:{boxShadow:softShadow()}}
     activeStyle={pressScale()}
@@ -474,12 +460,14 @@ export function PillButton(p:PillButtonProps){
 /** Props for CompactIconButton. */
 export interface CompactIconButtonProps{
   busy?:boolean;
+  expanded?:boolean;
+  hasPopup?:boolean;
   icon:SymbolName;
   label:string;
   hint?:string;
   tone?:SemanticTone;
   text?:string;
-  wide?:boolean;
+  size?:'sm'|'md';
   onPress?:()=>void;
 }
 
@@ -488,14 +476,16 @@ export function CompactIconButton(p:CompactIconButtonProps){
   const hover=glyphHover(()=>!p.busy);
   const canAnimate=platform.desktop
     || ((hasGetter(p,'icon') || p.icon==='check') && (hasGetter(p,'tone') || p.tone==='success'));
-  const touch=mobileTouchSize();
-  const metric=touch?mobileControlMetrics.md:controlMetrics.sm;
-  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} disabled={p.busy} busy={p.busy} accessibilityLabel={p.label} accessibilityHint={p.hint} tooltip={!p.text?tooltip(p.hint ?? p.label):undefined} hitSlop={buttonHitSlop(metric,!p.text)??{top:2,bottom:2,left:1,right:1}}
+  const metric=()=>(platform.desktop?controlMetrics:mobileControlMetrics)[p.size??'sm'];
+  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} disabled={p.busy} busy={p.busy} accessibilityLabel={p.label} accessibilityHint={p.hint} tooltip={!p.text?tooltip(p.hint ?? p.label):undefined}
+    hitSlop={p.text && platform.desktop?{top:2,bottom:2,left:1,right:1}:compactIconHitSlop(metric())}
+    expanded={p.expanded} hasPopup={p.hasPopup}
     onPress={()=>p.onPress?.()}
     class={`flex-row items-center justify-center ${layoutSpace.tightGap} rounded-md hover:bg-muted active:bg-accent `+focusRingClass}
-    activeStyle={pressScale(true)}
-    style={{...buttonFrame(metric,!p.text),...pressTransition(true)}}>
-    <ActionGlyph hover={hover} icon={p.icon} size={metric.glyphSize} tone={p.tone??'muted'} ink={p.tone==='primary'?color.accent:undefined} busy={p.busy} animate={canAnimate}/>
+    classList={{'aria-expanded:bg-accent/40':!!p.hasPopup}}
+    activeStyle={p.text?undefined:pressScale(true)}
+    style={{...buttonFrame(metric(),!p.text),...pressTransition(!p.text)}}>
+    <ActionGlyph hover={hover} icon={p.icon} size={metric().glyphSize} tone={p.tone??'muted'} ink={p.tone==='primary'?color.accent:undefined} busy={p.busy} animate={canAnimate}/>
     <If when={p.text}>{text=><Text
       classList={{
         'text-primary':p.tone==='primary',
@@ -506,7 +496,7 @@ export function CompactIconButton(p:CompactIconButtonProps){
         'text-foreground':p.tone==='default',
         'text-muted-foreground':!p.tone || p.tone==='muted'
       }}
-      style={{fontSize:metric.fontSize,lineHeight:metric.lineHeight,minWidth:0,flexShrink:1}}>{text()}</Text>}</If>
+      style={{fontSize:metric().fontSize,lineHeight:metric().lineHeight,minWidth:0,flexShrink:1}}>{text()}</Text>}</If>
   </Button>;
 }
 
@@ -532,10 +522,9 @@ export function NavItem(p:NavItemProps){
     class={p.borderless
       ? (`flex-row items-center ${layoutSpace.inlineGap} px-2 py-1 rounded-lg bg-transparent hover:bg-muted/80 active:bg-accent `+focusRingClass)
       : (`flex-row items-center ${layoutSpace.inlineGap} px-3 py-1 rounded-lg bg-transparent hover:bg-muted/80 active:bg-accent selected:bg-accent `+focusRingClass)}
-    activeStyle={pressScale()}
-    style={{minHeight:mobileTouchSize()??34,...pressTransition()}}>
-    <If when={p.icon}>{icon=><View class="shrink-0"><Glyph hovered={hover.active()} selected={p.current} name={icon()} tone={p.current || p.highlight?'default':'muted'} animate={platform.desktop}/></View>}</If>
-    <If when={p.highlight && !p.icon}><View class="shrink-0"><Glyph hovered={hover.active()} selected={p.current} name="plus" tone="muted" animate={platform.desktop}/></View></If>
+    style={{minHeight:platform.desktop?34:mobileControlMetrics.md.minHeight,...pressTransition()}}>
+    <If when={p.icon}>{icon=><View class="shrink-0"><Glyph navigation hovered={hover.active()} selected={p.current} name={icon()} tone={p.current || p.highlight?'default':'muted'} animate={platform.desktop}/></View>}</If>
+    <If when={p.highlight && !p.icon}><View class="shrink-0"><Glyph navigation hovered={hover.active()} selected={p.current} name="plus" tone="muted" animate={platform.desktop}/></View></If>
     <If when={p.status}>{status=><View accessible={false} class={'w-[7px] h-[7px] shrink-0 rounded-full '+toneBgClass(status())}/>}</If>
     <Text class="flex-1 text-foreground" style={{...typeScale.label,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:p.current || p.highlight?600:500}}>{p.label}</Text>
     <If when={p.meta}>{meta=><Text class="shrink-0 text-muted-foreground" style={{...typeScale.caption,...tabular}}>{meta()}</Text>}</If>
@@ -572,18 +561,13 @@ export function InlineAction(p:InlineActionProps){
         ...pressTransition()
       };
     }
-    const bg=p.expanded
-      ? (isLink()?color.hit:color.leadAvatar)
-      : isLink()
-        ? color.tintInfoSubtle
-        : color.tintAccentSubtle;
     return {
       maxWidth:'100%',
       verticalAlign:'baseline',
       borderRadius:radius.sm,
       paddingHorizontal:space.xs,
       paddingVertical:0.5,
-      backgroundColor:bg,
+      backgroundColor:isLink()?color.tintInfoSubtle:color.tintAccentSubtle,
       ...pressTransition()
     };
   };
@@ -598,13 +582,13 @@ export function InlineAction(p:InlineActionProps){
     ref={origin.bind} selected={p.selected}
     style={chipStyle()}
     hoverStyle={chipHover()}
-    activeStyle={pressScale()}
+    activeStyle={chipHover()}
     onPress={()=>p.onPress?.(origin)}>
     <Text classList={{
         'text-link group-hover:text-link-hover group-focus-visible:text-link-hover':isLink(),
         'text-lead-ink':!isLink() && !isQuiet() && !!p.expanded,
         'text-foreground group-hover:text-lead-ink group-focus-visible:text-lead-ink':isQuiet() || (!isLink() && !p.expanded)
       }}
-      style={{fontSize:p.size??typeScale.body.fontSize,fontWeight:p.bold || p.expanded?600:isLink()?500:400}}>{p.label}</Text>
+      style={{fontSize:p.size??typeScale.body.fontSize,fontWeight:p.bold || p.expanded || p.selected?600:isLink()?500:400}}>{p.label}</Text>
   </Button>;
 }

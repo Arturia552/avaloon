@@ -5,7 +5,7 @@ import {formatAccessError} from '../../../shared/request';
 import {
   Action,AppScroll,Collapsible,EmptyState,IconButton,ResizablePanel,SkeletonBlock,Spinner,SplitGroup,
   captionClass,codeFont,createDelayedReveal,focusRingClass,hapticImpact,hapticSelection,
-  headingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,pushToast,space,spring,tabular,textScale,typeClass
+  headingClass,layoutSpace,mobileControlMetrics,pressTransition,pushToast,space,spring,tabular,textScale,typeClass
 } from '../../../shared/ui';
 import type {RepoStore} from '../../store/repoStore';
 import {splitPathParts} from '../inspectorShared';
@@ -62,7 +62,7 @@ export function GitHistoryView(p:{
 
   const selectedSha=linkedSignal(()=>{void p.root;return '';});
   const selectedFile=linkedSignal(()=>{void p.root;void selectedSha();return '';});
-  const filesExpanded=linkedSignal(()=>{void p.root;void selectedSha();return true;});
+  const filesExpanded=linkedSignal(()=>{void p.root;void selectedSha();return !r.mobile;});
   const diffTick=signal(0);
 
   const commitTargetKey=computed(()=>{
@@ -156,19 +156,23 @@ export function GitHistoryView(p:{
     }
   }
 
-  function renderCommitRow(itemAcc:()=>GitCommitItem){
+  const historyClass=()=>r.mobile?'px-4':layoutSpace.inlineGap;
+  const historyStyle=()=>r.mobile?gitCardStyle(p.mobileGlass):undefined;
+
+  function renderCommitRow(itemAcc:()=>GitCommitItem,index:()=>number){
     const item=itemAcc;
     const active=computed(()=>selectedSha()===item().sha);
     const timeText=computed(()=>formatIsoTime(item().authoredAt,timeZone()));
-    const touchMinH=()=>isTouch()?(mobileTouchSize()??44):undefined;
+    const touchMinH=()=>isTouch()?mobileControlMetrics.md.minHeight:undefined;
 
     return <Button testID={'git-commit-row-'+item().shortSha}
       accessibilityLabel={`查看提交 ${item().shortSha} ${item().subject}`}
       selected={active()}
       onPress={()=>{hapticSelection();selectedSha.set(item().sha);}}
-      class={`w-full ${gitListCardClass(p.mobileGlass,active(),true)} ${layoutSpace.tightGap} `+focusRingClass}
-      activeStyle={pressScale()}
-      style={{minWidth:0,minHeight:touchMinH(),alignItems:'stretch',...gitListCardStyle(p.mobileGlass,active()),...pressTransition()}}>
+      class={`w-full ${r.mobile?'py-3':gitListCardClass(p.mobileGlass,active(),true)} ${layoutSpace.tightGap} `+focusRingClass}
+      classList={{'border-t border-border/60':r.mobile && index()>0}}
+      activeStyle={{opacity:0.78}}
+      style={{minWidth:0,minHeight:touchMinH(),alignItems:'stretch',...(r.mobile?undefined:gitListCardStyle(p.mobileGlass,active())),...pressTransition()}}>
       <Text class={`${typeClass.label} text-foreground`}
         style={{fontWeight:active()?600:500,minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
         {item().subject || '(无提交说明)'}
@@ -203,10 +207,10 @@ export function GitHistoryView(p:{
   }
 
   function renderHistorySkeleton(){
-    return <View testID="git-history-loading" class={layoutSpace.inlineGap} style={{minWidth:0}}>
+    return <View testID="git-history-loading" class={historyClass()} style={{minWidth:0,...historyStyle()}}>
       <Each of={['82%','68%','90%','74%','60%'] as const} key={w=>w}>{w=><View
-        class={`${gitListCardClass(p.mobileGlass)} ${layoutSpace.inlineGap}`}
-        style={{minWidth:0,...gitListCardStyle(p.mobileGlass)}}>
+        class={`${r.mobile?'py-3':gitListCardClass(p.mobileGlass)} ${layoutSpace.inlineGap}`}
+        style={{minWidth:0,...(r.mobile?undefined:gitListCardStyle(p.mobileGlass))}}>
         <SkeletonBlock width={w()} height={16}/>
         <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
           <SkeletonBlock width={54} height={13}/>
@@ -218,7 +222,8 @@ export function GitHistoryView(p:{
   }
 
   function renderListPane(){
-    return <AppScroll testID="git-history-list" class="flex-1" style={{minWidth:0,minHeight:0}}
+    return <AppScroll testID="git-history-list" class="flex-1"
+      style={{minWidth:0,minHeight:0,display:r.mobile && !p.wideSplit() && selectedSha()?'none':undefined}}
       contentStyle={{
         paddingBottom:(p.mobileGlass?(p.bottomInset?.()??0):0)+space.xl,
         gap:space.sm
@@ -251,9 +256,9 @@ export function GitHistoryView(p:{
       </If>
 
       <If when={commits().length>0}>
-        <View class={layoutSpace.inlineGap} style={{minWidth:0}}>
+        <View class={historyClass()} style={{minWidth:0,...historyStyle()}}>
           <Each of={commits()} key={c=>c.sha}>
-            {item=>renderCommitRow(item)}
+            {(item,index)=>renderCommitRow(item,index)}
           </Each>
         </View>
       </If>
@@ -274,18 +279,17 @@ export function GitHistoryView(p:{
     const f=fileAcc;
     const parts=computed(()=>splitPathParts(f().path));
     const active=computed(()=>selectedFile()===f().path);
-    const touchMinH=()=>isTouch()?(mobileTouchSize()??44):30;
-    return <View class={`flex-row items-center ${layoutSpace.tightGap} rounded-lg px-2 py-1`}
-      classList={{'bg-accent':active(),'hover:bg-muted/70':!active()}}
+    const touchMinH=()=>isTouch()?mobileControlMetrics.md.minHeight:30;
+    return <View class={`flex-row items-center ${layoutSpace.tightGap} rounded-lg px-2 py-1 hover:bg-muted/70`}
       style={{minWidth:0,minHeight:touchMinH()}}>
       <Button accessibilityLabel={'查看文件差异 '+f().path}
         selected={active()}
         onPress={()=>{hapticSelection();selectedFile.set(active()?'':f().path);}}
         class={`flex-1 flex-row items-center justify-between ${layoutSpace.inlineGap} `+focusRingClass}
-        activeStyle={pressScale()}
+        activeStyle={{opacity:0.78}}
         style={{minWidth:0,minHeight:isTouch()?touchMinH():touchMinH()-4,...pressTransition()}}>
         <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
-          <Text class={`${typeClass.caption} text-foreground`}
+          <Text class={typeClass.caption+' '+(active()?'text-action-soft-foreground':'text-foreground')}
             style={{...codeFont,fontWeight:active()?600:400,minWidth:0,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
             {parts().name}
           </Text>
@@ -313,6 +317,11 @@ export function GitHistoryView(p:{
     const displayTime=()=>formatIsoTime(detail()?.authoredAt || summary()?.authoredAt,timeZone());
     const displayBody=()=>detail()?.body?.trim() || summary()?.body?.trim() || '';
     const files=()=>detail()?.files??[];
+    const copyCommit=()=><Action size="sm" compact={!isTouch()} variant="ghost" touch={isTouch()}
+      mono tabular leadingIcon="copy" label={displayShortSha()}
+      accessibilityLabel={`复制提交哈希 ${displayShortSha()}`} hint="复制完整提交哈希"
+      onPress={()=>void copySha(selectedSha())}/>;
+
 
     return <View testID="git-history-detail" class={`flex-1 ${layoutSpace.inlineGap}`} style={{minWidth:0,minHeight:0}}>
       <If when={!!selectedSha()} else={
@@ -323,7 +332,7 @@ export function GitHistoryView(p:{
             description="从左侧选择提交查看改动文件与代码差异。"/>
         </View>
       }>
-        <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`} style={{flexShrink:0,...gitCardStyle(p.mobileGlass)}}>
+        <View class={r.mobile?'px-4 py-2 gap-1':`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`} style={{flexShrink:0,...gitCardStyle(p.mobileGlass)}}>
           <View class={`flex-row items-start justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
             <View class={`flex-1 flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
               <If when={showBack}>
@@ -334,15 +343,11 @@ export function GitHistoryView(p:{
                 {displaySubject() || '(无提交说明)'}
               </Text>
             </View>
-            <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
-              mono tabular
-              leadingIcon="copy" label={displayShortSha()}
-              accessibilityLabel={`复制提交哈希 ${displayShortSha()}`}
-              hint="复制完整提交哈希"
-              onPress={()=>void copySha(selectedSha())}/>
+            <If when={!r.mobile}>{copyCommit()}</If>
           </View>
 
           <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+            <If when={r.mobile}>{copyCommit()}</If>
             <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
               {displayAuthor()}
             </Text>
@@ -351,7 +356,7 @@ export function GitHistoryView(p:{
             </If>
             <If when={detail()}>
               {d=><View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
-                <Text class={captionClass} style={tabular}>{d().files.length+' 个文件'}</Text>
+                <If when={!r.mobile}><Text class={captionClass} style={tabular}>{d().files.length+' 个文件'}</Text></If>
                 <GitStatPair added={d().totalAdded} removed={d().totalRemoved} compact={p.compact}/>
               </View>}
             </If>
@@ -381,7 +386,7 @@ export function GitHistoryView(p:{
                 </View>
               }>
                 <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
-                  <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
+                  <Action size="sm" compact={!isTouch()} variant="ghost" touch={isTouch()}
                     tabular
                     leadingIcon={filesExpanded()?'chevronDown':'chevronRight'}
                     label={'变更文件 ('+files().length+')'}
@@ -389,7 +394,7 @@ export function GitHistoryView(p:{
                     expanded={filesExpanded()}
                     onPress={()=>{hapticSelection();filesExpanded.set(!filesExpanded());}}/>
                   <If when={!!selectedFile()}>
-                    <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
+                    <Action size="sm" compact={!isTouch()} variant="ghost" touch={isTouch()}
                       leadingIcon="files" label="查看全部文件"
                       onPress={()=>selectedFile.set('')}/>
                   </If>
@@ -428,9 +433,10 @@ export function GitHistoryView(p:{
 
   return <View testID="git-history-view" class="flex-1" style={{minWidth:0,minHeight:0}}>
     <If when={p.wideSplit()} else={
-      <If when={!!selectedSha()} else={renderListPane()}>
-        {renderDetailPane(true)}
-      </If>
+      <>
+        <If when={r.mobile || !selectedSha()}>{renderListPane()}</If>
+        <If when={!!selectedSha()}>{renderDetailPane(true)}</If>
+      </>
     }>
       <SplitGroup axis="horizontal" class="flex-1" subtleHandle
         handleAccessibilityLabel="调整提交列表宽度" onReset={()=>listWidth.set(288)}

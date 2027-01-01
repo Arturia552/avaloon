@@ -1853,14 +1853,12 @@ function MobileTerminalButton(p:{
     selected={p.selected}
     disabled={p.disabled || p.busy}
     busy={p.busy}
-    onPressDown={hapticSelection}
-    onPress={p.onPress}
+    onPress={()=>{hapticSelection();p.onPress();}}
     class={'items-center justify-center rounded-lg active:bg-accent '+(p.busy?'':'disabled:opacity-40 ')+focusRingClass}
-    classList={{'bg-action-soft':!!p.selected}}
     activeStyle={pressScale(true)}
     hitSlop={{top:space.xs,bottom:space.xs}}
     style={{width:target,height:target-2*space.xs,flexShrink:0,...pressTransition(true)}}>
-    <If when={p.busy} else={<Glyph name={p.icon} size={18} tone={p.selected?'action-soft':'muted'}/>}>
+    <If when={p.busy} else={<Glyph name={p.icon} size={18} selected={p.selected} tone={p.selected?'action-soft':'muted'} animate={false}/>}>
       <Spinner size={16}/>
     </If>
   </Button>;

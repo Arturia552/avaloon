@@ -315,7 +315,7 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
             class={r.mobile
               ? `flex-row items-center gap-2 ${layoutSpace.rowPad}`
               : `flex-row items-center gap-2 ${layoutSpace.rowPad} rounded-lg bg-sidebar/55 border border-border/70`}
-            style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):{})}}>
+            style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({level:'inset'}):{})}}>
             <View class="flex-1 gap-1" style={{minWidth:0}}>
               <If when={showBaseName()}>
                 <Text class={`${typeClass.label} text-foreground`}
@@ -362,7 +362,7 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
               <View testID="repo-load-error-box"
                 class={r.mobile?'p-3 gap-2':'p-3 rounded-lg gap-2'}
                 style={r.mobile
-                  ? mobileMinimalCardSurface({tone:'danger',radius:14,shadow:false})
+                  ? mobileMinimalCardSurface({level:'inset',tone:'danger'})
                   : {backgroundColor:color.tintDanger,borderWidth:1,borderColor:color.tintDangerBorder}}>
                 <Text accessibilityLiveRegion="polite" class={`${typeClass.label} text-destructive`}
                   style={{

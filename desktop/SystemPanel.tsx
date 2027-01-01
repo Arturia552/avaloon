@@ -1,4 +1,4 @@
-import {appInfo,batch,cleanup,Clipboard,computed,effect,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,type JSX} from 'nsh';
+import {appInfo,batch,cleanup,Clipboard,computed,effect,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,type JSX,type Signal} from 'nsh';
 import {
   authAccountFingerprint,
   authModeLabel,
@@ -12,11 +12,11 @@ import {
   type AuthProviderId,
   type ProviderAuthStatus
 } from '../shared/auth';
-import {formatRelativeAge,type QuotaProviderId} from '../shared/quota';
+import {formatRelativeAge,quotaSeverity,tightestWindow,type QuotaProviderId} from '../shared/quota';
 import {
   Action,AppMenu,AppMenuItem,AppMenuSeparator,AppScroll,AppSelect,AppTab,AppTabs,Collapsible,IconButton,
   SkeletonBlock,StatusDot,captionClass,codeFont,color,confirmAlert,createDelayedReveal,dialogStyles,
-  hapticNotify,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,pushToast,radius,space,spring,tabular,textScale,tooltip,typeClass,typeScale
+  hapticNotify,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,pushToast,radius,space,spring,tabular,textScale,toneTextClass,tooltip,typeClass,typeScale
 } from '../shared/ui';
 import {GitHubAuthCard} from './components/GitHubAuthCard';
 import {QuotaDetailBody,QuotaProviderDetail} from './components/QuotaPanel';
@@ -93,6 +93,7 @@ function formatWaitingLabel(session:AuthLoginSession):string{
 function RuntimeMachineSwitcher(p:{
   machines?:readonly RuntimeMachineOption[];
   selectedMachine?:string;
+  disabled?:boolean;
   onSelectMachine?:(id:string)=>void;
 }){
   const list=()=>p.machines??[];
@@ -106,7 +107,7 @@ function RuntimeMachineSwitcher(p:{
     return tabWidth>=space.lg+longest*typeScale.caption.fontSize*textScale();
   });
   function select(id:string){
-    if(!id || id===current())return;
+    if(p.disabled || !id || id===current())return;
     hapticSelection();
     p.onSelectMachine?.(id);
   }
@@ -116,7 +117,7 @@ function RuntimeMachineSwitcher(p:{
       if(next>0 && Math.abs(next-untracked(width))>0.5)width.set(next);
     }}>
     <If when={segmented()} else={
-      <AppSelect compact accessibilityLabel="目标机器"
+      <AppSelect compact disabled={p.disabled} accessibilityLabel="目标机器"
         items={list().map(m=>({value:m.id,title:m.name}))}
         value={current()}
         tooltip={tooltip(list().find(m=>m.id===current())?.name)}
@@ -126,7 +127,7 @@ function RuntimeMachineSwitcher(p:{
     }>
       <AppTabs variant="segmented" compact equal orientation="horizontal" accessibilityLabel="目标机器">
         <Each of={list()} key={m=>m.id}>
-          {m=><AppTab label={m().name} tooltip={tooltip(m().name)} selected={current()===m().id} onPress={()=>select(m().id)}/>}
+          {m=><AppTab disabled={p.disabled} label={m().name} tooltip={tooltip(m().name)} selected={current()===m().id} onPress={()=>select(m().id)}/>}
         </Each>
       </AppTabs>
     </If>
@@ -145,6 +146,7 @@ function EngineStatus(p:{label:string;tone:BadgeTone}){
 
 function CliEngineRow(p:{
   id:AuthProviderId;
+  accountMenu:Signal<AuthProviderId|null>;
   status?:CliStatus;
   auth?:ProviderAuthStatus|null;
   activeLogin?:AuthLoginSession|null;
@@ -195,29 +197,33 @@ function CliEngineRow(p:{
   const engineVersion=()=>p.status?.version.replace(/^(codex(-cli)?|antigravity)( CLI)?\b\s*/i,'') || '';
 
   function AccountMenu(){
-    const open=signal(false);
-    return <AppMenu open={open()} onOpenChange={e=>open.set(e.open)} placement="bottom" align="end"
+    const open=()=>p.accountMenu()===p.id;
+    function setOpen(next:boolean){
+      if(next || open())p.accountMenu.set(next?p.id:null);
+    }
+    cleanup(()=>{if(untracked(p.accountMenu)===p.id)p.accountMenu.set(null);});
+    return <AppMenu open={open()} onOpenChange={e=>setOpen(e.open)} placement="bottom" align="end"
       trigger={
         <IconButton testID={'runtime-account-more-'+p.id} label={providerName+' 更多账号操作'}
-          size={p.remote?'md':'sm'} touch={p.remote} icon="more" hasPopup expanded={open()}
+          size="sm" touch={p.remote} icon="more" hasPopup expanded={open()}
           busy={p.busyAction==='logout'}/>
       }>
       <View testID={'runtime-account-menu-'+p.id}>
         <If when={canLogin()}>
           <AppMenuItem icon="reuse" label="切换账号" disabled={switchDisabled()}
-            onSelect={()=>{open.set(false);if(!switchDisabled())p.onLogin?.(true);}}/>
+            onSelect={()=>{setOpen(false);if(!switchDisabled())p.onLogin?.(true);}}/>
         </If>
         <If when={canLogin() && canLogout()}><AppMenuSeparator/></If>
         <If when={canLogout()}>
           <AppMenuItem icon="close" label="退出登录" danger disabled={logoutDisabled()}
             accessibilityLabel={logoutBusyBlocked()?logoutRestriction():'退出登录'}
-            onSelect={()=>{open.set(false);if(!logoutDisabled())p.onLogout?.();}}/>
+            onSelect={()=>{setOpen(false);if(!logoutDisabled())p.onLogout?.();}}/>
         </If>
       </View>
     </AppMenu>;
   }
 
-  return <View testID={'runtime-engine-'+p.id} class={layoutSpace.inlineGap}>
+  return <View testID={'runtime-engine-'+p.id} class={p.remote?layoutSpace.tightGap:layoutSpace.inlineGap}>
     <View class="flex-row items-center gap-2">
       <View class="flex-row flex-wrap items-center gap-2 flex-1" style={{minWidth:0}}>
         <View class="flex-row items-center gap-2" style={{maxWidth:'100%'}}>
@@ -274,7 +280,7 @@ function CliEngineRow(p:{
         <View class={p.remote
           ? `flex-row flex-wrap items-center justify-between gap-2 ${layoutSpace.rowPad}`
           : `flex-row flex-wrap items-center justify-between gap-2 rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}
-          style={p.remote?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
+          style={p.remote?mobileMinimalCardSurface({level:'inset'}):undefined}>
           <View class="flex-1 flex-row items-center gap-2"
             style={{minWidth:120}}>
             <View style={{flexShrink:0}}><StatusDot tone="warning" activity="waiting"/></View>
@@ -304,7 +310,7 @@ function CliEngineRow(p:{
       <If when={canLogin()} else={
         <View class={p.remote?'pt-1':'pl-4'}>
           <View class={`flex-row flex-wrap items-center justify-between gap-2 ${p.remote?'':'rounded-lg bg-sidebar/55 border border-border/70'} ${layoutSpace.rowPad}`}
-            style={p.remote?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
+            style={p.remote?mobileMinimalCardSurface({level:'inset'}):undefined}>
             <Text class="text-foreground"
               style={{...codeFont,...(p.remote?typeScale.label:typeScale.caption),minWidth:0,flexShrink:1}}>
               {p.loginCmd}
@@ -353,21 +359,24 @@ function EngineLoadingSkeleton(p:{remote?:boolean;sectionClass:string}){
   return <View testID="system-panel-loading" accessibilityLabel="正在检测代理引擎" accessibilityLiveRegion="polite"
     class={p.remote?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:p.sectionClass}
     style={p.remote?mobileMinimalCardSurface():undefined}>
-    <View class="flex-row items-center justify-between gap-2" style={{minHeight:p.remote?24:20}}>
-      <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-        <SkeletonBlock width={7} height={7} radius={4}/>
-        <SkeletonBlock width={128} height={14}/>
-      </View>
-      <SkeletonBlock width={p.remote?44:42} height={14}/>
-    </View>
-    <View class="flex-row items-center justify-between gap-2 pt-3 border-t border-border/60"
-      style={{minHeight:p.remote?24:20}}>
-      <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-        <SkeletonBlock width={7} height={7} radius={4}/>
-        <SkeletonBlock width={112} height={14}/>
-      </View>
-      <SkeletonBlock width={p.remote?44:42} height={14}/>
-    </View>
+    <Each of={['codex','antigravity']} key={id=>id}>{(_,index)=>
+      <View class={p.remote?layoutSpace.tightGap:layoutSpace.inlineGap} classList={{'pt-3 border-t border-border/60':index()>0}}>
+        <View class="flex-row items-center justify-between gap-2" style={{minHeight:p.remote?28:20}}>
+          <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+            <SkeletonBlock width={7} height={7} radius={4}/>
+            <SkeletonBlock width={index()?112:128} height={14}/>
+          </View>
+          <SkeletonBlock width={p.remote?70:42} height={14}/>
+        </View>
+        <If when={p.remote}>
+          <View class="justify-center" style={{minHeight:24}}><SkeletonBlock width="68%" height={14}/></View>
+          <View class="flex-row items-center justify-between" style={{minHeight:28}}>
+            <SkeletonBlock width="48%" height={12}/>
+            <SkeletonBlock width={56} height={12}/>
+          </View>
+        </If>
+      </View>}
+    </Each>
   </View>;
 }
 
@@ -390,6 +399,8 @@ const sectionClass=`rounded-[10px] border border-border bg-card ${layoutSpace.ca
 
 type SystemProps={
   request:RequestFn;
+  accountMenu:Signal<AuthProviderId|null>;
+  patSaving:Signal<boolean>;
   root:()=>string;
   targetKey?:()=>string;
   remote?:boolean;
@@ -575,6 +586,8 @@ export function SystemPanel(p:SystemProps){
 
   function ProviderQuotaBlock(opt:{id:QuotaProviderId}){
     const entry=()=>p.quota?.provider(opt.id)??null;
+    const limit=computed(()=>entry()?tightestWindow(entry()!):null);
+    const expanded=linkedSignal(()=>{void scopeKey();return false;});
     const visible=()=>{
       const item=entry();
       if(!item || (!item.windows.length && inlineQuotaTimeout(opt.id)))return false;
@@ -587,7 +600,28 @@ export function SystemPanel(p:SystemProps){
         </View>
       }>
         <View testID={'runtime-quota-'+opt.id}>
-          <QuotaProviderDetail provider={entry()!} nowMs={p.quota!.clockNow()} mobile compact/>
+          <If when={limit()} else={<QuotaProviderDetail provider={entry()!} nowMs={p.quota!.clockNow()} mobile compact/>}>
+            {win=><View class={layoutSpace.tightGap}>
+              <View class="flex-row items-center gap-2">
+                <If when={expanded()} else={
+                  <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0,...tabular}}>
+                    {[win().group,win().label,'剩余'].filter(Boolean).join(' ')}
+                    <Text class={toneTextClass(quotaSeverity(win().remainingPercent))}>{' '+win().remainingPercent+'%'}</Text>
+                    {entry()?.stale?' (缓存)':''}
+                  </Text>
+                }>
+                  <Text class={`flex-1 ${captionClass}`} style={{minWidth:0}}>额度详情{!entry()?.stale && quotaUpdated()?' · '+quotaUpdated():''}</Text>
+                </If>
+                <Action variant="ghost" size="sm" touch expanded={expanded()}
+                  label={expanded()?'收起':'额度详情'} trailingIcon={expanded()?'chevronUp':'chevronDown'}
+                  accessibilityLabel={(expanded()?'收起':'展开')+authProviderFullLabel(opt.id)+' 额度详情'}
+                  onPress={()=>expanded.set(!expanded())}/>
+              </View>
+              <Collapsible open={expanded()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
+                <QuotaProviderDetail provider={entry()!} nowMs={p.quota!.clockNow()} mobile compact/>
+              }/>
+            </View>}
+          </If>
         </View>
       </If>
     </If>;
@@ -687,7 +721,7 @@ export function SystemPanel(p:SystemProps){
       <View class={`flex-row items-center rounded-[10px] border border-border bg-card ${layoutSpace.rowPad} ${layoutSpace.cardGap}`}
         style={{position:'sticky',top:0}}>
         <Text role="header" accessibilityLevel={3} class={headingClass} style={{flexShrink:0}}>目标机器</Text>
-        <RuntimeMachineSwitcher machines={p.machines} selectedMachine={p.selectedMachine} onSelectMachine={p.onSelectMachine}/>
+        <RuntimeMachineSwitcher disabled={p.patSaving()} machines={p.machines} selectedMachine={p.selectedMachine} onSelectMachine={p.onSelectMachine}/>
       </View>
     </If>
 
@@ -701,24 +735,24 @@ export function SystemPanel(p:SystemProps){
     </If>
 
     <If when={!!info() || !!sysError() || showInitialSkeleton() || (p.offline && quotaEnabled())}>
-      <View class={layoutSpace.inlineGap}>
+      <View class={p.remote?layoutSpace.tightGap:layoutSpace.inlineGap}>
         <View class={sectionHeaderClass}>
-          <Text role="header" accessibilityLevel={3} class={headingClass}>代理引擎</Text>
+          <View class="flex-row flex-wrap items-center gap-2" style={{maxWidth:'100%'}}>
+            <Text role="header" accessibilityLevel={3} class={headingClass}>代理引擎</Text>
+            <If when={p.remote}><Text class={captionClass} style={{minWidth:0,flexShrink:1}}>{machineName()}</Text></If>
+          </View>
           <If when={quotaEnabled() && !p.offline}>
             <View class="flex-row flex-wrap items-center gap-2" style={{maxWidth:'100%'}}>
-              <If when={quotaUpdated()}>
+              <If when={!p.remote && quotaUpdated()}>
                 {text=><Text class={captionClass} style={{...description,...tabular}}>{text()}</Text>}
               </If>
-              <Action variant="ghost" size={p.remote?'md':'sm'} centered touch={p.remote} leadingIcon="refresh"
+              <Action variant="ghost" size="sm" centered touch={p.remote} leadingIcon="refresh"
                 busy={p.quota!.refreshing()} busyLabel="刷新中" label="刷新额度"
                 hint="查询 Codex 和 Antigravity 额度"
                 onPress={()=>void p.quota!.refresh(true)}/>
             </View>
           </If>
         </View>
-        <If when={p.remote}>
-          <Text class={`px-1 ${captionClass}`}>{'运行于 '+machineName()}</Text>
-        </If>
 
         <If when={!p.offline && sysError()}>
           {e=><View class={p.remote?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:`rounded-[10px] bg-destructive/10 ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}
@@ -759,8 +793,8 @@ export function SystemPanel(p:SystemProps){
         <If when={info()}>{data=>
           <View class={p.remote?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:sectionClass}
             style={p.remote?mobileMinimalCardSurface():undefined}>
-            <View class={layoutSpace.inlineGap}>
-              <CliEngineRow
+            <View class={p.remote?layoutSpace.tightGap:layoutSpace.inlineGap}>
+              <CliEngineRow accountMenu={p.accountMenu}
                 id="codex"
                 status={codexStatus()}
                 quotaTimedOut={inlineQuotaTimeout('codex')}
@@ -781,8 +815,8 @@ export function SystemPanel(p:SystemProps){
               <ProviderQuotaBlock id="codex"/>
             </View>
             <If when={data().antigravity}>{agy=>
-              <View class={`${layoutSpace.inlineGap} pt-3 border-t border-border/60`}>
-                <CliEngineRow
+              <View class={`${p.remote?layoutSpace.tightGap:layoutSpace.inlineGap} pt-3 border-t border-border/60`}>
+                <CliEngineRow accountMenu={p.accountMenu}
                   id="antigravity"
                   status={agyStatus()}
                   quotaTimedOut={inlineQuotaTimeout('antigravity')}
@@ -810,7 +844,7 @@ export function SystemPanel(p:SystemProps){
 
     {p.afterEngines?.()}
 
-    <GitHubAuthCard
+    <GitHubAuthCard onSavingChange={saving=>p.patSaving.set(saving)}
       request={p.request}
       targetKey={effectiveTargetKey}
       remote={p.remote}
@@ -821,11 +855,11 @@ export function SystemPanel(p:SystemProps){
       refreshSeq={combinedGithubRefreshSeq}/>
 
     <If when={!!info() || showInitialSkeleton()}>
-      <View class={layoutSpace.inlineGap}>
+      <View class={p.remote?layoutSpace.tightGap:layoutSpace.inlineGap}>
         <View class={sectionHeaderClass}>
           <Text role="header" accessibilityLevel={3} class={headingClass}>{envTitle()}</Text>
           <If when={!!info() && !p.offline}>
-            <Action variant="ghost" size={p.remote?'md':'sm'} leadingIcon="refresh" centered touch={p.remote}
+            <Action variant="ghost" size="sm" leadingIcon="refresh" centered touch={p.remote}
               busy={sysLoading()} busyLabel="检测中" label="重新检测" hint="检测环境和代理引擎"
               onPress={refreshSystem}/>
           </If>
@@ -877,7 +911,7 @@ export function SystemPanel(p:SystemProps){
                     </View>
                   </View>
                   <View class={`${p.remote?'':'rounded-lg bg-sidebar/55 border border-border/70'} overflow-hidden`}
-                    style={p.remote?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
+                    style={p.remote?mobileMinimalCardSurface({level:'inset'}):undefined}>
                     <AppScroll horizontal contentClass={layoutSpace.rowPad}>
                       <Text class="text-foreground" style={{...codeFont,...(p.remote?typeScale.label:typeScale.caption),numberOfLines:1}}>{data().state}</Text>
                     </AppScroll>
@@ -885,7 +919,7 @@ export function SystemPanel(p:SystemProps){
                 </View>
               </View>
             }>
-              <Action variant="ghost" size={p.remote?'md':'sm'} touch={p.remote} centered
+              <Action variant="ghost" size="sm" touch={p.remote} centered
                 expanded={detailsOpen()} trailingIcon={detailsOpen()?'chevronUp':'chevronDown'}
                 label={detailsOpen()?'收起环境详情':'环境详情'} onPress={()=>detailsOpen.update(v=>!v)}/>
             </Collapsible>

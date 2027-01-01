@@ -381,7 +381,7 @@ export function ChartCanvasView(p:ChartCanvasViewProps){
           class={platform.desktop?'rounded-[10px] bg-destructive/10 p-4 gap-2':'p-4 gap-2'}
           style={platform.desktop
             ? {borderWidth:1,borderColor:color.tintDangerBorder}
-            : mobileMinimalCardSurface({tone:'danger',radius:16})}>
+            : mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})}>
           <View class="flex-row items-center gap-2">
             <Glyph name="retro" size={16} tone="danger" animate={false}/>
             <Text role="header" accessibilityLevel={2} class={`${typeClass.heading} text-destructive`}>无法渲染图表</Text>
@@ -402,7 +402,7 @@ export function ChartCanvasView(p:ChartCanvasViewProps){
         </View>
 
         <View class={platform.desktop?`rounded-lg border border-border/70 bg-sidebar/55 ${layoutSpace.cardPadDesktop}`:`${layoutSpace.cardPadMobile}`}
-          style={platform.desktop?undefined:mobileMinimalCardSurface({tone:'muted',radius:14})}>
+          style={platform.desktop?undefined:mobileMinimalCardSurface({level:'inset'})}>
           <Text class={`${typeClass.caption} text-foreground`} style={codeFont}>
             {p.content.length>2000?p.content.slice(0,2000)+'\n...':p.content}
           </Text>

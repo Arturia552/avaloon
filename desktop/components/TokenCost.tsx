@@ -168,7 +168,7 @@ export function TokenCost(p:{
     class={p.compact
       ? `gap-2 ${layoutSpace.cardPadMobile}`
       : `gap-2 ${layoutSpace.cardPadDesktop} rounded-lg bg-sidebar/55 border border-border/70`}
-    style={p.compact?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
+    style={p.compact?mobileMinimalCardSurface({level:'inset'}):undefined}>
     <View class="flex-row flex-wrap items-center justify-between gap-2">
       <Text class="text-foreground" style={chatType.role}>预估费用 (USD)</Text>
       <If when={loadingPrices()} else={

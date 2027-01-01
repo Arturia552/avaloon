@@ -1,7 +1,7 @@
 import {Animated,cleanup,createAnimatedValue,effect,Overlay,platform,reduceMotion,Text,View,type Bounds,type CompositeAnimation,type JSX,type Point,type ViewRef,type ViewStyle} from 'nsh';
 import {ContextMenu,Menu,MenuItem,MenuSeparator,Popover,type Align,type OpenChangeReason,type Placement} from 'nsh/base';
 import {Glyph,type SymbolName} from './Icon';
-import {hapticSelection,layoutSpace,menuSurface,mobileHeaderIslandSurface,mobileTouchSize,motion,popupEdgeStyle,popupSurface,pressScale,pressTransition,radius,space,spring,typeScale} from './tokens';
+import {hapticSelection,layoutSpace,menuSurface,mobileHeaderIslandSurface,motion,popupEdgeStyle,popupSurface,pressTransition,radius,space,spring,typeScale} from './tokens';
 
 function edgeForPlacement(placement?:Placement):'top'|'bottom'|'left'|'right'{
   if(placement==='top')return 'bottom';
@@ -128,8 +128,7 @@ export function AppMenuItem(p:AppMenuItemProps){
       'hover:bg-muted focus:bg-muted active:bg-accent':!p.danger,
       'hover:bg-destructive/10 focus:bg-destructive/10 active:bg-destructive/15':!!p.danger
     }}
-    activeStyle={pressScale()}
-    style={{minHeight:mobileTouchSize()??(compact()?34:38),borderRadius:radius.md,...pressTransition()}}>
+    style={{minHeight:compact()?34:38,borderRadius:radius.md,...pressTransition()}}>
     <If when={p.icon}>{icon=><View accessible={false} class="w-5 items-center justify-center" style={{flexShrink:0}}><Glyph name={icon()} size={!platform.desktop?18:16} tone={p.danger?'danger':'default'}/></View>}</If>
     <Text classList={{'text-destructive':!!p.danger,'text-foreground':!p.danger}}
       style={{minWidth:0,flexShrink:1,...typeScale.label}}>{p.label}</Text>

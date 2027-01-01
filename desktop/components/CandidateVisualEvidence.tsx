@@ -2,7 +2,7 @@ import {computed,effect,Image,linkedSignal,Text,untracked,View} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   Action,Glyph,Spinner,captionClass,color,controlMetrics,createDelayedReveal,focusRingClass,hapticSelection,
-  mobileTouchSize,pressScale,pressTransition,space,tabular,typeClass,typeScale
+  mobileControlMetrics,pressScale,pressTransition,space,tabular,typeClass,typeScale
 } from '../../shared/ui';
 import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
 import {mediaTileBorderColor} from './MessageAttachments';
@@ -185,14 +185,14 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
         </View>
         <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,maxWidth:'100%'}}>
           <View testID="candidate-visual-jump-post" style={{maxWidth:'100%'}}>
-            <Action variant="ghost" size={r.mobile?'lg':'sm'} compact={!r.mobile} centered touch={r.mobile}
+            <Action variant="ghost" size="sm" compact={!r.mobile} centered touch={r.mobile}
               label={posts().length===1 && latestPost()?`查看 #${latestPost()!.id}`:'查看原帖'}
               hint="在公告板定位视觉证据原帖"
               onPress={jumpToLatestPost}/>
           </View>
           <If when={canRework()}>
             <View testID="candidate-visual-rework" style={{maxWidth:'100%'}}>
-              <Action variant="tonal" size={r.mobile?'lg':'sm'} compact={!r.mobile} centered touch={r.mobile}
+              <Action variant="tonal" size="sm" compact={!r.mobile} centered touch={r.mobile}
                 leadingIcon="quote" label="带图返修"
                 hint="带原帖说明与视觉截图填入对话输入栏"
                 busy={reworkBusy()} busyLabel="准备中"
@@ -222,8 +222,7 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
           accessibilityLabel={`查看原帖 #${post().id} ${latestAuthor()}`}
           onPress={jumpToLatestPost}
           class={'flex-row items-center gap-1 rounded-md hover:bg-muted/60 active:bg-muted px-1 py-1 '+focusRingClass}
-          activeStyle={pressScale()}
-          style={{minWidth:mobileTouchSize()??0,minHeight:mobileTouchSize()??controlMetrics.sm.minHeight,alignSelf:'flex-start',maxWidth:'100%',...pressTransition()}}>
+          style={{minWidth:0,minHeight:r.mobile?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight,alignSelf:'flex-start',maxWidth:'100%',...pressTransition()}}>
           <Text class={captionClass}
             style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',paddingRight:space.xs}}>
             {`#${post().id} ${latestAuthor()}${latestExcerpt()?'：'+latestExcerpt():''}`}

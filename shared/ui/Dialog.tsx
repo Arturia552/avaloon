@@ -6,7 +6,7 @@ import {
 import {AlertDialog,Dialog,Sheet,type AlertDialogOptions,type AlertDialogResult,type OpenChangeReason,type Placement,type SheetDetent} from 'nsh/base';
 import {isAvailable as desktopAvailable,titleBar} from 'nsh/desktop';
 import {IconButton} from './Button';
-import {chatLayout,chatType,dialogBackdropClass,dialogSurface,elevatedShadow,hapticSelection,isMobilePlatform,layoutSpace,mobileDrawerBackdropSurface,mobileGlassBackdropSurface,mobileGlassPanelSurface,motion,space,spring,supportsBackdropMask,type MobileGlassSurfaceVariant} from './tokens';
+import {chatLayout,chatType,dialogBackdropClass,dialogSurface,elevatedShadow,hapticSelection,isMobilePlatform,layoutSpace,mobileControlMetrics,mobileDrawerBackdropSurface,mobileGlassBackdropSurface,mobileGlassPanelSurface,motion,space,spring,supportsBackdropMask,type MobileGlassSurfaceVariant} from './tokens';
 
 export const DesktopDialogContext=context<boolean>(false);
 
@@ -364,9 +364,10 @@ export interface AppSheetHeaderProps{
   onClose?:()=>void;
   /** Whether to show the lightweight close icon button (defaults to platform.desktop). */
   showClose?:boolean;
+  closeDisabled?:boolean;
 }
 
-/** Unified bottom AppSheet header: centered title without close on mobile, left-aligned with lightweight close icon on desktop. */
+/** Bottom sheet headers center the title on mobile and align it to the start on desktop. */
 export function AppSheetHeader(p:AppSheetHeaderProps){
   const showClose=()=>p.showClose??platform.desktop;
 
@@ -386,7 +387,7 @@ export function AppSheetHeader(p:AppSheetHeaderProps){
       return <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
         {trailing}
         <If when={close}>
-          <IconButton size="sm" touch={false} icon="close" label={p.closeLabel??'关闭'} onPress={p.onClose}/>
+          <IconButton size="sm" touch={false} icon="close" label={p.closeLabel??'关闭'} disabled={p.closeDisabled} onPress={p.onClose}/>
         </If>
       </View>;
     };
@@ -396,7 +397,7 @@ export function AppSheetHeader(p:AppSheetHeaderProps){
         {renderLeading()}
         {renderTitleLeading()}
         <Text role="header" accessibilityLevel={2} class="text-foreground"
-          style={{...chatType.title,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+          style={{...chatType.title,minWidth:0,flexShrink:1}}>
           {p.title}
         </Text>
       </View>
@@ -414,7 +415,7 @@ export function AppSheetHeader(p:AppSheetHeaderProps){
       style={{minWidth:0,flexShrink:1,...(hasActions?{paddingHorizontal:space.sm}:{})}}>
       {titleLeading?<View style={{flexShrink:0}}>{titleLeading}</View>:undefined}
       <Text role="header" accessibilityLevel={2} class="text-foreground text-center"
-        style={{...chatType.title,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+        style={{...chatType.title,minWidth:0,flexShrink:1}}>
         {p.title}
       </Text>
     </View>;
@@ -424,16 +425,17 @@ export function AppSheetHeader(p:AppSheetHeaderProps){
         {title}
       </View>;
     }
+    const sideStyle={flexBasis:0,flexGrow:1,flexShrink:0,minWidth:mobileControlMetrics.md.iconSize};
     return <View class="flex-row items-center px-4 pt-1 pb-2"
       style={{flexShrink:0,minHeight:chatLayout.toolbar}}>
-      <View class="flex-1 flex-row items-center justify-start gap-1" style={{minWidth:36}}>
+      <View class="flex-row items-center justify-start gap-1" style={sideStyle}>
         {leading}
       </View>
       {title}
-      <View class="flex-1 flex-row items-center justify-end gap-1" style={{minWidth:36}}>
+      <View class="flex-row items-center justify-end gap-1" style={sideStyle}>
         {trailing}
         <If when={close}>
-          <IconButton size="md" round touch icon="close" label={p.closeLabel??'关闭'} onPress={p.onClose}/>
+          <IconButton size="md" round touch icon="close" label={p.closeLabel??'关闭'} disabled={p.closeDisabled} onPress={p.onClose}/>
         </If>
       </View>
     </View>;

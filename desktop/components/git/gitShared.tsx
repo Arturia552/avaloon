@@ -5,7 +5,7 @@ import {formatAccessError} from '../../../shared/request';
 import {
   Action,AppSwitch,CompactIconButton,DiffView,EmptyState,Glyph,IconButton,SkeletonBlock,StatusDot,
   captionClass,codeFont,color,createDelayedReveal,elevatedShadow,focusRingClass,formatMessageTime,hapticImpact,
-  layoutSpace,mobileGlassIslandSurface,mobileMinimalCardSurface,mobileTouchSize,motion,
+  layoutSpace,mobileGlassIslandSurface,mobileMinimalCardSurface,mobileControlMetrics,motion,
   pushToast,radius,space,spring,supportsDesktopBackdropBlur,tabular,textScale,typeClass,
   type DiffLineRange,type SemanticTone
 } from '../../../shared/ui';
@@ -39,7 +39,7 @@ export function gitSubCardClass(mobileGlass?:boolean):string{
 
 export function gitSubCardStyle(mobileGlass?:boolean):ViewStyle|undefined{
   if(mobileGlass || !platform.desktop){
-    return mobileMinimalCardSurface({tone:'muted',radius:14});
+    return mobileMinimalCardSurface({level:'inset'});
   }
   return undefined;
 }
@@ -48,20 +48,19 @@ export function gitListCardClass(mobileGlass?:boolean,active?:boolean,interactiv
   if(mobileGlass || !platform.desktop)return layoutSpace.cardPadMobile;
   const hover=!active && interactive?' hover:bg-muted/60':'';
   return `rounded-[10px] border ${layoutSpace.cardPadDesktop} `
-    +(active?'bg-accent/75 border-ring/40':'bg-card border-border/75'+hover);
+    +(active?'bg-card border-ring/60':'bg-card border-border/75'+hover);
 }
 
 export function gitListCardStyle(mobileGlass?:boolean,active?:boolean):ViewStyle|undefined{
   if(!mobileGlass && platform.desktop)return undefined;
   if(active){
     return {
-      borderRadius:16,
-      backgroundColor:color.selected,
+      ...mobileMinimalCardSurface({level:'row'}),
       borderWidth:1,
       borderColor:color.tintAccentBorderStrong
     };
   }
-  return mobileMinimalCardSurface({radius:16});
+  return mobileMinimalCardSurface({level:'row'});
 }
 
 const DIFF_SKELETON_WIDTHS:readonly `${number}%`[]=['44%','78%','64%','88%','52%','72%','38%','82%'];
@@ -131,8 +130,8 @@ export function GitNoticeBanner(p:{
   const mobileBanner=()=>!!p.mobileGlass || !platform.desktop;
   const surface=():ViewStyle=>{
     if(mobileBanner()){
-      if(p.tone==='danger')return mobileMinimalCardSurface({tone:'danger',radius:16});
-      if(p.tone==='muted')return mobileMinimalCardSurface({tone:'muted',radius:16});
+      if(p.tone==='danger')return mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16});
+      if(p.tone==='muted')return mobileMinimalCardSurface({level:'inset',radius:16});
       if(p.tone==='warning')return {borderRadius:16,backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder};
       return {borderRadius:16,backgroundColor:color.tintAccentSubtle,borderWidth:1,borderColor:color.tintAccentBorder};
     }
@@ -341,8 +340,8 @@ export function GitDiffViewer(p:{
           <Text class={captionClass}>忽略空白</Text>
         </AppSwitch>
         <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
-          <CompactIconButton wide={!isTouch()} icon="chevronUp" label="上一处改动" onPress={()=>void view()?.previousHunk()}/>
-          <CompactIconButton wide={!isTouch()} icon="chevronDown" label="下一处改动" onPress={()=>void view()?.nextHunk()}/>
+          <CompactIconButton size={isTouch()?'sm':'md'} icon="chevronUp" label="上一处改动" onPress={()=>void view()?.previousHunk()}/>
+          <CompactIconButton size={isTouch()?'sm':'md'} icon="chevronDown" label="下一处改动" onPress={()=>void view()?.nextHunk()}/>
         </View>
       </View>
     </If>
@@ -374,7 +373,7 @@ export function GitDiffViewer(p:{
           ? {...mobileMinimalCardSurface({radius:20}),borderBottomLeftRadius:0,borderBottomRightRadius:0,borderBottomWidth:0,minWidth:0,minHeight:0}
           : {minWidth:0,minHeight:0}}>
         <DiffView class="flex-1" patch={p.patch} ignoreWhitespace={ignoreWhitespace()} layout="unified"
-          inline="wordAlt" lineHeight={r.mobile?24:22}
+          inline="wordAlt" softWrap={r.mobile} lineHeight={r.mobile?mobileControlMetrics.sm.minHeight:22}
           contentInset={{bottom:bottomInset()}}
           selectLineOnPress={diffSelectLineOnPress(r.mobile)}
           ref={v=>{
@@ -384,7 +383,7 @@ export function GitDiffViewer(p:{
           onLineSelectionChange={e=>selection.set(e.range)}
           renderFileHeader={f=>{
             const parts=splitPathParts(f.path);
-            const touchHeight=r.mobile?(mobileTouchSize()??44):undefined;
+            const touchHeight=r.mobile?mobileControlMetrics.sm.minHeight:undefined;
             return <View class={`flex-1 flex-row items-center justify-between ${layoutSpace.inlineGap} px-3 bg-sidebar/55 border-b border-border/70`}
               style={{minHeight:touchHeight??28,minWidth:0}}>
               <Button accessibilityLabel={(f.collapsed?'展开':'折叠')+'文件 '+f.path} expanded={!f.collapsed}
@@ -414,7 +413,7 @@ export function GitDiffViewer(p:{
             </View>;
           }}
           renderHunkActions={h=><If when={!r.readOnly()}>
-            <IconButton round elevated={!r.mobile} size={isTouch()?'lg':'sm'} compact={!isTouch()} touch={isTouch()} icon="quote" iconSize={13} tone="default"
+            <IconButton round elevated={!r.mobile} size="sm" compact={!isTouch()} touch={isTouch()} icon="quote" iconSize={13} tone="default"
               disabled={referencing()!==null} busy={referencing()===h.index}
               label="引用此修改块" hint="引用到对话"
               onPress={()=>void reference(h)}/>

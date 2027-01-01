@@ -18,7 +18,7 @@ import type {QuotaStore} from '../store/quotaStore';
 import {
   APP_SHEET_DETENTS,Action,AppPopover,AppProgress,AppScroll,AppSheet,AppSheetHeader,EmptyState,Glyph,ProviderGlyph,SkeletonBlock,Spinner,StatusDot,
   captionClass,chatType,color,controlMetrics,createDelayedReveal,focusRingClass,layoutSpace,mobileControlMetrics,mobileGlassIslandSurface,mobileMinimalCardSurface,
-  mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,radius,space,tabular,textScale,tooltip,typeClass,
+  mobileSheetActionSurface,pressScale,pressTransition,radius,space,tabular,textScale,tooltip,typeClass,
   type SemanticTone
 } from '../../shared/ui';
 
@@ -560,17 +560,6 @@ export function SidebarQuotaSection(p:{
     }).join(' / ');
   });
 
-  const glassHitSlop=()=>{
-    if(!p.glass)return undefined;
-    const target=mobileTouchSize();
-    if(!target || target<=34)return undefined;
-    const y=Math.max(4,Math.ceil((target-34)/2));
-    return {top:y,bottom:y,left:0,right:0};
-  };
-  const sheetCircleHitSlop=()=>{
-    const target=mobileTouchSize()??44;
-    return Math.max(4,Math.ceil((target-mobileControlMetrics.md.minHeight)/2));
-  };
   const glassTriggerStyle=()=>({
     padding:0,
     ...mobileGlassIslandSurface({selected:isOpen()}),
@@ -637,8 +626,7 @@ export function SidebarQuotaSection(p:{
         hasPopup
         class={`w-full items-stretch justify-center gap-2 bg-transparent rounded-lg ${layoutSpace.rowPad} hover:bg-muted/85 active:bg-accent ${focusRingClass}`}
         classList={{'bg-accent':isOpen()}}
-        activeStyle={pressScale()}
-        style={{minHeight:mobileTouchSize()??34,borderRadius:radius.md,...pressTransition()}}>
+        style={{minHeight:34,borderRadius:radius.md,...pressTransition()}}>
         {body()}
       </Button>;
     }
@@ -649,7 +637,7 @@ export function SidebarQuotaSection(p:{
       classList={glass?undefined:{'bg-accent':isOpen()}}
       style={glass
         ? {minHeight:34}
-        : {minHeight:mobileTouchSize()??34,borderRadius:radius.md,...pressTransition()}}>
+        : {minHeight:34,borderRadius:radius.md,...pressTransition()}}>
       {body()}
     </View>;
   }
@@ -694,7 +682,7 @@ export function SidebarQuotaSection(p:{
         </AppPopover>
       }>
         <>
-          <Button testID="sidebar-quota-trigger" accessibilityLabel="引擎额度" expanded={isOpen()} hasPopup hitSlop={glassHitSlop()} onPress={()=>setOpen(true)}
+          <Button testID="sidebar-quota-trigger" accessibilityLabel="引擎额度" expanded={isOpen()} hasPopup onPress={()=>setOpen(true)}
             class={'w-full '+(p.glass?'rounded-[14px] overflow-hidden ':'rounded-lg bg-transparent ')+focusRingClass}
             activeStyle={pressScale()}
             style={p.glass
@@ -713,7 +701,6 @@ export function SidebarQuotaSection(p:{
                 <Button accessibilityLabel={q.refreshing()?'刷新中':'刷新'}
                   accessibilityHint="查询 Codex 和 Antigravity 额度"
                   disabled={q.refreshing()} busy={q.refreshing()}
-                  hitSlop={sheetCircleHitSlop()}
                   onPress={()=>void q.refresh(true)}
                   class={'items-center justify-center rounded-full disabled:opacity-60 '+focusRingClass}
                   activeStyle={q.refreshing()?undefined:pressScale(true)}

@@ -10,7 +10,7 @@ import {formatAccessError} from '../../../shared/request';
 import {
   Action,AppScroll,AppSelect,AppTab,AppTabs,Collapsible,EmptyState,Glyph,IconButton,ResizablePanel,SkeletonBlock,SplitGroup,StatusDot,
   captionClass,codeFont,color,createDelayedReveal,focusRingClass,formatMessageTime,hapticSelection,
-  headingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,radius,space,spring,tabular,typeClass,
+  headingClass,layoutSpace,mobileControlMetrics,pressTransition,radius,space,spring,tabular,typeClass,
   type SemanticTone
 } from '../../../shared/ui';
 import type {RepoStore} from '../../store/repoStore';
@@ -540,7 +540,7 @@ export function GitHubView(p:{
         </If>
       </View>
       <If when={!!p.onOpenSettings}>
-        <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
+        <Action size="sm" compact={!isTouch()} variant="ghost" touch={isTouch()}
           leadingIcon="settings" label={auth()?.hasPat?'管理 PAT':'配置 PAT'}
           onPress={()=>p.onOpenSettings?.()}/>
       </If>
@@ -556,7 +556,7 @@ export function GitHubView(p:{
     const newPrUrl=()=>p.branchStatus()?.newPrUrl || '';
 
     return <View testID="github-repo-header"
-      class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+      class={r.mobile?'px-4 py-2 gap-2':`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
       style={{flexShrink:0,...gitCardStyle(p.mobileGlass)}}>
       <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
         <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:120}}>
@@ -567,7 +567,7 @@ export function GitHubView(p:{
               {info().owner && info().repo?`${info().owner}/${info().repo}`:'GitHub 仓库'}
             </Text>
           }>
-            <AppSelect compact accessibilityLabel="切换 GitHub 远端"
+            <AppSelect variant="toolbar" accessibilityLabel="切换 GitHub 远端"
               items={remoteItems()} value={activeRemote()}
               onChange={e=>{
                 selectedRemote.set(String(e.value??''));
@@ -575,19 +575,19 @@ export function GitHubView(p:{
               }}/>
           </If>
         </View>
-        <View class={`shrink-0 flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
+        <View class={`shrink-0 flex-row flex-wrap items-center ${layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
           <If when={!!newPrUrl()}>
-            <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="tonal" touch={isTouch()}
+            <Action size="sm" compact={!isTouch()} variant="tonal" touch={isTouch()}
               leadingIcon="plus" label="新建 PR"
               hint="在浏览器中创建 Pull Request"
               onPress={()=>void openExternalLink(newPrUrl())}/>
           </If>
           <If when={!!info().htmlUrl}>
-            <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="expand" iconSize={13}
+            <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="expand" iconSize={13}
               label="在 GitHub 打开仓库" hint="在浏览器中打开仓库"
               onPress={()=>void openExternalLink(info().htmlUrl!)}/>
           </If>
-          <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="refresh" iconSize={13}
+          <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="refresh" iconSize={13}
             label="刷新 GitHub 数据" disabled={listLoading() || repoRes.loading()} busy={showHeaderRefreshBusy()}
             onPress={refreshAll}/>
         </View>
@@ -602,7 +602,7 @@ export function GitHubView(p:{
     const badge=computed(()=>pullStateBadge(item()));
     const active=computed(()=>selectedDetail()?.kind==='pull' && selectedDetail()?.number===item().number);
     const updated=computed(()=>formatIsoTime(item().updatedAt,timeZone()));
-    const touchMinH=()=>isTouch()?(mobileTouchSize()??44):undefined;
+    const touchMinH=()=>isTouch()?mobileControlMetrics.md.minHeight:undefined;
 
     return <View testID={'github-pr-row-'+item().number}
       class={`${gitListCardClass(p.mobileGlass,active())} ${layoutSpace.inlineGap}`}
@@ -611,7 +611,7 @@ export function GitHubView(p:{
         selected={active()}
         onPress={()=>{hapticSelection();detailForceRefresh.set(false);selectedDetail.set({kind:'pull',number:item().number});}}
         class={`w-full ${layoutSpace.tightGap} `+focusRingClass}
-        activeStyle={pressScale()}
+        activeStyle={{opacity:0.78}}
         style={{minWidth:0,minHeight:touchMinH(),alignItems:'stretch',...pressTransition()}}>
         <View class={`flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <View class={`shrink-0 px-2 py-1 rounded-md ${badge().bg}`}>
@@ -660,7 +660,7 @@ export function GitHubView(p:{
     const badge=computed(()=>issueStateBadge(item().state));
     const active=computed(()=>selectedDetail()?.kind==='issue' && selectedDetail()?.number===item().number);
     const updated=computed(()=>formatIsoTime(item().updatedAt,timeZone()));
-    const touchMinH=()=>isTouch()?(mobileTouchSize()??44):undefined;
+    const touchMinH=()=>isTouch()?mobileControlMetrics.md.minHeight:undefined;
 
     return <View testID={'github-issue-row-'+item().number}
       class={`${gitListCardClass(p.mobileGlass,active())} ${layoutSpace.inlineGap}`}
@@ -669,7 +669,7 @@ export function GitHubView(p:{
         selected={active()}
         onPress={()=>{hapticSelection();detailForceRefresh.set(false);selectedDetail.set({kind:'issue',number:item().number});}}
         class={`w-full ${layoutSpace.tightGap} `+focusRingClass}
-        activeStyle={pressScale()}
+        activeStyle={{opacity:0.78}}
         style={{minWidth:0,minHeight:touchMinH(),alignItems:'stretch',...pressTransition()}}>
         <View class={`flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <View class={`shrink-0 px-2 py-1 rounded-md ${badge().bg}`}>
@@ -781,7 +781,7 @@ export function GitHubView(p:{
 
   function renderRepoSkeleton(){
     return <View testID="github-repo-loading" class={`flex-1 ${layoutSpace.inlineGap}`} style={{minWidth:0,minHeight:0}}>
-      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+      <View class={r.mobile?'px-4 py-2 gap-2':`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
         style={{flexShrink:0,...gitCardStyle(p.mobileGlass)}}>
         <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
           <SkeletonBlock width={148} height={18}/>
@@ -840,8 +840,8 @@ export function GitHubView(p:{
       }
       refreshAll();
     };
-    return <View class={`${gitCardClass(p.mobileGlass,p.compact)} items-center ${layoutSpace.inlineGap}`}
-      style={gitCardStyle(p.mobileGlass,'muted')}>
+    return <View class={r.mobile?'items-center py-4':`${gitCardClass(p.mobileGlass,p.compact)} items-center ${layoutSpace.inlineGap}`}
+      style={r.mobile?undefined:gitCardStyle(p.mobileGlass,'muted')}>
       <EmptyState testID="github-items-empty" compact
         icon={isPulls()?'review':'search'}
         title={title()}
@@ -850,7 +850,7 @@ export function GitHubView(p:{
         actionVariant={state()==='all' && showAuth()?'tonal':'secondary'}
         actionBusy={state()==='all' && !showAuth() && listLoading()}
         onAction={primaryAction}/>
-      <If when={state()!=='all' && showAuth()}>
+      <If when={!r.mobile && state()!=='all' && showAuth()}>
         <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
           leadingIcon="settings" label="配置认证"
           onPress={()=>p.onOpenSettings?.()}/>
@@ -865,21 +865,21 @@ export function GitHubView(p:{
     const count=()=>isPulls()?pullsList().length:issuesList().length;
     const renderControls=()=><View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{flexShrink:0,minWidth:0}}>
       <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="GitHub 列表类型">
-        <AppTab label="Pull Requests" selected={isPulls()}
-          onPress={()=>{hapticSelection();tabKind.set('pulls');}}/>
+        <AppTab label={r.mobile?'PR':'Pull Requests'} accessibilityLabel="Pull Requests" selected={isPulls()}
+          onPress={()=>{if(isPulls())return;hapticSelection();tabKind.set('pulls');}}/>
         <AppTab label="Issues" selected={!isPulls()}
-          onPress={()=>{hapticSelection();tabKind.set('issues');}}/>
+          onPress={()=>{if(!isPulls())return;hapticSelection();tabKind.set('issues');}}/>
       </AppTabs>
 
       <View class={`flex-row flex-wrap items-center ${layoutSpace.tightGap}`} style={{maxWidth:'100%'}}>
         <Each of={STATE_OPTIONS} key={opt=>opt.value}>{opt=>{
           const active=()=>stateFilter()===opt().value;
-          return <Action size={isTouch()?'md':'sm'} compact={!isTouch()}
-            variant={active()?'tonal':'ghost'}
+          return <Action size="sm" compact={!isTouch()}
+            variant="ghost"
             touch={isTouch()}
             selected={active()}
             label={opt().label}
-            onPress={()=>{hapticSelection();stateFilter.set(opt().value);}}/>;
+            onPress={()=>{if(active())return;hapticSelection();stateFilter.set(opt().value);}}/>;
         }}</Each>
       </View>
     </View>;

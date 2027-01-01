@@ -33,23 +33,25 @@ export function FontScaleSettings(p:{embedded?:boolean}={}){
   const rowClass=`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`;
   const cardClass=touch?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`;
   const adjust=(delta:number)=>save(Math.max(min,Math.min(max,fontScalePercent()+delta)));
-  return <View testID="app-font-scale" class={p.embedded?rowClass:cardClass}
+  return <View testID="app-font-scale" class={p.embedded?(touch?layoutSpace.inlineGap:rowClass):cardClass}
     style={touch && !p.embedded?mobileMinimalCardSurface():undefined}>
     <View class={rowClass}>
-      <Text role="header" accessibilityLevel={p.embedded?4:3} class={p.embedded?`${typeClass.label} text-foreground`:headingClass}>应用字号</Text>
+      <Text role="header" accessibilityLevel={p.embedded?4:3} class={p.embedded?`${typeClass.label} text-foreground`:headingClass}>应用字号{touch && p.embedded && followSystem()?' '+fontScalePercent()+'%':''}</Text>
       <AppSwitch label="跟随系统" checked={followSystem()} onChange={e=>e.checked?save(null):adjust(0)}/>
     </View>
-    <View class={rowClass}>
-      <View class={touch?'flex-row items-center gap-1 p-1':'flex-row items-center gap-1 p-1 rounded-[10px] bg-sidebar/55 border border-border/70'}
-        style={touch?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
-        <IconButton size="sm" touch={touch} icon="minus" label="减小应用字号" disabled={fontScalePercent()<=min} onPress={()=>adjust(-step)}/>
-        <Text accessibilityLiveRegion="polite" class="text-foreground"
-          style={{...chatType.role,...tabular,minWidth:48,textAlign:'center'}}>
-          {fontScalePercent()+'%'}
-        </Text>
-        <IconButton size="sm" touch={touch} icon="plus" label="增大应用字号" disabled={fontScalePercent()>=max} onPress={()=>adjust(step)}/>
+    <If when={!touch || !p.embedded || !followSystem()}>
+      <View class={rowClass}>
+        <View class={touch?'flex-row items-center gap-1 p-1':'flex-row items-center gap-1 p-1 rounded-[10px] bg-sidebar/55 border border-border/70'}
+          style={touch?mobileMinimalCardSurface({level:'inset'}):undefined}>
+          <IconButton size="sm" touch={touch} icon="minus" label="减小应用字号" disabled={fontScalePercent()<=min} onPress={()=>adjust(-step)}/>
+          <Text accessibilityLiveRegion="polite" class="text-foreground"
+            style={{...chatType.role,...tabular,minWidth:48,textAlign:'center'}}>
+            {fontScalePercent()+'%'}
+          </Text>
+          <IconButton size="sm" touch={touch} icon="plus" label="增大应用字号" disabled={fontScalePercent()>=max} onPress={()=>adjust(step)}/>
+        </View>
+        <Action size={touch?'md':'sm'} touch={touch} centered variant="ghost" label="恢复默认" disabled={followSystem()} onPress={()=>save(null)}/>
       </View>
-      <Action size={touch?'md':'sm'} touch={touch} centered variant="ghost" label="恢复默认" disabled={followSystem()} onPress={()=>save(null)}/>
-    </View>
+    </If>
   </View>;
 }

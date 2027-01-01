@@ -3,7 +3,7 @@ import {Button,Pagination} from 'nsh/base';
 import {Bar,Grid,Plot,PlotAxis,type PlotMotion,type Scale} from 'nsh/base/plot';
 import {
   Action,AppProgress,AppTab,AppTabs,Collapsible,Glyph,captionClass,chatType,controlMetrics,elevatedShadow,focusRingClass,
-  formatDuration,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,mobileTouchSize,motion,pressTransition,spring,tabular,typeClass
+  formatDuration,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,motion,pressTransition,spring,tabular,typeClass
 } from '../../shared/ui';
 import {type TaskWorkspace} from '../../shared/tasks';
 import {TokenCost,hasCachedWriteTokens,hasThoughtTokens,type TokenPrices,type TotalSource} from './TokenCost';
@@ -497,7 +497,7 @@ export function tokenMarkdown(tokens?:RetroTokens|null){
 const nestedItemClass=(compact:boolean)=>compact
   ? `${layoutSpace.rowPad} gap-1`
   : `${layoutSpace.rowPad} rounded-lg bg-sidebar/55 border border-border/70 gap-1`;
-const nestedItemStyle=(compact:boolean)=>compact?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined;
+const nestedItemStyle=(compact:boolean)=>compact?mobileMinimalCardSurface({level:'inset'}):undefined;
 
 function TaskUsage(p:{tasks:()=>Task[];compact:()=>boolean}){
   const sort=signal<{key:Metric;descending:boolean}>({key:'total',descending:true});
@@ -514,7 +514,7 @@ function TaskUsage(p:{tasks:()=>Task[];compact:()=>boolean}){
       <View class="flex-row flex-wrap items-center gap-2">
         <Text class={captionClass}>{sort().descending?'降序排列':'升序排列'}</Text>
         <Each of={metrics} key="index">{m=>
-          <Action size={!platform.desktop?'md':'sm'} centered touch={!platform.desktop} variant={sort().key===m().key?'tonal':'ghost'}
+          <Action size={!platform.desktop?'md':'sm'} centered touch={!platform.desktop} variant="ghost"
             selected={sort().key===m().key} label={m().label}
             accessibilityLabel={sort().key===m().key?m().label+(sort().descending?' 降序':' 升序'):undefined}
             onPress={()=>sort.set({key:m().key,descending:sort().key!==m().key || !sort().descending})}/>
@@ -621,7 +621,7 @@ function TokenTimeline(p:{points:()=>Point[];tasks:()=>Map<string,string>;compac
           class="flex-row items-center gap-2"
           itemClass={`px-2 py-1 rounded-md bg-secondary text-foreground hover:bg-muted active:bg-accent disabled:opacity-45 items-center justify-center ${focusRingClass}`}
           itemStyle={{
-            minHeight:mobileTouchSize()??controlMetrics.sm.minHeight,
+            minHeight:platform.desktop?controlMetrics.sm.minHeight:mobileControlMetrics.sm.minHeight,
             fontSize:!platform.desktop?mobileControlMetrics.sm.fontSize:controlMetrics.sm.fontSize,
             fontWeight:500
           }}>
@@ -785,8 +785,8 @@ export function TokenAnalysis(p:{
     class={p.compact()?'':'rounded-[10px] border border-border bg-card'}
     style={p.compact()?mobileMinimalCardSurface():undefined}>
     <Button expanded={open()} accessibilityLabel="Token 分析" onPress={()=>open.set(!open())}
-      class={`flex-row items-center ${p.compact()?'px-4 py-3':layoutSpace.rowPad} ${headerRadius()} gap-2 hover:bg-muted/45 active:bg-accent/60 `+focusRingClass}
-      style={{minHeight:mobileTouchSize()??40,...pressTransition()}}>
+      class={`flex-row items-center ${p.compact()?'px-4 py-2':layoutSpace.rowPad} ${headerRadius()} gap-2 hover:bg-muted/45 active:bg-accent/60 `+focusRingClass}
+      style={{minHeight:40,...pressTransition()}}>
       <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0}}>Token 分析</Text>
       <Text class={`shrink-0 ${captionClass}`} style={tabular}>{breakdown()?summaryHeaderBadge(breakdown()!.summary):p.tokens()?.recorded?'仅汇总':'未记录'}</Text>
       <View class="shrink-0"><Glyph name={open()?'chevronDown':'chevronRight'} size={14} tone="muted"/></View>

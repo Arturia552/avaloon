@@ -3,7 +3,7 @@ import {Button} from 'nsh/base';
 import {formatAccessError} from '../../shared/request';
 import {encodeBracketedPaste,encodeTerminalKey,TERMINAL_KEYS} from '../../shared/terminal';
 import {
-  AppScroll,codeFontFamily,confirmAlert,focusRingClass,hapticImpact,hapticSelection,mobileControlMetrics,mobileTouchSize,pressScale,pressTransition,radius,space,textScale,typeScale
+  AppScroll,codeFontFamily,confirmAlert,focusRingClass,hapticSelection,mobileControlMetrics,mobileTouchSize,pressScale,pressTransition,radius,space,textScale,typeScale
 } from '../../shared/ui';
 
 export type StickyModifiers={
@@ -285,24 +285,20 @@ function KeyCap(p:KeyCapProps){
     disabled={p.disabled || p.busy}
     busy={p.busy}
     hitSlop={{top:space.xs,bottom:space.xs,left:KEY_GAP/2,right:KEY_GAP/2}}
-    onPressDown={()=>p.selected!==undefined?hapticSelection():hapticImpact('light')}
-    onPress={p.onPress}
+    onPress={()=>{if(p.selected!==undefined)hapticSelection();p.onPress();}}
     activeStyle={p.disabled || p.busy?undefined:pressScale(true)}
-    class={'items-center justify-center '+(p.busy?'':'disabled:opacity-40 ')+focusRingClass}
-    classList={{
-      'bg-action border-action active:bg-action-active':!!p.selected,
-      'bg-card border-border active:bg-accent':!p.selected
-    }}
+    class={'items-center justify-center bg-card active:bg-accent '+(p.busy?'':'disabled:opacity-40 ')+focusRingClass}
+    classList={{'border-primary':!!p.selected,'border-border':!p.selected}}
     style={{
       flexGrow:1,flexShrink:0,flexBasis:keyWidth(),minHeight:target-2*space.xs,
       borderRadius:radius.control,borderWidth:1,
       ...pressTransition(true)
     }}>
     <Text
-      class={p.selected?'text-action-foreground':'text-foreground'}
+      class={p.selected?'text-action-soft-foreground':'text-foreground'}
       style={{
         fontSize:p.label.length===1?typeScale.title.fontSize:p.label.length>4?mobileControlMetrics.sm.fontSize:mobileControlMetrics.md.fontSize,
-        fontWeight:600,fontFamily:codeFontFamily,minWidth:0,maxWidth:'100%',numberOfLines:1,textOverflow:'ellipsis'
+        fontWeight:p.selected?600:500,fontFamily:codeFontFamily,minWidth:0,maxWidth:'100%',numberOfLines:1,textOverflow:'ellipsis'
       }}>
       {p.label}
     </Text>

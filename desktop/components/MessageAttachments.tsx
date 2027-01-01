@@ -528,12 +528,6 @@ function MessageAudioCard(p:{
     return Math.min(avail,cap);
   };
   const btnSize=()=>p.repo.mobile?mobileControlMetrics.md.minHeight:controlMetrics.md.minHeight;
-  const toggleHitSlop=()=>{
-    const touch=mobileTouchSize();
-    if(!touch)return {top:3,bottom:3,left:3,right:3};
-    const pad=Math.max(4,Math.ceil((touch-btnSize())/2));
-    return {top:pad,bottom:pad,left:pad,right:pad};
-  };
   const showSpinner=()=>ctrl.isLoading() || ctrl.isBuffering();
 
   return <View
@@ -556,7 +550,7 @@ function MessageAudioCard(p:{
         testID={'message-audio-toggle-'+cardId()}
         accessibilityLabel={ctrl.toggleAccessibilityLabel()}
         busy={ctrl.isLoading()}
-        hitSlop={toggleHitSlop()}
+        hitSlop={p.repo.mobile?undefined:3}
         onPress={ctrl.togglePlay}
         class={'items-center justify-center rounded-full '+focusRingClass}
         classList={{

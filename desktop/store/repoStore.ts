@@ -975,6 +975,7 @@ export function createRepoStore(options:{
     mainView:nav.mainView,stageCanvasId:nav.stageCanvasId,canvasStageEngine:nav.canvasStageEngine,isCanvasStageDismissed:nav.isCanvasStageDismissed,
     enterCanvasStage:nav.enterCanvasStage,exitCanvasStage:nav.exitCanvasStage,toggleCanvasStage:nav.toggleCanvasStage,setStageCanvasId:nav.setStageCanvasId,
     syncStageCanvases:nav.syncStageCanvases,evaluateCanvasAutoPresent:nav.evaluateCanvasAutoPresent,evaluateCanvasBridgeMessage:nav.evaluateCanvasBridgeMessage,deriveCanvasStageStatus:nav.deriveCanvasStageStatus,
+    openUnloadedSidebarRepo:nav.openUnloadedSidebarRepo,
     removeRepo:snapshotSync.removeRepo,toggleRepoExpanded:snapshotSync.toggleRepoExpanded,selectRequirement:nav.selectRequirement,startNewRequirement:nav.startNewRequirement,refresh:snapshotSync.refresh,refreshWorkspace:snapshotSync.refreshWorkspace,
     sendCoordinator:coordinatorActions.sendCoordinator,sendDiscussion:coordinatorActions.sendDiscussion,promoteQueuedMessage:coordinatorActions.promoteQueuedMessage,recallQueuedMessage:coordinatorActions.recallQueuedMessage,deleteQueuedMessage:coordinatorActions.deleteQueuedMessage,confirmDiscussion:coordinatorActions.confirmDiscussion,planDiscussion:coordinatorActions.planDiscussion,submitFindings:coordinatorActions.submitFindings,wakeTask:coordinatorActions.wakeTask,
     directBusy:directOps.directBusy,directRollbackError:directOps.directRollbackError,commitTargetValid:directOps.commitTargetValid,

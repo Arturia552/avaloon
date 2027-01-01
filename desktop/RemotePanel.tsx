@@ -12,7 +12,7 @@ import {formatAccessError} from '../shared/request';
 import {callWorkbenchOperation,desktopRequest} from './client';
 import {
   Action,AppInput,AppProgress,AppSelect,AppSwitch,Collapsible,EmptyState,Glyph,SkeletonBlock,Spinner,StatusDot,
-  captionClass,chatType,codeFont,color,confirmAlert,createDelayedReveal,dialogStyles,easeOutCurve,focusRingClass,headingClass,layoutSpace,motion,pressScale,pressTransition,pushToast,radius,softShadow,spring,tabular,typeClass,typeScale,type SemanticTone
+  captionClass,chatType,codeFont,color,confirmAlert,createDelayedReveal,dialogStyles,easeOutCurve,focusRingClass,headingClass,layoutSpace,motion,pressTransition,pushToast,radius,softShadow,spring,tabular,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
 
 export type OutboundPendingState={
@@ -1286,7 +1286,6 @@ export function createRemotePanel(p:RemotePanelProps={}){
               disabled={busy('config')}
               onPress={()=>showAdvanced.set(!showAdvanced())}
               class={'w-full flex-row items-center justify-between gap-3 rounded-lg bg-transparent hover:bg-muted/55 active:bg-accent/65 disabled:opacity-50 '+focusRingClass}
-              activeStyle={busy('config')?undefined:pressScale()}
               style={{minHeight:dialogStyles.control.minHeight,...pressTransition()}}>
               <View class="flex-1 gap-1" style={{minWidth:0}}>
                 <Text role="header" accessibilityLevel={3} class={headingClass}>高级设置</Text>

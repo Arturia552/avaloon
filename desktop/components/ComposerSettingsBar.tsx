@@ -1,5 +1,5 @@
 import {cleanup,computed,effect,linkedSignal,untracked,View,type Signal} from 'nsh';
-import {mobileTouchSize,space} from '../../shared/ui';
+import {mobileControlMetrics,space} from '../../shared/ui';
 import type {RepoStore} from '../store/repoStore';
 import {SessionAgentFields} from './SessionAgentFields';
 import {
@@ -7,7 +7,7 @@ import {
   type ExecutionOptionsSummary,type SessionSettingsControls
 } from './SessionSettingsPopover';
 
-export {formatQuietBarAgentSummary,quietBarTouchHitSlop} from './SessionAgentFields';
+export {formatQuietBarAgentSummary} from './SessionAgentFields';
 export {resolveExecutionOptionsSummary,type ExecutionOptionsSummary,type ExecutionOptionsTone} from './SessionSettingsPopover';
 
 export interface ComposerSettingsBarState{
@@ -164,7 +164,7 @@ export function ComposerSettingsBar(p:{
         display:p.hidden?.()?'none':'flex'
       }}>
       <If when={state.showAgent()}>
-        <View style={{flexShrink:1,minWidth:r.mobile?mobileTouchSize():0}}>
+        <View style={{flexShrink:1,minWidth:r.mobile?mobileControlMetrics.md.minHeight:0}}>
           <SessionAgentFields
             quietBar
             embedded={r.mobile}
@@ -186,7 +186,7 @@ export function ComposerSettingsBar(p:{
       <If when={state.showExecutionOptions()}>
         <View class="flex-row items-center" style={{
           maxWidth:r.mobile && state.showAgent()?'55%':undefined,
-          minWidth:r.mobile?mobileTouchSize():undefined,flexShrink:0
+          minWidth:r.mobile?mobileControlMetrics.md.minHeight:undefined,flexShrink:0
         }}>
           <ExecutionOptionsTrigger
             repo={r}

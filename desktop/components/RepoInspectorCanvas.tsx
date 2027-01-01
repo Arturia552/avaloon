@@ -23,7 +23,7 @@ import {sourceCodeReference} from '../store/diffReference';
 import {isRequirementActive,type RepoStore} from '../store/repoStore';
 import {
   Action,AppDialog,AppInput,AppMenu,AppMenuItem,AppMenuSeparator,AppSelect,AppTab,AppTabs,DiffView,EmptyState,Glyph,IconButton,SkeletonBlock,TopProgressBar,
-  captionClass,codeFont,color,confirmAlert,createDelayedReveal,createRetainedValue,dialogStyles,hapticImpact,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
+  captionClass,codeFont,color,confirmAlert,createDelayedReveal,createRetainedValue,dialogStyles,hapticImpact,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,
   pushToast,radius,space,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
 import {CanvasStandaloneWindow,canOpenStandaloneCanvasWindow} from './canvas/CanvasStandaloneWindow';
@@ -130,7 +130,7 @@ function CanvasDetailSkeleton(p:{kind?:CanvasKind;mode:CanvasViewMode;compact:bo
 
   return <View testID="canvas-detail-skeleton" class="flex-1" style={{minWidth:0,minHeight:0,paddingBottom:space.xl+p.bottomInset}}>
     <If when={!isChart()}>
-      <View class="flex-row items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70" style={{minHeight:mobileTouchSize()??32}}>
+      <View class="flex-row items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70" style={{minHeight:32}}>
         <SkeletonBlock width={88} height={14}/>
         <SkeletonBlock width={64} height={14}/>
       </View>
@@ -234,8 +234,6 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   const isPhone=()=>r.mobile;
   const isMobileStage=()=>isPhone() && isStage();
   const effectiveViewport=computed<CanvasViewportMode>(()=>isPhone()?'desktop':viewport());
-  const touch=mobileTouchSize();
-  const controlHeight=touch?34:28;
 
   const theme=computed<CanvasTheme>(()=>colorScheme()==='dark'?'dark':'light');
   const canvases=computed<CanvasSummary[]>(()=>r.canvas.canvasesForSession(includeArchived()));
@@ -884,12 +882,6 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   const topPad=()=>p.mobileGlass?(p.topInset?.()??0)+space.sm:(p.topInset?p.topInset():0);
   const bottomPad=()=>p.bottomInset?p.bottomInset():0;
 
-  const selectClass=(extra?:string)=>(extra?extra+' ':'')+'overflow-hidden hover:bg-muted'
-    +(p.mobileGlass?'':' border-transparent bg-secondary/75');
-  const selectSurfaceStyle=()=>p.mobileGlass
-    ? {...mobileMinimalCardSurface({tone:'muted',radius:14}),paddingVertical:0}
-    : {borderWidth:0};
-
   function handleCanvasChange(e:{value?:unknown}){
     const id=String(e.value??'');
     if(!id)return;
@@ -930,7 +922,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   }
 
   const compactCanvasTrigger=()=><View class="flex-1 flex-row items-center gap-1 overflow-hidden"
-    style={{minWidth:0,height:controlHeight}}>
+    style={{minWidth:0}}>
     <If when={!isMobileStage() && selectedSummary()?.pinned}>
       <View class="shrink-0 px-1 rounded bg-accent/80">
         <Text class={`${typeClass.micro} font-medium text-foreground`}>顶</Text>
@@ -949,7 +941,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   </View>;
 
   const compactVersionTrigger=()=><View class="flex-row items-center gap-1"
-    style={{minWidth:0,height:controlHeight}}>
+    style={{minWidth:0}}>
     <Text class={`${typeClass.caption} font-medium text-foreground`}
       style={{...tabular,numberOfLines:1}}>
       {`v${selectedVersion()}`}
@@ -961,11 +953,10 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
 
   function renderViewControls(summary:()=>CanvasSummary){
     if(isMobileStage()){
-      return <AppSelect compact accessibilityLabel="画布视图模式"
+      return <AppSelect variant="toolbar" accessibilityLabel="画布视图模式"
         items={[{value:'preview',title:'预览'},{value:'source',title:'源码'},{value:'diff',title:'对比'}]}
         value={mode()}
-        class={selectClass('shrink-0')}
-        style={{paddingVertical:0,...selectSurfaceStyle()}}
+        class="shrink-0"
         onChange={e=>{
           const next=e.value;
           if(next==='preview' || next==='source' || next==='diff'){
@@ -976,15 +967,15 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     }
     return <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,maxWidth:'100%'}}>
       <AppTabs variant="segmented" compact accessibilityLabel="画布视图模式">
-        <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{hapticSelection();mode.set('preview');}}/>
-        <AppTab label="源码" selected={mode()==='source'} onPress={()=>{hapticSelection();mode.set('source');}}/>
-        <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{hapticSelection();mode.set('diff');}}/>
+        <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{if(mode()==='preview')return;hapticSelection();mode.set('preview');}}/>
+        <AppTab label="源码" selected={mode()==='source'} onPress={()=>{if(mode()==='source')return;hapticSelection();mode.set('source');}}/>
+        <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{if(mode()==='diff')return;hapticSelection();mode.set('diff');}}/>
       </AppTabs>
 
       <If when={!isPhone() && mode()==='preview' && supportsViewportSwitch(summary().kind)}>
         <AppTabs variant="segmented" compact accessibilityLabel="沙箱预览视口">
-          <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>{hapticSelection();viewport.set('desktop');}}/>
-          <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>{hapticSelection();viewport.set('mobile');}}/>
+          <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>{if(viewport()==='desktop')return;hapticSelection();viewport.set('desktop');}}/>
+          <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>{if(viewport()==='mobile')return;hapticSelection();viewport.set('mobile');}}/>
         </AppTabs>
       </If>
     </View>;
@@ -994,7 +985,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     return <AppMenu open={moreMenuOpen()} onOpenChange={e=>moreMenuOpen.set(e.open)}
       placement="bottom" align="end" minWidth={200}
       trigger={<IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} icon="more" label="更多画布操作"
-        expanded={moreMenuOpen()} selected={includeArchived()}/>}>
+        hasPopup expanded={moreMenuOpen()} selected={includeArchived()}/>}>
       <>
         <If when={selectedSummary()}>
           {s=><>
@@ -1029,7 +1020,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
             </If>
             <AppMenuSeparator/>
             <If when={!r.readOnly()}>
-              <AppMenuItem size="sm" icon={s().pinned?'check':'focus'}
+              <AppMenuItem size="sm" icon="focus"
                 label={s().pinned?'取消置顶':'置顶画布'}
                 disabled={r.canvas.acting() || r.disconnected()}
                 onSelect={()=>{moreMenuOpen.set(false);void togglePin();}}/>
@@ -1041,7 +1032,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           </>}
         </If>
 
-        <AppMenuItem size="sm" icon={includeArchived()?'check':'files'}
+        <AppMenuItem size="sm" icon="files"
           label={includeArchived()?'隐藏已归档画布':'显示已归档画布'}
           disabled={r.canvas.listLoading()}
           onSelect={()=>{moreMenuOpen.set(false);includeArchived.set(!includeArchived());}}/>
@@ -1093,22 +1084,22 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           <View class="flex-row items-center gap-2" style={{minWidth:0}}>
             <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
               <If when={canvasSelectItems().length>0} else={<View class="flex-1"/>}>
-                <AppSelect compact accessibilityLabel="选择画布产物"
+                <AppSelect variant="toolbar" accessibilityLabel="选择画布产物"
                   items={canvasSelectItems()}
                   value={selectedSummary()?.id??''}
                   minWidth={160} maxWidth={320}
-                  class={selectClass('flex-1')}
-                  style={{minWidth:0,...selectSurfaceStyle()}}
+                  class="flex-1"
+                  style={{minWidth:0}}
                   onChange={handleCanvasChange}/>
               </If>
 
               <If when={versionSelectItems().length>0}>
-                <AppSelect compact accessibilityLabel="选择画布版本"
+                <AppSelect variant="toolbar" accessibilityLabel="选择画布版本"
                   items={versionSelectItems()}
                   value={String(selectedVersion())}
                   minWidth={104} maxWidth={240}
-                  class={selectClass('shrink-0')}
-                  style={{maxWidth:136,...selectSurfaceStyle()}}
+                  class="shrink-0"
+                  style={{maxWidth:136}}
                   onChange={handleVersionChange}/>
               </If>
             </View>
@@ -1125,23 +1116,23 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         }>
           <View class="flex-row items-center gap-2" style={{minWidth:0}}>
             <If when={canvasSelectItems().length>0} else={<View class="flex-1"/>}>
-              <AppSelect compact accessibilityLabel="选择画布产物"
+              <AppSelect variant="toolbar" accessibilityLabel="选择画布产物"
                 items={canvasSelectItems()}
                 value={selectedSummary()?.id??''}
                 minWidth={200} maxWidth={320}
-                class={selectClass('flex-1')}
-                style={{minWidth:0,paddingVertical:0,...selectSurfaceStyle()}}
+                class="flex-1"
+                style={{minWidth:0}}
                 trigger={compactCanvasTrigger()}
                 onChange={handleCanvasChange}/>
             </If>
 
             <If when={versionSelectItems().length>0}>
-              <AppSelect compact accessibilityLabel="选择画布版本"
+              <AppSelect variant="toolbar" accessibilityLabel="选择画布版本"
                 items={versionSelectItems()}
                 value={String(selectedVersion())}
                 minWidth={140} maxWidth={260}
-                class={selectClass('shrink-0')}
-                style={{minWidth:0,paddingVertical:0,...selectSurfaceStyle()}}
+                class="shrink-0"
+                style={{minWidth:0}}
                 trigger={compactVersionTrigger()}
                 onChange={handleVersionChange}/>
             </If>
@@ -1177,29 +1168,29 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           <If when={canvasSelectItems().length>0} else={
             <Text class={captionClass}>画布</Text>
           }>
-            <AppSelect compact accessibilityLabel="选择画布产物"
+            <AppSelect variant="toolbar" accessibilityLabel="选择画布产物"
               items={canvasSelectItems()}
               value={selectedSummary()?.id??''}
               minWidth={160} maxWidth={320}
-              class={selectClass(isCompact()?'flex-1':'')}
+              class={isCompact()?'flex-1':undefined}
               style={isCompact()
-                ? {minWidth:0,paddingVertical:0,...selectSurfaceStyle()}
-                : {minWidth:0,maxWidth:280,...selectSurfaceStyle()}}
+                ? {minWidth:0}
+                : {minWidth:0,maxWidth:280}}
               trigger={isCompact()?compactCanvasTrigger():undefined}
               onChange={handleCanvasChange}/>
           </If>
 
           <If when={versionSelectItems().length>0}>
-            <AppSelect compact accessibilityLabel="选择画布版本"
+            <AppSelect variant="toolbar" accessibilityLabel="选择画布版本"
               items={versionSelectItems()}
               value={String(selectedVersion())}
               minWidth={isCompact()?120:96} maxWidth={240}
-              class={selectClass('shrink-0')}
+              class="shrink-0"
               style={isMobileStage()
-                ? {minWidth:touch,maxWidth:Math.round(80*textScale()),paddingVertical:0,...selectSurfaceStyle()}
+                ? {minWidth:0,maxWidth:Math.round(80*textScale())}
                 : isCompact()
-                  ? {minWidth:0,paddingVertical:0,...selectSurfaceStyle()}
-                  : {maxWidth:124,...selectSurfaceStyle()}}
+                  ? {minWidth:0}
+                  : {maxWidth:124}}
               trigger={isCompact()?compactVersionTrigger():undefined}
               onChange={handleVersionChange}/>
           </If>
@@ -1248,7 +1239,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           ? `mx-3 my-2 ${layoutSpace.rowPad} flex-row flex-wrap items-center justify-between gap-2`
           : 'px-3 py-2 border-b bg-destructive/10 flex-row flex-wrap items-center justify-between gap-2'}
         style={mobileSurface()
-          ? mobileMinimalCardSurface({tone:'danger',radius:16})
+          ? mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})
           : {borderBottomColor:color.tintDangerBorder}}>
         <Text class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:0}}>
           {'渲染报错：'+runtimeError()}
@@ -1313,7 +1304,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                   ? `mx-3 mt-2 ${layoutSpace.rowPad} flex-row flex-wrap items-center justify-between gap-2`
                   : 'px-3 py-2 border-b bg-destructive/10 flex-row flex-wrap items-center justify-between gap-2'}
                 style={mobileSurface()
-                  ? mobileMinimalCardSurface({tone:'danger',radius:16})
+                  ? mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})
                   : {borderBottomColor:color.tintDangerBorder}}>
                 <Text class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:0}}>
                   {'刷新失败：'+detailLoadError()}
@@ -1448,14 +1439,13 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                     title="暂无历史版本可对比"
                     description="画布保存多个版本后，可在此对比任意版本差异。"/>
                 }>
-                  <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70" style={{minHeight:mobileTouchSize()??32,minWidth:0}}>
+                  <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70" style={{minHeight:32,minWidth:0}}>
                     <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-                      <AppSelect compact accessibilityLabel="选择对比基准版本"
+                      <AppSelect variant="toolbar" accessibilityLabel="选择对比基准版本"
                         items={compareSelectItems()}
                         value={String(compareBaseVersion())}
                         minWidth={112} maxWidth={180}
-                        class={selectClass('shrink-0')}
-                        style={selectSurfaceStyle()}
+                        class="shrink-0"
                         onChange={e=>{
                           const ver=Number(e.value);
                           if(Number.isFinite(ver) && ver>=1){

@@ -47,7 +47,6 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
   const controlsDisabled=()=>reloadDisabled() || !predict().loaded();
   const expanded=linkedSignal(()=>{
     void p.repo;
-    void isOpen();
     return false;
   });
   const catalogRoot=computed(()=>p.repo.activeRepo() || p.repo.repos()[0] || '');
@@ -84,7 +83,7 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
 
   const modelSummary=computed(()=>{
     const custom=customModel();
-    if(!custom)return '沿用主代理模型，使用最低推理强度';
+    if(!custom)return '主代理模型 · 最低推理强度';
     const providerName=providerLabels[custom.provider];
     const {defaultModel:defaultId}=catalog.modelListSource();
     const modelName=custom.model
@@ -139,7 +138,7 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
     return <View testID={testID}
       class={`${layoutSpace.rowPad} ${layoutSpace.inlineGap} ${mobile?'':'rounded-lg bg-destructive/10'}`}
       style={mobile
-        ? mobileMinimalCardSurface({tone:'danger',radius:16})
+        ? mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})
         : {borderWidth:1,borderColor:color.tintDangerBorder}}>
       <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
         <View class="shrink-0"><StatusDot tone="danger"/></View>
@@ -180,11 +179,11 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
       <View class="flex-row items-center justify-between gap-3">
         <View class="flex-1 gap-1" style={{minWidth:0}}>
           <Text class={`${typeClass.label} text-foreground`}>自动预测下一句</Text>
-          <If when={p.hideMachineBadge}>
+          <If when={p.hideMachineBadge && !mobile}>
             <Text class={captionClass}>目标机器 {machineLabel()}</Text>
           </If>
           <Text class={captionClass} style={mobile?undefined:dialogStyles.description}>
-            {mobile?'会话空闲且输入框为空时，轻点建议即可填入':'会话空闲且输入框为空时，按 Tab 填入建议'}
+            {mobile?'会话空闲且输入框为空时，轻点建议填入':'会话空闲且输入框为空时，按 Tab 填入建议'}
           </Text>
         </View>
         <View class="shrink-0">
@@ -199,7 +198,7 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
       <If when={isOffline()}>
         <View testID="composer-predict-offline-hint"
           class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} ${mobile?'':'rounded-lg bg-sidebar/55 border border-border/70'}`}
-          style={mobile?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
+          style={mobile?mobileMinimalCardSurface({level:'inset'}):undefined}>
           <View class="shrink-0"><StatusDot tone="muted"/></View>
           <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0}}>
             {predict().loaded()?'已离线，重新连接后可修改预测设置':'已离线，重新连接后才能读取预测设置'}
@@ -218,10 +217,10 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
           <View class="flex-row items-center gap-2">
             <View class="flex-1 gap-1" style={{minWidth:0}}>
               <Text class={`${typeClass.label} text-foreground`}>预测模型</Text>
-              <Text class={captionClass}>{modelSummary()}</Text>
+              <If when={!expanded() || !config().enabled}><Text class={captionClass}>{modelSummary()}</Text></If>
             </View>
             <If when={config().enabled}>
-              <Action variant="ghost" size={actionSize} touch={mobile} expanded={expanded()}
+              <Action variant="ghost" size="sm" touch={mobile} expanded={expanded()}
                 trailingIcon={expanded()?'chevronUp':'chevronDown'}
                 label={expanded()?'收起':'配置模型'}
                 accessibilityLabel={expanded()?'收起预测模型配置':'展开预测模型配置'}
@@ -238,11 +237,11 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
               {message=><View class="pt-3">{alertBanner('composer-predict-unavailable',message)}</View>}
             </If>
             <Collapsible open={expanded()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
-              <View class="pt-3 gap-3">
-                <RadioGroup axis="vertical" accessibilityLabel="预测模型设置" class={layoutSpace.inlineGap}>
-                  <RadioOption checked={!customMode()} disabled={controlsDisabled()} label="沿用主代理模型（最低推理强度）"
+              <View class={mobile?"pt-1 gap-2":"pt-3 gap-3"}>
+                <RadioGroup axis="vertical" accessibilityLabel="预测模型设置" class={mobile?layoutSpace.tightGap:layoutSpace.inlineGap}>
+                  <RadioOption compact={mobile} checked={!customMode()} disabled={controlsDisabled()} label="沿用主代理模型（最低推理强度）"
                     onSelect={()=>handleSelectMode('inherit')}/>
-                  <RadioOption checked={customMode()} disabled={controlsDisabled()} label="指定预测模型"
+                  <RadioOption compact={mobile} checked={customMode()} disabled={controlsDisabled()} label="指定预测模型"
                     onSelect={()=>handleSelectMode('custom')}/>
                 </RadioGroup>
 

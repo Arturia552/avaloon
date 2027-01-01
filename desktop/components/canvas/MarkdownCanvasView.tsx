@@ -4,7 +4,7 @@ import {findUtf16Matches} from '../../../shared/canvas';
 import {formatAccessError} from '../../../shared/request';
 import {
   Action,AppInput,AppScroll,Glyph,IconButton,TextView,
-  captionClass,chatType,color,controlMetrics,mobileControlMetrics,mobileTouchSize,mono,pushToast,radius,space,tabular,typeClass,typeScale,
+  captionClass,chatType,color,controlMetrics,mobileControlMetrics,mono,pushToast,radius,space,tabular,typeClass,typeScale,
   type TextViewStyles
 } from '../../../shared/ui';
 
@@ -98,7 +98,7 @@ export function MarkdownCanvasView(p:MarkdownCanvasViewProps){
   const styles=computed(()=>buildMarkdownStyles(!!p.compact));
 
   return <View testID="canvas-markdown-view" class="flex-1" style={{minWidth:0,minHeight:0}}>
-    <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70" style={{minHeight:mobileTouchSize()??32,minWidth:0}}>
+    <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70" style={{minHeight:32,minWidth:0}}>
       <If when={searchOpen()} else={
         <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>Markdown 文档</Text>
       }>

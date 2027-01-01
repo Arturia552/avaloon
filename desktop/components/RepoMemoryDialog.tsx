@@ -78,7 +78,7 @@ const nestedItemClass=(compact:boolean,extra='')=>compact
   : `${layoutSpace.rowPad} rounded-lg bg-sidebar/55 border border-border/70${extra?' '+extra:''}`;
 
 const nestedItemStyle=(compact:boolean):ViewStyle|undefined=>compact
-  ? mobileMinimalCardSurface({tone:'muted',radius:14})
+  ? mobileMinimalCardSurface({level:'inset'})
   : undefined;
 
 const EMPTY_MEMORIES:RepoMemory[]=[];
@@ -607,7 +607,7 @@ function RepoMemoryDialogContent(p:{
 
     const surfaceStyle=():ViewStyle|undefined=>{
       if(p.compact()){
-        return mobileMinimalCardSurface({tone:isSuperseded() || isArchivedOrRejected()?'muted':'default'});
+        return mobileMinimalCardSurface({level:'row',tone:isSuperseded() || isArchivedOrRejected()?'muted':'default'});
       }
       if(isHighlighted())return {borderWidth:1.5,borderColor:color.tintAccentBorder};
       if(isProposed())return {borderWidth:1,borderColor:color.tintWarningBorder};
@@ -623,11 +623,7 @@ function RepoMemoryDialogContent(p:{
       return `${layoutSpace.cardPadDesktop} gap-2 rounded-[10px] bg-card border border-border`;
     };
 
-    const touchTarget=mobileTouchSize();
-    const chipMinH=touchTarget?32:22;
-    const chipHitSlop=touchTarget
-      ? {top:Math.ceil((touchTarget-chipMinH)/2),bottom:Math.ceil((touchTarget-chipMinH)/2),left:4,right:4}
-      : undefined;
+    const chipMinH=isTouch()?mobileControlMetrics.sm.minHeight:22;
 
     return <View testID={'repo-memory-card-'+mem().id} class={cardCls()} style={{minWidth:0,...(surfaceStyle()??{})}}>
       <View class="flex-row items-start justify-between gap-2" style={{minWidth:0}}>
@@ -666,9 +662,8 @@ function RepoMemoryDialogContent(p:{
       </View>
 
       <If when={mem().tags.length>0}>
-        <View class={'flex-row flex-wrap items-center '+(touchTarget?'gap-2':'gap-1')} style={{minWidth:0}}>
+        <View class={'flex-row flex-wrap items-center '+(isTouch()?'gap-2':'gap-1')} style={{minWidth:0}}>
           <Each of={mem().tags} key={(t,idx)=>t+':'+idx}>{tag=><Button accessibilityLabel={'按标签筛选 #'+tag()}
-            hitSlop={chipHitSlop}
             onPress={()=>{hapticSelection();store.search.set('#'+tag());}}
             class={`items-center justify-center px-2 rounded-full bg-secondary/80 hover:bg-muted ${focusRingClass}`}
             activeStyle={pressScale()}
@@ -696,7 +691,6 @@ function RepoMemoryDialogContent(p:{
             <Button testID={'repo-memory-source-'+mem().id}
               accessibilityLabel="跳转到记忆来源会话"
               disabled={isMutating()}
-              hitSlop={chipHitSlop}
               onPress={()=>{
                 if(isMutating())return;
                 hapticSelection();
@@ -728,7 +722,6 @@ function RepoMemoryDialogContent(p:{
             </View>
           }>
             {prev=><Button accessibilityLabel={'查看被替代记忆 '+prev().title}
-              hitSlop={chipHitSlop}
               onPress={()=>jumpToRelatedMemory(prev())}
               class={`items-center justify-center px-2 rounded-md bg-muted/75 hover:bg-muted ${focusRingClass}`}
               activeStyle={pressScale()}
@@ -742,7 +735,6 @@ function RepoMemoryDialogContent(p:{
 
         <If when={replacedBy()}>
           {next=><Button accessibilityLabel={'查看替代记忆 '+next().title}
-            hitSlop={chipHitSlop}
             onPress={()=>jumpToRelatedMemory(next())}
             class={`items-center justify-center px-2 rounded-md bg-action-soft/80 hover:bg-action-soft ${focusRingClass}`}
             activeStyle={pressScale()}
@@ -850,18 +842,14 @@ function RepoMemoryDialogContent(p:{
   const listItems=computed(()=>showListBody()?store.filteredItems():EMPTY_MEMORIES);
 
   const renderListHeader=()=>{
-    const touchTarget=mobileTouchSize();
-    const pillMinH=touchTarget?mobileControlMetrics.md.minHeight:controlMetrics.sm.minHeight;
-    const pillHitSlop=touchTarget
-      ? {top:Math.ceil((touchTarget-pillMinH)/2),bottom:Math.ceil((touchTarget-pillMinH)/2),left:2,right:2}
-      : undefined;
+    const pillMinH=isTouch()?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight;
     return <View class={p.compact()?`${layoutSpace.sectionGapMobile} pb-4`:'gap-3 pb-3'} style={{minWidth:0}}>
     <If when={store.offline() || store.readOnly()}>
       <View testID="repo-memory-readonly-banner"
         class={p.compact()
           ? `flex-row items-center gap-2 ${layoutSpace.rowPad}`
           : `flex-row items-center gap-2 ${layoutSpace.rowPad} rounded-[10px] bg-sidebar/70 border border-border/70`}
-        style={p.compact()?mobileMinimalCardSurface({tone:'muted',radius:16}):undefined}>
+        style={p.compact()?mobileMinimalCardSurface({level:'inset',radius:16}):undefined}>
         <View class="shrink-0"><StatusDot tone={store.offline()?'warning':'muted'}/></View>
         <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
           {store.offline()?'当前处于离线状态，联网后可查看最新记忆或执行修改。':'当前为只读模式，仅支持浏览与导出仓库记忆。'}
@@ -870,23 +858,23 @@ function RepoMemoryDialogContent(p:{
     </If>
 
     <View class="gap-2" style={{minWidth:0}}>
-      <View testID="repo-memory-category-bar" class={'flex-row flex-wrap items-center '+(touchTarget?'gap-2':'gap-1')} style={{minWidth:0}}>
+      <View testID="repo-memory-category-bar" class={'flex-row flex-wrap items-center '+(isTouch()?'gap-2':'gap-1')}
+        style={{minWidth:0}}>
         <Each of={REPO_MEMORY_CATEGORIES} key={cat=>cat.value}>{cat=>{
           const active=()=>store.category()===cat().value;
           const count=()=>store.categoryCounts()[cat().value];
           return <Button testID={'repo-memory-cat-'+cat().value}
             accessibilityLabel={`筛选分类 ${cat().label} (${count()})`}
             selected={active()}
-            hitSlop={pillHitSlop}
-            onPress={()=>{hapticSelection();store.category.set(cat().value);}}
-            class={'flex-row items-center gap-1 px-2 rounded-lg border '+focusRingClass}
+            onPress={()=>{if(active())return;hapticSelection();store.category.set(cat().value);}}
+            class={'flex-row items-center gap-1 px-2 rounded-lg border active:bg-accent '+focusRingClass}
             classList={{
-              'bg-accent border-border/80':active(),
+              'border-primary/50':active(),
               'bg-muted/60 border-transparent hover:bg-muted':!active()
             }}
             activeStyle={pressScale()}
             style={{minHeight:pillMinH,...pressTransition()}}>
-            <Text class={active()?'text-foreground':'text-muted-foreground'}
+            <Text class={active()?'text-action-soft-foreground':'text-muted-foreground'}
               style={{...typeScale.caption,fontWeight:active()?600:500}}>
               {cat().label}
             </Text>
@@ -902,11 +890,10 @@ function RepoMemoryDialogContent(p:{
           {(()=>{
             const active=()=>store.pinnedOnly();
             return <Action testID="repo-memory-pinned-only"
-              size={isTouch()?'md':'sm'}
+              size="sm"
               compact={!isTouch()}
               touch={isTouch()}
-              variant={active()?'tonal':'ghost'}
-              leadingIcon={active()?'check':undefined}
+              variant="ghost"
               label="仅置顶"
               accessibilityLabel={active()?'取消仅看置顶':'仅看置顶记忆'}
               selected={active()}

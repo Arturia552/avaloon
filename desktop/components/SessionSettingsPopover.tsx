@@ -2,12 +2,12 @@ import {computed,effect,lifecycle,linkedSignal,platform,Text,View,windowSize,typ
 import {Button} from 'nsh/base';
 import {
   APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,Glyph,Spinner,StatusDot,
-  chatType,color,controlMetrics,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,mobileTouchSize,
+  chatType,color,controlMetrics,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,
   pressScale,pressTransition,radius,space,tooltip,typeClass,typeScale,type SymbolName
 } from '../../shared/ui';
 import {effectiveReviewer} from '../../shared/agents';
 import {canResumeRequirement,skipFullVerificationOf,skipModuleVerificationOf,type RepoStore} from '../store/repoStore';
-import {formatAgentModelShort,quietBarTouchHitSlop} from './SessionAgentFields';
+import {formatAgentModelShort} from './SessionAgentFields';
 
 function reviewerDescription(r:RepoStore){
   const custom=r.reviewerConfig();
@@ -168,8 +168,7 @@ function PopoverActionRow(p:{
     accessibilityLabel={p.label}
     onPress={()=>{if(!isDisabled()){hapticSelection();p.onPress();}}}
     class={`flex-row items-center gap-3 px-3 py-1 rounded-lg hover:bg-muted focus:bg-muted active:bg-accent disabled:opacity-45 ${focusRingClass}`}
-    activeStyle={isDisabled()?undefined:pressScale()}
-    style={{minHeight:mobileTouchSize()??38,borderRadius:radius.md,...pressTransition()}}>
+    style={{minHeight:38,borderRadius:radius.md,...pressTransition()}}>
     <View accessible={false} class="w-5 items-center justify-center" style={{flexShrink:0}}>
       <If when={p.busy} else={<Glyph name={p.icon} size={16} tone="default"/>}>
         <Spinner size={14} tone="muted"/>
@@ -238,7 +237,7 @@ function OptionSettingSwitch(p:{
 
   if(inSheet){
     const sheetCardStyle=()=>{
-      const surface=mobileMinimalCardSurface();
+      const surface=mobileMinimalCardSurface({level:'row'});
       return {
         ...surface,
         borderWidth:1,
@@ -253,9 +252,8 @@ function OptionSettingSwitch(p:{
       class="overflow-hidden"
       style={sheetCardStyle()}>
       <View
-        class={`flex-row items-center justify-between gap-3 ${layoutSpace.cardPadMobile}`}
-        classList={{'bg-warning/10':activeWarning()}}
-        style={{minHeight:mobileTouchSize()??44}}>
+        class={`flex-row items-center justify-between gap-3 ${layoutSpace.rowPad}`}
+        classList={{'bg-warning/10':activeWarning()}}>
         {rowContent()}
       </View>
     </View>;
@@ -270,7 +268,6 @@ function OptionSettingSwitch(p:{
       'bg-sidebar/45':!activeWarning() && !activeLead()
     }}
     style={{
-      minHeight:48,
       borderRadius:radius.md,
       borderWidth:1,
       borderColor:activeWarning()
@@ -338,7 +335,6 @@ export function ExecutionOptionsTrigger(p:{
   }));
   const busy=computed(()=>s.skipBusy() || s.reviewerBusy());
   const embeddedHeight=mobileControlMetrics.md.minHeight;
-  const embeddedInset=((mobileTouchSize()??44)-embeddedHeight)/2;
   const visualHeight=()=>p.embedded?embeddedHeight:touch?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight;
   const popoverWidth=()=>Math.min(DESKTOP_OPTIONS_POPOVER_WIDTH,Math.max(0,windowSize().width-space.md*2));
 
@@ -367,15 +363,6 @@ export function ExecutionOptionsTrigger(p:{
   const isLead=()=>summary().tone==='lead';
   const isMuted=()=>summary().tone==='muted';
   const hasLabel=()=>triggerLabel().length>0;
-  const triggerHitSlop=()=>{
-    if(p.embedded)return hasLabel()?{top:embeddedInset,bottom:embeddedInset}:embeddedInset;
-    if(!touch)return undefined;
-    const base=quietBarTouchHitSlop(visualHeight());
-    if(!base || hasLabel())return base;
-    const target=mobileTouchSize();
-    if(!target)return base;
-    return {...base,right:Math.max(base.right,target-visualHeight()-base.left)};
-  };
 
   function Trigger(props:ComponentHostProps & {children:JSX.Element}){
     if(!useSheet())return <Button {...props} expanded={open()} hasPopup>{props.children}</Button>;
@@ -388,7 +375,6 @@ export function ExecutionOptionsTrigger(p:{
     );
     return <View {...props} role="button" accessible focusable
       accessibilityState={{expanded:open(),hasPopup:true}}
-      hitSlop={triggerHitSlop()}
       onPressDown={press.onPressDown}
       onPress={press.onPress}>
       {props.children}
@@ -415,12 +401,9 @@ export function ExecutionOptionsTrigger(p:{
       }}
       activeStyle={pressScale()}
       style={{
-        minWidth:!hasLabel()?visualHeight():p.embedded?mobileTouchSize():undefined,
+        minWidth:!hasLabel()?visualHeight():undefined,
         minHeight:visualHeight(),
-        ...(p.embedded?{
-          maxWidth:'100%' as const,
-          marginVertical:embeddedInset,marginHorizontal:hasLabel()?0:embeddedInset
-        }:{}),
+        ...(p.embedded?{maxWidth:'100%' as const}:{}),
         borderRadius:p.embedded && !hasLabel()?visualHeight()/2:radius.md,flexShrink:0,...pressTransition()
       }}>
       <View

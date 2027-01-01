@@ -2,8 +2,8 @@ import {computed,effect,keyboardFrame,linkedSignal,reduceMotion,Text,untracked,V
 import {Button} from 'nsh/base';
 import {
   Action,AppScroll,Glyph,IconButton,Spinner,StatusDot,
-  captionClass,color,controlMetrics,focusRingClass,hapticImpact,hapticSelection,mobileMinimalCardSurface,mobileTouchSize,
-  pressScale,pressTransition,radius,softShadow,space,springLayout,tabular,typeClass
+  captionClass,color,controlMetrics,focusRingClass,hapticImpact,hapticSelection,mobileMinimalCardSurface,mobileControlMetrics,
+  pressTransition,radius,softShadow,space,springLayout,tabular,typeClass
 } from '../../shared/ui';
 import {getMessageAttachments,getTaskSpec,type QueuedNativeMessage,type RepoStore} from '../store/repoStore';
 
@@ -73,7 +73,7 @@ export function NativeQueueTray(p:{
   const firstPreview=()=>items().length?summarizeQueuedMessage(items()[0]):'';
   const actionsDisabled=computed(()=>r.readOnly() || r.disconnected() || r.busy());
 
-  const touchSize=mobileTouchSize()??44;
+  const touchSize=mobileControlMetrics.md.minHeight;
   const actionHeight=r.mobile?touchSize:controlMetrics.sm.minHeight+2*space.xs;
 
   function toggleExpanded(){
@@ -215,7 +215,7 @@ export function NativeQueueTray(p:{
         minWidth:0,
         ...(r.mobile
           ? {
-            ...mobileMinimalCardSurface({tone:isRunning()?'default':'muted',radius:16}),
+            ...mobileMinimalCardSurface({level:'row',tone:isRunning()?'default':'muted'}),
             ...(!isRunning()?{borderWidth:1,borderColor:color.tintWarningBorder}:{})
           }
           : {
@@ -232,7 +232,6 @@ export function NativeQueueTray(p:{
         accessibilityHint={expanded()?'收期待发送队列':'展开待发送队列'}
         onPress={toggleExpanded}
         class={'flex-row items-center gap-2 hover:bg-muted/45 active:bg-accent/50 '+focusRingClass}
-        activeStyle={pressScale()}
         style={{
           minWidth:0,
           minHeight:r.mobile?touchSize:30,

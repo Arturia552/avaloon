@@ -43,7 +43,7 @@
 
 **桌面弹窗上下文。** `AppDialog` 给后代提供 `DesktopDialogContext`。常规 `AppInput`、`AppSelect`、`AppNumberInput` 和 `RadioOption` 自动适配字段边框。普通中号 `Action` 用 `dialogStyles.control` (最小高 36、字号 13、圆角 8)。`AppSelect compact` 仍可收至 28，`AppInput` 随字阶和内边距排版。避免用固定高度批量覆盖。
 
-**底部面板。** `AppSheet` 默认从左侧出现，底部面板省略 `surface` 时为卡片底。多张内容卡并列时显式选画布底。底部顶角桌面 18、手机 24。动态内容按需要选 `APP_SHEET_DETENTS.compact`、`medium`、`tall` (62%、72%、78%)，无档位时默认最大高度 86%。`AppSheetHeader` 在桌面左对齐并默认显示关闭按钮，手机居中，默认不附关闭按钮。手机无辅助按钮时最小高 44，有按钮时 52。按需通过 `leading`、`titleLeading`、`trailing` 布置辅助内容。
+**底部面板。** `AppSheet` 默认从左侧出现，底部面板省略 `surface` 时为卡片底。多张内容卡并列时显式选画布底。底部顶角桌面 18、手机 24。动态内容按需要选 `APP_SHEET_DETENTS.compact`、`medium`、`tall` (62%、72%、78%)，无档位时默认最大高度 86%。`AppSheetHeader` 在桌面左对齐并默认显示关闭按钮，手机居中，默认不附关闭按钮。手机无辅助按钮时最小高 44，有按钮时 52。按需通过 `leading`、`titleLeading`、`trailing` 布置辅助内容。短标题保持单行，长标题允许换行。有多项操作时先保留操作所需宽度，标题占剩余空间。
 
 ## 返回、关闭、取消与恢复
 

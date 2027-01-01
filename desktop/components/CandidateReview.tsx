@@ -3,8 +3,8 @@ import {Button} from 'nsh/base';
 import type {CandidateReviewTarget} from '../../shared/request';
 import {
   Action,AppCheckbox,Glyph,captionClass,codeFont,controlMetrics,
-  focusRingClass,formatDuration,hapticImpact,mobileTouchSize,
-  pressScale,pressTransition,space,tabular,typeClass,typeScale
+  focusRingClass,formatDuration,hapticImpact,mobileControlMetrics,
+  pressTransition,space,tabular,typeClass,typeScale
 } from '../../shared/ui';
 import {cardActionRow,CoordinatorAction} from './CoordinatorAction';
 import {canReviewCandidate,candidateReviewLabel,visibleCandidateReview,type DiffSide,type RepoStore,type Requirement} from '../store/repoStore';
@@ -92,10 +92,10 @@ export function createCandidateReviewCard(r:RepoStore){
           style={{minWidth:0,flexShrink:1}}>{message()}</Text>
         <If when={review()?.status==='running'}>
           <CoordinatorAction repo={r} action="stop-review" label="停止审查"
-            variant="danger-text" size={r.mobile?'lg':'sm'} centered/>
+            variant="danger-text" size="sm" centered/>
         </If>
         <If when={failed()}>
-          <Action size={r.mobile?'lg':'sm'} variant={p.prioritizeRetry?'tonal':'secondary'} centered touch={r.mobile}
+          <Action size="sm" variant={p.prioritizeRetry?'tonal':'secondary'} centered touch={r.mobile}
             label="重新提交" accessibilityLabel="重新提交审查问题" disabled={unavailable() || !selectedFindings().length}
             busy={submitting()} busyLabel="正在重新提交" onPress={()=>void submit()}/>
         </If>
@@ -120,7 +120,7 @@ export function createCandidateReviewCard(r:RepoStore){
           </Text>
           <If when={duration()}>{time=><Text class={captionClass} style={tabular}>{'用时 '+time()}</Text>}</If>
           <If when={rev().status!=='running' && canReviewCandidate(req())}>
-            <CoordinatorAction repo={r} action="review" variant="ghost" size={r.mobile?'lg':'sm'} centered label="重审"/>
+            <CoordinatorAction repo={r} action="review" variant="ghost" size="sm" centered label="重审"/>
           </If>
         </View>
         <If when={detail()}>{message=>
@@ -167,8 +167,7 @@ export function createCandidateReviewCard(r:RepoStore){
                     p.openDiff(jump().path,jump().line,'new');
                   }}
                   class={`flex-row items-center gap-1 px-2 py-1 rounded-md hover:bg-muted active:bg-accent ${focusRingClass}`}
-                  activeStyle={pressScale()}
-                  style={{minHeight:mobileTouchSize()??controlMetrics.sm.minHeight,maxWidth:'100%',minWidth:mobileTouchSize()??0,...pressTransition()}}>
+                  style={{minHeight:r.mobile?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight,maxWidth:'100%',minWidth:0,...pressTransition()}}>
                   <Glyph name="fileDiff" size={12} tone="link"/>
                   <Text class={`${typeClass.caption} text-link font-medium`}
                     style={{...codeFont,flexShrink:1,minWidth:0}}>{location()}</Text>
@@ -179,7 +178,7 @@ export function createCandidateReviewCard(r:RepoStore){
         }}</Each>
         <If when={editable()}>
           <View class={cardActionRow} style={{minWidth:0}}>
-            <Action size={r.mobile?'lg':'md'} shape="card" variant={hasSelection() && p.canMerge?'primary':'secondary'}
+            <Action size="md" shape="card" variant={hasSelection() && p.canMerge?'primary':'secondary'}
               centered touch={r.mobile} label={'提交所选问题 ('+selectedFindings().length+')'} hint="提交给协调员"
               disabled={unavailable() || !selectedFindings().length} busy={submitting()} busyLabel="正在提交问题"
               onPress={()=>void submit()}/>

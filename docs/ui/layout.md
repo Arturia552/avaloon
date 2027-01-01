@@ -32,9 +32,9 @@
 
 ## 工作台专用布局
 
-- **侧栏** 按 [HIG 侧栏](https://developer.apple.com/design/human-interface-guidelines/sidebars) 保持层级浅、分组名简短。桌面 `RepoSidebar` 用 `bg-sidebar`，按仓库和会话两级缩进，当前行用 `bg-accent`。标题可截断，保留状态点和关键计数。收窄时沿用折叠导航或抽屉，避免再加一级任务树。
+- **侧栏** 按 [HIG 侧栏](https://developer.apple.com/design/human-interface-guidelines/sidebars) 保持层级浅、分组名简短。桌面 `RepoSidebar` 用 `bg-sidebar`，按仓库和会话两级缩进，当前行用 `bg-accent`。标题可截断，保留状态点和关键计数。收窄时沿用折叠导航或抽屉，避免再加一级任务树。手机侧栏用文件夹和 `heading` 标出仓库分组，展开箭头跟在仓库名后。会话标题与仓库名左对齐，使用常规字重。搜索摘要和活跃会话的附属信息与会话标题对齐。当前会话用强调文字和字重区分。运行中和待处理的状态点紧邻状态文字，其余状态只显示文字，不预留圆点位置。
 - **工具栏** 按[操作范围和频率分组](https://developer.apple.com/design/human-interface-guidelines/toolbars)。导航入口靠前，标题占可收缩区，高频命令靠后，低频命令归入更多。桌面 `RepositoryWorkbench` 使用实色顶栏和 `Toolbar`。手机的检查器和更多入口可共用 `mobile-header-actions-island`。只影响一行的工具留在该行。
 - **任务行** 优先展示阶段、耗时、结果和追问入口。长命令和日志留在详情，低频操作收进菜单。
 - **候选卡** 会话区保留一个候选处理入口。先排状态与结论，再排分支、摘要、查看改动和主操作。审查建议、冲突列表、错误详情和次要操作放在卡内展开区（开合与状态隔离见[渐进披露](./components.md#渐进披露)）。检查器的任务记录承载执行与合成记录，避免重复铺设交付卡。
 - **输入区** 新需求输入区居中，最大宽 `chatLayout.column` (780)，已有会话靠下。复用 `RepoComposer` 内的 `SkillInput`。`PrismComposerShell` 统一承接焦点、拖拽描边与柔影。桌面用 18 圆角，附件、技能与发送工具在框内，`ComposerSettingsBar` 在框下。手机用 24 圆角，设置栏在框内底行的添加和发送之间，收起时隐藏，宽度不足时发送可另起一行。设置栏按条件显示 `SessionAgentFields` 和 `ExecutionOptionsTrigger`。模型摘要可收缩，避免重复铺设配置胶囊。输入法、快捷键与软键盘避让见[现有表单与输入栏](./forms.md#现有表单与输入栏)。
-- **内容标记** 技能用 `skillBadgeSurface` 和 `lead-ink`，引用用 `hit` 底、`link` 色和等宽路径。附件、选项与任务标签保持紧凑。单色细边和轻投影足以区分输入区，欢迎页保留暖纸留白，不增加极光、霓虹描边或常驻扫光。
+- **内容标记** 输入区的技能与追问目标共用 `ComposerContextTag`，沿用 `skillBadgeSurface` 和 `lead-ink`。用技能图标或任务树区分类型，单行标签按内容收宽，移除按钮紧跟名称。追问目标排在最前，键盘弹出时仍可见，正文独占下一行。回复指定任务的问题时不提供单独移除目标的入口。引用用 `hit` 底、`link` 色和等宽路径。附件、选项与任务标签保持紧凑。单色细边和轻投影足以区分输入区，欢迎页保留暖纸留白，不增加极光、霓虹描边或常驻扫光。

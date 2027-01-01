@@ -54,7 +54,7 @@
 
 | 动效语义 | 作用对象 | 方向与幅度 | 时长及曲线 | 平台差异 | 静态替代 (`reduceMotion()`) |
 | --- | --- | --- | --- | --- | --- |
-| 按压与悬停反馈 | `Action`、`IconButton`、`NavItem`、`InlineAction`、列表操作行 | 移动端按压 `scale(0.97)`（图标 `0.94`）；桌面仅变底色、描边与 `primaryPressedShadow`，无缩放 | `pressTransition(icon)`：`springSnappy` (`spring(520, 32)`)，样式属性声明 `120ms`/`180ms` | 桌面保留悬停态与阴影变化、`pressScale` 返回 `{}`；移动端无悬停态、启用按压缩放 | 跳过过渡与缩放，即时切换按压/悬停/选中底色与清晰焦点环 |
+| 按压与悬停反馈 | `Action`、`IconButton`、`NavItem`、`InlineAction`、列表操作行 | 移动端独立按钮按压 `scale(0.97)`（图标 `0.94`），文字链接、整行和卡片保持几何尺寸，以局部底色或透明度反馈；桌面仅变底色、描边与 `primaryPressedShadow`，无缩放 | `pressTransition(icon)`：`springSnappy` (`spring(520, 32)`)，样式属性声明 `120ms`/`180ms` | 桌面保留悬停态与阴影变化、`pressScale` 返回 `{}`；移动端按目标面积选择反馈 | 跳过过渡与缩放，即时切换按压/悬停/选中底色与清晰焦点环 |
 | 状态微确认 / 轻弹 | 复制成功图标、发送按钮激活、未读计数增长、单选圆点、交付完成图标 | 轻微缩放回弹：图标 `0.7-0.72 -> 1`，发送按钮 `0.9 -> 1`，单选圆点 `0.6 -> 1`，未读药丸 `1 -> 1.06 -> 1` | `spring.tactile`（未读药丸先 `90ms` `easeOut` 抬升再弹簧回落） | 双端一致；移动端由交互层同步轻触觉 | 直接展示目标图标/计数与语义色文字（如 "已复制"、成功色点） |
 | 控件状态切换 | `AppSwitch` 滑块、`AppCheckbox`、`RadioOption`、`AppTabs` 指示条 | 滑块水平位移动程 `14-20pt`；`AppTabs` 指示条沿主轴滑动至选中项 | `AppSwitch` 用 `transition-transform` + `pressTransition()`；`AppTabs` 指示条由 NSH `Tabs` 原生弹簧驱动 | 移动端滑块轨道更大 (`36x20` / `44x24`)，玻璃分段栏使用 `mobileGlassTabIndicatorSurface()` | 滑块与页签指示条即时跳至目标位置，保留选中底色、勾选图标与加粗字重 |
 | 原位展开与收起 | `Collapsible`、`AccordionPanel`、展开箭头 (`chevronRight` / `chevronUp` / `chevronDown`) | 内容区高度从 `0` 弹簧展开并推动下方内容；箭头旋转 `0deg <-> 90deg` 或 `180deg` | 容器 `reveal` + `revealSpring={spring.fluid}`；箭头 `motion.reveal` (180ms) 展开 / `motion.dismiss` (120ms) 或 `motion.move` (220ms) 收起 + `easeOutCurve` | 双端一致；长列表内默认对首次渲染关闭 `reveal`，仅用户手动切换时开启（如 `RepoInspectorTasks`） | 展开区直接显隐、箭头即时切换角度，`expanded` 语义保持同步 |

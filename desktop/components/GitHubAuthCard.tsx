@@ -11,7 +11,7 @@ import {errorCode,formatAccessError,isAbortError,type RequestFn} from '../../sha
 import {
   Action,AppInput,AppProgress,Collapsible,Link,SkeletonBlock,StatusDot,
   captionClass,codeFont,color,confirmAlert,createDelayedReveal,dialogStyles,focusRingClass,hapticNotify,headingClass,
-  isMobilePlatform,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,
+  isMobilePlatform,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,mobileTouchSize,pressTransition,
   pushToast,spring,tabular,typeClass,type SemanticTone
 } from '../../shared/ui';
 
@@ -24,6 +24,7 @@ export type GitHubAuthCardProps={
   compact?:boolean;
   offline?:boolean|(()=>boolean);
   refreshSeq?:()=>number;
+  onSavingChange?:(saving:boolean)=>void;
 };
 
 const sectionClass=`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`;
@@ -106,7 +107,12 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
   let fetchAbort:AbortController|null=null;
   let lastRefreshSeq=untracked(()=>p.refreshSeq?.()??0);
 
+  effect(()=>{
+    const saving=!!mutating();
+    untracked(()=>p.onSavingChange?.(saving));
+  });
   cleanup(()=>{
+    p.onSavingChange?.(false);
     closed=true;
     fetchAbort?.abort();
     patInput.set('');
@@ -281,18 +287,12 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
   });
 
   const showInitialSkeleton=createDelayedReveal(()=>!isOffline() && !status() && loading() && !loadError());
-  const linkHitSlop=()=>{
-    if(!touch())return {top:6,bottom:6,left:4,right:4};
-    const target=mobileTouchSize()??44;
-    const y=Math.max(6,Math.ceil((target-20)/2));
-    return {top:y,bottom:y,left:4,right:4};
-  };
 
   function renderDangerBanner(testID:string,message:()=>string){
     return <View testID={testID}
       class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} ${minimal()?'':'rounded-lg bg-destructive/10'}`}
       style={minimal()
-        ? mobileMinimalCardSurface({tone:'danger',radius:16})
+        ? mobileMinimalCardSurface({level:'inset',tone:'danger',radius:16})
         : {borderWidth:1,borderColor:color.tintDangerBorder}}>
       <View class="shrink-0"><StatusDot tone="danger"/></View>
       <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
@@ -310,10 +310,10 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
     });
   }
 
-  return <View testID="github-auth-card" class={layoutSpace.inlineGap}>
+  return <View testID="github-auth-card" class={minimal()?layoutSpace.tightGap:layoutSpace.inlineGap}>
     <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap} px-1`}>
       <Text role="header" accessibilityLevel={3} class={headingClass}>GitHub 凭据</Text>
-      <Action variant="ghost" size={touch()?'md':'sm'} centered touch={touch()} leadingIcon="refresh"
+      <Action variant="ghost" size="sm" centered touch={touch()} leadingIcon="refresh"
         busy={loading() && (!!status() || !!loadError())} busyLabel="刷新中"
         disabled={controlsDisabled() || loading()}
         label={loadError()?'重试刷新':'刷新状态'}
@@ -321,13 +321,13 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
         onPress={()=>void loadStatus(true)}/>
     </View>
 
-    <View class={minimal()?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:sectionClass}
+    <View class={minimal()?`${layoutSpace.cardPadMobile} ${layoutSpace.inlineGap}`:sectionClass}
       style={minimal()?mobileMinimalCardSurface():undefined}>
-      <View class={layoutSpace.tightGap}>
+      <View class={minimal()?'flex-row flex-wrap items-center justify-between gap-1':layoutSpace.tightGap}>
         <View class="flex-row" style={{minWidth:0}}>
-          <Text class={`${typeClass.label} text-muted-foreground ${p.hideMachineBadge?'':'px-2 py-1 rounded-md bg-muted/75'}`}
+          <Text class={`${minimal()?typeClass.caption:typeClass.label} text-muted-foreground ${p.hideMachineBadge?'':'px-2 py-1 rounded-md bg-muted/75'}`}
             style={{minWidth:0,flexShrink:1}}>
-            {`目标机器：${targetScopeText()}`}
+            {minimal()?targetScopeText():`目标机器：${targetScopeText()}`}
           </Text>
         </View>
         <If when={showInitialSkeleton()}>
@@ -349,9 +349,8 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
               }>
                 <Link href={status()?.user?.htmlUrl} openWith="app"
                   accessibilityLabel={'在浏览器中打开 '+userDisplayText()}
-                  hitSlop={linkHitSlop()}
+                  hitSlop={touch()?undefined:{top:6,bottom:6,left:4,right:4}}
                   class={`group rounded-md px-1 -mx-1 hover:bg-hit/75 active:bg-hit ${focusRingClass}`}
-                  activeStyle={pressScale()}
                   style={{minWidth:0,flexShrink:1,...pressTransition()}}
                   onOpen={e=>{void openExternalProfile(e.href);}}>
                   <Text class={`${typeClass.label} text-link group-hover:text-link-hover`} style={{minWidth:0}}>
@@ -367,7 +366,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
       <If when={isOffline()}>
         <View testID="github-auth-offline"
           class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} ${minimal()?'':'rounded-lg bg-sidebar/55 border border-border/70'}`}
-          style={minimal()?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
+          style={minimal()?mobileMinimalCardSurface({level:'inset'}):undefined}>
           <View class="shrink-0"><StatusDot tone="warning"/></View>
           <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-warning`} style={{minWidth:0}}>
             目标机器已离线，重连后可刷新状态和管理凭据。
@@ -381,7 +380,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
         {err=>renderDangerBanner('github-auth-status-error',()=>safeMessage(err()))}
       </If>
       <If when={status()?.source==='anonymous'}>
-        <Text class={`${typeClass.label} text-warning`}>仅可访问公开仓库，API 限额较低。可配置只读 PAT 或登录 gh CLI。</Text>
+        <Text class={minimal()?captionClass:`${typeClass.label} text-warning`}>仅可访问公开仓库，API 限额较低。可配置只读 PAT 或登录 gh CLI。</Text>
       </If>
       <If when={rateLimitView()}>{rl=>
         <If when={rl().limit>0 && rl().severity!=='success'}>
@@ -393,13 +392,14 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
       }</If>
 
       <View>
-        <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
-          <Action variant="ghost" size={touch()?'md':'sm'} touch={touch()} centered
+        <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}
+          style={touch()?{marginLeft:-mobileControlMetrics.sm.padX}:undefined}>
+          <Action variant="ghost" size="sm" touch={touch()} centered
             disabled={!status()} expanded={detailsOpen()} label="认证与限额"
             trailingIcon={detailsOpen()?'chevronUp':'chevronDown'}
             onPress={()=>detailsOpen.set(!detailsOpen())}/>
           <Action variant={status()?.authenticated===false?'tonal':'secondary'}
-            size={touch()?'md':'sm'} touch={touch()} centered
+            size="sm" touch={touch()} centered
             disabled={controlsDisabled()} expanded={patEditorOpen()}
             label={status()?.hasPat?'管理 PAT':'配置 PAT'}
             trailingIcon={patEditorOpen()?'chevronUp':'chevronDown'}
@@ -410,8 +410,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
         </View>
 
         <Collapsible open={detailsOpen()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
-          <View class={`mt-3 ${layoutSpace.rowPad} ${layoutSpace.inlineGap} ${minimal()?'':'rounded-lg bg-sidebar/55 border border-border/70'}`}
-            style={minimal()?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
+          <View class={`mt-3 ${layoutSpace.inlineGap} ${minimal()?'border-t border-border/60 pt-3':layoutSpace.rowPad+' rounded-lg bg-sidebar/55 border border-border/70'}`}>
             <If when={status()}>{st=><>
               <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
                 <Text class={captionClass}>认证来源</Text>
@@ -467,7 +466,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
               spellCheck={false}
               disabled={controlsDisabled()}
               accessibilityLabel="GitHub Personal Access Token"
-              placeholder={status()?.hasPat?'输入新 PAT 以替换':'粘贴只读 PAT（ghp_ / github_pat_）'}
+              placeholder={status()?.hasPat?'输入新 PAT 以替换':'粘贴只读 PAT'}
               value={patInput()}
               onChange={e=>{
                 if(!patEditorOpen() || controlsDisabled())return;
@@ -480,7 +479,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
                 fontFamily:codeFont.fontFamily,
                 ...(minimal()?{minHeight:mobileTouchSize()??44}:{})
               }}/>
-
+            <Text class={captionClass}>令牌前缀为 ghp_ 或 github_pat_。</Text>
             <If when={actionError()}>
               {err=>renderDangerBanner('github-auth-action-error',err)}
             </If>

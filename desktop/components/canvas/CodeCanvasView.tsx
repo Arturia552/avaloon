@@ -16,7 +16,7 @@ import {
 } from '../../../shared/canvas';
 import {
   Action,AppCodeEditor,AppInput,AppOverlay,Glyph,IconButton,StatusDot,
-  codeFont,color,hapticImpact,hapticSelection,mobileTouchSize,pushToast,space,tabular,typeClass,typeScale
+  codeFont,color,hapticImpact,hapticSelection,pushToast,space,tabular,typeClass,typeScale
 } from '../../../shared/ui';
 
 export type CodeCanvasInlineEditRequest={
@@ -908,7 +908,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
     <View
       ref={node=>{toolbarRef=node;}}
       class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70"
-      style={{minHeight:mobileTouchSize()??32}}>
+      style={{minHeight:32}}>
       <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
         <Text class="text-muted-foreground" style={{...codeFont,...typeScale.caption,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
           {p.language || 'text'}

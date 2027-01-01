@@ -479,8 +479,9 @@ export function SessionModelList(p:{
             return <If when={active() || !p.providerDisabled}>
               <Toggle pressed={active()} accessibilityLabel={providerLabels[item()]}
                 class={'flex-row items-center gap-2 rounded-lg '+focusRingClass}
-                classList={{'bg-muted':active(),'hover:bg-muted/65 active:bg-accent':!active()}}
-                style={{minHeight:mobileTouchSize()??32,minWidth:0,flexShrink:1,paddingHorizontal:narrow()?space.sm:space.md}}
+                classList={{'hover:bg-muted/65 active:bg-accent':!active()}}
+                activeStyle={pressScale()}
+                style={{minHeight:touch?36:32,minWidth:0,flexShrink:1,paddingHorizontal:narrow()?space.sm:space.md,...pressTransition()}}
                 onChange={e=>{if(e.pressed){hapticSelection();p.onProvider(item());}}}>
                 <ProviderGlyph provider={item()} size={16} tone={active()?'default':'muted'}/>
                 <Text class={active()?'text-foreground':'text-muted-foreground'}
@@ -508,7 +509,7 @@ export function SessionModelList(p:{
       searchClass="flex-1 bg-transparent text-foreground placeholder:text-muted-foreground"
       searchStyle={{...(touch?typeScale.body:typeScale.label),minWidth:0,minHeight:mobileTouchSize()??34,placeholderColor:color.muted}}
       listStyle={{minHeight:0,flexShrink:1,maxHeight:windowSize().height*0.6}}
-      itemClass="justify-center rounded-lg hover:bg-muted focus:bg-muted active:bg-muted checked:bg-accent disabled:opacity-50"
+      itemClass={'justify-center rounded-lg hover:bg-muted active:bg-muted disabled:opacity-50 '+(touch?focusRingClass:'focus:outline-1 focus:outline-ring')}
       empty={<If when={!alert()}>
         <EmptyState compact title="未找到匹配的模型"
           description={hasQuery()?'换个关键词，或清空搜索查看全部模型。':undefined}
@@ -525,9 +526,9 @@ export function SessionModelList(p:{
             : entry.checked?p.catalog.inputs():undefined;
           return inputs?'支持输入 '+inputs:undefined;
         };
-        return <View class="flex-row items-center gap-2 px-3" style={{minHeight:mobileTouchSize()??36}}
+        return <View class="flex-row items-center gap-2 px-3" style={{minHeight:36}}
           accessibilityHint={hint()} tooltip={tooltip(hint()?entry.label+'，'+hint():entry.label)}>
-          <Text class="text-foreground" style={{...(touch?typeScale.heading:typeScale.label),fontWeight:entry.checked?600:500,
+          <Text class={entry.checked?'text-action-soft-foreground':'text-foreground'} style={{...(touch?typeScale.heading:typeScale.label),fontWeight:entry.checked?600:500,
             flexShrink:isDefault?0:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
             {entry.label}
           </Text>
@@ -536,8 +537,6 @@ export function SessionModelList(p:{
               {p.catalog.defaultModelName()}
             </Text>
           </If>
-          <View class="flex-1"/>
-          <If when={entry.checked}><Glyph name="check" size={16} tone="action-soft"/></If>
         </View>;
       }}/>
     <If when={showModelsLoading()}>
@@ -570,7 +569,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
   const showEffortsLoading=createDelayedReveal(()=>p.catalog.effortsLoading());
   const refreshLoading=()=>Boolean(p.refreshBusy??p.catalog.loading());
   const showRefreshBusy=createDelayedReveal(()=>refreshLoading() && !p.catalog.modelsLoading() && !p.catalog.effortsLoading());
-  const rowHeight=()=>p.touch?(mobileTouchSize()??44):28;
+  const rowHeight=()=>p.touch?36:28;
   const modelListMinHeight=()=>rowHeight()*2.5;
   const rowTextStyle=()=>p.touch
     ? (p.compactRowText
@@ -626,11 +625,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
   }
 
   function selectEffort(effort:string|null){
-    if(p.disabled)return;
-    if(effort===p.config.effort){
-      if(p.layout==='drill')hapticSelection();
-      return;
-    }
+    if(p.disabled || effort===p.config.effort)return;
     hapticSelection();
     p.onChange({...p.config,effort});
   }
@@ -670,7 +665,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
     hint?:()=>string|undefined;
     dimDisabled?:boolean;
     onPress:()=>void;
-    trailing:JSX.Element;
+    trailing?:JSX.Element;
   }){
     const sub=()=>cfg.subLabel?.()??'';
     return <Button
@@ -679,20 +674,17 @@ export function AgentModelPicker(p:AgentModelPickerProps){
       accessibilityLabel={cfg.label()}
       accessibilityHint={cfg.hint?.()}
       onPress={cfg.onPress}
-      activeStyle={cfg.soft() && !p.disabled?pressScale():undefined}
       class={'flex-row items-center justify-between gap-2 '+(cfg.soft()?'px-3 py-1 rounded-lg ':'px-2 py-1 rounded-md ')+(cfg.dimDisabled && p.dimWhenDisabled?'disabled:opacity-50 ':'')+focusRingClass}
-      classList={cfg.soft()
-        ? {'bg-action-soft':cfg.active(),'active:bg-muted':!cfg.active()}
-        : {'bg-accent':cfg.active(),'hover:bg-muted':!cfg.active()}}
+      classList={{'active:bg-accent':!p.disabled,'hover:bg-muted':!cfg.soft() && !p.disabled}}
       style={{minHeight:rowHeight(),...pressTransition()}}>
       <View class="flex-1 flex-row items-center gap-1" style={{minWidth:0}}>
         <Text
           style={{...rowTextStyle(),fontWeight:cfg.active()?600:400,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}
-          classList={{'text-action-soft-foreground':cfg.soft() && cfg.active(),'text-foreground':!cfg.soft() || !cfg.active()}}>
+          class={cfg.active()?'text-action-soft-foreground':'text-foreground'}>
           {cfg.label()}
         </Text>
         <If when={sub()}>{val=>
-          <Text class={cfg.soft() && cfg.active()?'text-action-soft-foreground/80':'text-muted-foreground'}
+          <Text class={cfg.soft() && cfg.active()?'text-action-soft-foreground':'text-muted-foreground'}
             style={{...(cfg.soft()?typeScale.caption:typeScale.micro),flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
             {`(${val()})`}
           </Text>
@@ -714,15 +706,8 @@ export function AgentModelPicker(p:AgentModelPickerProps){
       dimDisabled:true,
       hint:()=>sub()?`默认模型 ${sub()}`:undefined,
       onPress:()=>selectModel(model()),
-      trailing:<If when={active()}>
-        <If when={p.showDesktopModelChevron && !soft()} else={
-          <Glyph name="check" size={soft()?16:12} tone={soft()?'action-soft':'default'}/>
-        }>
-          <View accessible={false} class="flex-row items-center gap-1 shrink-0">
-            <Glyph name="check" size={p.touch?15:12} tone="default"/>
-            <Glyph name="chevronRight" size={p.touch?14:12} tone="muted"/>
-          </View>
-        </If>
+      trailing:<If when={active() && p.showDesktopModelChevron && !soft()}>
+        <Glyph name="chevronRight" size={p.touch?14:12} tone="muted"/>
       </If>
     });
   }
@@ -738,10 +723,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
       subLabel:annotation,
       dimDisabled:true,
       hint:()=>note()?`默认强度 ${note()}`:undefined,
-      onPress:()=>selectEffort(effort()),
-      trailing:<If when={active()}>
-        <Glyph name="check" size={soft()?18:p.touch?15:12} tone={soft()?'action-soft':'default'}/>
-      </If>
+      onPress:()=>selectEffort(effort())
     });
   }
 
@@ -805,12 +787,9 @@ export function AgentModelPicker(p:AgentModelPickerProps){
         onPress:()=>selectDrillModel(model()),
         trailing:<View class="flex-row items-center gap-2 shrink-0">
           <If when={active()}>
-            <>
-              <Text class="text-action-soft-foreground/80" style={{...typeScale.caption,fontWeight:500}}>
-                {effortSummary()}
-              </Text>
-              <Glyph name="check" size={18} tone="action-soft"/>
-            </>
+            <Text class="text-action-soft-foreground" style={{...typeScale.caption,fontWeight:500}}>
+              {effortSummary()}
+            </Text>
           </If>
           <If when={drillable()}>
             <View accessible={false} testID={(p.testIDs?.modelChevronPrefix??'agent-model-chevron-')+(model()??'default')} class="shrink-0">
@@ -831,7 +810,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
           {value=><Text class={captionClass}>{`支持输入 ${value()}`}</Text>}
         </If>
         <View testID={p.testIDs?.mobileModels} class="overflow-hidden"
-          style={{...mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}),minHeight:modelListMinHeight()}}>
+          style={{...mobileMinimalCardSurface({level:'inset'}),minHeight:modelListMinHeight()}}>
           <AppScroll style={{maxHeight:sheetListMaxHeight()}}>
             <View class="p-1 gap-1">
               {drillModelRow(()=>null,()=>'默认模型',p.catalog.defaultModelName)}
@@ -868,7 +847,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
             {refreshAction()}
           </View>
           <View testID={p.testIDs?.mobileEfforts} class="overflow-hidden"
-            style={{...mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}),minHeight:modelListMinHeight()}}>
+            style={{...mobileMinimalCardSurface({level:'inset'}),minHeight:modelListMinHeight()}}>
             <AppScroll style={{maxHeight:sheetListMaxHeight()}}>
               <View class="p-1 gap-1">
                 {effortListContent()}
@@ -893,24 +872,19 @@ export function AgentModelPicker(p:AgentModelPickerProps){
       class={'flex-row items-center gap-2 px-3 py-1 rounded-lg border disabled:opacity-50 '+focusRingClass}
       classList={p.softSurface
         ? {
-            'bg-action-soft border-action-soft-foreground/50':active(),
+            'border-action-soft-foreground/60':active(),
             'bg-background/60 border-border active:bg-muted':!active()
           }
         : {
-            'bg-accent border-primary/45':active(),
+            'border-primary/60':active(),
             'bg-sidebar/40 border-border/70 hover:bg-muted':!active()
           }}
-      style={{minHeight:p.touch?(mobileTouchSize()??40):30,...pressTransition()}}>
+      style={{minHeight:p.touch?36:30,...pressTransition()}}>
       <Text
-        classList={p.softSurface
-          ? {'text-action-soft-foreground':active(),'text-foreground':!active()}
-          : {'text-foreground':true}}
+        class={active()?'text-action-soft-foreground':'text-foreground'}
         style={{...(p.softSurface?typeScale.label:typeScale.caption),fontWeight:active()?600:500}}>
         {text()}
       </Text>
-      <If when={active()}>
-        <Glyph name="check" size={p.softSurface?14:12} tone={p.softSurface?'action-soft':'default'}/>
-      </If>
     </Button>;
   }
 
@@ -954,10 +928,17 @@ export function AgentModelPicker(p:AgentModelPickerProps){
     function EffortTrack(){
       const width=signal(0);
       const count=()=>efforts().length;
-      const slot=()=>width()/Math.max(1,count());
+      const columns=computed(()=>{
+        if(count()<2)return 1;
+        const minWidth=Math.max(36,2*typeScale.label.fontSize*textScale()+space.lg);
+        const capacity=width()?Math.max(1,Math.floor(width()/minWidth)):count();
+        return Math.ceil(count()/Math.ceil(count()/capacity));
+      });
+      const rows=computed(()=>Array.from({length:Math.ceil(count()/columns())},(_,i)=>i*columns()));
       const selected=()=>efforts().findIndex(e=>e.id===(p.config.effort??p.catalog.options()?.defaultEffort));
       const drag=linkedSignal<number|null>(()=>{
         void efforts();
+        void columns();
         void p.config;
         void p.catalog.open();
         void p.disabled;
@@ -979,17 +960,15 @@ export function AgentModelPicker(p:AgentModelPickerProps){
           case 'ArrowRight':case 'ArrowDown':chooseIndex((index+1)%n);break;
         }
       }
-      return <View class="p-[3px] rounded-[11px] bg-control-track/75"
-        style={{width:count()===1?Math.round(80*textScale()):'100%',maxWidth:'100%',opacity:p.disabled?0.5:1}}>
-        <View class="flex-row" role="radiogroup" accessibilityLabel={role()+'推理强度'}
-          onLayout={e=>{
-            const w=e.bounds.size.width;
-            if(w>0 && Math.abs(w-untracked(width))>0.5)width.set(w);
-          }}>
+      function renderRow(start:()=>number){
+        const entries=computed(()=>efforts().slice(start(),start()+columns()));
+        const slot=()=>width()/Math.max(1,entries().length);
+        const localPosition=()=>position()-start();
+        return <View class="flex-row">
           <View class="absolute top-0 bottom-0 left-0 rounded-lg bg-control-thumb" accessible={false}
             style={{
-              pointerEvents:'none',width:slot(),opacity:position()<0?0:1,
-              transform:[{translateX:Math.max(0,position())*slot()}],
+              pointerEvents:'none',width:slot(),opacity:localPosition()>=0 && localPosition()<entries().length?1:0,
+              transform:[{translateX:Math.max(0,Math.min(entries().length-1,localPosition()))*slot()}],
               ...(!reduceMotion() && drag()===null?{
                 transitionProperty:'transform',transitionTimingFunction:springCurve,transitionDuration:motion.base
               }:{}),
@@ -999,17 +978,19 @@ export function AgentModelPicker(p:AgentModelPickerProps){
                 {x:0,y:1,blur:0,color:color.surfaceHighlight,inset:true}
               ]
             }}/>
-          <Each of={efforts()} key="index">
-            {(item,index)=>{
+          <Each of={entries()} key="index">
+            {(item,column)=>{
+              const index=()=>start()+column();
               const active=()=>Math.round(position())===index();
-              const label=()=>matchEffortName(item().id)?sessionEffortLabel(item().id):item().label || item().id;
+              const effortName=()=>matchEffortName(item().id)?sessionEffortLabel(item().id):item().label || item().id;
+              const label=()=>effortName()==='Keep working on long-running tasks'?'持续执行':effortName();
               let startX=0;
-              const offset=(x:number)=>Math.max(0,Math.min(count()-1,index()+(x-startX)/slot()));
+              const offset=(x:number)=>start()+Math.max(0,Math.min(entries().length-1,column()+(x-startX)/slot()));
               return <View class="flex-1" style={{minWidth:0}}
                 captureKeys={['left','right','up','down','home','end']}
                 onKeyDown={e=>moveKey(e.key,index())}
                 onMoveShouldSetResponderCapture={(e,g)=>{
-                  if(p.disabled || count()<2 || !slot() || g.numberActiveTouches>1)return false;
+                  if(p.disabled || entries().length<2 || !slot() || g.numberActiveTouches>1)return false;
                   if(Math.abs(g.dx)<4 || Math.abs(g.dx)<=Math.abs(g.dy))return false;
                   startX=e.pageX-g.dx;
                   return true;
@@ -1023,23 +1004,29 @@ export function AgentModelPicker(p:AgentModelPickerProps){
                   const next=Math.round(offset(e.pageX));
                   batch(()=>{drag.set(null);chooseIndex(next);});
                 }}>
-                <If when={index()>0 && drag()===null && !active() && selected()!==index()-1}>
-                  <View class="absolute left-0 bg-muted-foreground/25" style={{width:1,top:'26%',bottom:'26%',pointerEvents:'none'}}/>
-                </If>
                 <Button ref={view=>{buttons[index()]=view;}} disabled={p.disabled} role="radio"
                   accessibilityLabel={label()} accessibilityState={{checked:selected()===index()}}
-                  hitSlop={p.touch?{top:3,bottom:3,left:0,right:0}:undefined}
                   onPress={()=>chooseIndex(index())}
-                  class={'items-center justify-center rounded-lg '+focusRingClass}
-                  style={{minHeight:p.touch?(mobileTouchSize()??44)-6:28}}>
+                  class={'flex-1 items-center justify-center rounded-lg '+focusRingClass}
+                  style={{minHeight:p.touch?32:28}}>
                   <Text class={active()?'text-foreground':'text-muted-foreground'}
-                    style={{...typeScale.label,fontWeight:active()?600:500,maxWidth:'100%',numberOfLines:1,textOverflow:'ellipsis'}}>
-                    {label()}
+                    style={{...typeScale.label,fontWeight:active()?600:500,maxWidth:'100%',textAlign:'center'}}>
+                    {label()==='持续执行' && slot()<4*typeScale.label.fontSize*textScale()+space.xs?'持续':label()}
                   </Text>
                 </Button>
               </View>;
             }}
           </Each>
+        </View>;
+      }
+      return <View class="p-[3px] rounded-[11px] bg-control-track/75"
+        style={{width:count()===1?Math.round(80*textScale()):'100%',maxWidth:'100%',opacity:p.disabled?0.5:1}}>
+        <View class="gap-2" role="radiogroup" accessibilityLabel={role()+'推理强度'}
+          onLayout={e=>{
+            const w=e.bounds.size.width;
+            if(w>0 && Math.abs(w-untracked(width))>0.5)width.set(w);
+          }}>
+          <Each of={rows()} key="index">{start=>renderRow(start)}</Each>
         </View>
       </View>;
     }
@@ -1081,7 +1068,6 @@ export function AgentModelPicker(p:AgentModelPickerProps){
             <Text class={`${typeClass.label} text-muted-foreground`}>推理强度</Text>
             <If when={p.config.effort!==null} else={<Text class={captionClass}>默认</Text>}>
               <Button disabled={p.disabled} accessibilityLabel="恢复默认推理强度" onPress={()=>selectEffort(null)}
-                activeStyle={p.disabled?undefined:pressScale()}
                 class={'flex-row items-center gap-1 px-2 rounded-lg hover:bg-muted active:bg-accent disabled:opacity-50 '+focusRingClass}
                 style={{marginRight:-8,minHeight:rowHeight(),...pressTransition()}}>
                 <Glyph name="reuse" size={14} tone="muted"/>
@@ -1122,10 +1108,11 @@ export function AgentModelPicker(p:AgentModelPickerProps){
               accessibilityLabel={providerLabels[item()]}
               tooltip={!showProviderText()?tooltip(providerLabels[item()]):undefined}
               onChange={e=>{if(e.pressed)selectProvider(item());}}
+              activeStyle={providerToggleDisabled()?undefined:pressScale()}
               class={'flex-1 flex-row gap-2 items-center justify-center px-2 py-1 '+(p.softSurface?'rounded-[10px] border ':'rounded-lg ')+(p.dimWhenDisabled?'disabled:opacity-50 ':'')+focusRingClass}
               classList={p.softSurface
                 ? {
-                    'bg-action-soft border-action-soft-foreground/50':active(),
+                    'border-action-soft-foreground/60':active(),
                     'bg-background/60 border-border':!active(),
                     'disabled:opacity-50':!active() && !p.dimWhenDisabled
                   }
@@ -1213,7 +1200,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
           </View>
           <View testID={p.testIDs?.mobileModels}
             class={p.softSurface?'overflow-hidden':'rounded-xl bg-background/55 border border-border/60 overflow-hidden'}
-            style={p.softSurface?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
+            style={p.softSurface?mobileMinimalCardSurface({level:'inset'}):undefined}>
             <AppScroll style={{maxHeight:p.stackedModelMaxHeight??204}}>
               <View class="p-1 gap-1">
                 {modelListContent(true)}
@@ -1235,7 +1222,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
               <Text class={captionClass}>该模型无额外推理强度</Text>
             </If>
           </>}>
-            <View class="flex-row items-center gap-2 py-1" style={{minHeight:p.touch?(mobileTouchSize()??40):30}}>
+            <View class="flex-row items-center gap-2 py-1" style={{minHeight:p.touch?36:30}}>
               <If when={showEffortsLoading()}>
                 <View class="flex-row items-center gap-2" accessibilityLiveRegion="polite">
                   <Spinner size={14} tone="muted"/>

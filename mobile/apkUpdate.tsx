@@ -3,7 +3,7 @@ import {MobileNative,TextEngine,type ApkRelease} from 'avaloon-mobile-native';
 import {
   APP_SHEET_DETENTS,Action,AppProgress,AppScroll,AppSheet,AppSheetHeader,Collapsible,StatusDot,StatusHint,TextView,
   captionClass,chatType,codeFont,color,createDelayedReveal,createRetainedValue,hapticNotify,hapticSelection,headingClass,
-  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,spring,tabular,textScale,typeClass,typeScale,
+  layoutSpace,mobileMinimalCardSurface,mobileControlMetrics,pushToast,radius,space,spring,tabular,textScale,typeClass,typeScale,
   type SemanticTone,type TextViewStyles
 } from '../shared/ui';
 import {formatAccessError,isAbortError} from '../shared/request';
@@ -152,7 +152,7 @@ function ReleaseNotes(p:{notes?:string|null;embedded?:boolean}){
   const text=computed(()=>(p.notes??'').trim());
   const open=linkedSignal(()=>{void text();return false;});
   const notes=()=><View testID="apk-update-notes" class={`p-3 ${layoutSpace.inlineGap}`}
-    style={mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false})}>
+    style={mobileMinimalCardSurface({level:'inset'})}>
     <If when={!p.embedded}><Text class={captionClass}>更新说明</Text></If>
     <TextView selectable markdown={text()} options={markdownOptions}
       styles={releaseNotesMarkdownStyles()}
@@ -383,12 +383,12 @@ export function createApkUpdate(options?:ApkUpdateOptions){
       </View>
     }</If>
     <If when={!busy() && !error() && message()===confirmInstall} else={
-      <If when={!busy() && !error() && message()}>
+      <If when={!busy() && !error() && message() && !(embedded && !release())}>
         <Text accessibilityLiveRegion="polite" class={captionClass}>{message()}</Text>
       </If>
     }>
       <StatusHint label={confirmInstall} description="若已关闭安装界面，可再次打开确认。"
-        trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileTouchSize()??44}}>
+        trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileControlMetrics.sm.minHeight}}>
           <View class="shrink-0"><StatusDot tone="warning" activity="waiting" intensity="strong"/></View>
           <Text accessibilityLiveRegion="polite" class={captionClass} style={{minWidth:0,flexShrink:1}}>{confirmInstall}</Text>
         </View>}/>
@@ -396,17 +396,17 @@ export function createApkUpdate(options?:ApkUpdateOptions){
   </>;
 
   const render=(embedded=false)=><View testID="apk-update-card"
-    class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}
-    style={mobileMinimalCardSurface()}>
+    class={embedded?`pt-3 border-t border-border/60 ${layoutSpace.inlineGap}`:`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}
+    style={embedded?undefined:mobileMinimalCardSurface()}>
     <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
       <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0,flexBasis:Math.round(144*textScale())}}>
-        <Text role="header" accessibilityLevel={3} class={headingClass}>Android 更新包</Text>
+        <Text role="header" accessibilityLevel={embedded?4:3} class={embedded?`${typeClass.label} text-foreground`:headingClass}>Android 更新</Text>
         <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
-          <Text class={captionClass} style={tabular}>{'当前版本 '+(current??'未知')}</Text>
+          <Text accessibilityLiveRegion="polite" class={captionClass} style={tabular}>{'当前版本 '+(current??'未知')+(embedded && !busy() && !error() && !release() && message()?' · '+message():'')}</Text>
           <If when={release()}>{next=><PillBadge label={'新版 '+next().version} tone="success" size="sm"/>}</If>
         </View>
       </View>
-      <Action size="md" touch centered
+      <Action size={embedded?"sm":"md"} touch centered
         variant={embedded || release()?'ghost':'secondary'}
         shape={embedded || release()?'default':'card'}
         leadingIcon="refresh" label="检查更新"

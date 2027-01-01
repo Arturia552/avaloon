@@ -3,9 +3,9 @@ import {Button} from 'nsh/base';
 import type {GitHubBranchStatusResponse,GitHubCheckOverall,GitInspectorSection,GitStatusResponse} from '../../shared/git';
 import {formatAccessError} from '../../shared/request';
 import {
-  Action,AppTab,AppTabs,Glyph,IconButton,SkeletonBlock,StatusDot,TopProgressBar,
+  Action,AppMenu,AppMenuItem,AppTab,AppTabs,Glyph,IconButton,SkeletonBlock,StatusDot,TopProgressBar,
   captionClass,codeFont,confirmAlert,controlMetrics,createDelayedReveal,focusRingClass,hapticImpact,hapticNotify,hapticSelection,
-  headingClass,layoutSpace,mobileControlMetrics,mobileTouchSize,pressScale,pressTransition,pushToast,radius,space,tabular,textScale,typeClass,type SemanticTone
+  headingClass,layoutSpace,mobileControlMetrics,pressScale,pressTransition,pushToast,radius,space,tabular,textScale,typeClass,type SemanticTone
 } from '../../shared/ui';
 import type {RepoStore} from '../store/repoStore';
 import {GitBranchesView} from './git/GitBranchesView';
@@ -83,6 +83,7 @@ export function RepoInspectorGit(p:{
   });
 
   function selectSection(next:GitInspectorSection){
+    if(next===section())return;
     hapticSelection();
     section.set(next);
     const cur=untracked(r.activeInspector);
@@ -92,8 +93,7 @@ export function RepoInspectorGit(p:{
   }
 
   const isTouch=()=>r.mobile || !platform.desktop;
-  const buttonHeight=()=>isTouch()?mobileControlMetrics.md.minHeight:controlMetrics.sm.minHeight;
-  const pillHitY=()=>Math.ceil(((mobileTouchSize()??44)-buttonHeight())/2);
+  const buttonHeight=()=>isTouch()?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight;
   const wideSplit=computed(()=>!p.compact && !r.mobile && platform.desktop && containerWidth()>=Math.round(700*textScale()));
   const initialFile=()=>r.activeInspector()?.kind==='git'?r.activeInspector()?.file:undefined;
 
@@ -307,7 +307,6 @@ export function RepoInspectorGit(p:{
   }
 
   function openGitHubPull(prNumber?:number){
-    hapticSelection();
     if(prNumber!=null)jumpPullNumber.set(prNumber);
     selectSection('github');
   }
@@ -318,20 +317,37 @@ export function RepoInspectorGit(p:{
   const pushDisabled=computed(()=>!currentStatus()?.canPush || !!syncBusy() || r.readOnly() || r.disconnected());
   const showInitialStatusSkeleton=createDelayedReveal(()=>statusRes.loading() && !currentStatus());
   const showRefreshBar=createDelayedReveal(()=>statusRes.loading() && !!currentStatus());
+  const syncMenu=linkedSignal(()=>{void p.root;return false;});
+  const syncLabel=()=>syncBusy()==='fetch'?'获取中':syncBusy()==='pull'?'拉取中':syncBusy()==='push'?'推送中':'同步';
+
+  function mobileSyncMenu(){
+    return <AppMenu align="end" open={syncMenu()} onOpenChange={e=>syncMenu.set(e.open)}
+      trigger={<Action size="sm" touch centered variant="tonal" label={syncLabel()} trailingIcon="chevronDown"
+        hasPopup expanded={syncMenu()} busy={!!syncBusy()} accessibilityLabel={'Git '+syncLabel()}/>}>
+      <AppMenuItem icon="refresh" label="获取远端更新 (Fetch)" disabled={fetchDisabled()} haptic={false}
+        onSelect={()=>{syncMenu.set(false);handleFetch();}}/>
+      <AppMenuItem icon="down" label="拉取并合并 (Pull)" disabled={pullDisabled()} haptic={false}
+        onSelect={()=>{syncMenu.set(false);void handlePull();}}/>
+      <AppMenuItem icon="send" label={currentStatus()?.needsUpstream?'发布分支并关联上游':'推送提交 (Push)'}
+        disabled={pushDisabled()} haptic={false} onSelect={()=>{syncMenu.set(false);void handlePush();}}/>
+    </AppMenu>;
+  }
 
   function renderChangesListSkeleton(){
     return <View testID="git-changes-loading" class={layoutSpace.cardGap} style={{minWidth:0}}>
-      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.cardGap}`}
+      <View class={r.mobile?'px-4 py-2':`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.cardGap}`}
         style={gitCardStyle(p.mobileGlass)}>
-        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`} style={{minHeight:buttonHeight()}}>
           <SkeletonBlock width={72} height={18}/>
           <SkeletonBlock width={144} height={14}/>
         </View>
-        <SkeletonBlock height={68} radius={radius.md}/>
-        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
-          <SkeletonBlock width={118} height={28} radius={radius.control}/>
-          <SkeletonBlock width={72} height={buttonHeight()} radius={radius.control}/>
-        </View>
+        <If when={!r.mobile}>
+          <SkeletonBlock height={68} radius={radius.md}/>
+          <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+            <SkeletonBlock width={118} height={28} radius={radius.control}/>
+            <SkeletonBlock width={72} height={buttonHeight()} radius={radius.control}/>
+          </View>
+        </If>
       </View>
       <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
         style={gitCardStyle(p.mobileGlass)}>
@@ -374,8 +390,8 @@ export function RepoInspectorGit(p:{
       accessibilityLabel="正在刷新 Git 状态"/>
 
     <View testID="git-top-sync-bar"
-      class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
-      style={{flexShrink:0,...gitCardStyle(p.mobileGlass)}}>
+      class={r.mobile?"px-1 gap-1":`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+      style={{flexShrink:0,...(!r.mobile?gitCardStyle(p.mobileGlass):undefined)}}>
       <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
         <View class={`flex-1 flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <View class={`flex-row items-center ${layoutSpace.tightGap}`} style={{minWidth:0,flexShrink:1}}>
@@ -406,6 +422,7 @@ export function RepoInspectorGit(p:{
         <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="refresh" iconSize={14}
           label="刷新 Git 与 GitHub 状态" disabled={statusRes.loading()}
           onPress={refreshAll}/>
+        <If when={r.mobile && !!currentStatus()}>{mobileSyncMenu()}</If>
       </View>
 
       <If when={!currentStatus() && showInitialStatusSkeleton()}>
@@ -414,11 +431,13 @@ export function RepoInspectorGit(p:{
             <SkeletonBlock width={116} height={14}/>
             <SkeletonBlock width={56} height={14}/>
           </View>
-          <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
-            <SkeletonBlock width={64} height={buttonHeight()} radius={radius.control}/>
-            <SkeletonBlock width={64} height={buttonHeight()} radius={radius.control}/>
-            <SkeletonBlock width={72} height={buttonHeight()} radius={radius.control}/>
-          </View>
+          <If when={!r.mobile}>
+            <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
+              <SkeletonBlock width={64} height={buttonHeight()} radius={radius.control}/>
+              <SkeletonBlock width={64} height={buttonHeight()} radius={radius.control}/>
+              <SkeletonBlock width={72} height={buttonHeight()} radius={radius.control}/>
+            </View>
+          </If>
         </View>
       </If>
 
@@ -435,23 +454,22 @@ export function RepoInspectorGit(p:{
               </Text>
             </If>
             <If when={st().ahead>0}>
-              <View class="px-2 py-1 rounded-md bg-action-soft">
+              <View class={r.mobile?undefined:'px-2 py-1 rounded-md bg-action-soft'}>
                 <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={tabular}>
-                  {'领先 ↑'+st().ahead}
+                  {(r.mobile?'领先 ':'领先 ↑')+st().ahead}
                 </Text>
               </View>
             </If>
             <If when={st().behind>0}>
-              <View class="px-2 py-1 rounded-md bg-warning/15">
+              <View class={r.mobile?undefined:'px-2 py-1 rounded-md bg-warning/15'}>
                 <Text class={`${typeClass.micro} font-medium text-warning`} style={tabular}>
-                  {'落后 ↓'+st().behind}
+                  {(r.mobile?'落后 ':'落后 ↓')+st().behind}
                 </Text>
               </View>
             </If>
             <If when={ciBadge()}>
               {ci=><Button testID="git-topbar-ci-badge"
                 accessibilityLabel={'查看当前分支 GitHub 检查状态：'+ci().label}
-                hitSlop={isTouch()?{top:pillHitY(),bottom:pillHitY(),left:2,right:2}:undefined}
                 onPress={()=>openGitHubPull(branchStatus()?.openPull?.number)}
                 class={`flex-row items-center ${layoutSpace.tightGap} px-2 rounded-md ${ci().bg} `+focusRingClass}
                 activeStyle={pressScale()}
@@ -465,7 +483,6 @@ export function RepoInspectorGit(p:{
             <If when={branchStatus()?.openPull}>
               {pr=><Button testID="git-topbar-open-pr"
                 accessibilityLabel={`查看当前分支关联 PR #${pr().number}`}
-                hitSlop={isTouch()?{top:pillHitY(),bottom:pillHitY(),left:2,right:2}:undefined}
                 onPress={()=>openGitHubPull(pr().number)}
                 class={`flex-row items-center ${layoutSpace.tightGap} px-2 rounded-md bg-muted/80 hover:bg-muted `+focusRingClass}
                 activeStyle={pressScale()}
@@ -477,33 +494,35 @@ export function RepoInspectorGit(p:{
             </If>
           </View>
 
-          <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
-            <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="secondary" touch={isTouch()}
-              leadingIcon="refresh" label="Fetch"
-              hint={st().defaultRemote?'从 '+st().defaultRemote+' 获取远端更新':'未配置远程仓库'}
-              disabled={fetchDisabled()}
-              busy={syncBusy()==='fetch'} busyLabel="Fetch 中"
-              onPress={handleFetch}/>
-            <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="secondary" touch={isTouch()}
-              tabular
-              leadingIcon="down" label={st().behind>0?'Pull ↓'+st().behind:'Pull'}
-              hint={st().canPull?'拉取并合并上游更新':'当前不可拉取'}
-              disabled={pullDisabled()}
-              busy={syncBusy()==='pull'} busyLabel="Pull 中"
-              onPress={()=>void handlePull()}/>
-            <Action size={isTouch()?'md':'sm'} compact={!isTouch()}
-              variant={st().needsUpstream?'tonal':'secondary'}
-              touch={isTouch()}
-              tabular
-              leadingIcon="send"
-              label={st().needsUpstream?'发布 (-u)':(st().ahead>0?'Push ↑'+st().ahead:'Push')}
-              hint={st().needsUpstream
-                ? '推送到 '+(st().defaultRemote||'origin')+' 并设置上游'
-                : (st().canPush?'推送提交到远端':'当前不可推送')}
-              disabled={pushDisabled()}
-              busy={syncBusy()==='push'} busyLabel={st().needsUpstream?'发布中':'Push 中'}
-              onPress={()=>void handlePush()}/>
-          </View>
+          <If when={!r.mobile}>
+            <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
+              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="secondary" touch={isTouch()}
+                leadingIcon="refresh" label="Fetch"
+                hint={st().defaultRemote?'从 '+st().defaultRemote+' 获取远端更新':'未配置远程仓库'}
+                disabled={fetchDisabled()}
+                busy={syncBusy()==='fetch'} busyLabel="Fetch 中"
+                onPress={handleFetch}/>
+              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="secondary" touch={isTouch()}
+                tabular
+                leadingIcon="down" label={st().behind>0?'Pull ↓'+st().behind:'Pull'}
+                hint={st().canPull?'拉取并合并上游更新':'当前不可拉取'}
+                disabled={pullDisabled()}
+                busy={syncBusy()==='pull'} busyLabel="Pull 中"
+                onPress={()=>void handlePull()}/>
+              <Action size={isTouch()?'md':'sm'} compact={!isTouch()}
+                variant={st().needsUpstream?'tonal':'secondary'}
+                touch={isTouch()}
+                tabular
+                leadingIcon="send"
+                label={st().needsUpstream?'发布 (-u)':(st().ahead>0?'Push ↑'+st().ahead:'Push')}
+                hint={st().needsUpstream
+                  ? '推送到 '+(st().defaultRemote||'origin')+' 并设置上游'
+                  : (st().canPush?'推送提交到远端':'当前不可推送')}
+                disabled={pushDisabled()}
+                busy={syncBusy()==='push'} busyLabel={st().needsUpstream?'发布中':'Push 中'}
+                onPress={()=>void handlePush()}/>
+            </View>
+          </If>
         </>}
       </If>
     </View>
@@ -532,8 +551,8 @@ export function RepoInspectorGit(p:{
     <View style={{flexShrink:0}}>
       <AppTabs testID="git-section-tabs" variant="segmented" compact equal align="stretch"
         orientation="horizontal" accessibilityLabel="Git 功能分区">
-        <AppTab label={changeCount()>0?`变更 (${changeCount()})`:'变更'}
-          tabular
+        <AppTab label={changeCount()>0 && (!r.mobile || changeCount()<100 && textScale()<=1.1)?`变更 (${changeCount()})`:'变更'}
+          tabular accessibilityLabel={changeCount()?`变更，${changeCount()} 个文件`:'变更'}
           selected={section()==='changes'}
           onPress={()=>selectSection('changes')}/>
         <AppTab label="分支"
