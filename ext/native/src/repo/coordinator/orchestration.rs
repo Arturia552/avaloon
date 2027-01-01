@@ -227,6 +227,7 @@ impl Analysis {
             unreachable!("commit_orchestration_completed requires coordinator mode");
         };
         let context = &coord.context;
+        let is_escalation = self.kind.is_board_escalation();
         let st = Arc::clone(&self.st);
         let root = self.root.clone();
         let s = self.session.clone();
@@ -248,7 +249,7 @@ impl Analysis {
         ) = st.write(&root, |db| {
             let r = self.current(db)?;
             ensure!(!self.cancel.is_cancelled(), "已停止");
-            if !self.kind.is_board_escalation() {
+            if !is_escalation {
                 self.provider_session.commit_coordinator_turn(
                     db,
                     &s,
@@ -261,23 +262,16 @@ impl Analysis {
             }
             let (stopped, pending, verify, created_posts, intervention_msg_id, reply_msg_id) =
                 if let Some(target) = target.as_deref() {
-                    let (stopped, intervention_msg_id, reply_msg_id) =
-                        if self.kind.is_board_escalation() {
-                            let (stopped, msg_id) =
-                                route_escalation_task_message(db, &s, target, &d)?;
-                            (stopped, Some(msg_id), Some(msg_id))
-                        } else {
-                            let (stopped, reply_id) = route_task_message_returning_reply_id(
-                                db,
-                                &s,
-                                self.source,
-                                target,
-                                &d,
-                            )?;
-                            (stopped, Some(self.source), Some(reply_id))
-                        };
-                    let created_posts =
-                        publish_decision_board_posts(db, &s, None, &d.board_posts)?;
+                    let (stopped, intervention_msg_id, reply_msg_id) = if is_escalation {
+                        let (stopped, msg_id) =
+                            route_escalation_task_message(&st, db, &s, target, &d)?;
+                        (stopped, Some(msg_id), Some(msg_id))
+                    } else {
+                        let (stopped, reply_id) =
+                            route_task_message_returning_reply_id(db, &s, self.source, target, &d)?;
+                        (stopped, Some(self.source), Some(reply_id))
+                    };
+                    let created_posts = publish_decision_board_posts(db, &s, None, &d.board_posts)?;
                     (
                         stopped,
                         None,
@@ -291,14 +285,14 @@ impl Analysis {
                         .as_array()
                         .and_then(|m| m.last())
                         .and_then(|m| m["content"].as_str());
-                    let input = if self.kind.is_board_escalation() {
+                    let input = if is_escalation {
                         raw_input.unwrap_or("")
                     } else {
                         raw_input.context("缺少用户消息")?
                     };
                     let (stopped, pending, created_posts, reply_id) =
                         self.apply(db, &r, context, input, &mut d)?;
-                    let verify = !self.kind.is_board_escalation()
+                    let verify = !is_escalation
                         && matches!(d.intent, Intent::Execute)
                         && d.verify_existing(&r);
                     (stopped, pending, verify, created_posts, None, reply_id)
@@ -307,33 +301,18 @@ impl Analysis {
                 canvas::bind_canvases_source_message(db, &s, written_canvas_ids, msg_id)?;
             }
             if let Some(event_id) = self.kind.escalation_event_id() {
+                let post_ids: Vec<_> = created_posts.iter().map(|post| post.id).collect();
                 db.execute(
-                    "UPDATE timeline SET event = json_set(event, '$.status', 'completed') WHERE id = ?",
-                    [event_id],
+                    "UPDATE timeline SET event = json_set(event, '$.status', 'completed',
+                        '$.result', json(?1), '$.targetTaskId', ?2, '$.boardPostIds', json(?3))
+                     WHERE id = ?4",
+                    params![
+                        serde_json::to_value(d.intent)?,
+                        target,
+                        serde_json::json!(post_ids),
+                        event_id
+                    ],
                 )?;
-            }
-            if matches!(
-                *self.kind,
-                AnalysisKind::Normal | AnalysisKind::PlanFromDiscussion
-            ) && context["targetTask"]["id"].is_null()
-            {
-                let seen_post_id = coord.snapshot.board_latest_post_id().max(
-                    board::cursor(db, &s, board::COORDINATOR_CURSOR_ID)?
-                        .map_or(0, |c| c.last_read_post_id),
-                );
-                if seen_post_id > 0 {
-                    db.execute(
-                        "UPDATE timeline
-                         SET event = json_set(event, '$.status', 'skipped')
-                         WHERE requirement = ?1 AND task IS NULL
-                           AND json_extract(event, '$.kind') = 'board_escalation'
-                           AND json_extract(event, '$.status') = 'queued'
-                           AND json_extract(event, '$.trigger') = 'mention'
-                           AND json_extract(event, '$.postId') IS NOT NULL
-                           AND CAST(json_extract(event, '$.postId') AS INTEGER) <= ?2",
-                        params![s, seen_post_id],
-                    )?;
-                }
             }
             let pending_target = st.consume_native_interrupt_target(&s, &self.cancel);
             if let Err(e) = usage::record_analysis(
@@ -377,7 +356,7 @@ impl Analysis {
                          WHERE id=?3",
                         params![next_token, crate::state::now(), s],
                     )?;
-                    if !self.kind.is_board_escalation()
+                    if !is_escalation
                         && (next_lead.provider != prepared.lead.provider
                             || next_lead.model != prepared.lead.model)
                     {
@@ -447,7 +426,8 @@ impl Analysis {
                 post,
             });
         }
-        let should_schedule = !(target.is_some() && matches!(d.intent, Intent::Reply | Intent::Clarify));
+        let should_schedule = d.intent != Intent::Noop
+            && !(target.is_some() && matches!(d.intent, Intent::Reply | Intent::Clarify));
         Ok((
             turn_decision,
             PostCommitEffects {
@@ -610,6 +590,9 @@ impl Analysis {
                     return;
                 }
                 match event["kind"].as_str() {
+                    Some("message_delta" | "message_reset") if guard.kind.is_board_escalation() => {
+                        return;
+                    }
                     Some("message_delta") => {
                         let extracted = event["delta"]
                             .as_str()

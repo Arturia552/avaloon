@@ -3,8 +3,8 @@
 use super::*;
 
 #[test]
-fn antigravity_resumes_once_for_board_backlog_and_mid_turn_answer() -> Result<()> {
-    use board::BoardPostKind::{Answer, Notice, Request, Status};
+fn antigravity_keeps_board_backlog_and_unmatched_answer_without_resuming() -> Result<()> {
+    use board::BoardPostKind::{Answer, Notice, Request};
     use process::AgentSession;
 
     let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
@@ -22,15 +22,6 @@ fn antigravity_resumes_once_for_board_backlog_and_mid_turn_answer() -> Result<()
                     ensure!(inv.prompt.contains("首批要求") && !inv.prompt.contains("积压通知"));
                     emit(json!({"kind":"thread","thread":"agy-thread"}));
                     coordinator_post(Answer, "执行中答复")
-                }
-                AgentSession::Resume {
-                    thread: "agy-thread",
-                    ..
-                } => {
-                    ensure!(unread.len() == 2 && unread[1].body == "执行中答复");
-                    ensure!(!inv.prompt.contains("首批要求"));
-                    ensure!(inv.prompt.contains("积压通知") && inv.prompt.contains("执行中答复"));
-                    coordinator_post(Status, "普通进度")
                 }
                 _ => bail!("unexpected session"),
             };
@@ -65,12 +56,13 @@ fn antigravity_resumes_once_for_board_backlog_and_mid_turn_answer() -> Result<()
         assert_eq!(task["state"], "artifact_ready", "{task}");
         assert_eq!(
             rows(db, "SELECT attempt FROM task_runs WHERE task='s-work'", [])?.len(),
-            2
+            1
         );
         let ctx = board::worker_board_context(db, "s", "s-work")?;
         assert_eq!(ctx.cursor.unwrap().last_read_post_id, 0);
-        assert_eq!(ctx.unread_mentions.len(), 1);
-        assert_eq!(ctx.unread_mentions[0].body, "普通进度");
+        assert_eq!(ctx.unread_mentions.len(), 2);
+        assert!(ctx.unread_mentions[0].body.contains("积压通知"));
+        assert_eq!(ctx.unread_mentions[1].body, "执行中答复");
         Ok(())
     })
 }

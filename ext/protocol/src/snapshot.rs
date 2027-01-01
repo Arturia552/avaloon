@@ -551,6 +551,7 @@ fn merge_delta_snapshot(prev: Option<Value>, response: Value) -> SnapshotApplyOu
         "project",
         "spaces",
         "canvases",
+        "boardPostsTruncated",
         "pendingMemoryCount",
         "activeMemoryCount",
     ] {
@@ -1010,6 +1011,7 @@ impl FederationSnapshotStore {
             "project",
             "requirements",
             "canvases",
+            "boardPostsTruncated",
             "pendingMemoryCount",
             "activeMemoryCount",
         ] {

@@ -11,7 +11,7 @@ use crate::{
     state::{State, now},
 };
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -323,7 +323,7 @@ impl WatchdogIncident {
                 age_ms,
                 ..
             } => format!(
-                "检测到未决 blocker：帖子 #{post_id}（来自 {author_key}）已滞留 {} 秒未获裁决或回复",
+                "检测到未决 blocker：帖子 #{post_id}（来自 {author_key}）已持续 {} 秒未解决",
                 age_ms / 1_000
             ),
             Self::RepeatedCommandFailureLoop {
@@ -651,7 +651,7 @@ pub(crate) fn on_transition(st: &Arc<State>, root: &str, session_id: &str) {
 /// # Errors
 /// Returns an error if querying active sessions from SQLite fails.
 pub(crate) fn find_sessions_needing_scan(db: &Connection) -> Result<Vec<(String, String)>> {
-    let mut stmt = db.prepare_cached(
+    let mut stmt = db.prepare_cached(&format!(
         "SELECT s.root, s.id
          FROM sessions s
          WHERE s.state = 'running'
@@ -664,17 +664,12 @@ pub(crate) fn find_sessions_needing_scan(db: &Connection) -> Result<Vec<(String,
                )
                OR EXISTS(
                    SELECT 1 FROM board_posts p
-                   WHERE p.requirement = s.id
-                     AND p.kind = 'blocker'
-                     AND p.author_kind = 'worker'
-                     AND NOT EXISTS(
-                         SELECT 1 FROM board_posts newer
-                         WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
-                     )
+                   WHERE p.requirement = s.id AND {}
                )
            )
          ORDER BY s.rowid ASC",
-    )?;
+        board::ACTIVE_WORKER_BLOCKER_SQL
+    ))?;
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -721,9 +716,8 @@ struct SessionObservation {
     rev: i64,
     tasks: Vec<board::ActiveTask>,
     running_tasks: Vec<RunningTaskRuntime>,
-    has_sleeping: bool,
-    has_running: bool,
-    has_worker_blocker: bool,
+    worker_blockers: Vec<board::BoardPost>,
+    arm_periodic: bool,
     coordinator_busy: bool,
     issue: Option<WatchdogIncident>,
 }
@@ -804,20 +798,8 @@ fn observe_session(
     };
 
     let has_sleeping = tasks.iter().any(|t| t.state == "sleeping");
-    let has_worker_blocker: bool = db.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM board_posts p
-             WHERE p.requirement = ?1
-               AND p.kind = 'blocker'
-               AND p.author_kind = 'worker'
-               AND NOT EXISTS(
-                   SELECT 1 FROM board_posts newer
-                   WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
-               )
-         )",
-        [session_id],
-        |row| row.get(0),
-    )?;
+    let worker_blockers = board::active_worker_blockers(db, session_id)?;
+    let arm_periodic = has_sleeping || has_running || !worker_blockers.is_empty();
 
     // Wait while coordinator analysis or queued escalation/message is already in progress.
     let coordinator_busy = r["analyzing"] == 1
@@ -834,48 +816,77 @@ fn observe_session(
             params![session_id, rev],
             |row| row.get::<_, bool>(0),
         )?;
-    if coordinator_busy {
-        return Ok(Some(SessionObservation {
-            rev,
-            tasks,
-            running_tasks,
-            has_sleeping,
-            has_running,
-            has_worker_blocker,
-            coordinator_busy: true,
-            issue: None,
-        }));
+    let mut obs = SessionObservation {
+        rev,
+        tasks,
+        running_tasks,
+        worker_blockers,
+        arm_periodic,
+        coordinator_busy,
+        issue: None,
+    };
+    if !coordinator_busy {
+        obs.issue = detect_issue(db, session_id, &obs, now_ms, config, include_timed)?;
     }
+    Ok(Some(obs))
+}
 
+fn detect_issue(
+    db: &Connection,
+    session_id: &str,
+    obs: &SessionObservation,
+    now_ms: i64,
+    config: &WatchdogConfig,
+    include_timed: bool,
+) -> Result<Option<WatchdogIncident>> {
     let mut cursors = HashMap::new();
     for cur in board::list_cursors(db, session_id)? {
         cursors.insert(cur.task_id.clone(), cur);
     }
 
-    let mut issue = detect_structural_issue(&tasks, &cursors);
+    let mut issue = detect_structural_issue(&obs.tasks, &cursors);
     if issue.is_none() && include_timed {
         issue = detect_timed_issue(
             db,
             session_id,
-            &tasks,
-            &running_tasks,
+            &obs.tasks,
+            &obs.running_tasks,
             &cursors,
             now_ms,
             config,
-            has_worker_blocker,
+            &obs.worker_blockers,
         )?;
     }
+    Ok(issue)
+}
 
-    Ok(Some(SessionObservation {
-        rev,
-        tasks,
-        running_tasks,
-        has_sleeping,
-        has_running,
-        has_worker_blocker,
-        coordinator_busy: false,
-        issue,
-    }))
+pub(super) fn queued_incident_active(
+    st: &State,
+    db: &Connection,
+    root: &str,
+    session_id: &str,
+    post_id: i64,
+) -> Result<bool> {
+    let fingerprint: Option<String> = db
+        .query_row(
+            "SELECT event->>'$.fingerprint' FROM timeline
+             WHERE requirement=? AND task IS NULL AND event->>'$.kind'='watchdog'
+               AND event->>'$.level'='L2' AND event->>'$.postId'=?",
+            params![session_id, post_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(fingerprint) = fingerprint else {
+        return Ok(false);
+    };
+    let (clock, config) = st.watchdog.snapshot_clock_and_config();
+    let now_ms = clock.now_ms();
+    let Some(obs) = observe_session(db, root, session_id, now_ms, &config, true)? else {
+        return Ok(false);
+    };
+    // The queued escalation itself makes the coordinator busy.
+    Ok(detect_issue(db, session_id, &obs, now_ms, &config, true)?
+        .is_some_and(|issue| issue.fingerprint() == fingerprint))
 }
 
 fn detect_structural_issue(
@@ -1347,7 +1358,7 @@ fn detect_timed_issue(
     cursors: &HashMap<String, board::BoardCursor>,
     now_ms: i64,
     config: &WatchdogConfig,
-    has_worker_blocker: bool,
+    worker_blockers: &[board::BoardPost],
 ) -> Result<Option<WatchdogIncident>> {
     // 4. Timed-out sleeping tasks.
     let mut timed_out: Vec<(&board::ActiveTask, i64)> = Vec::new();
@@ -1379,14 +1390,9 @@ fn detect_timed_issue(
     }
 
     // 5. Unresolved worker blockers exceeding blocker_timeout_ms.
-    if let Some(issue) = detect_unresolved_blocker(
-        db,
-        session_id,
-        tasks,
-        now_ms,
-        config.blocker_timeout_ms,
-        has_worker_blocker,
-    )? {
+    if let Some(issue) =
+        detect_unresolved_blocker(worker_blockers, now_ms, config.blocker_timeout_ms)
+    {
         return Ok(Some(issue));
     }
 
@@ -1395,120 +1401,52 @@ fn detect_timed_issue(
 }
 
 fn detect_unresolved_blocker(
-    db: &Connection,
-    session_id: &str,
-    tasks: &[board::ActiveTask],
+    worker_blockers: &[board::BoardPost],
     now_ms: i64,
     blocker_timeout_ms: i64,
-    has_worker_blocker: bool,
-) -> Result<Option<WatchdogIncident>> {
-    if !has_worker_blocker {
-        return Ok(None);
-    }
-    let active = board::read_posts(
-        db,
-        session_id,
-        &board::BoardReadQuery {
-            include_superseded: false,
-            limit: Some(board::MAX_READ_LIMIT),
-            ..Default::default()
-        },
-    )?;
-    let task_by_id: HashMap<&str, &board::ActiveTask> =
-        tasks.iter().map(|t| (t.id.as_str(), t)).collect();
-    for (idx, post) in active.posts.iter().enumerate() {
-        if post.kind != board::BoardPostKind::Blocker
-            || post.author_kind != board::BoardAuthorKind::Worker
-        {
-            continue;
-        }
+) -> Option<WatchdogIncident> {
+    worker_blockers.iter().find_map(|post| {
         let age_ms = now_ms.saturating_sub(post.created_at);
-        if age_ms < blocker_timeout_ms {
-            continue;
-        }
-        if let Some(tid) = post.author_task_id.as_deref() {
-            match task_by_id.get(tid) {
-                None => continue,
-                Some(task) if task.state == "artifact_ready" => continue,
-                Some(_) => {}
-            }
-        }
-        let resolved = active.posts[idx + 1..].iter().any(|later| {
-            if later.author_key == post.author_key {
-                return false;
-            }
-            if later.reply_to == Some(post.id) {
-                return true;
-            }
-            matches!(
-                later.author_kind,
-                board::BoardAuthorKind::Coordinator | board::BoardAuthorKind::User
-            ) && matches!(
-                later.kind,
-                board::BoardPostKind::Decision
-                    | board::BoardPostKind::Contract
-                    | board::BoardPostKind::Answer
-            ) && (later.mentions.is_empty()
-                || later.mentions.iter().any(|m| m == &post.author_key))
-        });
-        if !resolved {
-            return Ok(Some(WatchdogIncident::UnresolvedBlocker {
-                post_id: post.id,
-                author_key: post.author_key.clone(),
-                author_task_id: post.author_task_id.clone(),
-                age_ms,
-            }));
-        }
-    }
-    Ok(None)
+        (age_ms >= blocker_timeout_ms).then(|| WatchdogIncident::UnresolvedBlocker {
+            post_id: post.id,
+            author_key: post.author_key.clone(),
+            author_task_id: post.author_task_id.clone(),
+            age_ms,
+        })
+    })
 }
 
 fn incident_resolved(
-    db: &Connection,
-    session_id: &str,
     incident: &IncidentState,
     obs: &SessionObservation,
     checked_timed: bool,
-) -> Result<bool> {
+) -> bool {
     if obs.rev != incident.rev {
-        return Ok(true);
+        return true;
+    }
+    if let Some(post_id) = incident.blocker_post_id {
+        return !obs.worker_blockers.iter().any(|post| post.id == post_id);
     }
     if obs.coordinator_busy {
-        return Ok(false);
+        return false;
     }
     if incident.is_active_worker {
         if checked_timed {
-            return Ok(true);
+            return true;
         }
         let still_same_running_attempt = incident.involved_task_ids.iter().all(|tid| {
             obs.running_tasks
                 .iter()
                 .any(|rt| &rt.id == tid && !rt.stopping && rt.attempt == incident.attempt)
         });
-        return Ok(!still_same_running_attempt);
+        return !still_same_running_attempt;
     }
-    if let Some(post_id) = incident.blocker_post_id {
-        let still_open = detect_unresolved_blocker(
-            db,
-            session_id,
-            &obs.tasks,
-            i64::MAX / 4,
-            0,
-            obs.has_worker_blocker,
-        )?
-        .is_some_and(|issue| matches!(issue, WatchdogIncident::UnresolvedBlocker { post_id: id, .. } if id == post_id));
-        return Ok(!still_open);
-    }
-    if incident.involved_task_ids.is_empty() {
-        return Ok(false);
-    }
-    let any_completed_or_removed = incident.involved_task_ids.iter().any(|tid| {
-        match obs.tasks.iter().find(|t| &t.id == tid) {
-            None => true,
-            Some(task) => task.state == "artifact_ready",
-        }
-    });
-    Ok(any_completed_or_removed)
+    incident.involved_task_ids.iter().any(|tid| {
+        obs.tasks
+            .iter()
+            .find(|t| &t.id == tid)
+            .is_none_or(|task| task.state == "artifact_ready")
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1662,12 +1600,11 @@ pub(crate) fn check_session(
                     arm_periodic: false,
                 }));
             };
-            let arm_periodic = obs.has_sleeping || obs.has_running || obs.has_worker_blocker;
+            let arm_periodic = obs.arm_periodic;
             let Some(issue) = obs.issue.as_ref() else {
-                let clear = match existing_incident.as_ref() {
-                    Some(inc) => incident_resolved(db, session_id, inc, &obs, check_timed)?,
-                    None => false,
-                };
+                let clear = existing_incident
+                    .as_ref()
+                    .is_some_and(|inc| incident_resolved(inc, &obs, check_timed));
                 return Ok(Some(CommitPlan::None {
                     clear_incident: clear,
                     arm_periodic,
@@ -1695,12 +1632,11 @@ pub(crate) fn check_session(
                         arm_periodic: false,
                     });
                 };
-                let arm_periodic = obs.has_sleeping || obs.has_running || obs.has_worker_blocker;
+                let arm_periodic = obs.arm_periodic;
                 let Some(issue) = obs.issue.clone() else {
-                    let clear = match existing_incident.as_ref() {
-                        Some(inc) => incident_resolved(db, session_id, inc, &obs, check_timed)?,
-                        None => false,
-                    };
+                    let clear = existing_incident
+                        .as_ref()
+                        .is_some_and(|inc| incident_resolved(inc, &obs, check_timed));
                     return Ok(CommitPlan::None {
                         clear_incident: clear,
                         arm_periodic,
@@ -1757,8 +1693,7 @@ pub(crate) fn check_session(
                                             rework: false,
                                         },
                                         Some(&task.depends_on),
-                                        "sleeping",
-                                        "Watchdog L1 唤醒",
+                                        board::WakeTrigger::WatchdogL1(nudge_post_id),
                                         &limits,
                                     )?;
                                     if matches!(res, board::TaskWakeResult::Woken(_)) {

@@ -211,7 +211,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
             json!({
                 "type": "string",
                 "enum": kinds,
-                "description": "Semantic category of the board post."
+                "description": "Ask peers with question/request and reply with answer. Routine completion automatically publishes a handoff. Use a manual handoff for key details or attachments."
             }),
         );
         post_props.insert(
@@ -228,17 +228,23 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
             json!({
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Actor keys to notify (e.g. coordinator or sibling task keys)."
+                "description": "Actor keys to notify. Only question/blocker explicitly addressed to coordinator or lead request arbitration."
             }),
         );
         post_props.insert(
             "replyTo".into(),
-            json!({ "type": "integer", "minimum": 1, "description": "Optional post ID this post replies to." }),
+            json!({ "type": "integer", "minimum": 1, "description": "Optional original post ID for a reply. Replies do not close worker blockers." }),
         );
         post_props.insert(
             "supersedes".into(),
-            json!({ "type": "integer", "minimum": 1, "description": "Optional older post ID superseded by this post." }),
+            json!({ "type": "integer", "minimum": 1, "description": "Optional older post ID to supersede. Worker blockers require resolveBlocker." }),
         );
+        if record.worker_task_id().is_some() {
+            post_props.insert(
+                "resolveBlocker".into(),
+                json!({ "type": "integer", "minimum": 1, "description": "With kind=status, close an active blocker reported by your task. Supply the original post ID. Sets replyTo and supersedes automatically. Ordinary replies do not close blockers." }),
+            );
+        }
         post_props.insert(
             "attachments".into(),
             json!({
@@ -293,7 +299,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                     "waitFor": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional actor keys whose posts should wake this worker."
+                        "description": "Actor keys whose relevant answers or handoffs this worker is waiting for."
                     }
                 },
                 "required": ["reason"],
@@ -838,6 +844,8 @@ struct BoardPostToolArgs {
     #[serde(alias = "reply_to")]
     reply_to: Option<i64>,
     supersedes: Option<i64>,
+    #[serde(alias = "resolve_blocker")]
+    resolve_blocker: Option<i64>,
     #[serde(default)]
     pinned: bool,
     #[serde(default)]
@@ -1380,6 +1388,7 @@ fn exec_board_post(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -
         &record.root,
         &input,
         &prepared_files,
+        args.resolve_blocker,
         &record.limits,
     ) {
         Ok(post) => tool_ok(json!({ "post": post })),

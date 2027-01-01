@@ -1,17 +1,47 @@
 # 协调员用量与回归对比
 
-适用于新建的版本 121 数据库和 `decision-v2` 协议。用 SQLite 3.38+ 且启用 JSON 支持的命令行，在仓库根目录读取 [coordinator-usage.sql](coordinator-usage.sql)。把路径换成设置中显示的数据目录，或实验使用的 `WORKBENCH_STATE`。查询只有一条 SELECT，不创建表或视图。
+适用于已迁移到当前工作台结构的数据库，旧会话可直接读取。用 SQLite 3.38+ 且启用 JSON 支持的命令行，在仓库根目录读取 [coordinator-usage.sql](coordinator-usage.sql)。把路径换成设置中显示的数据目录，或实验使用的 `WORKBENCH_STATE`。脚本依次输出用量分组、逐轮调用和会话内的任务动作三组只读结果。
 
 ```powershell
 $db = Join-Path $env:WORKBENCH_STATE 'workbench.sqlite'
 sqlite3 -readonly -header -csv $db ".read docs/coordinator-usage.sql"
 ```
 
-使用静态副本时应在工作台关闭后复制完整数据库，避免遗漏 WAL 中的记录。旧版数据库缺少的调用明细无法补算。请单独保留旧数据，使用空目录采集新版数据。
+使用静态副本时应在工作台关闭后复制完整数据库，避免遗漏 WAL 中的记录。旧版数据库缺少的调用明细无法补算。
+
+## 按会话核查协作
+
+第二组用 `requirement` 选会话，用 `attempt` 选分析轮次。升级从入队到结束原地更新同一条 `board_escalation`，`escalation_id` 是时间线行 ID。排队或跳过可能没有 attempt。会话列在各行重复显示，每个会话只取一次。
+
+| 核查项 | 逐轮查询与 /retrospective 的 boardMetrics |
+| --- | --- |
+| 实际调用 | `calls` 优先数本轮无任务归属的 `coordinator_call`，没有明细才取最后一条 `coordinator_analysis.calls`，均无则未知。包含只有明细的中断轮次。已知合计为 `session_calls` / `coordinatorCallCount`，其中升级调用为 `escalation_calls` / `escalations.callCount`。SQL 无已知值时合计为空，接口累加器从 0 开始。 |
+| 自动升级 | `escalations.byStatus` 包含全部状态。`started` 为 1 的行计入 `escalations_started` / `escalations.started`，包括 running、completed、failed、cancelled。queued、skipped 不计。`escalations.withCalls` 只计有调用的升级轮次，`unknownCallCountAttempts` 计调用次数未知的启动轮次。 |
+| 升级原因 | 已启动轮次按 `trigger` 和 `post_kind` 分别进入 `escalations.byTrigger` 和 `byPostKind`。常规含 mention、circuit_breaker。Watchdog L2 的实际启动数看 `l2_started` / `byTrigger.watchdog_l2`，检测次数另见 `watchdogMetrics.byLevel.L2`。同一问题排队中提升为 L2 只算一次。 |
+| 裁决结果 | 仅 completed 分类。`resolution` 对应 `escalations.noop`、`effective`、`unknownResult`。noop 是静默结束，仍可能消耗调用。有效裁决指实际发帖的 reply 或已提交的 intervene、supplement、execute、plan、clarify，不代表问题已解决。缺少结果证据记 unknown。 |
+
+核查普通交接时，筛选 `started = 1` 且 `trigger = 'mention'`，按 `post_id` 和 `post_kind` 查原帖。当前规则只允许显式提及 lead 或 coordinator 的 question、blocker。handoff、status、notice、answer、request 均不应出现。新记录保存 `postKind` 快照。旧记录只关联本会话本次迁入后的帖号，迁入历史的帖号及消息号可能已重排。
+
+核查确认消息时，用第三组的 `origin` 定位返工来源，再在第二组比对 `wake_source`、`woken_task` 和 `rework = 1`。自动返工必须关联同一 attempt 的 intervene 和对应 target。自动升级的 `sourceMessage` 只是消息水位，查询保留空值。用户定向指令可按 `source_message` 核对。普通回复、发帖和下游失效均不单独计为返工。没有动作明细的历史记录无法归因到某条确认消息。
+
+第三组按会话和来源汇总。可用以下查询追踪具体动作，不读取正文。
+
+```sql
+SELECT requirement, id, at, task, attempt, event->>'$.kind' AS action,
+       coalesce(event->>'$.source', event->>'$.reason', 'unknown') AS origin,
+       event->>'$.postId' AS post_id, event->>'$.analysisAttempt' AS analysis_attempt,
+       event->>'$.sourceMessage' AS source_message, event->>'$.rework' AS rework
+FROM timeline WHERE event->>'$.kind' IN ('board_resume','board_wake')
+ORDER BY requirement, id;
+```
+
+- `resumeCount` / `resumesByReason` 统计收尾时转入等待续跑的次数。pending_post 表示存在需处理的帖子，sleep_aborted 表示提交休眠时登记失效。有触发帖时记录 postId。续跑未必已启动下一次调用。
+- `wakeCount` / `wakesBySource` 统计唤醒，`reworkWakeCount` / `reworksBySource` 是其中从 artifact_ready 重新打开的任务。board_post、watchdog_l1、escalation 分别表示帖子唤醒、L1 轻推、自动升级指令。manual 表示人工操作，user_instruction 表示用户定向指令。
+- 自动唤醒和返工分别按任务取时间线与 `board_cursors` 计数的较大值，游标多出的部分归 unknown。人工操作和用户指令不增加游标，单独计入。旧阶段仅在能确定动作时归类，缺失原因记 unknown。没有任何记录的历史动作无法恢复。不能从静默次数、跳过次数或前后调用差值推算节省的 Token。
 
 ## 样本与口径
 
-按 Provider、模型、协议、场景和同步模式分组。每个 `(requirement, attempt)` 取最后一条无任务归属的 `coordinator_analysis`。一次分析可以包含多次调用。恢复重试、ACP 格式纠错和下游返修都计入本次分析。只有调用记录、没有最终汇总的中断分析不进入结果。
+第一组按 Provider、模型、协议、场景和同步模式分组。每个 `(requirement, attempt)` 取最后一条无任务归属的 `coordinator_analysis`。一次分析可以包含多次调用。恢复重试、ACP 格式纠错和下游返修都计入本次分析。只有调用记录、没有最终汇总的中断分析不进入第一组。
 
 | 列 | 意义 |
 | --- | --- |
@@ -63,7 +93,7 @@ Codex 统一按 5 计数器（`input`/`cached`/`output`/`thought`/`total`）对�
 ## 场景与复现
 
 - `full` 表示发送预算内的完整上下文，`incremental` 表示对已确认快照发送差异，`mixed` 表示一次分析的多次调用没有统一同步模式。后两种都可能涉及线程恢复。Provider 的 new/resume 可从调用明细的 sessionMode 核对。
-- 数据库没有完整的 AnalysisKind 或场景标签。查询用 findings_submitted 和目标任务 ID 识别 review、target，用固定入口文本近似识别 plan-discussion、grill 和 discussion。其余可关联消息归入 normal。延续讨论、同名用户输入和带附件的请求可能被误分。交接导入的旧消息会重编号，最近一次迁入前的历史单列 imported。多机对比时同一段历史只取一份。
+- 最近一次迁入前的历史单列 imported。自动升级按同一会话和 attempt 识别为 board_mention、board_circuit_breaker、board_watchdog_l2 或 board_unknown。其余分析用 findings_submitted 和目标任务 ID 识别 review、target，用固定入口文本近似识别 plan-discussion、grill 和 discussion。其余可关联消息归入 normal。延续讨论、同名用户输入和带附件的请求可能被误分。多机对比时同一段历史只取一份。
 - 精确对比时在查询副本中把 labels 的空查询换成 `VALUES ('会话ID','分析ID','场景名')`，每个键仅填一次，可用逗号追加多行。按需启用 s.at 的左闭右开 Unix 毫秒区间。以下只读查询列出实验标识、调用用途、实际同步方式和提示分项，不输出用户正文。
 
 ```sql

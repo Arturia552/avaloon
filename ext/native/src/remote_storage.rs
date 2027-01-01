@@ -1148,6 +1148,7 @@ pub fn request_response_with_conn(
                                 | "rebase"
                                 | "resolve"
                                 | "diff"
+                                | "board-history"
                                 | "wake-task"
                                 | "commit-workspace"
                                 | "rollback-direct-task"

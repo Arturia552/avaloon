@@ -144,6 +144,13 @@ fn board_escalation_supports_intervene_task_change_clarify_and_forbids_merge() -
         Ok(())
     })?;
 
+    let request_ruling = |body: &str| -> Result<bool> {
+        let post_id = st.write(&root, |db| {
+            create_coordinator_mention_post(db, "s_act", body)
+        })?;
+        enqueue_board_escalation(&st, &root, "s_act", "mention", Some(post_id))
+    };
+
     // 2. Execute adds a new task and cancels an old one with valid FK source.
     expire_cooldown(&st)?;
     scripted.lock().unwrap().push_back(json!({
@@ -167,13 +174,7 @@ fn board_escalation_supports_intervene_task_change_clarify_and_forbids_merge() -
         }],
         "boardPosts": []
     }));
-    assert!(enqueue_board_escalation(
-        &st,
-        &root,
-        "s_act",
-        "watchdog_l2",
-        None
-    )?);
+    assert!(request_ruling("是否需要替换任务？")?);
     st.drain("s_act");
     st.read(|db| {
         let old = one(db, "SELECT enabled,state FROM tasks WHERE id='t_sleep'", [])?;
@@ -216,9 +217,7 @@ fn board_escalation_supports_intervene_task_change_clarify_and_forbids_merge() -
             "pinned": false
         }]
     }));
-    assert!(enqueue_board_escalation(
-        &st, &root, "s_act", "mention", None
-    )?);
+    assert!(request_ruling("兼容策略如何选择？")?);
     st.drain("s_act");
     st.read(|db| {
         let sess = crate::repo::session(db, "s_act")?;
@@ -268,22 +267,17 @@ fn board_escalation_supports_intervene_task_change_clarify_and_forbids_merge() -
     Ok(())
 }
 
-fn create_coordinator_mention_post(
-    db: &Connection,
-    session_id: &str,
-    rev: i64,
-    body: &str,
-) -> Result<i64> {
+fn create_coordinator_mention_post(db: &Connection, session_id: &str, body: &str) -> Result<i64> {
     Ok(board::create_post(
         db,
         &board::BoardPostInput {
             requirement: session_id.to_owned(),
-            rev: Some(rev),
-            author_kind: board::BoardAuthorKind::System,
+            rev: None,
+            author_kind: board::BoardAuthorKind::User,
             author_task_id: None,
             author_key: String::new(),
             author_attempt: None,
-            kind: board::BoardPostKind::Handoff,
+            kind: board::BoardPostKind::Question,
             body: body.to_owned(),
             mentions: vec![board::COORDINATOR_KEY.to_owned()],
             reply_to: None,
@@ -328,7 +322,7 @@ fn board_escalation_suppressed_while_session_question_pending() -> Result<()> {
              VALUES('s_q_block',?,'待答问题拦截测试','running',1,'main','',?2)",
             params![&root, question.to_string()],
         )?;
-        create_coordinator_mention_post(db, "s_q_block", 1, "交接完成 @coordinator")
+        create_coordinator_mention_post(db, "s_q_block", "是否可以交接？")
     })?;
 
     assert!(!enqueue_board_escalation(
@@ -449,7 +443,7 @@ fn queued_board_escalation_skipped_when_normal_turn_sets_question() -> Result<()
         .recv_timeout(WAIT)
         .expect("normal turn should reach mock provider");
     let post_id = st.write(&root, |db| {
-        create_coordinator_mention_post(db, "s_q_skip", 1, "并行产物已更新 @coordinator")
+        create_coordinator_mention_post(db, "s_q_skip", "并行产物冲突如何处理？")
     })?;
     assert!(enqueue_board_escalation(
         &st,
@@ -495,7 +489,7 @@ fn queued_board_escalation_skipped_when_normal_turn_sets_question() -> Result<()
 }
 
 #[test]
-fn covered_mention_escalation_is_skipped_while_newer_mention_still_dequeues() -> Result<()> {
+fn read_but_unanswered_question_still_dequeues_before_newer_question() -> Result<()> {
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -535,6 +529,20 @@ fn covered_mention_escalation_is_skipped_while_newer_mention_still_dequeues() ->
                 })
                 .to_string()),
                 1 => {
+                    assert!(invocation.prompt.contains("旧问题待裁决"));
+                    Ok(json!({
+                        "intent": "noop",
+                        "title": "",
+                        "message": "",
+                        "question": null,
+                        "fullTest": false,
+                        "reviewTests": false,
+                        "tasks": [],
+                        "boardPosts": []
+                    })
+                    .to_string())
+                }
+                2 => {
                     ready_tx.send(()).expect("signal second normal turn ready");
                     release_rx
                         .lock()
@@ -554,7 +562,7 @@ fn covered_mention_escalation_is_skipped_while_newer_mention_still_dequeues() ->
                     })
                     .to_string())
                 }
-                2 => {
+                3 => {
                     assert!(
                         invocation.prompt.contains("新帖触发升级"),
                         "dequeued escalation should inspect the newer post"
@@ -584,7 +592,7 @@ fn covered_mention_escalation_is_skipped_while_newer_mention_still_dequeues() ->
              VALUES('s_cov',?,'覆盖旧提及测试','running',1,'main','',1,'tok-prev')",
             [&root],
         )?;
-        create_coordinator_mention_post(db, "s_cov", 1, "旧交接帖 @coordinator")
+        create_coordinator_mention_post(db, "s_cov", "旧问题待裁决")
     })?;
     assert!(enqueue_board_escalation(
         &st,
@@ -603,24 +611,29 @@ fn covered_mention_escalation_is_skipped_while_newer_mention_still_dequeues() ->
     })?;
 
     run_scripted_turn(&st, &root, "s_cov", "tok-normal-1", "请继续说明")?;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     st.read(|db| {
         let sess = crate::repo::session(db, "s_cov")?;
         assert_eq!(sess["analyzing"], 0);
         assert!(sess["error"].is_null(), "{}", sess["error"]);
-        let old_status: String = db.query_row(
-            "SELECT json_extract(event, '$.status') FROM timeline
+        let old_event: Value = db.query_row(
+            "SELECT event FROM timeline
              WHERE requirement = 's_cov' AND task IS NULL
                AND json_extract(event, '$.kind') = 'board_escalation'
                AND json_extract(event, '$.postId') = ?1",
             [old_post_id],
             |row| row.get(0),
         )?;
-        assert_eq!(old_status, "skipped");
+        assert_eq!(old_event["status"], "completed");
+        assert_eq!(old_event["result"], "noop");
         Ok(())
     })?;
 
     let source2 = st.write(&root, |db| {
+        db.execute(
+            "UPDATE timeline SET at=at-?1 WHERE requirement='s_cov' AND event->>'$.kind'='board_escalation'",
+            [BOARD_ESCALATION_COOLDOWN_MS + 1_000],
+        )?;
         db.execute(
             "INSERT INTO messages(requirement,role,content,analysis_state)
              VALUES('s_cov','user','第二轮提问','running')",
@@ -648,7 +661,7 @@ fn covered_mention_escalation_is_skipped_while_newer_mention_still_dequeues() ->
         .recv_timeout(WAIT)
         .expect("second normal turn should reach mock provider");
     let new_post_id = st.write(&root, |db| {
-        create_coordinator_mention_post(db, "s_cov", 1, "新帖触发升级 @coordinator")
+        create_coordinator_mention_post(db, "s_cov", "新帖触发升级 @coordinator")
     })?;
     assert!(new_post_id > old_post_id);
     assert!(enqueue_board_escalation(
@@ -661,7 +674,7 @@ fn covered_mention_escalation_is_skipped_while_newer_mention_still_dequeues() ->
     release_tx.send(()).expect("release second normal turn");
     st.drain("s_cov");
 
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     st.read(|db| {
         let sess = crate::repo::session(db, "s_cov")?;
         assert_eq!(sess["analyzing"], 0);

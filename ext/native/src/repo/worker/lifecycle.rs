@@ -626,7 +626,7 @@ pub(super) enum AttemptEnd {
     Completed(Option<String>),
     Sleeping,
     Retry,
-    RetryBoard,
+    RetryBoard(i64),
     RecheckStop,
     Pause(String),
 }
@@ -1056,6 +1056,7 @@ pub(super) fn finish_task_attempt_detailed(
     let mut notice = None;
     let mut auto_handoff = None;
     let mut clear_expected_head = false;
+    let mut board_resume = None;
     let has_pending_messages = || -> Result<bool> {
         Ok(db
             .prepare_cached(
@@ -1069,10 +1070,15 @@ pub(super) fn finish_task_attempt_detailed(
             board::clear_sleep_state(db, s, task)?;
             ("running", "自动核验执行者停止".to_owned(), None, None)
         }
-        Ok(AttemptEnd::RetryBoard) => {
+        Ok(AttemptEnd::RetryBoard(post_id)) => {
             board::clear_sleep_state(db, s, task)?;
             clear_expected_head = true;
-            ("waiting", "等待公告板新帖续跑".to_owned(), None, None)
+            if has_pending_messages()? {
+                ("waiting", "等待依赖".to_owned(), None, None)
+            } else {
+                board_resume = Some(("pending_post", Some(post_id)));
+                ("waiting", "等待公告板新帖续跑".to_owned(), None, None)
+            }
         }
         Ok(AttemptEnd::Retry) => {
             board::clear_sleep_state(db, s, task)?;
@@ -1086,11 +1092,18 @@ pub(super) fn finish_task_attempt_detailed(
         }
         Ok(AttemptEnd::Sleeping) => {
             clear_expected_head = true;
-            if has_pending_messages()? || board::pending_important(db, s, task)? {
+            if has_pending_messages()? {
                 board::clear_sleep_state(db, s, task)?;
                 ("waiting", "等待依赖".to_owned(), None, None)
             } else {
                 match board::verify_sleep_before_commit(db, s, task)? {
+                    board::SleepCommitCheck::Confirmed(_)
+                        if let Some(post_id) = board::pending_important(db, s, task)? =>
+                    {
+                        board::clear_sleep_state(db, s, task)?;
+                        board_resume = Some(("pending_post", Some(post_id)));
+                        ("waiting", "等待公告板新帖续跑".to_owned(), None, None)
+                    }
                     board::SleepCommitCheck::Confirmed(cur) => {
                         let stage = format_sleep_stage(cur.sleep_reason.as_deref());
                         log(
@@ -1107,22 +1120,23 @@ pub(super) fn finish_task_attempt_detailed(
                         )?;
                         ("sleeping", stage, None, None)
                     }
-                    board::SleepCommitCheck::Aborted => {
+                    board::SleepCommitCheck::Aborted(post_id) => {
+                        board_resume = Some(("sleep_aborted", post_id));
                         ("waiting", "等待公告板新帖续跑".to_owned(), None, None)
                     }
                 }
             }
         }
         Ok(AttemptEnd::Completed(sha)) => {
-            if board::pending_important(db, s, task)? {
-                board::clear_sleep_state(db, s, task)?;
-                record_attempt_summary_observation_if_no_handoff(db, s, task, attempt)?;
-                ("waiting", "等待公告板新帖续跑".to_owned(), sha, None)
-            } else if has_pending_messages()? {
+            board::clear_sleep_state(db, s, task)?;
+            if has_pending_messages()? {
                 record_attempt_summary_observation_if_no_handoff(db, s, task, attempt)?;
                 ("waiting", "等待依赖".to_owned(), sha, None)
+            } else if let Some(post_id) = board::pending_important(db, s, task)? {
+                record_attempt_summary_observation_if_no_handoff(db, s, task, attempt)?;
+                board_resume = Some(("pending_post", Some(post_id)));
+                ("waiting", "等待公告板新帖续跑".to_owned(), sha, None)
             } else {
-                board::clear_sleep_state(db, s, task)?;
                 if !board::has_attempt_handoff_post(db, s, task, attempt)? {
                     let body = auto_handoff_body(db, s, task, attempt, sha.as_deref())?;
                     auto_handoff =
@@ -1175,6 +1189,15 @@ pub(super) fn finish_task_attempt_detailed(
     )?;
     if let Some(ref err_msg) = error {
         record_worker_error_observation(db, s, task, Some(attempt), err_msg);
+    }
+    if let Some((reason, post_id)) = board_resume {
+        log(
+            db,
+            s,
+            Some(task),
+            Some(attempt),
+            &json!({"kind":"board_resume","reason":reason,"postId":post_id}),
+        )?;
     }
     db.execute(
         "UPDATE worktrees SET artifact=? WHERE id=?",

@@ -462,6 +462,7 @@ impl TaskSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 enum Intent {
+    Noop,
     Reply,
     Clarify,
     ClarifyTarget,
@@ -611,6 +612,15 @@ impl Decision {
         for post in &self.board_posts {
             post.validate()?;
         }
+        if self.intent == Intent::Noop {
+            ensure!(
+                !self.changes_tasks()
+                    && self.board_posts.is_empty()
+                    && self.full_test != Some(true)
+                    && self.review_tests != Some(true),
+                "无动作结束不能派工、发帖或要求验证"
+            );
+        }
         if matches!(self.intent, Intent::Intervene | Intent::Supplement) {
             ensure!(!self.message.trim().is_empty(), "缺少任务指令");
             ensure!(!self.changes_tasks(), "任务指令不能增撤任务");
@@ -644,6 +654,10 @@ impl Decision {
     }
 
     fn prepare(&mut self, kind: &AnalysisKind, previous: &Value, grill_active: bool) -> Result<()> {
+        ensure!(
+            self.intent != Intent::Noop || kind.is_board_escalation(),
+            "仅公告板升级允许无动作结束"
+        );
         let changes = self.changes_tasks();
         match kind {
             AnalysisKind::PlanFromDiscussion => {
@@ -678,7 +692,10 @@ impl Decision {
                     self.intent != Intent::ClarifyTarget,
                     "公告板升级处理不支持目标消歧，请直接指定任务或转问用户"
                 );
-                if self.intent == Intent::Execute && !changes && !self.board_posts.is_empty() {
+                if self.intent == Intent::Reply && self.board_posts.is_empty() {
+                    self.intent = Intent::Noop;
+                } else if self.intent == Intent::Execute && !changes && !self.board_posts.is_empty()
+                {
                     self.intent = Intent::Reply;
                 }
             }

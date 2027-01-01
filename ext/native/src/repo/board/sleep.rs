@@ -1,20 +1,21 @@
 //! Board read cursors, watermark-guarded sleep intents, wake circuit breakers, and runtime mention routing.
 
 use super::{
-    posts::{LIVE_MENTION_SQL, create_post, latest_post_id},
+    posts::{
+        PostRouting, WorkerFeed, WorkerRoute, create_post, latest_post_id, worker_posts_after,
+    },
     types::{
-        ALL_MENTION_KEY, ActiveTask, BOARD_CURSOR_COLUMNS, BOARD_POST_COLUMNS, BoardAuthorKind,
-        BoardBreakerReason, BoardCircuitBreakerError, BoardCircuitLimits, BoardCursor, BoardEvent,
-        BoardEventHook, BoardPost, BoardPostInput, BoardPostKind, BoardSleepInput,
-        BoardSleepOutcome, BoardWakeInput, BoardWakeOutcome, COORDINATOR_KEY, LEAD_ALIAS_KEY,
-        MAX_SLEEP_REASON_CHARS, USER_KEY, extract_depends_on, is_lead_key, load_active_tasks,
-        load_task_meta, normalize_key, normalize_mentions, row_to_cursor, row_to_post,
+        BOARD_CURSOR_COLUMNS, BoardAuthorKind, BoardBreakerReason, BoardCircuitBreakerError,
+        BoardCircuitLimits, BoardCursor, BoardEvent, BoardEventHook, BoardPost, BoardPostInput,
+        BoardPostKind, BoardSleepInput, BoardSleepOutcome, BoardWakeInput, BoardWakeOutcome,
+        COORDINATOR_KEY, MAX_SLEEP_REASON_CHARS, USER_KEY, extract_depends_on, is_lead_key,
+        load_active_tasks, load_task_meta, normalize_key, normalize_mentions, row_to_cursor,
     },
 };
 use crate::state::{State, now};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
-use std::{collections::HashSet, sync::Arc};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::sync::Arc;
 
 /// Fetches the `board_cursors` row for `(requirement, task_id)`, if present.
 ///
@@ -66,91 +67,6 @@ pub(super) fn advance_read_cursor(
     Ok(last_read)
 }
 
-fn relevant_posts_after_watermark(
-    db: &Connection,
-    requirement: &str,
-    task_id: &str,
-    task_key: &str,
-    watermark: i64,
-    wait_for: &[String],
-    depends_on: &[String],
-) -> Result<Vec<BoardPost>> {
-    let mut sql = format!(
-        "SELECT {BOARD_POST_COLUMNS}
-         FROM board_posts p
-         WHERE p.requirement = ?1
-           AND p.id > ?2
-           AND (p.author_task_id IS NULL OR p.author_task_id != ?3)
-           AND p.author_key != ?4
-           AND NOT EXISTS(
-               SELECT 1 FROM board_posts newer
-               WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
-           )
-           AND (p.id > coalesce((SELECT last_delivered_post_id FROM board_cursors
-                                 WHERE requirement=?1 AND task_id=?3),0)
-                OR NOT {LIVE_MENTION_SQL})
-           AND (
-               EXISTS(SELECT 1 FROM json_each(p.mentions) m WHERE m.value = ?4)
-               OR EXISTS(SELECT 1 FROM board_posts parent
-                         WHERE parent.id=p.reply_to AND parent.requirement=p.requirement
-                           AND (parent.author_task_id=?3 OR parent.author_key=?4))
-               OR p.kind IN ('contract', 'decision')
-               OR p.pinned = 1"
-    );
-    let mut values: Vec<SqlValue> = vec![
-        SqlValue::Text(requirement.to_owned()),
-        SqlValue::Integer(watermark),
-        SqlValue::Text(task_id.to_owned()),
-        SqlValue::Text(task_key.to_owned()),
-        SqlValue::Text(ALL_MENTION_KEY.to_owned()),
-    ];
-
-    if !wait_for.is_empty() {
-        let mut expanded: Vec<&str> = Vec::with_capacity(wait_for.len() + 1);
-        for key in wait_for {
-            if !expanded.contains(&key.as_str()) {
-                expanded.push(key.as_str());
-            }
-            if key.eq_ignore_ascii_case(LEAD_ALIAS_KEY) && !expanded.contains(&COORDINATOR_KEY) {
-                expanded.push(COORDINATOR_KEY);
-            }
-        }
-        sql.push_str(" OR p.author_key IN (");
-        for (idx, key) in expanded.iter().enumerate() {
-            if idx > 0 {
-                sql.push(',');
-            }
-            sql.push('?');
-            values.push(SqlValue::Text((*key).to_owned()));
-        }
-        sql.push(')');
-    }
-
-    if !depends_on.is_empty() {
-        sql.push_str(
-            " OR (p.kind = 'handoff' AND (p.author_task_id IS NULL OR EXISTS(\
-             SELECT 1 FROM tasks t WHERE t.id = p.author_task_id \
-             AND t.requirement = p.requirement AND t.enabled = 1)) AND p.author_key IN (",
-        );
-        for (idx, dep) in depends_on.iter().enumerate() {
-            if idx > 0 {
-                sql.push(',');
-            }
-            sql.push('?');
-            values.push(SqlValue::Text(dep.clone()));
-        }
-        sql.push_str("))");
-    }
-
-    sql.push_str(") ORDER BY p.id ASC");
-
-    let mut stmt = db.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params_from_iter(values), row_to_post)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
-}
-
 /// Atomically checks for missed relevant posts after the watermark and records sleep intent if none arrived.
 ///
 /// # Errors
@@ -169,20 +85,34 @@ pub fn record_sleep_intent(db: &Connection, input: &BoardSleepInput) -> Result<B
     );
     let wait_for = normalize_mentions(&input.wait_for, Some(&task_key))?;
 
-    let existing = cursor(db, &input.requirement, &input.task_id)?;
+    // Freeze delivery at registration so a later append cannot hide a racing wake.
+    let (existing, delivered) = db
+        .prepare_cached(&format!(
+            "SELECT {BOARD_CURSOR_COLUMNS}, last_delivered_post_id
+             FROM board_cursors WHERE requirement=? AND task_id=?"
+        ))?
+        .query_row(params![input.requirement, input.task_id], |row| {
+            let delivered = row.get::<_, i64>("last_delivered_post_id")?;
+            Ok((Some(row_to_cursor(row)?), delivered))
+        })
+        .optional()?
+        .unwrap_or((None, 0));
     let watermark = input
         .after_post_id
         .unwrap_or_else(|| existing.as_ref().map_or(0, |c| c.last_read_post_id));
     ensure!(watermark >= 0, "无效的公告板水位线");
 
-    let new_posts = relevant_posts_after_watermark(
+    let new_posts = worker_posts_after(
         db,
         &input.requirement,
         &input.task_id,
         &task_key,
-        watermark,
-        &wait_for,
         &depends_on,
+        watermark,
+        WorkerFeed::Sleep {
+            wait_for: &wait_for,
+            delivered,
+        },
     )?;
     if !new_posts.is_empty() {
         let latest = latest_post_id(db, &input.requirement)?;
@@ -214,7 +144,7 @@ pub fn record_sleep_intent(db: &Connection, input: &BoardSleepInput) -> Result<B
         params![
             &input.requirement,
             &input.task_id,
-            watermark,
+            watermark.max(delivered),
             reason,
             wait_for_json,
             updated_at,
@@ -411,7 +341,7 @@ pub(crate) enum SleepCommitCheck {
     /// No relevant posts arrived after `sleep_after_post_id`; task may safely enter `sleeping`.
     Confirmed(BoardCursor),
     /// Sleep intent was already cleared or invalidated by newer relevant posts; task should resume.
-    Aborted,
+    Aborted(Option<i64>),
 }
 
 /// Atomically re-checks a task's `sleep_after_post_id` watermark before committing `sleeping`.
@@ -425,26 +355,29 @@ pub(crate) fn verify_sleep_before_commit(
     task_id: &str,
 ) -> Result<SleepCommitCheck> {
     let Some(existing) = cursor(db, requirement, task_id)? else {
-        return Ok(SleepCommitCheck::Aborted);
+        return Ok(SleepCommitCheck::Aborted(None));
     };
     let Some(watermark) = existing.sleep_after_post_id else {
-        return Ok(SleepCommitCheck::Aborted);
+        return Ok(SleepCommitCheck::Aborted(None));
     };
     let (plan_key, _state, _attempt, definition) = load_task_meta(db, requirement, task_id)?;
     let task_key = normalize_key(&plan_key)?.context("任务标识无效")?;
     let depends_on = extract_depends_on(&definition);
-    let missed = relevant_posts_after_watermark(
+    let missed = worker_posts_after(
         db,
         requirement,
         task_id,
         &task_key,
-        watermark,
-        &existing.sleep_wait_for,
         &depends_on,
+        watermark,
+        WorkerFeed::Sleep {
+            wait_for: &existing.sleep_wait_for,
+            delivered: 0,
+        },
     )?;
-    if !missed.is_empty() {
+    if let Some(post) = missed.last() {
         clear_sleep_state(db, requirement, task_id)?;
-        return Ok(SleepCommitCheck::Aborted);
+        return Ok(SleepCommitCheck::Aborted(Some(post.id)));
     }
     Ok(SleepCommitCheck::Confirmed(existing))
 }
@@ -483,14 +416,17 @@ pub(in crate::repo) enum TaskWakeResult {
     Tripped(BoardBreakerReason),
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(in crate::repo) enum WakeTrigger {
+    BoardPost(i64),
+    WatchdogL1(i64),
+}
+
 pub(in crate::repo) fn try_wake_task(
     db: &Connection,
     root: &str,
     input: &BoardWakeInput,
     depends_on: Option<&[String]>,
-    expected_state: &str,
-    stage: &str,
+    trigger: WakeTrigger,
     limits: &BoardCircuitLimits,
 ) -> Result<TaskWakeResult> {
     if let Some(deps) = depends_on
@@ -501,10 +437,14 @@ pub(in crate::repo) fn try_wake_task(
     match check_and_record_wake(db, input, limits)? {
         BoardWakeOutcome::IgnoredSelfMention => Ok(TaskWakeResult::Skipped),
         BoardWakeOutcome::Allowed { cursor, rework, .. } => {
+            let (stage, source, post_id) = match trigger {
+                WakeTrigger::BoardPost(id) => ("等待公告板唤醒", "board_post", id),
+                WakeTrigger::WatchdogL1(id) => ("Watchdog L1 唤醒", "watchdog_l1", id),
+            };
             let updated = db.execute(
                 "UPDATE tasks SET state = 'waiting', stage = ?1, error = NULL
-                 WHERE id = ?2 AND state = ?3",
-                params![stage, &input.target_task_id, expected_state],
+                 WHERE id = ?2 AND state = 'sleeping'",
+                params![stage, &input.target_task_id],
             )?;
             if updated == 1 {
                 if rework {
@@ -514,6 +454,18 @@ pub(in crate::repo) fn try_wake_task(
                         &input.target_task_id,
                     )?;
                 }
+                crate::repo::log(
+                    db,
+                    &input.requirement,
+                    Some(&input.target_task_id),
+                    None,
+                    &serde_json::json!({
+                        "kind": "board_wake",
+                        "source": source,
+                        "postId": post_id,
+                        "rework": rework,
+                    }),
+                )?;
                 Ok(TaskWakeResult::Woken(BoardEvent::WakeRecorded {
                     root: root.to_owned(),
                     requirement: input.requirement.clone(),
@@ -569,14 +521,17 @@ pub(crate) fn wake_unblocked_sleeping_tasks(
         let Some(watermark) = cur.sleep_after_post_id else {
             continue;
         };
-        let missed = relevant_posts_after_watermark(
+        let missed = worker_posts_after(
             db,
             requirement,
             &task_id,
             &task_key,
-            watermark,
-            &cur.sleep_wait_for,
             &depends_on,
+            watermark,
+            WorkerFeed::Sleep {
+                wait_for: &cur.sleep_wait_for,
+                delivered: 0,
+            },
         )?;
         let Some(trigger_post) = missed.last() else {
             continue;
@@ -593,8 +548,7 @@ pub(crate) fn wake_unblocked_sleeping_tasks(
                 rework: false,
             },
             None,
-            "sleeping",
-            "等待公告板唤醒",
+            WakeTrigger::BoardPost(trigger_post.id),
             limits,
         )? {
             TaskWakeResult::Skipped => {}
@@ -737,6 +691,16 @@ struct RoutePlan {
     need_schedule: bool,
 }
 
+impl BoardPost {
+    pub(in crate::repo) fn requests_arbitration(&self) -> bool {
+        matches!(
+            self.author_kind,
+            BoardAuthorKind::Worker | BoardAuthorKind::User
+        ) && matches!(self.kind, BoardPostKind::Question | BoardPostKind::Blocker)
+            && self.mentions.iter().any(|m| is_lead_key(m))
+    }
+}
+
 fn route_post_created(st: &Arc<State>, root: &str, post: &BoardPost) -> Result<()> {
     let requirement = &post.requirement;
     let mentions_user = post.author_kind != BoardAuthorKind::User
@@ -744,33 +708,14 @@ fn route_post_created(st: &Arc<State>, root: &str, post: &BoardPost) -> Result<(
             .mentions
             .iter()
             .any(|m| m.eq_ignore_ascii_case(USER_KEY));
-    let mentions_lead = !matches!(
-        post.author_kind,
-        BoardAuthorKind::Coordinator | BoardAuthorKind::System
-    ) && post.mentions.iter().any(|m| is_lead_key(m));
-    let mentions_all = post
-        .mentions
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(ALL_MENTION_KEY));
-    let explicit_task_keys: Vec<&str> = post
-        .mentions
-        .iter()
-        .map(String::as_str)
-        .filter(|m| {
-            !m.eq_ignore_ascii_case(USER_KEY)
-                && !m.eq_ignore_ascii_case(ALL_MENTION_KEY)
-                && !is_lead_key(m)
-        })
-        .collect();
     let limits = st.board_limits();
-    let candidate_busy = st.is_busy(requirement, "candidate");
 
     let gate = st.gate("session", requirement);
     let guard = gate.lock().expect("session lock poisoned");
     let plan = st.write(root, |db| -> Result<Option<RoutePlan>> {
         let Some(r) = crate::state::rows(
             db,
-            "SELECT id, root, state, rev, candidate FROM sessions WHERE id = ?1",
+            "SELECT root, state FROM sessions WHERE id = ?1",
             [requirement],
         )?
         .pop() else {
@@ -799,159 +744,57 @@ fn route_post_created(st: &Arc<State>, root: &str, post: &BoardPost) -> Result<(
             }));
         }
 
-        let active_tasks = load_active_tasks(db, requirement)?;
-
-        let is_self_task = |t: &ActiveTask| -> bool {
-            post.author_task_id.as_deref() == Some(t.id.as_str()) || post.author_key == t.key
+        let Some(routing) = PostRouting::load(db, post)? else {
+            return Ok(None);
         };
-
-        let mut cursors = std::collections::HashMap::new();
-        for cur in list_cursors(db, requirement)? {
-            cursors.insert(cur.task_id.clone(), cur);
-        }
-
-        let reply_parent: Option<(Option<String>, String)> = match post.reply_to {
-            Some(parent_id) => db
-                .query_row(
-                    "SELECT author_task_id, author_key FROM board_posts WHERE id = ?1 AND requirement = ?2",
-                    params![parent_id, requirement],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?,
-            None => None,
-        };
-
-        // Map target task_id -> explicit mention flag (true = explicit @<task_key>, false = implicit).
-        let mut target_order: Vec<String> = Vec::new();
-        let mut target_explicit: std::collections::HashMap<String, bool> =
-            std::collections::HashMap::new();
-        let mut add_target = |tid: &str, explicit: bool| {
-            match target_explicit.entry(tid.to_owned()) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    if explicit {
-                        *entry.get_mut() = true;
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(explicit);
-                    target_order.push(tid.to_owned());
-                }
-            }
-        };
-
-        for key in &explicit_task_keys {
-            if let Some(task) = active_tasks
-                .iter()
-                .find(|t| t.key == *key && !is_self_task(t))
-            {
-                add_target(&task.id, true);
-            }
-        }
-
-        if let Some((parent_tid, parent_key)) = &reply_parent
-            && let Some(task) = active_tasks.iter().find(|t| {
-                !is_self_task(t)
-                    && (parent_tid.as_deref() == Some(t.id.as_str()) || t.key == *parent_key)
-            })
-        {
-            add_target(&task.id, false);
-        }
-
-        for task in &active_tasks {
-            if task.state != "sleeping" || is_self_task(task) {
-                continue;
-            }
-            let Some(cur) = cursors.get(&task.id) else {
-                continue;
-            };
-            let Some(watermark) = cur.sleep_after_post_id else {
-                continue;
-            };
-            if post.id <= watermark {
-                continue;
-            }
-            let wait_for_match = cur.sleep_wait_for.iter().any(|w| {
-                *w == post.author_key
-                    || (post.author_kind == BoardAuthorKind::Coordinator && is_lead_key(w))
-            });
-            let handoff_dep_match = post.kind == BoardPostKind::Handoff
-                && task.depends_on.iter().any(|dep| *dep == post.author_key);
-            let open_decision_match = cur.sleep_wait_for.is_empty()
-                && !mentions_all
-                && explicit_task_keys.is_empty()
-                && matches!(
-                    post.author_kind,
-                    BoardAuthorKind::Coordinator | BoardAuthorKind::User
-                )
-                && matches!(post.kind, BoardPostKind::Contract | BoardPostKind::Decision);
-            if wait_for_match || handoff_dep_match || open_decision_match {
-                add_target(&task.id, false);
-            }
-        }
-
-        let mut live_notify_tasks: Vec<String> = Vec::new();
-        let mut live_seen: HashSet<String> = HashSet::new();
-        if mentions_all || (post.mentions.is_empty() && post.reply_to.is_none()
-            && (post.pinned || matches!(post.kind, BoardPostKind::Contract | BoardPostKind::Decision))) {
-            for task in &active_tasks {
-                if task.state == "running"
-                    && !is_self_task(task)
-                    && live_seen.insert(task.id.clone())
-                {
-                    live_notify_tasks.push(task.id.clone());
-                }
-            }
-        }
-
-        let pre_candidate =
-            session_state == "running" && r["candidate"].is_null() && !candidate_busy;
-        let allow_sleep_wake = session_state == "running";
-
+        let mut live_notify_tasks = Vec::new();
         let mut wake_events = Vec::new();
         let mut breaker_trips = Vec::new();
         let mut need_schedule = false;
 
-        for tid in target_order {
-            let Some(task) = active_tasks.iter().find(|t| t.id == tid) else {
-                continue;
-            };
-            let explicit = target_explicit.get(&tid).copied().unwrap_or(false);
-            match task.state.as_str() {
-                "running" => {
-                    if live_seen.insert(task.id.clone()) {
-                        live_notify_tasks.push(task.id.clone());
-                    }
-                }
-                "waiting" => {
-                    // Coalesce concurrent wakes: already queued to run and will read this post.
-                    if session_state == "running" {
-                        need_schedule = true;
-                    }
-                }
-                state @ ("sleeping" | "artifact_ready")
-                    if (state == "sleeping" && allow_sleep_wake)
-                        || (state == "artifact_ready" && explicit && pre_candidate) =>
-                {
-                    let rework = state == "artifact_ready";
-                    let stage = if rework {
-                        "等待公告板返工"
-                    } else {
-                        "等待公告板唤醒"
+        for task in load_active_tasks(db, requirement)? {
+            let sleep = match task.state.as_str() {
+                "running" | "waiting" => None,
+                "sleeping" if session_state == "running" => {
+                    let Some(cur) = cursor(db, requirement, &task.id)? else {
+                        continue;
                     };
+                    if cur.sleep_after_post_id.is_none_or(|id| post.id <= id) {
+                        continue;
+                    }
+                    Some(cur)
+                }
+                _ => continue,
+            };
+            let route = routing.worker_route(
+                &task.id,
+                &task.key,
+                &task.depends_on,
+                sleep
+                    .as_ref()
+                    .map_or(&[], |cur| cur.sleep_wait_for.as_slice()),
+            );
+            match (task.state.as_str(), route) {
+                ("running", WorkerRoute::Resume | WorkerRoute::Notify) => {
+                    live_notify_tasks.push(task.id);
+                }
+                ("waiting", WorkerRoute::Resume) if session_state == "running" => {
+                    need_schedule = true;
+                }
+                ("sleeping", WorkerRoute::Resume) => {
                     match try_wake_task(
                         db,
                         root,
                         &BoardWakeInput {
                             requirement: requirement.clone(),
-                            target_task_id: task.id.clone(),
+                            target_task_id: task.id,
                             waker_kind: post.author_kind,
                             waker_task_id: post.author_task_id.clone(),
                             waker_key: post.author_key.clone(),
-                            rework,
+                            rework: false,
                         },
                         Some(&task.depends_on),
-                        state,
-                        stage,
+                        WakeTrigger::BoardPost(post.id),
                         &limits,
                     )? {
                         TaskWakeResult::Skipped => {}
@@ -959,9 +802,7 @@ fn route_post_created(st: &Arc<State>, root: &str, post: &BoardPost) -> Result<(
                             need_schedule = true;
                             wake_events.push(ev);
                         }
-                        TaskWakeResult::Tripped(reason) => {
-                            breaker_trips.push(reason);
-                        }
+                        TaskWakeResult::Tripped(reason) => breaker_trips.push(reason),
                     }
                 }
                 _ => {}
@@ -994,7 +835,7 @@ fn route_post_created(st: &Arc<State>, root: &str, post: &BoardPost) -> Result<(
             crate::repo::reply_excerpt(&post.body),
         );
     }
-    if mentions_lead
+    if post.requests_arbitration()
         && !plan.session_delivered
         && let Err(err) =
             crate::repo::enqueue_board_escalation(st, root, requirement, "mention", Some(post.id))

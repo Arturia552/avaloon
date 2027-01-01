@@ -17,18 +17,19 @@ pub use attachments::{
     MAX_BOARD_ATTACHMENTS, MAX_BOARD_ATTACHMENTS_TOTAL_BYTES,
 };
 #[allow(unused_imports)]
+pub(super) use posts::{
+    ACTIVE_WORKER_BLOCKER_SQL, get_post, post_exists, recent_coordinator_posts, validate_post_body,
+    validate_post_ref_ids, validate_post_refs_in_db,
+};
+#[allow(unused_imports)]
 pub use posts::{
     active_contracts, create_post, create_post_with_attachments, latest_post_id, list_all_posts,
     publish_post, publish_post_with_attachments, read_posts, worker_board_context,
 };
 #[allow(unused_imports)]
 pub(crate) use posts::{
-    create_auto_handoff_post, delivery_batch, has_attempt_handoff_post, live_mentions_after,
-    mark_live_mentions_delivered, pending_important,
-};
-#[allow(unused_imports)]
-pub(super) use posts::{
-    get_post, post_exists, validate_post_body, validate_post_ref_ids, validate_post_refs_in_db,
+    active_worker_blockers, create_auto_handoff_post, delivery_batch, has_attempt_handoff_post,
+    live_mentions_after, mark_live_mentions_delivered, pending_important,
 };
 #[allow(unused_imports)]
 pub use sleep::{
@@ -41,7 +42,7 @@ pub(crate) use sleep::{
     verify_sleep_before_commit, wake_unblocked_sleeping_tasks,
 };
 #[allow(unused_imports)]
-pub(super) use sleep::{TaskWakeResult, try_wake_task};
+pub(super) use sleep::{TaskWakeResult, WakeTrigger, try_wake_task};
 #[allow(unused_imports)]
 pub use types::{
     ALL_MENTION_KEY, BoardAuthorKind, BoardBreakerReason, BoardCircuitBreakerError,

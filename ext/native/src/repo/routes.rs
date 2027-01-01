@@ -193,6 +193,22 @@ pub(crate) fn request_for(
     let rid = b["requirement"].as_str().unwrap_or("");
     let request_id = b["id"].as_str().unwrap_or("");
     let action = field(b, "action")?;
+    if action == "board-history" {
+        return st.read_snapshot(|db| {
+            ensure!(
+                db.prepare_cached("SELECT 1 FROM sessions WHERE id=? AND root=?")?
+                    .exists(params![rid, root])?,
+                "会话不属于此仓库"
+            );
+            let query = board::BoardReadQuery {
+                after_id: b["afterBoardPost"].as_i64(),
+                include_superseded: true,
+                limit: Some(if b["single"] == true { 1 } else { 100 }),
+                ..Default::default()
+            };
+            Ok(serde_json::to_value(board::read_posts(db, rid, &query)?)?)
+        });
+    }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum NativeDiscussMode {
         Queue,
@@ -1594,6 +1610,15 @@ pub(crate) fn request_for(
                             );
                         }
                         board::record_manual_wake(db, &s, &task_id)?;
+                        if task_state != "waiting" {
+                            log(
+                                db,
+                                &s,
+                                Some(&task_id),
+                                None,
+                                &json!({"kind":"board_wake","source":"manual","rework":task_state == "artifact_ready"}),
+                            )?;
+                        }
                         match task_state {
                             "sleeping" => {
                                 db.execute(

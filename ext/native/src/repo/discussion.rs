@@ -499,7 +499,7 @@ fn build_coordinator_board_context(
     s: &str,
     exclude_post_id: Option<i64>,
 ) -> Result<Option<Value>> {
-    const COORDINATOR_RECENT_BOARD_POSTS_LIMIT: usize = 40;
+    const COORDINATOR_RECENT_BOARD_POSTS_LIMIT: i64 = 40;
 
     let latest_post_id = board::latest_post_id(db, s)?;
     let sleeping_tasks = rows(
@@ -521,33 +521,24 @@ fn build_coordinator_board_context(
     if latest_post_id == 0 && sleeping_tasks.is_empty() {
         return Ok(None);
     }
-    let active = board::read_posts(
+    let active_contracts: Vec<_> = board::active_contracts(db, s)?
+        .iter()
+        .filter(|post| exclude_post_id != Some(post.id))
+        .map(compact_board_post)
+        .collect();
+    let blockers: Vec<_> = board::active_worker_blockers(db, s)?
+        .iter()
+        .map(compact_board_post)
+        .collect();
+    let posts: Vec<_> = board::recent_coordinator_posts(
         db,
         s,
-        &board::BoardReadQuery {
-            include_superseded: false,
-            limit: Some(board::MAX_READ_LIMIT),
-            ..Default::default()
-        },
-    )?;
-    let mut active_contracts = Vec::new();
-    let mut blockers = Vec::new();
-    let mut other_posts = Vec::new();
-    for post in active.posts {
-        if exclude_post_id == Some(post.id) {
-            continue;
-        }
-        match post.kind {
-            board::BoardPostKind::Contract => active_contracts.push(compact_board_post(&post)),
-            board::BoardPostKind::Blocker => blockers.push(compact_board_post(&post)),
-            _ => other_posts.push(post),
-        }
-    }
-    if other_posts.len() > COORDINATOR_RECENT_BOARD_POSTS_LIMIT {
-        let keep_from = other_posts.len() - COORDINATOR_RECENT_BOARD_POSTS_LIMIT;
-        other_posts.drain(..keep_from);
-    }
-    let posts: Vec<Value> = other_posts.iter().map(compact_board_post).collect();
+        exclude_post_id,
+        COORDINATOR_RECENT_BOARD_POSTS_LIMIT,
+    )?
+    .iter()
+    .map(compact_board_post)
+    .collect();
     Ok(Some(json!({
         "latestPostId": latest_post_id,
         "activeContracts": active_contracts,
@@ -935,6 +926,7 @@ fn wake_task_for_instruction(
     target: &str,
     task: &Value,
     decision: &Decision,
+    user_message: Option<i64>,
 ) -> Result<Vec<String>> {
     let mut stop = Vec::new();
     let rev = match field(task, "state")? {
@@ -1015,10 +1007,27 @@ fn wake_task_for_instruction(
         _ => r["rev"].as_i64().context("缺少会话版本")?,
     };
     record_verification_requests(db, s, decision, rev)?;
+    if matches!(task["state"].as_str(), Some("sleeping" | "artifact_ready")) {
+        log(
+            db,
+            s,
+            Some(target),
+            None,
+            &json!({
+                "kind": "board_wake",
+                "source": if user_message.is_some() { "user_instruction" } else { "escalation" },
+                "analysisAttempt": r["analysis"],
+                "sourceMessage": user_message,
+                "intent": decision.intent,
+                "rework": task["state"] == "artifact_ready",
+            }),
+        )?;
+    }
     Ok(stop)
 }
 
 pub(super) fn route_escalation_task_message(
+    st: &State,
     db: &Connection,
     s: &str,
     target: &str,
@@ -1045,6 +1054,34 @@ pub(super) fn route_escalation_task_message(
     )?;
     ensure!(task["enabled"] == 1, "目标任务已被替换");
     ensure!(!session_closed_for_tasks(&r), "当前会话无法继续执行任务");
+    let rework = task["state"] == "artifact_ready";
+    if rework {
+        ensure!(
+            decision.intent == Intent::Intervene,
+            "公告板升级只能通过定向纠偏返工已完成任务"
+        );
+        ensure!(
+            r["state"] == "running" && r["candidate"].is_null() && !st.is_busy(s, "candidate"),
+            "自动返工仅限候选合成前的运行中会话"
+        );
+    }
+    if rework || task["state"] == "sleeping" {
+        let wake = board::BoardWakeInput {
+            requirement: s.to_owned(),
+            target_task_id: target.to_owned(),
+            waker_kind: board::BoardAuthorKind::Coordinator,
+            waker_task_id: None,
+            waker_key: board::COORDINATOR_KEY.to_owned(),
+            rework,
+        };
+        match board::check_and_record_wake(db, &wake, &st.board_limits())? {
+            board::BoardWakeOutcome::Allowed { .. } => {}
+            board::BoardWakeOutcome::IgnoredSelfMention => bail!("不能自行唤醒任务"),
+            board::BoardWakeOutcome::Tripped { reason, .. } => {
+                return Err(board::BoardCircuitBreakerError::new(reason).into());
+            }
+        }
+    }
     let correction = (decision.intent == Intent::Intervene)
         .then(|| json!({"retryCount": 0, "missedAttempts": [], "sourceMessages": []}));
     let created_at = now();
@@ -1072,7 +1109,7 @@ pub(super) fn route_escalation_task_message(
         ],
     )?;
     let msg_id = db.last_insert_rowid();
-    let stop = wake_task_for_instruction(db, s, &r, target, &task, decision)?;
+    let stop = wake_task_for_instruction(db, s, &r, target, &task, decision, None)?;
     db.execute(
         "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL WHERE id=?",
         [s],
@@ -1183,7 +1220,7 @@ pub(super) fn route_task_message_returning_reply_id(
             if answered_question {
                 db.execute("UPDATE sessions SET question=NULL WHERE id=?", [s])?;
             }
-            stop = wake_task_for_instruction(db, s, &r, target, &task, decision)?;
+            stop = wake_task_for_instruction(db, s, &r, target, &task, decision, Some(source))?;
         }
         _ => bail!("指定任务消息需要回复、澄清或补充要求"),
     }
@@ -1329,53 +1366,15 @@ pub(super) fn next_pending_analysis_with_native_queue(
             if r["analyzing"] == 1 {
                 return Ok(None);
             }
-            let queued: Vec<(i64, Value)> = db
-                .prepare_cached(
-                    "SELECT id, event FROM timeline
-                     WHERE requirement = ?1 AND task IS NULL
-                       AND json_extract(event, '$.kind') = 'board_escalation'
-                       AND json_extract(event, '$.status') = 'queued'
-                     ORDER BY id ASC",
-                )?
-                .query_map([s], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, Value>(1)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            if queued.is_empty() {
+            let Some(kind) = coordinator::next_board_escalation(st, db, root, s, &r)? else {
+                return Ok(None);
+            };
+            if db
+                .prepare_cached("SELECT 1 FROM native_queued_messages WHERE requirement=?")?
+                .exists([s])?
+            {
                 return Ok(None);
             }
-            let selected = {
-                let mut skip_stmt = db.prepare_cached(
-                    "UPDATE timeline SET event = json_set(event, '$.status', 'skipped') WHERE id = ?",
-                )?;
-                if !board_escalation_eligible(&r) {
-                    for (event_id, _) in &queued {
-                        skip_stmt.execute([event_id])?;
-                    }
-                    None
-                } else {
-                    let mut chosen = None;
-                    for (event_id, event) in queued {
-                        if r["rev"] != event["rev"] {
-                            skip_stmt.execute([event_id])?;
-                            continue;
-                        }
-                        chosen = Some((event_id, event));
-                        break;
-                    }
-                    chosen
-                }
-            };
-            let Some((event_id, event)) = selected else {
-                return Ok(None);
-            };
-            let trigger = event["trigger"]
-                .as_str()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .unwrap_or("board_escalation")
-                .to_owned();
-            let post_id = event["postId"].as_i64();
             let source: i64 = db.query_row(
                 "SELECT coalesce(max(id), 0) FROM messages WHERE requirement = ?",
                 [s],
@@ -1392,11 +1391,11 @@ pub(super) fn next_pending_analysis_with_native_queue(
             db.execute(
                 "UPDATE timeline SET attempt=?1, event=json_set(event, '$.status', 'running', '$.token', ?1)
                  WHERE id=?2",
-                params![token, event_id],
+                params![token, kind.escalation_event_id()],
             )?;
-            Ok(Some((event_id, source, trigger, post_id)))
+            Ok(Some((source, kind)))
         })?;
-        if let Some((event_id, source, trigger, post_id)) = started {
+        if let Some((source, kind)) = started {
             coordinator::analyze(
                 st,
                 &runtime,
@@ -1404,11 +1403,7 @@ pub(super) fn next_pending_analysis_with_native_queue(
                 root.to_owned(),
                 token,
                 source,
-                AnalysisKind::BoardEscalation {
-                    trigger,
-                    post_id,
-                    event_id,
-                },
+                kind,
             );
         }
     }

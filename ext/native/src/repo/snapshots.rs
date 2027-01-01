@@ -73,6 +73,50 @@ fn snapshot_board_posts(
     Ok(posts)
 }
 
+fn board_overview(db: &Connection, rid: &str, waiting: Vec<Value>) -> Result<Value> {
+    let blockers: Vec<_> = board::active_worker_blockers(db, rid)?
+        .into_iter()
+        .map(|post| {
+            json!({
+                "id": post.id, "authorKey": post.author_key, "authorTaskId": post.author_task_id,
+                "excerpt": reply_excerpt(&post.body),
+            })
+        })
+        .collect();
+    let contracts = rows(
+        db,
+        "SELECT p.id,p.kind,p.supersedes,substr(p.body,1,80) AS excerpt
+         FROM board_posts p
+         LEFT JOIN board_posts old ON old.requirement=p.requirement AND old.id=p.supersedes
+         WHERE p.requirement=?1
+           AND (p.kind IN ('contract','decision') OR old.kind IN ('contract','decision'))
+           AND NOT EXISTS (SELECT 1 FROM board_posts newer
+                           WHERE newer.requirement=p.requirement AND newer.supersedes=p.id)
+         ORDER BY p.id DESC LIMIT 5",
+        [rid],
+    )?;
+    let reworks = rows(
+        db,
+        "SELECT t.id AS taskId,t.plan_key AS taskKey,c.rework_wake_count AS count
+         FROM board_cursors c JOIN tasks t ON t.requirement=c.requirement AND t.id=c.task_id
+         WHERE c.requirement=?1 AND c.rework_wake_count>0 ORDER BY t.ordinal,t.id",
+        [rid],
+    )?;
+    let pinned_ids = db
+        .prepare_cached(
+            "SELECT p.id FROM board_posts p WHERE p.requirement=?1 AND p.pinned=1
+             AND NOT EXISTS (SELECT 1 FROM board_posts newer
+                             WHERE newer.requirement=p.requirement AND newer.supersedes=p.id)
+             ORDER BY p.id",
+        )?
+        .query_map([rid], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({
+        "blockers": blockers, "waiting": waiting, "contracts": contracts,
+        "reworks": reworks, "pinnedIds": pinned_ids,
+    }))
+}
+
 fn snapshot_cursors_valid(
     db: &Connection,
     root: &str,
@@ -306,25 +350,29 @@ pub(crate) fn snapshot_response(
             "SELECT t.* FROM tasks t JOIN sessions s ON s.id=t.requirement WHERE s.root=? ORDER BY t.rowid",
             [root],
         )?;
-        let mut sleeping_counts: HashMap<&str, usize> = HashMap::new();
+        viewmodel::attach_snapshot_views(&st.snapshot_views, db, root, seq, &mut requirements, &mut tasks)?;
+        let mut sleeping: HashMap<&str, Vec<Value>> = HashMap::new();
         for task in &tasks {
             if task["enabled"] == 1
                 && task["state"].as_str() == Some("sleeping")
                 && let Some(rid) = task["requirement"].as_str()
             {
-                *sleeping_counts.entry(rid).or_insert(0) += 1;
+                sleeping.entry(rid).or_default().push(json!({
+                    "taskId": task["id"], "taskKey": task["plan_key"], "sleep": task["view"]["sleep"],
+                }));
             }
         }
         for r in &mut requirements {
             let rid = r["id"].as_str().unwrap_or_default();
-            let sleeping_count = sleeping_counts.get(rid).copied().unwrap_or(0);
+            let waiting = sleeping.remove(rid).unwrap_or_default();
+            let sleeping_count = waiting.len();
             let restart_sleeping_recovery = r["executionState"].as_str() == Some("stopped")
                 && r["state"].as_str() == Some("stopped")
                 && sleeping_count > 0;
+            r["boardOverview"] = board_overview(db, rid, waiting)?;
             r["sleepingCount"] = json!(sleeping_count);
             r["restartSleepingRecovery"] = json!(restart_sleeping_recovery);
         }
-        viewmodel::attach_snapshot_views(&st.snapshot_views, db, root, seq, &mut requirements, &mut tasks)?;
         let spaces = query_spaces(db, st, root, None)?;
         let canvases = canvas::list_canvases_for_root(db, root)?;
         let (pending_memory_count, active_memory_count) = snapshot_memory_counts(db, root)?;

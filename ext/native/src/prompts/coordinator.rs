@@ -145,6 +145,37 @@ impl CoordinatorPrompt<'_> {
         }
     }
 
+    pub(crate) fn decision_options(
+        &self,
+        scene: CoordinatorScene,
+    ) -> (Vec<&'static str>, Option<Vec<Value>>) {
+        use CoordinatorScene::*;
+        let mut intents = match scene {
+            Discussion => vec!["reply", "clarify"],
+            TargetTask => vec!["reply", "clarify", "execute", "intervene"],
+            CandidateDelivery => vec!["reply", "clarify", "merge"],
+            Grill | PlanFromDiscussion => vec!["reply", "clarify", "plan"],
+            BoardEscalation => vec!["noop", "reply", "clarify", "plan", "execute"],
+            ReviewFindings | Planning => vec!["reply", "clarify", "plan", "execute"],
+            Full => vec!["reply", "clarify", "plan", "execute", "merge"],
+        };
+        let tasks = self.routable_tasks(scene);
+        if tasks.is_empty() {
+            return (intents, None);
+        }
+        intents.extend(["intervene", "supplement"]);
+        if scene != BoardEscalation {
+            intents.push("clarifyTarget");
+        }
+        let mut ids = vec![Value::Null];
+        ids.extend(
+            tasks
+                .iter()
+                .filter_map(|task| task["id"].as_str().map(Value::from)),
+        );
+        (intents, Some(ids))
+    }
+
     pub(crate) fn task_skills(&self, scene: CoordinatorScene) -> &[String] {
         if scene.allows_tasks()
             && !matches!(
@@ -231,11 +262,11 @@ fn coordinator_rule_sections(
     if scene == Grill {
         prefix_and_skills.push_str(COORDINATOR_GRILL_PLAN);
     }
-    let route_by_id = !input.routable_tasks(scene).is_empty();
-    if route_by_id && scene != BoardEscalation {
+    let show_route_rules = scene != BoardEscalation && !input.routable_tasks(scene).is_empty();
+    if show_route_rules {
         prefix_and_skills.push_str(COORDINATOR_ROUTE_RULES);
     }
-    if scene == TargetTask || route_by_id {
+    if scene == TargetTask || show_route_rules {
         prefix_and_skills.push_str(COORDINATOR_INTERVENTION_RULES);
     }
     if scene.allows_verification() {

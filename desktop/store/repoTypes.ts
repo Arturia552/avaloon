@@ -134,6 +134,13 @@ export type BoardPost={
   createdAt:number;
   attachments?:BoardPostAttachment[];
 };
+export type BoardOverview={
+  blockers:{id:number;authorKey:string;authorTaskId:string;excerpt:string|null}[];
+  waiting:{taskId:string;taskKey:string;sleep:TaskSleepView|null}[];
+  contracts:{id:number;kind:BoardPostKind;supersedes:number|null;excerpt:string}[];
+  reworks:{taskId:string;taskKey:string;count:number}[];
+  pinnedIds:number[];
+};
 export type AnalysisStep={kind:string;label:string;command?:string;running:boolean;error?:string};
 export type AnalysisDetail=AnalysisStep & {key:string;index:number;summary:string};
 export type AnalysisGroup={
@@ -173,6 +180,7 @@ export type Requirement={
   queuedMessages?:QueuedNativeMessage[];interrupting?:boolean;
   liveStream?:RequirementLiveStream|null;
   sleepingCount?:number;restartSleepingRecovery?:boolean;
+  boardOverview?:BoardOverview;
   skipVerification?:boolean;skipModuleVerification?:boolean;skipFullVerification?:boolean;
   reviewerEnabled?:boolean;reviewerConfig?:AgentConfig|null;
   handoffToPc?:string|null;handoffFromPc?:string|null;

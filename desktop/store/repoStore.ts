@@ -516,6 +516,28 @@ export function createRepoStore(options:{
     if(!rid)return [] as BoardPost[];
     return (snapshotBoardPosts()??[]).filter(p=>p.requirement===rid);
   });
+  const boardOverview=computed(()=>selectedRequirement()?.boardOverview);
+  async function readBoardHistory(signal:AbortSignal,postId?:number){
+    const root=activeRepo(),rid=requirement();
+    const posts:BoardPost[]=[];
+    let afterBoardPost=postId===undefined?0:postId-1;
+    let latest:number|undefined;
+    for(;;){
+      const page=await request<{posts:BoardPost[];hasMore:boolean;latestPostId:number}>('/coordinator',{
+        action:'board-history',root,requirement:rid,afterBoardPost,single:postId!==undefined
+      },{signal});
+      if(!Array.isArray(page.posts) || page.posts.some(post=>post.requirement!==rid)){
+        throw new Error('公告板历史响应无效');
+      }
+      if(postId!==undefined && page.posts[0]?.id!==postId)throw new Error('原帖不存在');
+      latest??=page.latestPostId;
+      posts.push(...page.posts);
+      const last=page.posts.at(-1)?.id;
+      if(postId!==undefined || !page.hasMore || !last || last>=latest)return posts;
+      if(last<=afterBoardPost)throw new Error('公告板历史游标无效');
+      afterBoardPost=last;
+    }
+  }
   const hasSessionTasks=computed(()=>sessionTasks().length>0);
   const hasSessionBoardPosts=computed(()=>sessionBoardPosts().length>0);
   const sessionAttention=computed(()=>getSessionBoardAttention(selectedRequirement(),sessionTasks(),sessionBoardPosts(),messages()));
@@ -881,7 +903,7 @@ export function createRepoStore(options:{
     candidateCardState,setCandidateCardState,candidateReviewState,setCandidateReviewState,
     sessionHandedOff,reclaimSession:coordinatorActions.reclaimSession,
     hasSessionTasks,hasSessionBoardPosts,hasSessionCanvases,
-    boardPosts:sessionBoardPosts,boardAttachments:attachments.boardAttachments,canvases:sessionCanvases,canvas,sessionAttention,
+    boardPosts:sessionBoardPosts,boardOverview,readBoardHistory,boardAttachments:attachments.boardAttachments,canvases:sessionCanvases,canvas,sessionAttention,
     status,setStatus,
     deliveryError,clearDeliveryError:()=>deliveryError.set(null),
     mobile,openNotification:nav.openNotification,pickStatus:attachments.pickStatus,cancelPick:attachments.cancelPick,readOnly,repoReadOnly,disconnected:isDisconnected,busy,repoBusy,discussing,agents,setAgents,editAgentOptions,

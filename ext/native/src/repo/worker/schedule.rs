@@ -2337,13 +2337,14 @@ async fn finalize_attempt_output(
                     board::clear_sleep_state(db, &s, &tid)?;
                     return Ok(decision);
                 }
-                if board::pending_important(db, &s, &tid)? {
-                    return Ok(Some(lifecycle::AttemptEnd::RetryBoard));
-                }
-                if board::cursor(db, &s, &tid)?
-                    .as_ref()
-                    .is_some_and(board::BoardCursor::is_sleeping)
+                let sleep_after = board::cursor(db, &s, &tid)?.and_then(|c| c.sleep_after_post_id);
+                // A paginated read can leave pending posts at or below the sleep watermark.
+                if let Some(post_id) = board::pending_important(db, &s, &tid)?
+                    && sleep_after.is_none_or(|watermark| post_id <= watermark)
                 {
+                    return Ok(Some(lifecycle::AttemptEnd::RetryBoard(post_id)));
+                }
+                if sleep_after.is_some() {
                     return Ok(Some(lifecycle::AttemptEnd::Sleeping));
                 }
                 lifecycle::set_task_stage(db, &s, &tid, &attempt, post_stage)?;

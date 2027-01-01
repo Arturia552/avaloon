@@ -99,38 +99,17 @@ fn omit(object: &mut Value, fields: &[&str]) {
 
 impl DecisionProtocol {
     pub(super) fn new(input: &CoordinatorPrompt<'_>) -> Result<Self> {
-        use CoordinatorScene::*;
         let scene = input.scene();
         let mut doc = compact_schema::<Decision>()?;
-        doc["$defs"]["Intent"]["enum"] = match scene {
-            Discussion => json!(["reply", "clarify"]),
-            TargetTask => json!(["reply", "clarify", "execute", "intervene"]),
-            CandidateDelivery => json!(["reply", "clarify", "merge"]),
-            Grill | PlanFromDiscussion => json!(["reply", "clarify", "plan"]),
-            ReviewFindings | Planning | BoardEscalation => {
-                json!(["reply", "clarify", "plan", "execute"])
-            }
-            Full => json!(["reply", "clarify", "plan", "execute", "merge"]),
-        };
-        let tasks = input.routable_tasks(scene);
-        let route_by_id = !tasks.is_empty();
-        if route_by_id {
-            let intents = doc["$defs"]["Intent"]["enum"].as_array_mut().unwrap();
-            intents.extend([json!("intervene"), json!("supplement")]);
-            if scene != BoardEscalation {
-                intents.push(json!("clarifyTarget"));
-            }
-            let mut ids = vec![Value::Null];
-            ids.extend(
-                tasks
-                    .iter()
-                    .filter_map(|task| task["id"].as_str().map(Value::from)),
-            );
+        let (intents, target_task_ids) = input.decision_options(scene);
+        doc["$defs"]["Intent"]["enum"] = json!(intents);
+        let route_by_id = target_task_ids.is_some();
+        if let Some(ids) = target_task_ids {
             doc["properties"]["targetTaskId"]["enum"] = Value::Array(ids);
         } else {
             omit(&mut doc, &["targetTaskId"]);
         }
-        if scene == Grill {
+        if scene == CoordinatorScene::Grill {
             doc["properties"]["discussion"] = json!({"$ref":"#/$defs/Discussion"});
         } else {
             omit(&mut doc, &["discussion"]);

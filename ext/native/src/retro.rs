@@ -43,16 +43,26 @@ fn is_sleep_start_event(event: &Value) -> bool {
     }
 }
 
-fn is_wake_event(event: &Value) -> bool {
+fn wake_action(event: &Value) -> Option<(&str, bool)> {
+    let rework = event["rework"] == true;
     match event["kind"].as_str() {
-        Some("wake" | "board_wake") => true,
-        Some("stage") => event["text"].as_str().is_some_and(|t| {
-            t.starts_with("等待公告板唤醒")
-                || t.starts_with("等待人工唤醒")
-                || t.starts_with("Watchdog L1 唤醒")
-        }),
-        _ => false,
+        Some("wake" | "board_wake") => {
+            Some((event["source"].as_str().unwrap_or("unknown"), rework))
+        }
+        Some("stage") => match event["text"].as_str()? {
+            "等待公告板返工" => Some(("board_post", true)),
+            "等待人工返工" => Some(("manual", true)),
+            s if s.starts_with("等待公告板唤醒") => Some(("board_post", rework)),
+            s if s.starts_with("等待人工唤醒") => Some(("manual", rework)),
+            s if s.starts_with("Watchdog L1 唤醒") => Some(("watchdog_l1", rework)),
+            _ => None,
+        },
+        _ => None,
     }
+}
+
+fn is_wake_event(event: &Value) -> bool {
+    wake_action(event).is_some()
 }
 
 fn event_task_id(row: &Value) -> Option<&str> {
@@ -121,11 +131,87 @@ struct BoardMetrics {
     posts_by_author_kind: BTreeMap<String, usize>,
     wake_count: usize,
     rework_wake_count: usize,
+    wakes_by_source: BTreeMap<String, usize>,
+    reworks_by_source: BTreeMap<String, usize>,
+    resume_count: usize,
+    resumes_by_reason: BTreeMap<String, usize>,
+    coordinator_call_count: u64,
+    escalations: EscalationMetrics,
     sleep_count: usize,
     total_sleep_ms: i64,
     sleep_wall_ms: i64,
     circuit_breaker_count: usize,
     circuit_breakers_by_reason: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EscalationMetrics {
+    by_status: BTreeMap<String, usize>,
+    started: usize,
+    with_calls: usize,
+    call_count: u64,
+    unknown_call_count_attempts: usize,
+    by_trigger: BTreeMap<String, usize>,
+    by_post_kind: BTreeMap<String, usize>,
+    noop: usize,
+    effective: usize,
+    unknown_result: usize,
+}
+
+impl EscalationMetrics {
+    fn record(&mut self, event: &Value, post_kind: Option<&str>, calls: Option<u64>) {
+        let status = event["status"].as_str().unwrap_or("unknown");
+        *self.by_status.entry(status.to_owned()).or_default() += 1;
+        if !matches!(status, "running" | "completed" | "failed" | "cancelled") {
+            return;
+        }
+        self.started += 1;
+        if let Some(calls) = calls {
+            self.call_count += calls;
+            self.with_calls += usize::from(calls > 0);
+        } else {
+            self.unknown_call_count_attempts += 1;
+        }
+        let trigger = event["trigger"].as_str().unwrap_or("unknown");
+        *self.by_trigger.entry(trigger.to_owned()).or_default() += 1;
+        let kind = event["postKind"]
+            .as_str()
+            .or(post_kind)
+            .unwrap_or("unknown");
+        *self.by_post_kind.entry(kind.to_owned()).or_default() += 1;
+        if status == "completed" {
+            match event["result"].as_str() {
+                Some("noop") => self.noop += 1,
+                Some("intervene" | "supplement" | "execute" | "plan" | "clarify") => {
+                    self.effective += 1;
+                }
+                Some("reply")
+                    if event["boardPostIds"]
+                        .as_array()
+                        .is_some_and(|p| !p.is_empty()) =>
+                {
+                    self.effective += 1;
+                }
+                _ => self.unknown_result += 1,
+            }
+        }
+    }
+}
+
+fn coordinator_calls(group: &[&Value]) -> Option<u64> {
+    let calls = group
+        .iter()
+        .filter(|r| r["event"]["kind"] == "coordinator_call")
+        .count();
+    if calls > 0 {
+        return Some(calls as u64);
+    }
+    let summary = group
+        .iter()
+        .filter(|r| r["event"]["kind"] == "coordinator_analysis")
+        .max_by_key(|r| r["id"].as_i64())?;
+    summary["event"]["calls"].as_u64()
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -672,13 +758,11 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
     let mut task_rows: HashMap<&str, BTreeMap<String, Vec<&Value>>> = HashMap::new();
     let mut task_unscoped_lifecycle: HashMap<&str, Vec<&Value>> = HashMap::new();
     let mut legacy_attempts: HashMap<&str, i64> = HashMap::new();
-    let mut timeline_wake_counts: HashMap<&str, usize> = HashMap::new();
-    let mut timeline_rework_wake_counts: HashMap<&str, usize> = HashMap::new();
-    let mut unscoped_wake_count = 0_usize;
-    let mut unscoped_rework_wake_count = 0_usize;
+    let mut board_metrics = BoardMetrics::default();
+    let mut counted_wakes: HashMap<&str, (usize, usize)> = HashMap::new();
+    let mut escalations = Vec::new();
+    let mut last_import = 0;
     let mut watchdog_metrics = WatchdogMetrics::default();
-    let mut circuit_breaker_count = 0_usize;
-    let mut circuit_breakers_by_reason: BTreeMap<String, usize> = BTreeMap::new();
     let mut worker_proactive_count = 0_usize;
     let mut coordinator_capsule_count = 0_usize;
     let mut compact_recovery_count = 0_usize;
@@ -733,14 +817,15 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 }
             }
         } else if matches!(kind, Some("board_breaker" | "board_circuit_breaker")) {
-            circuit_breaker_count += 1;
+            board_metrics.circuit_breaker_count += 1;
             let reason = ev["reason"]["reason"]
                 .as_str()
                 .or_else(|| ev["reason"].as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("unknown");
-            *circuit_breakers_by_reason
+            *board_metrics
+                .circuit_breakers_by_reason
                 .entry(reason.to_owned())
                 .or_default() += 1;
         } else if kind == Some("worker_context_rollover") {
@@ -767,18 +852,36 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             }
         }
 
-        if is_wake_event(ev) {
-            let rework = ev["rework"] == true;
-            if let Some(tid) = tid {
-                *timeline_wake_counts.entry(tid).or_default() += 1;
-                if rework {
-                    *timeline_rework_wake_counts.entry(tid).or_default() += 1;
-                }
-            } else {
-                unscoped_wake_count += 1;
-                if rework {
-                    unscoped_rework_wake_count += 1;
-                }
+        if kind == Some("board_escalation") && row["task"].is_null() {
+            escalations.push(row);
+        } else if kind == Some("handoff") && row["task"].is_null() && ev["direction"] == "inbound" {
+            last_import = last_import.max(row["id"].as_i64().unwrap_or(0));
+        } else if kind == Some("board_resume")
+            || (kind == Some("stage") && ev["text"] == "等待公告板新帖续跑")
+        {
+            let reason = ev["reason"].as_str().unwrap_or("unknown");
+            *board_metrics
+                .resumes_by_reason
+                .entry(reason.to_owned())
+                .or_default() += 1;
+            board_metrics.resume_count += 1;
+        } else if let Some((source, rework)) = wake_action(ev) {
+            *board_metrics
+                .wakes_by_source
+                .entry(source.to_owned())
+                .or_default() += 1;
+            if rework {
+                *board_metrics
+                    .reworks_by_source
+                    .entry(source.to_owned())
+                    .or_default() += 1;
+            }
+            if let Some(tid) = tid
+                && !matches!(source, "manual" | "user_instruction")
+            {
+                let counts = counted_wakes.entry(tid).or_default();
+                counts.0 += 1;
+                counts.1 += usize::from(rework);
             }
         }
 
@@ -909,6 +1012,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         .collect();
     sys_ordered.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
+    let mut calls_by_attempt = HashMap::new();
     for (attempt, group, first_at, end_at, dur) in sys_ordered {
         last_at = last_at.max(end_at);
         let reason = group
@@ -1032,6 +1136,10 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 })
                 .collect(),
         });
+        if let Some(calls) = coordinator_calls(&group) {
+            board_metrics.coordinator_call_count += calls;
+            calls_by_attempt.insert(attempt, calls);
+        }
     }
 
     let mut worker_times: HashMap<String, (i64, i64, i64)> = HashMap::new();
@@ -1433,49 +1541,58 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         })
         .collect();
 
-    let mut posts_by_kind: BTreeMap<String, usize> = BTreeMap::new();
-    let mut posts_by_author_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut post_kinds = HashMap::new();
     for post in &board_posts {
         if let Some(kind) = post["kind"].as_str() {
-            *posts_by_kind.entry(kind.to_owned()).or_default() += 1;
+            post_kinds.insert(post["id"].as_i64().unwrap_or_default(), kind);
+            *board_metrics
+                .posts_by_kind
+                .entry(kind.to_owned())
+                .or_default() += 1;
         }
         if let Some(author_kind) = post["author_kind"].as_str() {
-            *posts_by_author_kind.entry(author_kind.to_owned()).or_default() += 1;
+            *board_metrics
+                .posts_by_author_kind
+                .entry(author_kind.to_owned())
+                .or_default() += 1;
         }
     }
 
-    let mut wake_task_ids: HashSet<&str> = cursor_by_task.keys().copied().collect();
-    wake_task_ids.extend(timeline_wake_counts.keys().copied());
-    wake_task_ids.extend(timeline_rework_wake_counts.keys().copied());
-    let mut wake_count = unscoped_wake_count;
-    let mut rework_wake_count = unscoped_rework_wake_count;
-    for tid in wake_task_ids {
-        let cur_wake = cursor_by_task
-            .get(tid)
-            .and_then(|c| c["wake_count"].as_i64())
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(0);
-        let cur_rework = cursor_by_task
-            .get(tid)
-            .and_then(|c| c["rework_wake_count"].as_i64())
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(0);
-        wake_count += cur_wake.max(timeline_wake_counts.get(tid).copied().unwrap_or(0));
-        rework_wake_count += cur_rework.max(timeline_rework_wake_counts.get(tid).copied().unwrap_or(0));
+    for row in escalations {
+        let ev = &row["event"];
+        let post_kind = ev["postId"]
+            .as_i64()
+            .filter(|_| row["id"].as_i64().is_some_and(|id| id > last_import))
+            .and_then(|id| post_kinds.get(&id).copied());
+        let calls = row["attempt"]
+            .as_str()
+            .and_then(|a| calls_by_attempt.get(a).copied());
+        board_metrics.escalations.record(ev, post_kind, calls);
     }
 
-    let board_metrics = BoardMetrics {
-        post_count: board_posts.len(),
-        posts_by_kind,
-        posts_by_author_kind,
-        wake_count,
-        rework_wake_count,
-        sleep_count,
-        total_sleep_ms: sleep_ms_total,
-        sleep_wall_ms,
-        circuit_breaker_count,
-        circuit_breakers_by_reason,
-    };
+    // Manual wakes and user instructions bypass the automatic wake limits.
+    for (tid, cursor) in cursor_by_task {
+        let (wakes, reworks) = counted_wakes.get(tid).copied().unwrap_or_default();
+        for (key, count, sources) in [
+            ("wake_count", wakes, &mut board_metrics.wakes_by_source),
+            (
+                "rework_wake_count",
+                reworks,
+                &mut board_metrics.reworks_by_source,
+            ),
+        ] {
+            let total = cursor[key].as_u64().unwrap_or_default() as usize;
+            if total > count {
+                *sources.entry("unknown".to_owned()).or_default() += total - count;
+            }
+        }
+    }
+    board_metrics.post_count = board_posts.len();
+    board_metrics.wake_count = board_metrics.wakes_by_source.values().sum();
+    board_metrics.rework_wake_count = board_metrics.reworks_by_source.values().sum();
+    board_metrics.sleep_count = sleep_count;
+    board_metrics.total_sleep_ms = sleep_ms_total;
+    board_metrics.sleep_wall_ms = sleep_wall_ms;
 
     coordinator_capsule_count += token_collection.legacy_coordinator_capsule_count;
     let proactive_count = worker_proactive_count + coordinator_capsule_count;

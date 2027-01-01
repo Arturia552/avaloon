@@ -1,29 +1,81 @@
-//! Controlled read-only board escalation queueing and rate-limiting (`@coordinator` & Watchdog L2).
+//! Controlled read-only board escalation queueing and rate-limiting.
 
-use super::{analyze, board, board_escalation_eligible, log};
+use super::{board, board_escalation_eligible, log, next_pending_analysis_with_native_queue};
 use crate::{
     State,
-    repo::AnalysisKind,
-    state::{id, now},
+    repo::{AnalysisKind, session, watchdog},
+    state::now,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::params;
-use serde_json::json;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// Minimum cooldown interval between board escalations within the same session revision.
 pub(crate) const BOARD_ESCALATION_COOLDOWN_MS: i64 = 15_000;
-/// Maximum number of board escalations accepted within a single session revision.
-pub(crate) const BOARD_ESCALATION_MAX_PER_REV: usize = 3;
-const BOARD_ESCALATION_TRIGGER_MAX_CHARS: usize = 256;
+const BOARD_ESCALATION_MAX_PER_REV: i64 = 2;
+const WATCHDOG_L2: &str = "watchdog_l2";
 
-enum EscalationEnqueue {
-    Queued,
-    Start {
-        token: String,
-        source: i64,
-        event_id: i64,
-    },
+fn active_issue(
+    db: &Connection,
+    s: &str,
+    rev: i64,
+    trigger: &str,
+    post_id: Option<i64>,
+) -> Result<Option<(String, Option<board::BoardPostKind>)>> {
+    let Some(pid) = post_id else {
+        return Ok((trigger == WATCHDOG_L2).then(|| (trigger.to_owned(), None)));
+    };
+    let Some(post) = board::get_post(db, s, pid)? else {
+        return Ok(None);
+    };
+    if post.rev != rev
+        || db
+            .prepare_cached("SELECT 1 FROM board_posts WHERE requirement=? AND supersedes=?")?
+            .exists(params![s, pid])?
+    {
+        return Ok(None);
+    }
+    let blocker = match trigger {
+        "mention" if post.requests_arbitration() => {
+            let worker = post.author_kind == board::BoardAuthorKind::Worker;
+            (worker && post.kind == board::BoardPostKind::Blocker).then_some(pid)
+        }
+        WATCHDOG_L2 | "circuit_breaker"
+            if post.author_kind == board::BoardAuthorKind::System
+                && post.kind == board::BoardPostKind::Blocker =>
+        {
+            post.reply_to
+        }
+        _ => return Ok(None),
+    };
+    if let Some(id) = blocker {
+        return Ok(board::active_worker_blockers(db, s)?
+            .iter()
+            .any(|p| p.id == id)
+            .then(|| (format!("post:{id}"), Some(post.kind))));
+    }
+    if let Some(task) = post.author_task_id.as_deref()
+        && !db
+            .prepare_cached(
+                "SELECT 1 FROM tasks WHERE requirement=? AND id=? AND enabled=1 AND state!='artifact_ready'",
+            )?
+            .exists(params![s, task])?
+    {
+        return Ok(None);
+    }
+    if post.kind == board::BoardPostKind::Question
+        && db
+            .prepare_cached(
+                "SELECT 1 FROM board_posts a
+                 WHERE a.requirement=? AND a.reply_to=? AND a.kind IN ('answer','decision','contract')
+                   AND NOT EXISTS (SELECT 1 FROM board_posts n
+                                   WHERE n.requirement=a.requirement AND n.supersedes=a.id)",
+            )?
+            .exists(params![s, pid])?
+    {
+        return Ok(None);
+    }
+    Ok(Some((format!("post:{pid}"), Some(post.kind))))
 }
 
 fn enqueue_board_escalation_with(
@@ -33,167 +85,127 @@ fn enqueue_board_escalation_with(
     trigger: &str,
     post_id: Option<i64>,
     cooldown_ms: i64,
-    max_per_rev: usize,
+    max_per_rev: i64,
 ) -> Result<bool> {
     let trigger = trigger.trim();
-    ensure!(
-        !trigger.is_empty() && trigger.chars().count() <= BOARD_ESCALATION_TRIGGER_MAX_CHARS,
-        "无效的公告板升级触发原因"
-    );
-    if let Some(pid) = post_id {
-        ensure!(pid > 0, "无效的公告板帖子 ID");
-    }
-    let runtime = crate::process::runtime()?;
+    let l2 = trigger == WATCHDOG_L2;
+    let limit = if l2 { 1 } else { max_per_rev };
     let gate = st.gate("session", session_id);
-    let _guard = gate.lock().expect("session lock poisoned");
-    let action = st.write(root, |db| {
-        let r = crate::repo::session(db, session_id)?;
+    let guard = gate.lock().expect("session lock poisoned");
+    let accepted = st.write(root, |db| {
+        let r = session(db, session_id)?;
         ensure!(r["root"] == root, "会话不属于此仓库");
-        if let Some(pid) = post_id {
-            ensure!(
-                board::post_exists(db, session_id, pid)?,
-                "升级触发的公告板帖子不存在或不属于当前会话"
-            );
-        }
         if !board_escalation_eligible(&r) {
             return Ok(None);
         }
         let rev = r["rev"].as_i64().context("缺少会话版本")?;
-        if let Some(pid) = post_id {
-            let duplicate: bool = db.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM timeline
-                     WHERE requirement = ?1 AND task IS NULL
-                       AND json_extract(event, '$.kind') = 'board_escalation'
-                       AND json_extract(event, '$.rev') = ?2
-                       AND json_extract(event, '$.postId') = ?3
-                       AND json_extract(event, '$.status') IN ('queued', 'running', 'completed')
-                 )",
-                params![session_id, rev, pid],
-                |row| row.get(0),
-            )?;
-            if duplicate {
-                return Ok(None);
-            }
-        }
+        let Some((key, post_kind)) = active_issue(db, session_id, rev, trigger, post_id)? else {
+            return Ok(None);
+        };
         let (count, last_at): (i64, Option<i64>) = db.query_row(
             "SELECT count(*), max(at) FROM timeline
              WHERE requirement = ?1 AND task IS NULL
-               AND json_extract(event, '$.kind') = 'board_escalation'
-               AND json_extract(event, '$.rev') = ?2
-               AND json_extract(event, '$.status') IN ('queued', 'running', 'completed', 'failed')",
-            params![session_id, rev],
+               AND event->>'$.kind' = 'board_escalation' AND event->>'$.rev' = ?2
+               AND (event->>'$.trigger' = 'watchdog_l2') = ?3
+               AND event->>'$.status' IN ('queued', 'running', 'completed', 'failed', 'cancelled')",
+            params![session_id, rev, l2],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if count >= max_per_rev as i64 {
-            return Ok(None);
-        }
-        let current_at = now();
-        if let Some(prev_at) = last_at
-            && cooldown_ms > 0
-            && current_at.saturating_sub(prev_at) < cooldown_ms
+        if count >= limit
+            || (!l2 && last_at.is_some_and(|last| now().saturating_sub(last) < cooldown_ms))
         {
             return Ok(None);
         }
-        if r["analyzing"] == 1 {
-            let already_queued: bool = db.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM timeline
-                     WHERE requirement = ?1 AND task IS NULL
-                       AND json_extract(event, '$.kind') = 'board_escalation'
-                       AND json_extract(event, '$.rev') = ?2
-                       AND json_extract(event, '$.status') = 'queued'
-                 )",
-                params![session_id, rev],
-                |row| row.get(0),
-            )?;
-            if already_queued {
+
+        let existing = db.query_row(
+            "SELECT id, event->>'$.status' FROM timeline
+             WHERE requirement=?1 AND task IS NULL AND event->>'$.kind'='board_escalation'
+               AND event->>'$.rev'=?2 AND coalesce(event->>'$.issueKey', 'post:' || (event->>'$.postId'))=?3
+               AND (event->>'$.status' IN ('queued','running')
+                    OR (event->>'$.status'='completed' AND ?4=0))
+             LIMIT 1",
+            params![session_id, rev, key, l2],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        ).optional()?;
+        let event = json!({
+            "kind": "board_escalation",
+            "rev": rev,
+            "trigger": trigger,
+            "category": if l2 { WATCHDOG_L2 } else { "regular" },
+            "issueKey": key,
+            "postId": post_id,
+            "postKind": post_kind,
+            "status": "queued",
+        });
+        if let Some((id, status)) = existing {
+            if !l2 || status != "queued" {
                 return Ok(None);
             }
-            log(
-                db,
-                session_id,
-                None,
-                None,
-                &json!({
-                    "kind": "board_escalation",
-                    "rev": rev,
-                    "trigger": trigger,
-                    "postId": post_id,
-                    "status": "queued",
-                }),
-            )?;
-            return Ok(Some(EscalationEnqueue::Queued));
+            // Promote a pending worker blocker to L2 without scheduling a second turn.
+            db.execute("UPDATE timeline SET event=? WHERE id=?", params![event, id])?;
+        } else {
+            log(db, session_id, None, None, &event)?;
         }
-        let token = id();
-        let source: i64 = db.query_row(
-            "SELECT coalesce(max(id), 0) FROM messages WHERE requirement = ?",
-            [session_id],
-            |row| row.get(0),
-        )?;
-        let updated = db.execute(
-            "UPDATE sessions SET analyzing=1,analysis=?1,analysis_started_at=?2,error=NULL
-             WHERE id=?3 AND analyzing=0",
-            params![token, current_at, session_id],
-        )?;
-        if updated == 0 {
-            return Ok(None);
-        }
-        log(
-            db,
-            session_id,
-            None,
-            Some(&token),
-            &json!({
-                "kind": "board_escalation",
-                "rev": rev,
-                "trigger": trigger,
-                "postId": post_id,
-                "status": "running",
-                "token": token,
-            }),
-        )?;
-        let event_id = db.last_insert_rowid();
-        Ok(Some(EscalationEnqueue::Start {
-            token,
-            source,
-            event_id,
-        }))
+        Ok(Some(r["analyzing"] == 0))
     })?;
-    match action {
-        None => Ok(false),
-        Some(EscalationEnqueue::Queued) => Ok(true),
-        Some(EscalationEnqueue::Start {
-            token,
-            source,
-            event_id,
-        }) => {
-            analyze(
-                st,
-                &runtime,
-                session_id.to_owned(),
-                root.to_owned(),
-                token,
-                source,
-                AnalysisKind::BoardEscalation {
-                    trigger: trigger.to_owned(),
-                    post_id,
-                    event_id,
-                },
-            );
-            Ok(true)
-        }
+    drop(guard);
+    let Some(idle) = accepted else {
+        return Ok(false);
+    };
+    if idle {
+        next_pending_analysis_with_native_queue(st, session_id, root, true)?;
     }
+    Ok(true)
 }
 
-/// Enqueues or immediately starts a controlled read-only [`AnalysisKind::BoardEscalation`] turn
-/// for `@coordinator` mentions or Watchdog L2 escalations, enforcing per-revision cooldown and cap.
-///
-/// Returns `Ok(true)` when the escalation was started or queued, and `Ok(false)` when suppressed
-/// by cooldown, per-revision cap, duplicate post, or session ineligibility.
-///
-/// # Errors
-/// Returns an error if `trigger` or `post_id` is invalid, the session/post does not exist, or DB fails.
+pub(in crate::repo) fn next_board_escalation(
+    st: &State,
+    db: &Connection,
+    root: &str,
+    s: &str,
+    r: &Value,
+) -> Result<Option<AnalysisKind>> {
+    let queued: Vec<(i64, Value)> = db
+        .prepare_cached(
+            "SELECT id, event FROM timeline
+             WHERE requirement=? AND task IS NULL AND event->>'$.kind'='board_escalation'
+               AND event->>'$.status'='queued'
+             ORDER BY CASE
+                 WHEN event->>'$.trigger'='watchdog_l2' THEN 0
+                 WHEN event->>'$.postKind'='blocker' THEN 1
+                 ELSE 2
+             END, id ASC",
+        )?
+        .query_map([s], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let rev = r["rev"].as_i64().context("缺少会话版本")?;
+    for (event_id, event) in queued {
+        let trigger = event["trigger"].as_str().unwrap_or_default();
+        let post_id = event["postId"].as_i64();
+        let mut active = board_escalation_eligible(r)
+            && event["rev"] == rev
+            && active_issue(db, s, rev, trigger, post_id)?.is_some();
+        if active
+            && trigger == WATCHDOG_L2
+            && let Some(pid) = post_id
+        {
+            active = watchdog::queued_incident_active(st, db, root, s, pid)?;
+        }
+        if active {
+            return Ok(Some(AnalysisKind::BoardEscalation {
+                trigger: trigger.to_owned(),
+                post_id,
+                event_id,
+            }));
+        }
+        db.execute(
+            "UPDATE timeline SET event=json_set(event, '$.status', 'skipped') WHERE id=?",
+            [event_id],
+        )?;
+    }
+    Ok(None)
+}
+
 pub(crate) fn enqueue_board_escalation(
     st: &Arc<State>,
     root: &str,

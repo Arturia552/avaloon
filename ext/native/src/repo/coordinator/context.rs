@@ -91,6 +91,7 @@ impl ContextSnapshot {
         self.messages.keys().next_back().copied().unwrap_or(0).max(0)
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn board_latest_post_id(&self) -> i64 {
         self.board.latest_post_id
@@ -1266,29 +1267,26 @@ fn project_board_bucket(
     per_post: usize,
     watermark_post_id: i64,
     keep_post_id: Option<i64>,
+    inline_post_id: Option<i64>,
     removed: &mut Vec<i64>,
 ) -> usize {
     let mut present = HashSet::new();
     let mut used = 0usize;
     if let Some(Value::Array(items)) = board.get_mut(field) {
-        for item in items.iter_mut() {
-            if let Some(id) = item["id"].as_i64() {
-                present.insert(id);
-            }
+        items.retain_mut(|item| {
             cap_field(item, "body", per_post);
-        }
-        if watermark_post_id > 0 {
-            items.retain(|item| {
-                item["id"]
-                    .as_i64()
-                    .is_none_or(|id| id > watermark_post_id || keep_post_id == Some(id))
-            });
-        }
-        items.retain(|item| {
-            item["id"]
-                .as_i64()
-                .and_then(|id| sent.get(&id))
-                .is_none_or(|old| *old != digest(item))
+            let Some(id) = item["id"].as_i64() else {
+                return true;
+            };
+            present.insert(id);
+            if inline_post_id == Some(id) {
+                sent.insert(id, digest(item));
+                return false;
+            }
+            if watermark_post_id > 0 && id <= watermark_post_id && keep_post_id != Some(id) {
+                return false;
+            }
+            sent.get(&id).is_none_or(|old| *old != digest(item))
         });
         used = retain_latest(items, budget);
         for item in items.iter() {
@@ -1310,6 +1308,7 @@ fn project_board(
     incremental: bool,
     watermark_post_id: i64,
     escalation_post_id: Option<i64>,
+    inline_post_id: Option<i64>,
 ) {
     let has_board = model.get("board").is_some_and(Value::is_object);
     if !has_board {
@@ -1377,6 +1376,7 @@ fn project_board(
         per_post,
         0,
         None,
+        inline_post_id,
         &mut superseded,
     );
     let contracts_budget =
@@ -1389,6 +1389,7 @@ fn project_board(
         per_post,
         0,
         None,
+        inline_post_id,
         &mut superseded,
     );
     let posts_budget = total
@@ -1403,6 +1404,7 @@ fn project_board(
         per_post,
         watermark_post_id,
         escalation_post_id,
+        inline_post_id,
         &mut superseded,
     );
 
@@ -1649,47 +1651,15 @@ fn trim_handoff_section(handoff_section: &str, has_capsule: bool) -> &str {
     summary.trim()
 }
 
-fn strip_board_post_id(board: &mut Value, post_id: i64) {
-    for bucket in INLINED_BOARD_BUCKETS {
-        if let Some(Value::Array(items)) = board.get_mut(bucket) {
-            items.retain(|item| item["id"].as_i64() != Some(post_id));
-        }
-    }
-}
-
 pub(crate) fn coordinator_schema_digest(input: &CoordinatorPrompt<'_>) -> String {
-    use CoordinatorScene::*;
     let scene = input.scene();
-    let mut intents: Vec<&str> = match scene {
-        Discussion => vec!["reply", "clarify"],
-        TargetTask => vec!["reply", "clarify", "execute", "intervene"],
-        CandidateDelivery => vec!["reply", "clarify", "merge"],
-        Grill | PlanFromDiscussion => vec!["reply", "clarify", "plan"],
-        ReviewFindings | Planning | BoardEscalation => {
-            vec!["reply", "clarify", "plan", "execute"]
-        }
-        Full => vec!["reply", "clarify", "plan", "execute", "merge"],
-    };
-    let tasks = input.routable_tasks(scene);
-    let target_task_ids = (!tasks.is_empty()).then(|| {
-        intents.extend(["intervene", "supplement"]);
-        if scene != BoardEscalation {
-            intents.push("clarifyTarget");
-        }
-        let mut ids = vec![Value::Null];
-        ids.extend(
-            tasks
-                .iter()
-                .filter_map(|task| task["id"].as_str().map(Value::from)),
-        );
-        ids
-    });
+    let (intents, target_task_ids) = input.decision_options(scene);
     let allows_tasks = scene.allows_tasks();
     digest(&json!({
         "protocolVersion": crate::repo::coordinator::PROTOCOL_VERSION,
         "intents": intents,
         "targetTaskIds": target_task_ids,
-        "discussion": scene == Grill,
+        "discussion": scene == CoordinatorScene::Grill,
         "verification": scene.allows_verification(),
         "tasks": allows_tasks,
         "history": allows_tasks && input.has_history(),
@@ -1780,9 +1750,6 @@ fn project_context(
                 .is_some_and(|body| !body.trim().is_empty())
         })
         .and_then(|post| post.get("id").and_then(Value::as_i64).or(escalation_post_id));
-    if let (Some(esc_pid), Some(board)) = (inline_escalation_post_id, payload.get_mut("board")) {
-        strip_board_post_id(board, esc_pid);
-    }
     if let Some(plan) = payload.pointer_mut("/session/plan") {
         budget_plan(
             plan,
@@ -1800,7 +1767,8 @@ fn project_context(
         &budget,
         incremental,
         watermarks.post_id,
-        escalation_post_id.filter(|_| inline_escalation_post_id.is_none()),
+        escalation_post_id,
+        inline_escalation_post_id,
     );
     let mut inlined_post_ids: HashSet<i64> = snapshot
         .board

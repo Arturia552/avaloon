@@ -26,7 +26,7 @@ import {
 import {InspectorAttentionBanner,createImageListPrefetcher} from './inspectorShared';
 
 const FILTER_OPTIONS:readonly {value:BoardFilterKind;label:string}[]=[
-  {value:'all',label:'全部'},
+  {value:'all',label:'全部历史'},
   {value:'visual',label:'附件/视觉'},
   {value:'contract',label:'契约'},
   {value:'alert',label:'阻塞与告警'},
@@ -292,7 +292,8 @@ export function RepoInspectorBoard(p:{
   const req=r.selectedRequirement;
   const timeZone=computed(()=>localeSettings().timeZone);
 
-  const filter=linkedSignal<BoardFilterKind>(()=>{void r.draftKey();return 'all';});
+  const highlightedPostId=computed(()=>r.activeInspector()?.kind==='board'?r.activeInspector()?.postId:undefined);
+  const filter=linkedSignal<BoardFilterKind>(()=>{void r.draftKey();void highlightedPostId();return 'all';});
   const boardWidth=signal(0);
   let listRef:ListRef|undefined;
   let listDisposed=false;
@@ -310,14 +311,63 @@ export function RepoInspectorBoard(p:{
     }
     return map;
   });
-  const posts=r.boardPosts;
+  const overview=r.boardOverview;
+  const blockerIds=computed(()=>new Set(overview()?.blockers.map(item=>item.id)));
+  const snapshotTruncated=computed(()=>!!r.snapshot()?.boardPostsTruncated);
+  const history=linkedSignal<BoardPost[]>(()=>{void r.draftKey();void snapshotTruncated();return [];});
+  const historyBusy=linkedSignal(()=>{void r.draftKey();return false;});
+  const historyError=linkedSignal(()=>{void r.draftKey();return '';});
+  const historyComplete=linkedSignal(()=>{void r.draftKey();void r.boardPosts();return false;});
+  const truncated=()=>snapshotTruncated() && !historyComplete();
+  let historyRequest:AbortController|undefined;
+  effect(()=>{
+    void r.draftKey();
+    return ()=>{
+      historyRequest?.abort();
+      historyRequest=undefined;
+    };
+  });
+  async function loadHistory(postId?:number){
+    historyRequest?.abort();
+    const request=new AbortController();
+    historyRequest=request;
+    historyBusy.set(true);
+    historyError.set('');
+    try{
+      const rows=await r.readBoardHistory(request.signal,postId);
+      if(request.signal.aborted)return;
+      if(postId===undefined){
+        history.set(rows);
+        historyComplete.set(true);
+        filter.set('all');
+      }else{
+        history.set([...history(),...rows]);
+      }
+    }catch(err){
+      if(!request.signal.aborted)historyError.set(err instanceof Error?err.message:'公告板历史读取失败');
+    }finally{
+      if(historyRequest===request){
+        historyRequest=undefined;
+        historyBusy.set(false);
+      }
+    }
+  }
   const postById=computed(()=>{
     const map=new Map<number,BoardPost>();
-    for(const post of posts())map.set(post.id,post);
+    for(const post of history())map.set(post.id,post);
+    for(const post of r.boardPosts())map.set(post.id,post);
     return map;
   });
+  const posts=computed(()=>history().length?[...postById().values()].sort((a,b)=>a.id-b.id):r.boardPosts());
   const supersededByMap=computed(()=>supersededBoardPostMap(posts()));
-  const pinnedActive=computed(()=>pinnedActiveBoardPosts(posts(),supersededByMap()));
+  const pinnedActive=computed(()=>{
+    const pinned=pinnedActiveBoardPosts(posts(),supersededByMap());
+    const data=overview();
+    if(!data)return pinned;
+    const ids=new Set(data.pinnedIds);
+    return pinned.filter(post=>ids.has(post.id));
+  });
+  const missingPins=computed(()=>overview()?.pinnedIds.filter(id=>!postById().has(id))??[]);
   const filteredPosts=computed(()=>filterBoardPosts(posts(),filter()));
   const filterCounts=computed<Record<BoardFilterKind,number>>(()=>{
     const all=posts();
@@ -330,7 +380,6 @@ export function RepoInspectorBoard(p:{
     }
     return {all:all.length,visual,contract,alert,handoff};
   });
-  const highlightedPostId=computed(()=>r.activeInspector()?.kind==='board'?r.activeInspector()?.postId:undefined);
 
   const canWake=computed(()=>!r.readOnly() && !r.disconnected() && !!r.requirement());
   const canQuote=computed(()=>!r.readOnly() && !r.disconnected() && !!r.requirement());
@@ -398,6 +447,26 @@ export function RepoInspectorBoard(p:{
     });
   }
 
+  function locatePost(id:number){
+    hapticSelection();
+    scrolledTargetKey='';
+    filter.set('all');
+    if(highlightedPostId()!==id){
+      r.openInspector({kind:'board',postId:id},{replace:true});
+    }else if(postById().has(id)){
+      scrollToHighlighted(listRef,id,filteredPosts());
+    }else if(!r.disconnected()){
+      void loadHistory(id);
+    }
+  }
+
+  effect(()=>{
+    const id=highlightedPostId();
+    void r.draftKey();
+    if(!id || r.disconnected())return;
+    if(!untracked(postById).has(id))untracked(()=>void loadHistory(id));
+  });
+
   effect(()=>{
     const targetId=highlightedPostId();
     const scope=r.draftKey();
@@ -418,16 +487,101 @@ export function RepoInspectorBoard(p:{
     paddingBottom:p.mobileGlass?(p.bottomInset?.()??0)+space.lg:space.lg
   });
   const pendingMem=()=>Math.max(0,Math.trunc(p.pendingMemoryCount?.()??0));
+  const expanded=linkedSignal(()=>{void r.draftKey();return true;});
+
+  function PostLink(p:{id:number;label:string;excerpt?:string|null}){
+    return <Button accessibilityLabel={'定位原帖 '+p.label} onPress={()=>locatePost(p.id)}
+      class={'items-start justify-center rounded-md px-1 py-1 hover:bg-muted '+focusRingClass}
+      style={{minWidth:0,maxWidth:'100%',minHeight:mobileTouchSize()}}>
+      <Text class={`${typeClass.caption} font-medium text-link`}
+        style={{maxWidth:'100%',numberOfLines:1,textOverflow:'ellipsis'}}>
+        {p.label}
+      </Text>
+      <If when={p.excerpt}>
+        <Text class={captionClass} style={{maxWidth:'100%',numberOfLines:2,textOverflow:'ellipsis'}}>
+          {p.excerpt}
+        </Text>
+      </If>
+    </Button>;
+  }
+
+  const renderOverview=()=><If when={overview()}>{data=>
+    <View testID="board-overview" style={{minWidth:0,...(p.mobileGlass
+      ? mobileGlassCardSurface({tone:'default'})
+      : !platform.desktop?mobileMinimalCardSurface({radius:16}):{})}}
+      class={`${layoutSpace.rowPad} gap-1 `+(platform.desktop?'rounded-[10px] bg-sidebar/45 border border-border/70':'')}>
+      <View class="flex-row flex-wrap items-center justify-between gap-1">
+        <Text class={`${typeClass.heading} text-foreground`}>协作概览</Text>
+        <Action variant="ghost" compact size="sm" touch={compact()} expanded={expanded()}
+          label={expanded()?'收起':'展开'} onPress={()=>expanded.set(!expanded())}/>
+      </View>
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Text class={`${typeClass.caption} `+(data().blockers.length?'font-semibold text-destructive':'text-muted-foreground')}>
+          {data().blockers.length?'未解决阻塞 '+data().blockers.length:'无未解决阻塞'}
+        </Text>
+        <Text class={captionClass}>{'等待 '+data().waiting.length}</Text>
+        <Text class={captionClass}>{'明确返工 '+data().reworks.reduce((sum,item)=>sum+item.count,0)+' 次'}</Text>
+      </View>
+      <If when={expanded()}>
+        <Each of={data().blockers} key={item=>item.id}>{item=>
+          <PostLink id={item().id} label={'#'+item().id+'  '+formatBoardMentionKey(item().authorKey)}
+            excerpt={item().excerpt}/>
+        }</Each>
+        <Each of={data().waiting} key={item=>item.taskId}>{item=>{
+          const sleep=()=>item().sleep;
+          const targets=()=>sleep()?.waitFor.map(formatBoardMentionKey).join('、') || '协作消息';
+          return <View class="gap-1 pt-2 border-t border-border/70" style={{minWidth:0}}>
+            <Text class={`${typeClass.caption} font-medium text-primary`}>
+              {formatBoardMentionKey(item().taskKey)+' 等待 '+targets()}
+            </Text>
+            <If when={sleep()?.reason}>
+              <Text class={captionClass} style={{numberOfLines:2,textOverflow:'ellipsis'}}>{sleep()?.reason}</Text>
+            </If>
+            <View class="flex-row flex-wrap items-center gap-1">
+              <If when={(sleep()?.sincePostId??0)>0}>
+                <PostLink id={sleep()!.sincePostId} label={'水位线 #'+sleep()!.sincePostId}/>
+              </If>
+              <If when={canWake() && canWakeSleepingTask(r.sessionTasksById().get(item().taskId),req())}>
+                <Action variant="tonal" size="sm" compact touch={compact()} label="唤醒"
+                  busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),item().taskId)}
+                  busyLabel="唤醒中" onPress={()=>void r.wakeTask(item().taskId)}/>
+              </If>
+            </View>
+          </View>;
+        }}</Each>
+        <If when={data().contracts.length>0}>
+          <View class="pt-2 border-t border-border/70" style={{minWidth:0}}>
+            <Text class={`${typeClass.caption} font-semibold text-foreground`}>近期契约与裁决</Text>
+            <Each of={data().contracts} key={item=>item.id}>{item=>
+              <PostLink id={item().id} excerpt={item().excerpt}
+                label={'#'+item().id+'  '+boardPostKindLabel(item().kind)+(item().supersedes?'  替代 #'+item().supersedes:'')}/>
+            }</Each>
+          </View>
+        </If>
+        <If when={data().reworks.length>0}>
+          <View class="gap-1 pt-2 border-t border-border/70">
+            <Text class={`${typeClass.caption} font-semibold text-foreground`}>明确返工</Text>
+            <Each of={data().reworks} key={item=>item.taskId}>{item=>
+              <Text class={captionClass}>{formatBoardMentionKey(item().taskKey)+'  '+item().count+' 次'}</Text>
+            }</Each>
+          </View>
+        </If>
+      </If>
+    </View>
+  }</If>;
 
   function renderPostCard(postAcc:()=>BoardPost,pinnedBanner=false){
     const post=postAcc;
     const supersededBy=computed(()=>supersededByMap().get(post().id));
     const isSuperseded=computed(()=>supersededBy()!=null);
     const isHighlighted=computed(()=>!pinnedBanner && highlightedPostId()===post().id);
-    const isBlocker=computed(()=>post().kind==='blocker');
+    const isBlocker=computed(()=>blockerIds().has(post().id));
     const isWatchdog=computed(()=>isWatchdogPausePost(post()));
-    const authorPill=computed(()=>authorPillClass(post().authorKind));
-    const kindPill=computed(()=>kindBadgeClass(post().kind,post().authorKind));
+    const inactiveBlocker=()=>post().kind==='blocker' && !isBlocker();
+    const quiet=computed(()=>!pinnedBanner && !isHighlighted() && !isWatchdog()
+      && ((post().kind==='status' && post().supersedes==null) || inactiveBlocker()));
+    const authorPill=computed(()=>authorPillClass(quiet()?'system':post().authorKind));
+    const kindPill=computed(()=>kindBadgeClass(inactiveBlocker()?'status':post().kind,post().authorKind));
     const authorName=computed(()=>boardAuthorLabel(post(),tasks()));
     const authorTask=computed(()=>findAuthorTask(post()));
     const canWakeAuthor=computed(()=>canWake() && canWakeSleepingTask(authorTask(),req()));
@@ -459,10 +613,11 @@ export function RepoInspectorBoard(p:{
       if(p.mobileGlass){
         if(isBlocker())return mobileGlassCardSurface({tone:'danger'});
         if(isWatchdog())return {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder};
-        return mobileGlassCardSurface({tone:isSuperseded()?'muted':'default',variant:isSuperseded()?'clear':'regular'});
+        const muted=quiet() || isSuperseded();
+        return mobileGlassCardSurface({tone:muted?'muted':'default',variant:muted?'clear':'regular'});
       }
       if(!platform.desktop){
-        return mobileMinimalCardSurface({tone:isBlocker()?'danger':isSuperseded()?'muted':'default',radius:16});
+        return mobileMinimalCardSurface({tone:isBlocker()?'danger':isSuperseded() || quiet()?'muted':'default',radius:16});
       }
       if(isHighlighted())return {borderWidth:1.5,borderColor:color.focus};
       if(isBlocker())return {borderWidth:1,borderColor:color.tintDangerBorder};
@@ -471,13 +626,14 @@ export function RepoInspectorBoard(p:{
     };
 
     const cardClass=()=>{
-      const pad=pinnedBanner?layoutSpace.rowPad:layoutSpace.cardPad;
+      const pad=pinnedBanner || quiet()?layoutSpace.rowPad:layoutSpace.cardPad;
       if(p.mobileGlass)return `${pad} gap-2 rounded-xl`+(isSuperseded()?' opacity-70':'');
       if(!platform.desktop)return `${pad} gap-2`+(isSuperseded()?' opacity-70':'');
       if(pinnedBanner)return `${pad} gap-2 rounded-[10px] bg-action-soft/45`;
       if(isBlocker())return `${pad} gap-2 rounded-[10px] bg-destructive/[0.06]`;
       if(isWatchdog())return `${pad} gap-2 rounded-[10px] bg-warning/10`;
       if(isSuperseded())return `${pad} gap-2 rounded-[10px] bg-sidebar/45 border border-border/60 opacity-75`;
+      if(quiet())return `${pad} gap-1 rounded-[10px] bg-sidebar/45`;
       return `${pad} gap-2 rounded-[10px] bg-card border border-border`;
     };
 
@@ -501,7 +657,7 @@ export function RepoInspectorBoard(p:{
           </If>
           <View class={`shrink-0 px-2 rounded ${kindPill().bg}`}>
             <Text class={`${typeClass.micro} font-medium ${kindPill().text}`}>
-              {boardPostKindLabel(post().kind)}
+              {isBlocker()?'未解决阻塞':inactiveBlocker() && overview() && post().authorKind==='worker'?'历史阻塞':boardPostKindLabel(post().kind)}
             </Text>
           </View>
           <If when={post().pinned && !pinnedBanner}>
@@ -520,27 +676,15 @@ export function RepoInspectorBoard(p:{
       <If when={post().replyTo!=null || post().supersedes!=null || isSuperseded()}>
         <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
           <If when={post().replyTo!=null}>
-            <View class="px-2 rounded bg-muted/75" style={{maxWidth:'100%'}}>
-              <Text class={`${typeClass.micro} text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
-                {replyParent()
-                  ? `回复 #${post().replyTo} · ${boardAuthorLabel(replyParent()!,tasks())}`
-                  : `回复 #${post().replyTo}`}
-              </Text>
-            </View>
+            <PostLink id={post().replyTo!} label={replyParent()
+              ? `回复 #${post().replyTo}  ${boardAuthorLabel(replyParent()!,tasks())}`
+              : `回复 #${post().replyTo}`}/>
           </If>
           <If when={post().supersedes!=null}>
-            <View class="px-2 rounded bg-muted/75">
-              <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
-                {'替代 #'+post().supersedes}
-              </Text>
-            </View>
+            <PostLink id={post().supersedes!} label={'替代 #'+post().supersedes}/>
           </If>
           <If when={supersededBy()!=null}>
-            <View class="px-2 rounded bg-muted">
-              <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={tabular}>
-                {'已被 #'+supersededBy()+' 替代'}
-              </Text>
-            </View>
+            <PostLink id={supersededBy()!} label={'已被 #'+supersededBy()+' 替代'}/>
           </If>
         </View>
       </If>
@@ -608,8 +752,16 @@ export function RepoInspectorBoard(p:{
 
   const renderListHeader=()=><View class={`${layoutSpace.cardGap} pb-3`} style={{minWidth:0}}>
     <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass} inBoard onQuotePost={quotePost}/>
+    {renderOverview()}
+    <If when={truncated() || historyBusy() || !!historyError()}>
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <Text class={captionClass}>{historyError() || (truncated()?'快照仅含部分帖子':'正在读取原帖')}</Text>
+        <Action variant="subtle" size="sm" compact touch={compact()} label="查看全部历史"
+          busy={historyBusy()} busyLabel="读取中" disabled={r.disconnected()} onPress={()=>void loadHistory()}/>
+      </View>
+    </If>
 
-    <If when={pinnedActive().length>0}>
+    <If when={pinnedActive().length>0 || missingPins().length>0}>
       <View testID="board-pinned-section" class="gap-2" style={{minWidth:0}}>
         <View class="flex-row items-center justify-between gap-2 px-1">
           <View class="flex-row items-center gap-2">
@@ -617,11 +769,14 @@ export function RepoInspectorBoard(p:{
             <Text class={`${typeClass.micro} font-semibold text-foreground`}>置顶活跃契约</Text>
           </View>
           <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
-            {pinnedActive().length+' 项'}
+            {pinnedActive().length+missingPins().length+' 项'}
           </Text>
         </View>
         <Each of={pinnedActive()} key={post=>post.id}>
           {post=>renderPostCard(post,true)}
+        </Each>
+        <Each of={missingPins()} key={id=>id}>
+          {id=><PostLink id={id()} label={'查看置顶原帖 #'+id()}/>}
         </Each>
       </View>
     </If>
@@ -631,7 +786,7 @@ export function RepoInspectorBoard(p:{
         <Each of={FILTER_OPTIONS} key={opt=>opt.value}>{opt=>{
           const active=()=>filter()===opt().value;
           const count=()=>filterCounts()[opt().value];
-          const isAlertWithItems=()=>opt().value==='alert' && count()>0 && !active();
+          const isAlertWithItems=()=>opt().value==='alert' && (blockerIds().size>0 || r.sessionAttention().watchdogPaused) && !active();
           const touch=mobileTouchSize();
           const pillMinH=touch?30:26;
           const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
@@ -702,10 +857,10 @@ export function RepoInspectorBoard(p:{
       : `rounded-[10px] bg-sidebar/45 border border-border/70 ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}
     style={!platform.desktop?mobileMinimalCardSurface({radius:20}):undefined}>
     <Text class="text-foreground" style={chatType.role}>
-      {posts().length===0?'暂无公告板消息':'当前筛选下暂无帖子'}
+      {posts().length===0 && !truncated()?'暂无公告板消息':'当前筛选下暂无帖子'}
     </Text>
     <Text class={captionClass}>
-      {posts().length===0
+      {truncated()?'可读取全部历史后再按类型筛选。':posts().length===0
         ? '协作期间，协调员与子任务会在此发布契约、视觉截图、阻塞告警与交接帖。你可以浏览进展、引用到对话或沉淀为仓库记忆。'
         : '可切换筛选条件查看其他类型的协作记录。'}
     </Text>

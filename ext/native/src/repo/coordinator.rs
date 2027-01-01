@@ -42,9 +42,10 @@ use crate::{
     state::NativeInterruptTarget,
 };
 use anyhow::{Context, Result, ensure};
-pub(crate) use escalation::{
-    BOARD_ESCALATION_COOLDOWN_MS, BOARD_ESCALATION_MAX_PER_REV, enqueue_board_escalation,
-};
+#[cfg(test)]
+use escalation::BOARD_ESCALATION_COOLDOWN_MS;
+pub(crate) use escalation::enqueue_board_escalation;
+pub(super) use escalation::next_board_escalation;
 use protocol::DecisionProtocol;
 pub(crate) use protocol::PROTOCOL_VERSION;
 pub(crate) use provider::is_context_overflow_error;
@@ -1638,6 +1639,13 @@ impl Analysis {
             db.execute("UPDATE sessions SET plan=NULL WHERE id=? AND (? OR json_type(plan,'$.discussion')='object')", params![s, d.discussion.is_some()])?;
         }
         match d.intent {
+            Intent::Noop => {
+                db.execute(
+                    "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL WHERE id=?",
+                    [s],
+                )?;
+                return Ok((stopped, pending, created_posts, None));
+            }
             Intent::Reply => {
                 created_posts = publish_decision_board_posts(db, s, None, &d.board_posts)?;
             }

@@ -7,7 +7,7 @@ use super::{
         ALL_MENTION_KEY, BOARD_POST_COLUMNS, BoardAuthorKind, BoardBreakerReason,
         BoardCircuitBreakerError, BoardCircuitLimits, BoardCursor, BoardEvent, BoardPost,
         BoardPostInput, BoardPostKind, BoardReadQuery, BoardReadResult, DEFAULT_READ_LIMIT,
-        MAX_POST_BODY_CHARS, MAX_READ_LIMIT, WorkerBoardContext, extract_depends_on,
+        MAX_POST_BODY_CHARS, MAX_READ_LIMIT, WorkerBoardContext, extract_depends_on, is_lead_key,
         load_task_meta, normalize_key, normalize_mentions, row_to_post,
     },
 };
@@ -83,11 +83,70 @@ pub(in crate::repo) fn validate_post_refs_in_db(
     }
     if let Some(supersedes) = supersedes {
         ensure!(supersedes > 0, "无效的 supersedes 帖子编号");
+        let worker_blocker: bool = db
+            .prepare_cached(
+                "SELECT kind = 'blocker' AND author_kind = 'worker'
+                 FROM board_posts WHERE id = ?1 AND requirement = ?2",
+            )?
+            .query_row(params![supersedes, requirement], |row| row.get(0))
+            .optional()?
+            .context("替代的目标帖子不存在或不属于当前会话")?;
         ensure!(
-            post_exists(db, requirement, supersedes)?,
-            "替代的目标帖子不存在或不属于当前会话"
+            !worker_blocker,
+            "仅原报告任务可通过 resolveBlocker 关闭 worker 阻塞"
         );
     }
+    Ok(())
+}
+
+pub(in crate::repo) const ACTIVE_WORKER_BLOCKER_SQL: &str = "
+    p.kind = 'blocker' AND p.author_kind = 'worker'
+    AND EXISTS(
+        SELECT 1 FROM tasks t
+        WHERE t.requirement = p.requirement AND t.id = p.author_task_id
+          AND t.enabled = 1 AND t.state != 'artifact_ready'
+    )
+    AND NOT EXISTS(
+        SELECT 1 FROM board_posts newer
+        WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+    )";
+
+pub(crate) fn active_worker_blockers(db: &Connection, requirement: &str) -> Result<Vec<BoardPost>> {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT {BOARD_POST_COLUMNS} FROM board_posts p
+         WHERE p.requirement = ?1 AND {ACTIVE_WORKER_BLOCKER_SQL}
+         ORDER BY p.id ASC"
+    ))?;
+    Ok(stmt
+        .query_map([requirement], row_to_post)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn validate_blocker_resolution(
+    db: &Connection,
+    input: &BoardPostInput,
+    task_id: Option<&str>,
+    id: i64,
+) -> Result<()> {
+    ensure!(id > 0, "无效的 resolveBlocker 帖子编号");
+    ensure!(
+        input.author_kind == BoardAuthorKind::Worker && input.kind == BoardPostKind::Status,
+        "resolveBlocker 仅适用于 worker 的 status 帖"
+    );
+    ensure!(
+        input.reply_to.is_none_or(|target| target == id)
+            && input.supersedes.is_none_or(|target| target == id),
+        "replyTo 和 supersedes 必须与 resolveBlocker 指向同一原帖"
+    );
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT 1 FROM board_posts p
+         WHERE p.requirement = ?1 AND p.id = ?2 AND p.author_task_id = ?3
+           AND {ACTIVE_WORKER_BLOCKER_SQL}"
+    ))?;
+    ensure!(
+        stmt.exists(params![input.requirement, id, task_id])?,
+        "resolveBlocker 只能关闭当前会话中本任务报告且仍有效的阻塞"
+    );
     Ok(())
 }
 
@@ -127,7 +186,7 @@ pub fn create_post(
     input: &BoardPostInput,
     limits: &BoardCircuitLimits,
 ) -> Result<BoardPost> {
-    create_post_with_attachments(db, input, &[], limits)
+    create_post_with_attachments(db, input, &[], None, limits)
 }
 
 /// Validates input and attachment snapshots, enforces post circuit breakers, inserts the post,
@@ -140,6 +199,7 @@ pub fn create_post_with_attachments(
     db: &Connection,
     input: &BoardPostInput,
     files: &[BoardAttachmentData],
+    resolve_blocker: Option<i64>,
     limits: &BoardCircuitLimits,
 ) -> Result<BoardPost> {
     if !files.is_empty() {
@@ -213,9 +273,15 @@ pub fn create_post_with_attachments(
 
     let body = validate_post_body(&input.body)?;
     let mentions = normalize_mentions(&input.mentions, Some(&author_key))?;
-    validate_post_refs_in_db(db, &input.requirement, input.reply_to, input.supersedes)?;
+    let (reply_to, supersedes) = if let Some(id) = resolve_blocker {
+        validate_blocker_resolution(db, input, author_task_id.as_deref(), id)?;
+        (Some(id), Some(id))
+    } else {
+        validate_post_refs_in_db(db, &input.requirement, input.reply_to, input.supersedes)?;
+        (input.reply_to, input.supersedes)
+    };
 
-    if input.author_kind == BoardAuthorKind::Worker {
+    if input.author_kind == BoardAuthorKind::Worker && resolve_blocker.is_none() {
         let task_id = author_task_id
             .as_deref()
             .expect("worker posts always carry author_task_id");
@@ -270,8 +336,8 @@ pub fn create_post_with_attachments(
             input.kind.as_str(),
             body,
             mentions_json,
-            input.reply_to,
-            input.supersedes,
+            reply_to,
+            supersedes,
             pinned_int,
             created_at,
         ],
@@ -295,8 +361,8 @@ pub fn create_post_with_attachments(
         kind: input.kind,
         body: body.to_owned(),
         mentions,
-        reply_to: input.reply_to,
-        supersedes: input.supersedes,
+        reply_to,
+        supersedes,
         pinned: input.pinned,
         created_at,
         attachments: saved_attachments,
@@ -562,6 +628,29 @@ pub fn active_contracts(db: &Connection, requirement: &str) -> Result<Vec<BoardP
     Ok(rows)
 }
 
+pub(in crate::repo) fn recent_coordinator_posts(
+    db: &Connection,
+    requirement: &str,
+    exclude_post_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<BoardPost>> {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT {BOARD_POST_COLUMNS} FROM board_posts p
+         WHERE p.requirement = ?1 AND p.id IS NOT ?2
+           AND p.kind NOT IN ('contract', 'blocker')
+           AND NOT EXISTS(
+               SELECT 1 FROM board_posts newer
+               WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+           )
+         ORDER BY p.id DESC LIMIT ?3"
+    ))?;
+    let mut posts = stmt
+        .query_map(params![requirement, exclude_post_id, limit], row_to_post)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    posts.reverse();
+    Ok(posts)
+}
+
 fn active_pinned_posts(db: &Connection, requirement: &str) -> Result<Vec<BoardPost>> {
     let mut stmt = db.prepare_cached(&format!(
         "SELECT {BOARD_POST_COLUMNS}
@@ -628,15 +717,168 @@ fn active_upstream_handoffs(
     Ok(rows)
 }
 
-// Shared with sleep checks. ?3 is the task ID, ?4 its key and ?5 the broadcast key.
-pub(super) const LIVE_MENTION_SQL: &str = "(
-    EXISTS(SELECT 1 FROM json_each(p.mentions) m WHERE m.value IN (?4,?5))
-    OR (json_array_length(p.mentions)=0 AND p.reply_to IS NULL
-        AND (p.pinned=1 OR p.kind IN ('contract','decision')))
-    OR EXISTS(SELECT 1 FROM board_posts parent
-              WHERE parent.id=p.reply_to AND parent.requirement=p.requirement
-                AND (parent.author_task_id=?3 OR parent.author_key=?4))
-)";
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkerRoute {
+    Ignore,
+    Notify,
+    Resume,
+}
+
+pub(super) struct PostRouting {
+    post: BoardPost,
+    parent_task: Option<String>,
+    parent_key: Option<String>,
+    active_parent_kind: Option<String>,
+    active_handoff: bool,
+}
+
+impl PostRouting {
+    fn select() -> String {
+        format!(
+            "SELECT {BOARD_POST_COLUMNS}, parent.author_task_id AS parent_task,
+                    parent.author_key AS parent_key,
+                    CASE WHEN parent.id IS NOT NULL AND NOT EXISTS(
+                        SELECT 1 FROM board_posts replacement
+                        WHERE replacement.requirement=p.requirement AND replacement.supersedes=parent.id
+                    ) THEN parent.kind END AS active_parent_kind,
+                    (author.enabled IS 1) AS active_handoff
+             FROM board_posts p
+             LEFT JOIN board_posts parent ON parent.id=p.reply_to AND parent.requirement=p.requirement
+             LEFT JOIN tasks author ON p.kind='handoff' AND author.id=p.author_task_id
+                                   AND author.requirement=p.requirement
+             WHERE p.requirement=?1 AND NOT EXISTS(
+                 SELECT 1 FROM board_posts newer
+                 WHERE newer.requirement=p.requirement AND newer.supersedes=p.id
+             )"
+        )
+    }
+
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            post: row_to_post(row)?,
+            parent_task: row.get("parent_task")?,
+            parent_key: row.get("parent_key")?,
+            active_parent_kind: row.get("active_parent_kind")?,
+            active_handoff: row.get("active_handoff")?,
+        })
+    }
+
+    pub(super) fn load(db: &Connection, post: &BoardPost) -> Result<Option<Self>> {
+        Ok(db
+            .prepare_cached(&format!("{} AND p.id=?2", Self::select()))?
+            .query_row(params![post.requirement, post.id], Self::from_row)
+            .optional()?)
+    }
+
+    pub(super) fn worker_route(
+        &self,
+        task_id: &str,
+        key: &str,
+        depends_on: &[String],
+        wait_for: &[String],
+    ) -> WorkerRoute {
+        let post = &self.post;
+        if post.author_task_id.as_deref() == Some(task_id) || post.author_key == key {
+            return WorkerRoute::Ignore;
+        }
+        let direct = post.mentions.iter().any(|m| m == key);
+        let broadcast = post.mentions.iter().any(|m| m == ALL_MENTION_KEY);
+        let reply = self.parent_task.as_deref() == Some(task_id)
+            || (self.parent_task.is_none() && self.parent_key.as_deref() == Some(key));
+        let open = post.mentions.is_empty() && post.reply_to.is_none();
+        let awaited = wait_for.iter().any(|w| {
+            *w == post.author_key
+                || (post.author_kind == BoardAuthorKind::Coordinator && is_lead_key(w))
+        }) && (open || direct || reply);
+        let resume = match post.kind {
+            BoardPostKind::Question | BoardPostKind::Request => direct,
+            BoardPostKind::Answer => match self.active_parent_kind.as_deref() {
+                Some("question") => reply,
+                Some("request" | "blocker") => reply && awaited,
+                _ => post.reply_to.is_none() && awaited,
+            },
+            BoardPostKind::Contract | BoardPostKind::Decision => {
+                direct || broadcast || open || reply
+            }
+            BoardPostKind::Handoff => {
+                self.active_handoff && (depends_on.contains(&post.author_key) || awaited)
+            }
+            BoardPostKind::Blocker | BoardPostKind::Status | BoardPostKind::Notice => false,
+        };
+        if resume {
+            WorkerRoute::Resume
+        } else if direct || broadcast || reply || (open && post.pinned) {
+            WorkerRoute::Notify
+        } else {
+            WorkerRoute::Ignore
+        }
+    }
+}
+
+pub(super) enum WorkerFeed<'a> {
+    Live,
+    Pending,
+    Sleep {
+        wait_for: &'a [String],
+        delivered: i64,
+    },
+}
+
+pub(super) fn worker_posts_after(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+    task_key: &str,
+    depends_on: &[String],
+    after_post_id: i64,
+    feed: WorkerFeed<'_>,
+) -> Result<Vec<BoardPost>> {
+    let (wait_for, delivered) = match feed {
+        WorkerFeed::Sleep {
+            wait_for,
+            delivered,
+        } => (wait_for, delivered),
+        _ => (&[][..], 0),
+    };
+    let mut stmt = db.prepare_cached(&format!(
+        "{} AND p.id > ?2
+            AND (?3 OR p.id > coalesce((SELECT max(last_read_post_id,last_delivered_post_id)
+                       FROM board_cursors WHERE requirement=?1 AND task_id=?4),0))
+            AND p.author_key != ?5
+            ORDER BY p.id ASC",
+        PostRouting::select()
+    ))?;
+    let rows = stmt.query_map(
+        params![
+            requirement,
+            after_post_id,
+            matches!(feed, WorkerFeed::Sleep { .. }),
+            task_id,
+            task_key
+        ],
+        PostRouting::from_row,
+    )?;
+    let mut posts = Vec::new();
+    for row in rows {
+        let routing = row?;
+        // A wait can match an unaddressed post outside the acknowledged live stream.
+        if routing.post.id <= delivered
+            && routing.worker_route(task_id, task_key, depends_on, &[]) != WorkerRoute::Ignore
+        {
+            continue;
+        }
+        let route = routing.worker_route(task_id, task_key, depends_on, wait_for);
+        if route == WorkerRoute::Resume
+            || (matches!(feed, WorkerFeed::Live) && route == WorkerRoute::Notify)
+        {
+            posts.push(routing.post);
+            if matches!(feed, WorkerFeed::Pending) {
+                break;
+            }
+        }
+    }
+    Ok(posts)
+}
 
 pub(crate) fn live_mentions_after(
     db: &Connection,
@@ -645,35 +887,16 @@ pub(crate) fn live_mentions_after(
     task_key: &str,
     after_post_id: i64,
 ) -> Result<Vec<BoardPost>> {
-    let mut stmt = db.prepare_cached(&format!(
-        "SELECT {BOARD_POST_COLUMNS}
-         FROM board_posts p
-         WHERE p.requirement = ?1
-           AND p.id > ?2
-           AND p.id > coalesce((SELECT max(last_read_post_id,last_delivered_post_id) FROM board_cursors
-                                WHERE requirement=?1 AND task_id=?3),0)
-           AND (p.author_task_id IS NULL OR p.author_task_id != ?3)
-           AND p.author_key != ?4
-           AND NOT EXISTS(
-               SELECT 1 FROM board_posts newer
-               WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
-           )
-           AND {LIVE_MENTION_SQL}
-         ORDER BY p.id ASC"
-    ))?;
-    let rows = stmt
-        .query_map(
-            params![
-                requirement,
-                after_post_id,
-                task_id,
-                task_key,
-                ALL_MENTION_KEY
-            ],
-            row_to_post,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    let (_, _, _, definition) = load_task_meta(db, requirement, task_id)?;
+    worker_posts_after(
+        db,
+        requirement,
+        task_id,
+        task_key,
+        &extract_depends_on(&definition),
+        after_post_id,
+        WorkerFeed::Live,
+    )
 }
 
 impl BoardCursor {
@@ -707,12 +930,24 @@ pub(crate) fn delivery_batch(posts: &mut Vec<BoardPost>, upper_post_ids: &HashSe
     );
 }
 
-pub(crate) fn pending_important(db: &Connection, requirement: &str, task_id: &str) -> Result<bool> {
-    let (key, _, _, _) = load_task_meta(db, requirement, task_id)?;
+pub(crate) fn pending_important(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+) -> Result<Option<i64>> {
+    let (key, _, _, definition) = load_task_meta(db, requirement, task_id)?;
     let key = normalize_key(&key)?.context("任务标识无效")?;
-    Ok(live_mentions_after(db, requirement, task_id, &key, 0)?
-        .iter()
-        .any(|p| p.pinned || !matches!(p.kind, BoardPostKind::Notice | BoardPostKind::Status)))
+    Ok(worker_posts_after(
+        db,
+        requirement,
+        task_id,
+        &key,
+        &extract_depends_on(&definition),
+        0,
+        WorkerFeed::Pending,
+    )?
+    .first()
+    .map(|post| post.id))
 }
 
 /// Assembles active contracts, pinned posts, upstream dependency handoffs, and unread mentions for a task.
@@ -734,7 +969,15 @@ pub fn worker_board_context(
     let contracts = active_contracts(db, requirement)?;
     let pinned = active_pinned_posts(db, requirement)?;
     let handoffs = active_upstream_handoffs(db, requirement, &depends_on)?;
-    let unread = live_mentions_after(db, requirement, task_id, &task_key, last_read)?;
+    let unread = worker_posts_after(
+        db,
+        requirement,
+        task_id,
+        &task_key,
+        &depends_on,
+        last_read,
+        WorkerFeed::Live,
+    )?;
 
     Ok(WorkerBoardContext {
         requirement: requirement.to_owned(),
@@ -772,24 +1015,6 @@ pub(crate) fn mark_live_mentions_delivered(
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(requirement, task_id) DO UPDATE SET
              last_delivered_post_id = max(board_cursors.last_delivered_post_id, excluded.last_delivered_post_id),
-             sleep_after_post_id = CASE
-                 WHEN board_cursors.sleep_after_post_id IS NOT NULL
-                      AND board_cursors.sleep_after_post_id < excluded.last_delivered_post_id
-                 THEN NULL
-                 ELSE board_cursors.sleep_after_post_id
-             END,
-             sleep_reason = CASE
-                 WHEN board_cursors.sleep_after_post_id IS NOT NULL
-                      AND board_cursors.sleep_after_post_id < excluded.last_delivered_post_id
-                 THEN NULL
-                 ELSE board_cursors.sleep_reason
-             END,
-             sleep_wait_for = CASE
-                 WHEN board_cursors.sleep_after_post_id IS NOT NULL
-                      AND board_cursors.sleep_after_post_id < excluded.last_delivered_post_id
-                 THEN '[]'
-                 ELSE board_cursors.sleep_wait_for
-             END,
              updated_at = excluded.updated_at
          WHERE board_cursors.last_delivered_post_id < excluded.last_delivered_post_id",
         params![requirement, task_id, post_id, updated_at],
@@ -891,7 +1116,7 @@ pub fn publish_post(
     input: &BoardPostInput,
     limits: &BoardCircuitLimits,
 ) -> Result<BoardPost> {
-    publish_post_with_attachments(st, root, input, &[], limits)
+    publish_post_with_attachments(st, root, input, &[], None, limits)
 }
 
 /// Writes a board post with attachments inside a `State` transaction and dispatches [`BoardEvent`] after commit.
@@ -903,10 +1128,11 @@ pub fn publish_post_with_attachments(
     root: &str,
     input: &BoardPostInput,
     files: &[BoardAttachmentData],
+    resolve_blocker: Option<i64>,
     limits: &BoardCircuitLimits,
 ) -> Result<BoardPost> {
     match st.write(root, |db| {
-        create_post_with_attachments(db, input, files, limits)
+        create_post_with_attachments(db, input, files, resolve_blocker, limits)
     }) {
         Ok(post) => {
             st.emit_board_event(BoardEvent::PostCreated {

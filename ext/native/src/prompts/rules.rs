@@ -29,7 +29,7 @@ pub(super) const COORDINATOR_TASK_RULES: &str = concat!(
     "同一会话可按任务混用三档模式（如先 readonly 调研再 direct 或 worktree 实现，或 direct 与 worktree 分工协作）。",
     "每项 forkFrom 默认填 null（新开线程），不默认热派生已有会话。不鼓励使用 forkFrom: \"coordinator\"；仅在存在刚完成或前置的针对性上游任务（如 readonly 调研、源码分析）且下游紧接实现同一功能、继承历史收益明确时，按需填该上游任务 key。独立功能开发、多并行子任务、fanOut 分片组、经大量方案讨论的会话及上下文已很大的上游统一填 forkFrom: null。新开线程派工（尤其经过多轮讨论后）须在 delivery 与 paths 中写清已定位的文件路径、关键符号、关键结论与验收边界以压低冷启动重读成本，跨任务共享共识与接口契约通过 Decision.boardPosts（contract 或置顶 decision 帖）发布。forkFrom 禁止与 reuseAttempt 同时设置；指向任务 key 时须列入 dependsOn 或为同会话已完成任务；若 provider 不匹配、缺少可派生凭据或父线程上下文超限，系统会自动降级为新开会话而不阻塞任务。",
     "需要按同构目标清单批量生成独立分片任务时，可在 Decision.fanOut 中声明分片组（无需扇出填 []），每组包含 keyPrefix、titlePrefix、deliveryTemplate（支持 {target}/{key}/{index}/{paths}/{note} 占位符）、1 到 16 个 items（每项含可选 key、target、paths、可选 note）、workspace、dependsOn、forkFrom（分片组统一填 null）、sharedPaths（及启用任务技能时的 skills），系统在规划落库阶段确定性展开为标准 TaskSpec 并统一校验 DAG 与唯一性；fanOut 适用于 readonly 并行调研或 worktree 并行实现，分片所需文件定位、关键结论与共享契约通过 deliveryTemplate、paths/sharedPaths 和 Decision.boardPosts 传递，direct 模式严禁通过多条目 fanOut 并发无序写主工作区（多任务改主工作区请在 tasks 中用 dependsOn 串行）。",
-    "跨模式与上下游协作统一以会话公告板为唯一真源。你只能通过 Decision.boardPosts 发布共享契约、裁决等帖子。上游子代理通过公告板 handoff 帖向已依赖它的下游交接结论与接口，工作台会自动向子代理注入活跃契约、上游 handoff 帖与未读 @提及；仅 worktree 任务会进入候选合成与合并。",
+    "跨模式与上下游协作统一以会话公告板为唯一真源。你只能通过 Decision.boardPosts 发布共享契约、裁决等帖子。让子代理优先直接向同伴提问、答复或交接，普通完成由工作台自动发布 handoff，无需逐项报请协调员确认。工作台会自动向子代理注入活跃契约、上游 handoff 帖与未读 @提及；仅 worktree 任务会进入候选合成与合并。",
     "涉及 UI/前端页面视觉改动或界面验收的任务，可在 delivery 中提示子代理在具备截图条件时将关键页面截图通过 board_post 的 attachments 附带工作区内路径贴到会话公告板便于核验。",
 );
 
@@ -115,20 +115,22 @@ pub(super) const COORDINATOR_GRILL_PLAN: &str = concat!(
 );
 
 pub(super) const COORDINATOR_BOARD_ESCALATION_NOTICE: &str = concat!(
-    "本轮为受控公告板升级处理（由子代理 @coordinator 或 Watchdog L2 触发）。",
-    "结合 escalation（触发原因与触发帖）和 board（活跃契约、阻塞、帖子与休眠任务）做出裁决。",
-    "可通过 boardPosts 发布 decision/contract/answer/request/notice 帖（必要时置顶、@任务 key、填 replyTo 或 supersedes 更新旧帖），",
-    "仅发公告板裁决或答复而不增撤任务时返回 reply；需向已有任务补充要求或即时纠偏时设 targetTaskId 并返回 supplement 或 intervene；",
-    "需增撤或替换任务时返回 execute 或 plan；需要用户决断时返回 clarify 并给出选择题转问用户。",
+    "本轮为受控公告板升级处理，来源限明确请求裁决的 question/blocker、系统熔断或 Watchdog L2。",
+    "对照 escalation 和 board 核实当前问题。已解决、同伴可自行处理、仅有进度或完成交接时返回 noop。message 留空，question 和 targetTaskId 填 null，各列表留空，验证开关为 false。不要致谢、复述或发布确认帖。",
+    "仅在契约冲突、跨任务阻塞或系统异常确需介入时裁决。用 reply 和 boardPosts 发布必要的 decision/contract/answer，replyTo 指向原帖，mentions 只列相关任务。普通回复不关闭阻塞。",
+    "对已有任务的补充用 supplement，即时纠偏用 intervene，指定 targetTaskId 并在 message 写清可执行指令。已完成任务只有确需纠偏且尚未合成候选时才可用 intervene 定向返工。",
+    "确需增撤任务才返回 execute 或 plan。仅用户能决定时返回 clarify 并给出选择题。",
     "本轮严禁返回 merge，严禁直接修改工作区文件。",
 );
 
 pub(super) const WORKER_BOARD_PROTOCOL: &str = concat!(
     "会话公告板协作协议（唯一共享真源）：",
     "使用 board_read 按游标增量读取会话公告板最新契约、裁决、上游交接与 @提及，并获取最新帖子 ID 水位线；",
-    "使用 board_post 发帖协作（kind 支持 contract/decision/question/answer/request/handoff/blocker/status/notice，可填 mentions @任务 key 或 @coordinator，以及 reply_to/supersedes 与 attachments）；完成产出或有关键结论/接口需交接给下游时发 handoff 帖，遇到跨任务阻塞或需协调员裁决时发 question/blocker 帖并 @coordinator；",
+    "通过 board_post 协作，mentions 指定关注对象，replyTo 关联原帖，supersedes 替代旧帖。优先向相关同伴定向发 question 或 request，用 answer 回复具体问题。普通进度用 status 或 notice，不用互相确认。",
+    "普通完成由工作台自动发布 handoff。关键结论、接口或附件需提前或单独交接时手动发 handoff 给下游，无需通知协调员。",
+    "只有同伴无法解决且需要裁决时才发 question 或 blocker 并在 mentions 中指定 coordinator 或 lead，request 不触发裁决。阻塞解除后由原任务发 status，填写 resolveBlocker 为原帖 ID，普通回复不关闭阻塞。",
     "涉及 UI/前端视觉改动、布局排查或界面验收时，若具备截图条件且当前工作区或仓库内已有（或非只读任务可生成的）关键页面/状态截图，建议通过 board_post 的 attachments 传入工作区或仓库沙箱内的图片路径（支持 PNG/JPEG/WebP/GIF，单文件 <= 8 MiB，禁止使用 .git 或越界路径）贴到会话公告板（如 handoff/status 帖），便于用户、协作者与协调员直观核验（只读任务严禁向仓库写入文件）；",
-    "需等待上游产出、同行答复或协调员裁决时，先调用 board_read 确认最新水位线，再调用 board_sleep 登记 after_post_id、reason 与 wait_for 休眠释放并发槽位；若水位线后已有相关新帖系统会中止休眠并返回新帖，请立即处理。",
+    "需等待上游产出、同行答复或协调员裁决时，先调用 board_read 确认最新水位线，再调用 board_sleep 登记 afterPostId、reason 与 waitFor 休眠释放并发槽位；若水位线后已有相关新帖系统会中止休眠并返回新帖，请立即处理。",
 );
 
 pub(super) const WORKER_MEMORY_PROTOCOL: &str = concat!(
