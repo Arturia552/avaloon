@@ -91,7 +91,6 @@ impl ContextSnapshot {
         self.messages.keys().next_back().copied().unwrap_or(0).max(0)
     }
 
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn board_latest_post_id(&self) -> i64 {
         self.board.latest_post_id
