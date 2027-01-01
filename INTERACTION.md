@@ -111,6 +111,12 @@
 
 ### 首次加载、刷新与重试
 
+按 [Apple 加载指南](https://developer.apple.com/design/human-interface-guidelines/loading) 尽早显示可用内容。占位和按钮尺寸见[加载状态与视觉稳定性](DESIGN.md#加载状态与视觉稳定性)。
+
+- **首次加载** 只在缺少数据的区域显示占位或进度。请求成功后原位替换，确认结果为空才显示空状态。失败时撤下加载提示，说明原因并提供恢复入口。
+- **原位刷新** 同一对象已有可用内容时保留显示，只更新变化的部分。保持当前滚动位置，不因刷新关闭再打开弹窗。刷新失败时保留仍有效的内容，就近提示重试。
+- **短请求** 立即给出按下反馈并防止重复提交。按钮已有忙态反馈时，不再叠加加载提示。为避免闪烁，可延后显示独立的加载指示器，但不延迟显示结果。显示指示器前确认仍在等待同一请求，已完成、已取消或已切换对象就跳过。
+
 [RepositoryWorkbench.tsx](desktop/RepositoryWorkbench.tsx) 无选中仓库时显示欢迎页，已选但没有仓库数据时进入 [RepositoryLoadState.tsx](desktop/components/RepositoryLoadState.tsx)。已有数据时保留内容，用 `TopProgressBar` 提示刷新。
 
 `resolveRepositoryLoadPhase` 按下表从上到下匹配，状态可能跳过中间项。
