@@ -18,8 +18,8 @@ use crate::{
     },
     prompts::{
         HISTORY_MESSAGE_MAX_CHARS, HISTORY_MESSAGES_TOTAL_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS,
-        RequestBudget, format_canvas_index_line, format_memory_item_line, request_tokens,
-        truncate_chars_counted, truncate_history_messages,
+        NATIVE_READONLY_SYSTEM_PROMPT, RequestBudget, format_canvas_index_line,
+        format_memory_item_line, request_tokens, truncate_chars_counted, truncate_history_messages,
     },
     repo::AnalysisKind,
     state::{NativeInterruptTarget, one, rows},
@@ -54,13 +54,6 @@ const NATIVE_COMPACT_WORKSPACE_ANCHOR_MAX_CHARS: usize = 500;
 const NATIVE_CANVAS_INDEX_MAX_ITEMS: usize = 16;
 const NATIVE_TITLE_MAX_CHARS: usize = 80;
 const NATIVE_RECALL_HINT: &str = "提示：以上为结构化交接胶囊；如需查看胶囊水印前或被截断的历史对话、公告板帖子、验证/时间线日志或仓库记忆原文，可调用 context_search 检索并用 context_read 分页读取。";
-const NATIVE_READONLY_SYSTEM_PROMPT: &str = "\
-当前处于自动对话通道，请直接用自然语言清晰作答。\n\
-严格约束：严禁修改工作区任何文件，严禁执行写入、暂存、提交、切换分支或更改环境状态的命令；仅可只读查阅仓库、记忆与历史上下文，或通过已常驻的画布工具（canvas_list / canvas_read / canvas_patch / canvas_upsert）读写会话画布（markdown/code/svg/chart/mermaid/html/react/vue）。\n\
-建画布门槛：独立交互原型、数据图表、长篇需迭代文档、复杂 SVG/Mermaid 或独立长代码模板使用画布；<=10 行短示例、普通问答解释、一次性排查命令以及直接修改仓库落盘的代码不用画布。\n\
-操作规范：大画布优先用 canvas_read 传 startLine/endLine 按行切片；局部修改已有画布优先用 canvas_patch（强制传 expectedVersion），仅新建或整体重写时用 canvas_upsert（按稳定 slug，单版本上限 512 KiB，二者共享每轮最多写入 6 次配额）；格式规范与沙箱硬边界以 canvas_upsert 参数说明为准。\n\
-写入画布后，回复正文仅做简要说明或变更摘要并引导查看画布，除非用户明确要求，不要在正文重复贴完整源码。\n\
-若用户诉求实际需要修改代码、修 Bug、规划或执行开发任务，请先给出分析思路并提示用户明确下达修改/执行指令（下一轮将自动切入任务编排）。";
 
 fn is_image_attachment(attachment: &Value) -> bool {
     attachment["mime"]
@@ -317,7 +310,11 @@ fn format_native_canvas_supplement(
         out.push_str(&format_canvas_index_line(item));
     }
     if !removed_ids.is_empty() {
-        let _ = write!(out, "\n已归档或删除画布 ID：{}", removed_ids.join(", "));
+        let _ = write!(
+            out,
+            "\n移出当前索引的画布 ID（可能因索引截断，必要时用 canvas_list 核实）：{}",
+            removed_ids.join(", ")
+        );
     }
     Some(out)
 }

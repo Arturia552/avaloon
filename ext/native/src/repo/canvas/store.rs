@@ -666,6 +666,28 @@ fn persist_existing_canvas_version(
     Ok((detail, true))
 }
 
+fn check_canvas_version(
+    existing: &CanvasSummary,
+    expected: Option<i64>,
+    author_kind: CanvasAuthorKind,
+) -> Result<()> {
+    let reason = match expected {
+        Some(version) if version != existing.current_version => format!("期望 v{version}"),
+        None if author_kind != CanvasAuthorKind::User => "缺少 expectedVersion".to_owned(),
+        _ => return Ok(()),
+    };
+    let retry = if author_kind == CanvasAuthorKind::User {
+        ""
+    } else {
+        "。请用 canvas_read 重新读取最新内容并合并修改，将 currentVersion 作为 expectedVersion 重试"
+    };
+    bail!(
+        "ERR_CANVAS_VERSION_CONFLICT: 画布 `{}` 版本冲突，{reason}，当前为 v{}{retry}",
+        existing.slug,
+        existing.current_version
+    )
+}
+
 /// Creates or updates a session canvas by `slug` with SVG sanitization, SHA-256 deduplication,
 /// optimistic version locking, history compression, and version/count limits.
 pub(crate) fn upsert_canvas(
@@ -689,14 +711,7 @@ pub(crate) fn upsert_canvas(
     let validated_msg = validate_source_message(db, requirement, input.source_message_id)?;
 
     if let Some(existing) = load_summary_by_slug(db, root, requirement, &slug)? {
-        if let Some(expected) = input.expected_version
-            && expected != existing.current_version
-        {
-            bail!(
-                "ERR_CANVAS_VERSION_CONFLICT: 画布 `{slug}` 版本冲突，期望 v{expected}，当前为 v{}",
-                existing.current_version
-            );
-        }
+        check_canvas_version(&existing, input.expected_version, input.author_kind)?;
         let (detail, _) = persist_existing_canvas_version(
             db,
             &ExistingCanvasVersionWrite {
@@ -798,14 +813,7 @@ pub(crate) fn patch_canvas(
         None => load_summary_by_slug(db, root, requirement, needle)?
             .context("目标画布不存在或不属于当前会话")?,
     };
-    if input.expected_version != existing.current_version {
-        bail!(
-            "ERR_CANVAS_VERSION_CONFLICT: 画布 `{}` 版本冲突，期望 v{}，当前为 v{}",
-            existing.slug,
-            input.expected_version,
-            existing.current_version
-        );
-    }
+    check_canvas_version(&existing, Some(input.expected_version), input.author_kind)?;
 
     let title = match input.title.as_deref() {
         Some(raw) => normalize_title(raw)?,

@@ -45,14 +45,34 @@ pub(super) const COORDINATOR_RECALL_RULES: &str = concat!(
     "如需核对被截断内容或水印前的完整历史消息、公告板帖子、验证/时间线日志、当前会话胶囊或仓库记忆原文，请调用回环 MCP 的 context_search（支持 FTS5 trigram 与短词检索）定位条目，再调用 context_read 按字符偏移分页读取无损原文。",
 );
 
+macro_rules! canvas_rules {
+    ($period:literal) => {
+        concat!(
+            "画布以用户意图为先，适合交互原型、图表、markdown 长文、复杂 svg/mermaid 和独立 code 模板。",
+            "问答、临时命令、仓库改动和短示例通常不用，10 行仅供参考。\n",
+            "迭代复用原画布，必要时用 canvas_list 定位。新建用稳定 slug 调用 canvas_upsert，省略 expectedVersion。",
+            "更新前用 canvas_read 读取当前内容和版本，大画布按 startLine/endLine 切片。",
+            "局部修改用 canvas_patch，整体重写用原 slug 调用 canvas_upsert，均须传 expectedVersion。",
+            "遇 ERR_CANVAS_VERSION_CONFLICT 重读并合并后按新版本重试，禁止无版本覆盖。",
+            "单版限 512 KiB，两者合计", $period, "最多写入 6 次。\n",
+            "html 离线内联 CSS/JS，禁联网和 iframe。react 单文件须 export default，vue 用 Vue 3 SFC，均禁本地和动态导入。",
+            "chart 用含 chartType 和非空 data 数组的专用 JSON。svg 禁脚本、事件及外链。\n",
+            "仅 html/react/vue 支持 window.avaloon。sendPrompt/emitAction 限用户手势且有冷却，getState/setState 跨版本状态限 64 KiB，canvas_read 只读 uiState。\n",
+            "写入后简述并引导查看画布，除非用户要求，不重复全文。",
+        )
+    };
+}
+
+pub(crate) const NATIVE_READONLY_SYSTEM_PROMPT: &str = concat!(
+    "用自然语言作答。严禁修改工作区任何文件或执行写入、暂存、提交、切换分支或更改环境状态的命令。",
+    "仅可只读查阅仓库、记忆和历史，或用常驻画布工具读写会话画布。\n",
+    canvas_rules!("每轮"),
+    "\n需改仓库代码或规划、执行开发任务时，先分析并请用户明确指令，下一轮自动切入任务编排。",
+);
+
 pub(super) const COORDINATOR_CANVAS_RULES: &str = concat!(
-    "上下文中的 canvases 为当前会话活跃画布的轻量索引（最多 16 条，原生对话与编排模式共享，不含正文）。",
-    "支持 markdown、code、svg、chart、mermaid、html、react、vue 八类画布（画布工具按需加载，仅确有需要时调用，格式规范与沙箱硬边界见 canvas_upsert 参数说明）。",
-    "建画布门槛：独立交互原型、数据图表、长篇需迭代文档、复杂 SVG/Mermaid 或独立长代码模板使用画布；<=10 行短示例、普通问答解释、一次性排查命令以及直接修改仓库落盘的代码不用画布。",
-    "可按需调用 canvas_list 查看目录、canvas_read 读取内容和版本（大画布优先传 startLine/endLine 按行切片）；",
-    "局部修改已有画布优先调用 canvas_patch（强制传 expectedVersion），仅新建或整体重写时直接调用 canvas_upsert 按稳定 slug 创建或更新画布（单版本上限 512 KiB，二者共享每轮最多写入 6 次配额）。",
-    "新建交互画布（html/react/vue）可自动切入画布主视图直面呈现，沙箱内可通过 window.avaloon（sendPrompt/emitAction 仅限用户手势触发并受冷却保护、fillDraft、getState/setState 64 KiB 跨版本轻状态、getContext/toast/copyText）与当前会话双向交互，Agent 可经 canvas_read 只读获取 uiState。",
-    "写入画布后，回复正文仅做简要说明并引导查看画布，除非用户明确要求，不要在正文重复贴完整源码。",
+    "画布工具按需加载。canvases 是原生对话与编排共享的活跃画布索引（最多 16 条，不含正文）。",
+    canvas_rules!("每轮"),
 );
 
 pub(super) const COORDINATOR_HISTORY_RULES: &str = concat!(
@@ -141,13 +161,8 @@ pub(super) const WORKER_MEMORY_PROTOCOL: &str = concat!(
 );
 
 pub(super) const WORKER_CANVAS_PROTOCOL: &str = concat!(
-    "会话画布共享协议（原生对话与编排模式共用；画布工具按需加载，仅确有需要时调用，格式规范与沙箱硬边界见 canvas_upsert 参数说明）：",
-    "建画布门槛：独立交互原型（html/react/vue）、数据图表（chart）、长篇需迭代文档（markdown）、复杂 SVG/Mermaid 或独立长代码/配置模板（code）可用画布；<=10 行短示例、普通问答解释、一次性排查命令以及直接修改仓库落盘的代码不用画布。",
-    "可按需调用 canvas_list 查看目录、canvas_read 读取内容和版本（大画布优先传 startLine/endLine 按行切片，或用 offsetChars 分页）；",
-    "局部修改已有画布优先调用 canvas_patch（强制传 expectedVersion，支持 oldText 精确替换或 startLine/endLine 行区间编辑），仅新建或整体重写时调用 canvas_upsert 按稳定 slug 写入新版本（单版本上限 512 KiB，二者共享单 attempt 最多写入 6 次配额）。",
-    "交互画布（html/react/vue）可直面切入画布主视图呈现，支持通过 window.avaloon（sendPrompt/emitAction 仅限用户手势触发并受冷却保护、fillDraft、getState/setState 64 KiB 跨版本轻状态、getContext/toast/copyText）与会话双向交互，并可经 canvas_read 只读查看已持久化的 uiState。",
-    "写入画布后，回复正文仅做简要说明并引导查看画布，除非用户明确要求，不要在正文重复贴完整源码。",
-    "提示词仅注入轻量活跃画布索引（最多 16 条，不含正文），更新前请按需读取确认版本。",
+    "原生对话与编排共享会话画布，画布工具按需加载。",
+    canvas_rules!("单 attempt "),
 );
 
 pub(super) const WORKER_FORK_FANOUT_PROTOCOL: &str = concat!(
@@ -257,7 +272,7 @@ pub(super) const COORDINATOR_INCREMENTAL_NOTICE: &str = concat!(
     "消息、验证事件和任务按 id 更新，removedTaskIds 表示已撤销或删除的任务。",
     "board 按帖子 id 增量更新，supersededPostIds 表示已失效或被替代的旧帖，wokenTaskIds 表示已结束休眠的任务。",
     "repoMemory 按记忆 id 增量更新，removedIds 表示已失效、归档或移除的仓库记忆。",
-    "canvases 按 id 增量更新，removedCanvasIds 表示已归档或移除的画布。",
+    "canvases 按 id 增量更新，removedCanvasIds 仅表示移出当前索引，可能因索引截断，必要时用 canvas_list 核实。",
     "workspaceSnapshot 变更时整体替换（未变更则省略，null 表示清空）。",
     "sessionCapsule 变更时整体替换（null 表示清空），observations 按 id 增量更新，removedObservationIds 表示已被胶囊吸收或移除的观察条目。",
     "targetTask 变更只切换本轮目标，最新消息为本轮需求。"

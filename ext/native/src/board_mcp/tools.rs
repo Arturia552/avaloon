@@ -624,7 +624,12 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         tools.push(json!({
             "name": "canvas_upsert",
             "description": format!(
-                "Create or update a session canvas by slug (markdown, code, svg, chart, mermaid, html, react, or vue). Enforces {} KiB max content, optimistic expectedVersion lock, chart JSON validation, SVG sanitization, OXC compile/import validation for react/vue, and max {} writes per attempt/turn.",
+                "Create a session canvas with a stable slug and omit expectedVersion. For updates, call canvas_read first and pass currentVersion as expectedVersion. Reuse the slug for full rewrites. Use canvas_patch for local edits. On ERR_CANVAS_VERSION_CONFLICT, reread and merge before retrying. \
+Send raw content ({} KiB max, {} writes per attempt/turn shared with canvas_patch). \
+Use GFM for markdown, source for code or mermaid, and static svg (scripts, events, foreignObject, SMIL and external assets stripped). \
+chart requires custom JSON like {{\"chartType\":\"bar\",\"data\":[{{\"x\":\"A\",\"y\":1}}]}}. Use nonempty data with x/y for bar/line/area, label/value for pie, source/target/value for acyclic sankey, id/parent/value for treemap. \
+html runs offline with inline CSS/JS only (no CDN, fetch or frames). react requires single-file TSX/JSX with export default. Use a Vue 3 SFC for vue (plain global CSS, runtime defineProps or withDefaults). Both support Tailwind v4 and npm via esm.sh/jsDelivr. No local imports or dynamic import expressions. \
+In html/react/vue, storage is ephemeral. Use window.avaloon.getState()/setState() for persistent JSON state (64 KiB). sendPrompt/emitAction require a trusted user gesture (1s cooldown).",
                 avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
                 avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN
             ),
@@ -674,7 +679,7 @@ Interactive bridge (`window.avaloon` in `html`/`react`/`vue` only; NOT `mermaid`
                     "expectedVersion": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional optimistic lock version; fails with ERR_CANVAS_VERSION_CONFLICT if currentVersion differs."
+                        "description": "Omit on creation. Required for an existing slug and must match currentVersion from canvas_read. On ERR_CANVAS_VERSION_CONFLICT, read again and merge before retrying."
                     }
                 },
                 "required": ["slug", "title", "kind", "content"],
@@ -691,7 +696,7 @@ Interactive bridge (`window.avaloon` in `html`/`react`/`vue` only; NOT `mermaid`
         tools.push(json!({
             "name": "canvas_patch",
             "description": format!(
-                "Apply 1..={} atomic non-overlapping edits (exact oldText replacement or 1-based startLine/endLine range edit/insertion) to an existing session canvas. Prefer canvas_patch over canvas_upsert for targeted edits. Requires expectedVersion >= 1, enforces {} KiB max content, chart JSON validation, SVG sanitization, OXC compile/import validation for react/vue, and shares the max {} writes per attempt/turn quota with canvas_upsert.",
+                "Apply 1..={} atomic non-overlapping edits (exact oldText replacement or 1-based startLine/endLine range edit/insertion) to an existing session canvas. Call canvas_read first and pass currentVersion as expectedVersion. On ERR_CANVAS_VERSION_CONFLICT, reread and merge before retrying. Enforces {} KiB max content, chart JSON validation, SVG sanitization, OXC compile/import validation for react/vue, and shares the max {} writes per attempt/turn quota with canvas_upsert.",
                 avaloon_canvas::CANVAS_MAX_PATCH_EDITS,
                 avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
                 avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN
@@ -713,7 +718,7 @@ Interactive bridge (`window.avaloon` in `html`/`react`/`vue` only; NOT `mermaid`
                     "expectedVersion": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Required optimistic lock version matching currentVersion (>= 1); fails with ERR_CANVAS_VERSION_CONFLICT if currentVersion differs."
+                        "description": "Required and must match currentVersion from canvas_read. On ERR_CANVAS_VERSION_CONFLICT, read again and merge before retrying."
                     },
                     "edits": {
                         "type": "array",

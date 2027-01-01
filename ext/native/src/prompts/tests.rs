@@ -130,9 +130,11 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
     assert!(rules.contains("你和子代理均可调用 memory_read"));
     assert!(rules.contains("通过 memory_propose 提交"));
     assert!(rules.contains("经人工审核采纳后生效"));
-    assert!(rules.contains("直接调用 canvas_upsert 按稳定 slug 创建或更新画布"));
+    assert!(rules.contains("新建用稳定 slug 调用 canvas_upsert，省略 expectedVersion"));
     assert!(rules.contains("每轮最多写入 6 次"));
-    assert!(rules.contains("expectedVersion"));
+    assert!(rules.contains(
+        "局部修改用 canvas_patch，整体重写用原 slug 调用 canvas_upsert，均须传 expectedVersion"
+    ));
     assert!(rules.contains("context_search"));
     assert!(rules.contains("context_read"));
     assert!(rules.contains("sessionCapsule"));
