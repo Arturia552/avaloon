@@ -1,7 +1,7 @@
 import {Animated,batch,cleanup,computed,createAnimatedValue,effect,ErrorBoundary,keyboardFrame,keymap,linkedSignal,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type CompositeAnimation,type JSX,type Signal} from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  Action,AppMenu,AppMenuItem,AppMenuSeparator,AppPopover,AppScroll,AppSheet,AppTab,AppTabs,Glyph,IconButton,MobileEdgeDrawer,MobileStageDepth,MotionScope,RemoteStatusPill,ResizablePanel,Spinner,SplitGroup,StatusDot,StatusHint,Toolbar,TopProgressBar,
+  Action,AppMenu,AppMenuItem,AppMenuSeparator,AppPopover,AppScroll,AppSheet,AppTab,AppTabs,Glyph,IconButton,MobileEdgeDrawer,MobileStageDepth,MotionScope,RemoteStatusPill,ResizablePanel,SplitGroup,StatusDot,StatusHint,Toolbar,TopProgressBar,
   captionClass,chatLayout,chatType,codeFont,color,createMobileEdgeOpenResponder,createMobileStageDepth,focusRingClass,hapticSelection,headingClass,layoutSpace,
   mobileFloatingHeaderFadeTail,mobileFloatingHeaderOffset,mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileHeaderBackdropSurface,mobileHeaderIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
   pressScale,pressTransition,radius,softShadow,space,spring,springLayout,syncLayoutHeight,tabular,textScale,tooltip,typeClass,typeScale,type MobileStageDepthController,type SemanticTone,type SymbolName
@@ -19,7 +19,7 @@ import {ToolbarTitle} from './components/ToolbarTitle';
 import {RepositoryWelcomeFolder} from './components/RepositoryWelcomeFolder';
 import {RepositoryLoadState} from './components/RepositoryLoadState';
 import {
-  isDisconnectErrorMessage,isRequirementActive,parseWorkspaceChanges,repoBasename,
+  DELIVERY_CONFLICT_CODE,hasCandidateConflict,isDisconnectErrorMessage,isRequirementActive,parseWorkspaceChanges,repoBasename,requirementStateLabel,
   type BoardPost,type MainViewMode,type PeerRole,type RepoInfo,type RepoInspectorItem,type RepoInspectorTab,type RepoSnapshot,type RepoStore,type Requirement,type SessionBoardAttention
 } from './store/repoStore';
 import type {RepoMemoryTab} from './store/repoMemoryStore';
@@ -112,8 +112,8 @@ export type MobileSessionActions={
   isHandedOff:()=>boolean;
 };
 
-export type DesktopTopbarItem='repoMemory'|'terminal'|'sessionAction'|'remoteStatus'|'more'|'inspector';
-export type DesktopMoreMenuItem='git'|'terminal'|'retro';
+export type DesktopTopbarItem='terminal'|'sessionAction'|'remoteStatus'|'more'|'inspector';
+export type DesktopMoreMenuItem='git'|'repoMemory'|'terminal'|'retro';
 export type MobileActionsIslandItem='inspector'|'more';
 export type MobileMoreMenuItem='git'|'repoMemory'|'terminal'|'handoff';
 
@@ -170,11 +170,16 @@ export function createWorkbenchTopbarState(options:{
 
   const showDesktopRepoMemory=computed(()=>!r.mobile && !!repo() && !!options.hasOpenRepoMemory?.());
   const showDesktopGit=computed(()=>!r.mobile && !!repo());
+  const showDesktopTerminal=computed(()=>!r.mobile && !options.compact() && canTerminal());
   const showDesktopMoreTerminal=computed(()=>!r.mobile && options.compact() && canTerminal());
   const showDesktopRetro=computed(()=>!r.mobile && canRetro() && !!options.hasOpenRetro?.());
-  const showDesktopMore=computed(()=>showDesktopGit() || showDesktopMoreTerminal() || showDesktopRetro());
+  const showDesktopMore=computed(()=>showDesktopGit() || showDesktopRepoMemory() || showDesktopMoreTerminal() || showDesktopRetro());
   const showDesktopInspector=computed(()=>!r.mobile && !!repo() && !!rid());
-  const desktopMoreSelected=computed(()=>(showDesktopMoreTerminal() && options.terminalOpen()) || r.activeInspector()?.kind==='git');
+  const repoRoot=computed(()=>repo()?.root);
+  const desktopMoreOpen=linkedSignal(()=>{
+    void repoRoot();void rid();void showDesktopMore();void showDesktopMoreTerminal();
+    return false;
+  });
   const inCanvasMainView=computed(()=>r.mainView?.()==='canvas');
   const showMainViewSwitch=computed(()=>
     !!repo()
@@ -207,20 +212,11 @@ export function createWorkbenchTopbarState(options:{
   const desktopTopbarItems=computed<DesktopTopbarItem[]>(()=>{
     if(r.mobile)return [];
     const items:DesktopTopbarItem[]=[];
-    if(options.compact()){
-      if(options.hasRemoteStatus?.())items.push('remoteStatus');
-      if(options.hasSessionToolbarAction?.())items.push('sessionAction');
-      if(showDesktopRepoMemory())items.push('repoMemory');
-      if(showDesktopMore())items.push('more');
-      if(showDesktopInspector())items.push('inspector');
-    }else{
-      if(showDesktopRepoMemory())items.push('repoMemory');
-      if(canTerminal())items.push('terminal');
-      if(options.hasSessionToolbarAction?.())items.push('sessionAction');
-      if(options.hasRemoteStatus?.())items.push('remoteStatus');
-      if(showDesktopMore())items.push('more');
-      if(showDesktopInspector())items.push('inspector');
-    }
+    if(showDesktopTerminal())items.push('terminal');
+    if(options.hasSessionToolbarAction?.())items.push('sessionAction');
+    if(options.hasRemoteStatus?.())items.push('remoteStatus');
+    if(showDesktopMore())items.push('more');
+    if(showDesktopInspector())items.push('inspector');
     return items;
   });
 
@@ -228,6 +224,7 @@ export function createWorkbenchTopbarState(options:{
     if(r.mobile)return [];
     const items:DesktopMoreMenuItem[]=[];
     if(showDesktopGit())items.push('git');
+    if(showDesktopRepoMemory())items.push('repoMemory');
     if(showDesktopMoreTerminal())items.push('terminal');
     if(showDesktopRetro())items.push('retro');
     return items;
@@ -253,7 +250,8 @@ export function createWorkbenchTopbarState(options:{
 
   return {
     canTerminal,canRetro,visibleInspector,pendingMemoryCount,pendingMemoryBadge,
-    showDesktopRepoMemory,showDesktopGit,showDesktopMoreTerminal,showDesktopRetro,showDesktopMore,showDesktopInspector,desktopMoreSelected,
+    showDesktopRepoMemory,showDesktopGit,showDesktopTerminal,showDesktopMoreTerminal,showDesktopRetro,showDesktopMore,showDesktopInspector,
+    desktopMoreOpen,desktopMoreSelected:desktopMoreOpen,
     inCanvasMainView,showMainViewSwitch,
     showMobileInspector,showMobileGit,showMobileRepoMemory,showMobileTerminal,showHandoff,hasHeavyMobileMenuItems,showMobileMore,showMobileActionsIsland,handoffWarning,
     inspectorAttentionDot,mobileMoreDot,
@@ -271,6 +269,7 @@ export function RepositoryWorkbench(p:{
   mobileStageDepth?:MobileStageDepthController;
   mobileModalOpen?:()=>boolean;
   mobileMoreOpen?:Signal<boolean>;
+  mobileHeaderHeight?:Signal<number>;
   mobileAgentSheetOpen?:Signal<boolean>;
   mobileOptionsSheetOpen?:Signal<boolean>;
   mobileSessionActions?:MobileSessionActions;
@@ -316,14 +315,16 @@ export function RepositoryWorkbench(p:{
   }
   const terminalActive=computed(()=>canTerminal() && terminalOpen());
   const desktopTerminalOpen=computed(()=>!r.mobile && terminalActive());
+  const columnWidth=signal(0);
+  const narrowTopbar=computed(()=>columnWidth()>0?columnWidth()<=560*textScale():p.compact());
   const topbar=createWorkbenchTopbarState({
     repo:r,
-    compact:p.compact,
+    compact:narrowTopbar,
     terminalOpen,
     canTerminal,
     hasOpenRetro:()=>!!p.onOpenRetro,
     hasOpenRepoMemory:()=>!!p.onOpenRepoMemory,
-    hasRemoteStatus:()=>!!p.remoteStatus?.(),
+    hasRemoteStatus:()=>!!p.remoteStatus && p.remoteStatus().status!=='已加密连接',
     hasSessionToolbarAction:()=>!!p.sessionToolbarAction,
     mobileSessionActions:p.mobileSessionActions
   });
@@ -479,14 +480,16 @@ export function RepositoryWorkbench(p:{
     });
   });
   const inConversation=()=>!!rid() && !mobileTerminalOpen() && !isWideDiff();
-  const columnWidth=signal(0);
   const gutter=()=>{
     if(isWideDiff())return space.md;
     if(!inConversation())return p.compact()?space.lg:(p.gutter?.()??chatLayout.gutter);
     if(r.mobile || p.compact())return space.md;
     return Math.max(space.xl,Math.floor((columnWidth()-936)/2));
   };
-  const titleGutter=()=>p.compact() && !inConversation()?space.sm:gutter();
+  const titleGutter=()=>narrowTopbar()?space.md:gutter();
+  const repoName=()=>repoBasename(repo()!.root);
+  const branchName=()=>repo()!.branch || '游离 HEAD';
+  const branchContext=()=>(r.isRemotePeer?r.resolvePeerName(r.peerId)+' / ':'')+repoName()+' / '+branchName();
   const {request:previewRequest,openPreview,closePreview}=createWorkbenchPreviewState({
     activeRepo:r.activeRepo,
     requirement:rid,
@@ -536,50 +539,53 @@ export function RepositoryWorkbench(p:{
   const mobileHeaderOffset=()=>mobileFloatingHeaderOffset(safeArea().top);
   const mobileHeaderTitle=()=>req()?.goal || (repo()?'新会话':r.activeRepo()?repoBasename(r.activeRepo()):'仓库开发');
   const showMobileMainViewSwitch=computed(()=>!isWideDiff() && topbar.showMainViewSwitch());
-  const sessionStatus=computed(()=>requirementStatusLabel(req(),currentDiscussion()));
-  const waitingOnUserPrompt=computed(()=>{
-    const state=req()?.state;
-    const discussion=currentDiscussion();
-    return (state==='draft' && !!discussion && discussion.status!=='confirmed') || !!r.activeQuestion();
-  });
-  const sessionActivity=computed(()=>{
-    if(waitingOnUserPrompt())return 'waiting';
-    return requirementActivity(req()?.state);
-  });
-  const sessionTone=computed<SemanticTone>(()=>{
-    const base=requirementStateTone(req()?.state);
-    if(base==='danger')return 'danger';
-    if(waitingOnUserPrompt())return 'warning';
-    return base;
-  });
-  const chatTabDot=computed<{tone:SemanticTone;activity:'static'|'running'|'waiting'}|undefined>(()=>{
+  const sessionStatus=computed<{label:string;tone:SemanticTone;activity:'static'|'running'|'waiting'}>(()=>{
     const current=req();
-    if(!current)return undefined;
-    const exec=current.executionState??current.state;
-    if(sessionTone()==='danger' || !!current.error || !!r.deliveryError()){
-      return {tone:'danger',activity:'static'};
+    if(!current)return {label:'',tone:'muted',activity:'static'};
+    const {state,executionState:exec}=current;
+    const delivery=r.deliveryError();
+    if(state==='delivery_interrupted' || exec==='delivery_interrupted'){
+      return {label:'交付中断',tone:'danger',activity:'static'};
     }
-    if(waitingOnUserPrompt() || current.state==='ready' || current.state==='paused'){
-      return {tone:'warning',activity:'waiting'};
+    if(exec==='integration_conflict' || hasCandidateConflict(current)){
+      return {label:'整合冲突',tone:'danger',activity:'static'};
     }
-    if(
-      r.discussing()
-      || r.interrupting()
-      || !!current.nativeLive
-      || !!r.liveStream()?.text.trim()
-      || sessionActivity()==='running'
-    ){
-      return {tone:'primary',activity:'running'};
+    if(delivery?.requirement===current.id){
+      const conflict=delivery.code===DELIVERY_CONFLICT_CODE || !!delivery.conflicts?.length;
+      return {label:conflict?'交付冲突':'交付失败',tone:'danger',activity:'static'};
     }
-    if(exec==='artifact_ready'){
-      return {tone:'success',activity:'static'};
+    const tone=requirementStateTone(state);
+    if(tone==='danger' || requirementStateTone(exec)==='danger'){
+      return {label:state==='inspect' || exec==='inspect'?'需处理':'执行失败',tone:'danger',activity:'static'};
     }
-    return undefined;
+    const question=r.activeQuestion();
+    if(question)return {label:question.mergeCandidate?'待确认合并':'待回答',tone:'warning',activity:'waiting'};
+    if(state==='paused' || exec==='paused')return {label:'已暂停',tone:'warning',activity:'static'};
+    if(current.error)return {label:'需处理',tone:'danger',activity:'static'};
+    const discussion=currentDiscussion();
+    const label=requirementStatusLabel(current,discussion);
+    if(state==='draft' && discussion && discussion.status!=='confirmed'){
+      return {label,tone:'warning',activity:'waiting'};
+    }
+    const activity=requirementActivity(state)??'static';
+    if(activity!=='static')return {label,tone,activity};
+    if(exec && requirementActivity(exec)==='running'){
+      return {label:requirementStateLabel({state:exec}),tone:requirementStateTone(exec),activity:'running'};
+    }
+    if(r.discussing() || r.interrupting() || current.nativeLive || r.liveStream()?.text.trim()){
+      return {label:r.interrupting()?'正在中断':'处理中',tone:'primary',activity:'running'};
+    }
+    if(exec==='artifact_ready' || state==='artifact_ready'){
+      if(current.candidateReview?.status==='running')return {label:'审查中',tone:'primary',activity:'running'};
+      return {label:'候选就绪',tone:'success',activity:'static'};
+    }
+    return {label,tone,activity};
   });
+  const sessionActivity=()=>r.disconnected() || r.snapshot()?.cached?'static':sessionStatus().activity;
+  const showSessionStatus=computed(()=>sessionStatus().tone!=='muted');
+  const chatTabDot=()=>showSessionStatus()?sessionStatus().tone:undefined;
   const hasMobileSessionMeta=()=>!!repo() && !!rid() && !!req();
-  const mobileRemoteInfo=()=>p.remoteStatus?.();
-  const mobileRemoteVisible=()=>!!mobileRemoteInfo() && mobileRemoteInfo()!.status!=='已加密连接';
-  const mobileRemoteConnecting=()=>!!mobileRemoteInfo()?.status.startsWith('正在');
+  const mobileRemoteVisible=()=>!!p.remoteStatus && p.remoteStatus().status!=='已加密连接';
   const mobileActions=p.mobileSessionActions;
   const openRepoMemoryAuto=()=>{
     p.onOpenRepoMemory?.({tab:pendingMemoryCount()>0?'proposed':'active'});
@@ -588,14 +594,10 @@ export function RepositoryWorkbench(p:{
     void r.activeRepo();void rid();void r.newRequirementSeq();void showMore();
     return false;
   });
-  const desktopMoreOpen=linkedSignal(()=>{
-    void r.activeRepo();void rid();void p.compact();void topbar.showDesktopMore();
-    return false;
-  });
+  const desktopMoreOpen=topbar.desktopMoreOpen;
   const threadScrollY=createAnimatedValue(0);
   const headerClamp=threadScrollY.diffClamp(0,28,{snap:true});
   const headerTranslateY=headerClamp.interpolate({inputRange:[0,28],outputRange:[0,-6],extrapolate:'clamp'});
-  const headerScale=headerClamp.interpolate({inputRange:[0,28],outputRange:[1,0.97],extrapolate:'clamp'});
   const headerOpacity=headerClamp.interpolate({inputRange:[0,28],outputRange:[1,0.92],extrapolate:'clamp'});
   if(r.mobile){
     let lastScrollKey=untracked(()=>`${r.activeRepo()}\0${rid()}\0${terminalOpen()?1:0}\0${isWideDiff()?1:0}\0${inCanvasStage()?1:0}`);
@@ -610,7 +612,7 @@ export function RepositoryWorkbench(p:{
       return ()=>{active=false;};
     });
   }
-  const measuredHeaderHeight=signal(0);
+  const measuredHeaderHeight=p.mobileHeaderHeight??signal(0);
   const headerHeight=computed(()=>measuredHeaderHeight() || (r.mobile?mobileHeaderOffset():chatLayout.toolbar));
 
   function MobileMenuItem(item:{icon:SymbolName;label:string;detail?:string;hint:string;disabled?:boolean;warning?:boolean;onPress:()=>void}){
@@ -645,13 +647,6 @@ export function RepositoryWorkbench(p:{
         dot={mobileMoreDot()} dotTestID="mobile-header-more-dot"/>}>
       <AppScroll style={{minHeight:0,maxHeight:maxHeight(),flexShrink:1}}>
         <View testID="mobile-more-menu" class="p-2">
-          <If when={showMobileMainViewSwitch()}>
-            <View class="px-3 py-2 gap-1">
-              <Text class={`${typeClass.label} font-semibold text-foreground`}
-                style={{numberOfLines:2,textOverflow:'ellipsis'}}>{mobileHeaderTitle()}</Text>
-              <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
-            </View>
-          </If>
           <If when={topbar.showMobileGit()}>
             <MobileMenuItem icon="branch" label="Git 管理"
               detail={localChangeCount()>0?`${localChangeCount()} 项改动`:(repo()?.branch || undefined)}
@@ -683,15 +678,27 @@ export function RepositoryWorkbench(p:{
   }
 
   function DesktopMoreMenu(){
+    const pending=()=>topbar.showDesktopRepoMemory()?pendingMemoryCount():0;
     return <AppMenu open={desktopMoreOpen()} onOpenChange={e=>desktopMoreOpen.set(e.open)}
       placement="bottom" align="end" minWidth={204}
-      trigger={<IconButton size="md" icon="more" label="更多操作"
+      header={<If when={req()?.handoffFromPc}>
+        {fromPc=><Text class={`${captionClass} px-3 py-2`} style={{maxWidth:240}}>
+          {'迁移自 '+r.resolvePeerName(fromPc())}
+        </Text>}
+      </If>}
+      trigger={<IconButton size="md" icon="more" hasPopup
+        label={pending()?`更多操作，仓库记忆 ${pending()} 条待审`:'更多操作'}
+        badge={pending()?pendingMemoryBadge():undefined}
         expanded={desktopMoreOpen()} selected={topbar.desktopMoreSelected()}/>}>
       <>
         <If when={topbar.showDesktopGit()}>
           <AppMenuItem size="sm" icon="branch"
             label={r.activeInspector()?.kind==='git'?'收起 Git 管理':'Git 管理'}
             onSelect={()=>{desktopMoreOpen.set(false);r.toggleGitInspector();}}/>
+        </If>
+        <If when={topbar.showDesktopRepoMemory()}>
+          <AppMenuItem size="sm" icon="skill" label={pending()?`仓库记忆 (${pending()} 条待审)`:'仓库记忆'}
+            onSelect={()=>{desktopMoreOpen.set(false);openRepoMemoryAuto();}}/>
         </If>
         <If when={topbar.showDesktopMoreTerminal()}>
           <AppMenuItem size="sm" icon="terminal" label={desktopTerminalOpen()?'收起终端':'终端'}
@@ -749,10 +756,11 @@ export function RepositoryWorkbench(p:{
       <AppTab
         testID="main-view-tab-chat"
         label="对话"
+        accessibilityLabel={chatTabDot()?'对话，'+sessionStatus().label:'对话'}
         style={tabStyle()}
         selected={r.mainView()!=='canvas'}
-        dot={chatTabDot()?.tone}
-        dotActivity={chatTabDot()?.activity}
+        dot={chatTabDot()}
+        dotActivity={sessionActivity()}
         onPress={()=>{
           hapticSelection();
           if(r.mainView()==='canvas')r.exitCanvasStage(true);
@@ -870,36 +878,46 @@ export function RepositoryWorkbench(p:{
       </If>
     </View>;
 
-    const renderSessionStatus=()=><StatusHint label={sessionStatus()} description={req()?.goal} placement="bottom"
+    const renderSessionStatus=()=><StatusHint label={sessionStatus().label} description={req()?.goal} placement="bottom"
       style={{minWidth:0,maxWidth:'100%',flexShrink:0}}
-      trigger={<View class="flex-row items-center gap-1" style={{minWidth:0}}>
-        <View style={{flexShrink:0}}>
-          <StatusDot tone={sessionTone()} activity={sessionActivity()}/>
-        </View>
-        <Text class={`${typeClass.caption} font-medium text-muted-foreground`}
-          style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-          {sessionStatus()}
+      trigger={<View class="flex-row items-center gap-1"
+        style={{minWidth:r.mobile?mobileIslandSize():0,minHeight:r.mobile?mobileIslandSize():20}}>
+        <StatusDot tone={sessionStatus().tone} activity={sessionActivity()}/>
+        <Text class={`${typeClass.caption} font-medium text-foreground`} style={{minWidth:0,flexShrink:1}}>
+          {sessionStatus().label}
         </Text>
       </View>}/>;
 
-    const renderMobileRemoteStatus=()=><View testID="mobile-header-remote-status" accessibilityLiveRegion="polite"
-      class="flex-row items-center gap-1" style={{flexShrink:1,minWidth:0}}>
-      <Text class={captionClass} style={{flexShrink:0}}>·</Text>
-      <View style={{flexShrink:0}}>
-        <If when={mobileRemoteConnecting()} else={<StatusDot tone={mobileRemoteInfo()?.tone??'muted'}/>}>
-          <Spinner size={11} tone="warning"/>
+    const showMobileMetaRow=()=>showMobileMainViewSwitch() || mobileRemoteVisible() || !!req()?.handoffFromPc;
+    function MobileHeaderMeta(){
+      return <View testID="mobile-header-session-meta" class="flex-row flex-wrap items-center gap-2"
+        style={{minWidth:0,maxWidth:'100%',pointerEvents:'box-none'}}>
+        <If when={hasMobileSessionMeta()}>
+          <View testID="mobile-header-status" class="justify-center rounded-full bg-background/90" style={{maxWidth:'100%',flexShrink:0}}>
+            {renderSessionStatus()}
+          </View>
         </If>
-      </View>
-      <Text class={`${typeClass.caption} font-medium ${mobileRemoteConnecting()?'text-foreground':'text-muted-foreground'}`}
-        style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-        {mobileRemoteInfo()?.status??''}
-      </Text>
-    </View>;
-
-    const mobileRemoteHitSlop=()=>{
-      const padY=Math.max(space.sm,Math.ceil((mobileIslandSize()-typeScale.caption.lineHeight)/2));
-      return {top:padY,bottom:padY,left:1,right:space.sm};
-    };
+        <If when={mobileRemoteVisible()}>
+          <View testID="mobile-header-remote-status" class="justify-center" style={{minHeight:mobileIslandSize(),flexShrink:0}}>
+            <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
+          </View>
+        </If>
+        <If when={req()?.handoffFromPc}>
+          {fromPc=><View testID="mobile-header-handoff" class="px-2 rounded-full bg-muted/80 border border-border/60"
+            style={{minWidth:0,maxWidth:showMobileMainViewSwitch()?'50%':'100%',flexShrink:1}}>
+            <Text class={`${typeClass.caption} font-medium text-muted-foreground`}
+              style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {'迁移自 '+r.resolvePeerName(fromPc())}
+            </Text>
+          </View>}
+        </If>
+        <If when={showMobileMainViewSwitch()}>
+          <View style={{marginLeft:'auto',maxWidth:'100%',flexShrink:0}}>
+            <MainViewSwitcher glass/>
+          </View>
+        </If>
+      </View>;
+    }
 
     return <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column',position:'relative'}}>
       <If when={!r.mobile} else={
@@ -925,90 +943,63 @@ export function RepositoryWorkbench(p:{
               pointerEvents:'none',
               ...mobileHeaderBackdropSurface()
             }}/>
-          <View class="flex-row items-center"
-            style={{
-              paddingTop:safeArea().top+mobileFloatingHeaderPadTop,
-              paddingBottom:mobileFloatingHeaderPadBottom,
-              paddingLeft:space.md,
-              paddingRight:space.md,
-              gap:space.sm,
-              pointerEvents:'box-none',
-              ...(reduceMotion()?{}:{opacity:headerOpacity,transform:[{translateY:headerTranslateY},{scale:headerScale}]})
-            }}>
-            <If when={!p.showRail()}>
-              <View testID="mobile-header-nav-island" class="items-center justify-center rounded-full overflow-hidden"
-                style={{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
-                <Action variant="ghost" centered touch icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
-              </View>
-            </If>
+          <View style={{
+            paddingTop:safeArea().top+mobileFloatingHeaderPadTop,
+            paddingBottom:mobileFloatingHeaderPadBottom,
+            paddingHorizontal:space.md,
+            pointerEvents:'box-none',
+            ...(reduceMotion()?{}:{opacity:headerOpacity,transform:[{translateY:headerTranslateY}]})
+          }}>
+            <View class="flex-row items-center gap-2" style={{pointerEvents:'box-none'}}>
+              <If when={!p.showRail()}>
+                <View testID="mobile-header-nav-island" class="items-center justify-center rounded-full overflow-hidden"
+                  style={{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
+                  <Action variant="ghost" centered touch icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
+                </View>
+              </If>
 
-            <View class="flex-1 justify-center" style={{minWidth:0,paddingLeft:showMobileMainViewSwitch()?0:space.xs,pointerEvents:'box-none'}}>
-              <If when={!showMobileMainViewSwitch()} else={<MainViewSwitcher glass/>}>
-                <Text testID="mobile-header-title" role="header" accessibilityLevel={1} class={`${typeClass.heading} text-foreground`}
-                  style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-                  {mobileHeaderTitle()}
-                </Text>
-                <If when={hasMobileSessionMeta()}>
-                  <View testID="mobile-header-session-meta" class="justify-center" style={{minWidth:0,pointerEvents:'box-none'}}>
-                    <View testID="mobile-header-status" class="flex-row items-center gap-1" style={{minWidth:0}}>
-                      {renderSessionStatus()}
-                      <If when={req()?.handoffFromPc}>
-                        {fromPc=><View testID="mobile-header-handoff" class="flex-row items-center px-2 rounded-full bg-muted/80 border border-border/60 overflow-hidden" style={{flexShrink:2,minWidth:0}}>
-                          <Text class={`${typeClass.micro} font-medium text-muted-foreground`}
-                            style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                            {'迁移自 '+r.resolvePeerName(fromPc())}
-                          </Text>
-                        </View>}
+              <View class="flex-1 flex-row flex-wrap items-center gap-2" style={{minWidth:0,pointerEvents:'box-none'}}>
+                <View style={{flexGrow:1,flexBasis:'60%',minWidth:0}}>
+                  <ToolbarTitle testID="mobile-header-title" title={mobileHeaderTitle()}/>
+                </View>
+                <If when={hasMobileSessionMeta() && !showMobileMetaRow()}>
+                  <MobileHeaderMeta/>
+                </If>
+              </View>
+
+              <If when={isWideDiff()} else={
+                <Toolbar axis="horizontal" accessibilityLabel="仓库操作" class="flex-row items-center gap-2" style={{flexShrink:0,pointerEvents:'box-none'}}>
+                  <If when={topbar.showMobileActionsIsland()}>
+                    <View testID="mobile-header-actions-island" class="flex-row items-center rounded-full overflow-hidden"
+                      style={{minHeight:mobileIslandSize(),minWidth:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
+                      <If when={topbar.showMobileInspector()}>
+                        <Action variant="ghost" centered touch icon="panelRight" label="检查器"
+                          selected={!!visibleInspector()}
+                          dot={inspectorAttentionDot()}
+                          dotTestID="mobile-header-inspector-dot"
+                          hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 打开检查器':'打开检查器'}
+                          onPress={()=>{
+                            if(!visibleInspector() && keyboardFrame().height>0)r.blurComposer();
+                            batch(()=>{moreOpen.set(false);toggleInspector();});
+                          }}/>
                       </If>
-                      <If when={mobileRemoteVisible()}>
-                        <If when={!!p.onRemoteSettings} else={renderMobileRemoteStatus()}>
-                          <Button
-                            accessibilityLabel={(mobileRemoteInfo()?.name?mobileRemoteInfo()!.name+' · ':'')+(mobileRemoteInfo()?.status??'')}
-                            accessibilityHint="打开远程访问设置"
-                            hitSlop={mobileRemoteHitSlop()}
-                            onPress={()=>{hapticSelection();p.onRemoteSettings?.();}}
-                            class={'flex-row items-center rounded-full hover:opacity-85 active:opacity-75 '+focusRingClass}
-                            activeStyle={pressScale()}
-                            style={{flexShrink:1,minWidth:0,...pressTransition()}}>
-                            {renderMobileRemoteStatus()}
-                          </Button>
-                        </If>
+                      <If when={showMore()}>
+                        <MobileMoreMenu/>
                       </If>
                     </View>
-                  </View>
-                </If>
+                  </If>
+                </Toolbar>
+              }>
+                <View class="items-center justify-center rounded-full overflow-hidden"
+                  style={{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
+                  <Action variant="ghost" size="sm" centered touch icon="back" label="返回对话" hint="退出代码审查" onPress={r.closeWideDiff}/>
+                </View>
               </If>
             </View>
 
-            <If when={isWideDiff()} else={
-              <Toolbar axis="horizontal" accessibilityLabel="仓库操作" class="flex-row items-center gap-2" style={{flexShrink:0,pointerEvents:'box-none'}}>
-                <If when={!showMobileMainViewSwitch() && !hasMobileSessionMeta()}>
-                  <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
-                </If>
-                <If when={topbar.showMobileActionsIsland()}>
-                  <View testID="mobile-header-actions-island" class="flex-row items-center rounded-full overflow-hidden"
-                    style={{minHeight:mobileIslandSize(),minWidth:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
-                    <If when={topbar.showMobileInspector()}>
-                      <Action variant="ghost" centered touch icon="panelRight" label="检查器"
-                        selected={!!visibleInspector()}
-                        dot={inspectorAttentionDot()}
-                        dotTestID="mobile-header-inspector-dot"
-                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 打开检查器':'打开检查器'}
-                        onPress={()=>{
-                          if(!visibleInspector() && keyboardFrame().height>0)r.blurComposer();
-                          batch(()=>{moreOpen.set(false);toggleInspector();});
-                        }}/>
-                    </If>
-                    <If when={showMore()}>
-                      <MobileMoreMenu/>
-                    </If>
-                  </View>
-                </If>
-              </Toolbar>
-            }>
-              <View class="items-center justify-center rounded-full overflow-hidden"
-                style={{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
-                <Action variant="ghost" size="sm" centered touch icon="back" label="返回对话" hint="退出代码审查" onPress={r.closeWideDiff}/>
+            <If when={showMobileMetaRow()}>
+              <View class="mt-1" style={{pointerEvents:'box-none'}}>
+                <MobileHeaderMeta/>
               </View>
             </If>
           </View>
@@ -1029,105 +1020,84 @@ export function RepositoryWorkbench(p:{
           style={{position:'absolute',top:0,left:0,right:0,flexDirection:'column',zIndex:20,pointerEvents:'box-none'}}>
           <View accessible={false} class="bg-background border-b border-border/60"
             style={{position:'absolute',top:0,left:0,right:0,bottom:0,pointerEvents:'none'}}/>
-          <View class="flex-row items-center"
+          <View class="flex-row flex-wrap items-center justify-end"
             style={{
-              minHeight:chatLayout.toolbar,
-              gap:p.compact()?space.sm:space.md,
-              paddingLeft:titleGutter(),
-              paddingRight:titleGutter()
+              minHeight:chatLayout.toolbar,alignContent:'center',
+              columnGap:narrowTopbar()?space.sm:space.md,rowGap:space.xs,
+              paddingHorizontal:titleGutter(),paddingVertical:space.xs
             }}>
-            <If when={!p.showRail()}>
-              <Action variant="ghost" centered icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
-            </If>
-
-          <View class="flex-1 justify-center" style={{minWidth:0,paddingVertical:space.xs}}>
-            <ToolbarTitle title={repo()?(req()?.goal || '新会话'):r.activeRepo()?repoBasename(r.activeRepo()):'仓库开发'}/>
-            <If when={repo()}>
-              <View class="flex-row items-center gap-2" style={{minWidth:0,overflow:'hidden'}}>
-                <If when={r.isRemotePeer}>
-                  <View testID="remote-peer-header-badge" class="px-2 rounded-md bg-muted/80 border border-border/60" style={{flexShrink:0,maxWidth:160}}>
-                    <Text class={`${typeClass.micro} font-medium text-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
-                      {r.resolvePeerName(r.peerId)+(r.snapshot()?.cached?'（离线缓存）':'')}
-                    </Text>
-                  </View>
-                </If>
-                <Button testID="header-git-branch"
-                  accessibilityLabel={'Git 分支 '+(repo()!.branch || '游离 HEAD')}
-                  accessibilityHint="管理 Git 分支"
-                  tooltip={tooltip('管理 Git 分支')}
-                  hitSlop={p.compact()?{top:8,bottom:8,left:4,right:4}:undefined}
-                  onPress={()=>{hapticSelection();r.openGitInspector({section:'branches'});}}
-                  class={'flex-row items-center gap-1 px-1 rounded-md hover:bg-muted/70 active:bg-muted '+focusRingClass}
-                  activeStyle={pressScale()}
-                  style={{flexShrink:1,minWidth:0,minHeight:20,...pressTransition()}}>
-                  <Glyph name="branch" size={12} tone="muted"/>
-                  <Text class={captionClass} style={{...chatType.meta,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                    {repoBasename(repo()!.root)+' / '+(repo()!.branch || '游离 HEAD')}
-                  </Text>
-                </Button>
-                <If when={req()?.handoffFromPc}>
-                  {fromPc=><View class="px-2 rounded-md bg-muted/80 border border-border/60" style={{flexShrink:1,minWidth:0,maxWidth:160}}>
-                    <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
-                      {'迁移自 '+r.resolvePeerName(fromPc())}
-                    </Text>
-                  </View>}
-                </If>
-                <If when={localChangeCount()>0}>
-                  <Button testID="header-git-changes"
-                    accessibilityLabel={'查看 Git 本地改动（'+localChangeCount()+' 项）'}
-                    accessibilityHint="查看本地改动"
-                    tooltip={tooltip('查看本地改动')}
-                    hitSlop={p.compact()?{top:8,bottom:8,left:4,right:4}:undefined}
-                    onPress={()=>{hapticSelection();r.openGitInspector({section:'changes'});}}
-                    class={'flex-row items-center gap-1 px-2 rounded-md bg-warning/12 hover:bg-warning/20 active:bg-warning/25 '+focusRingClass}
-                    activeStyle={pressScale()}
-                    style={{flexShrink:0,minHeight:20,...pressTransition()}}>
-                    <StatusDot tone="warning"/>
-                    <Text class={`${typeClass.micro} font-medium text-warning`} style={{...tabular,numberOfLines:1}}>
-                      {localChangeCount()+' 项改动'}
-                    </Text>
-                  </Button>
-                </If>
-                <If when={!p.compact()}>
-                  <If when={sessionActivity()!=='static' || req()?.state==='paused'}>
-                    <MotionScope active={baseMotionActive}>{renderSessionStatus()}</MotionScope>
-                  </If>
-                  <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
-                    <Text class={captionClass} style={chatType.meta}>·</Text>
-                    <If when={r.disconnected()}>
-                      <StatusDot tone="danger"/>
+            <View class="flex-row items-center gap-2" style={{flexGrow:1,flexShrink:1,flexBasis:272*textScale(),minWidth:0}}>
+              <If when={!p.showRail()}>
+                <Action variant="ghost" centered icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
+              </If>
+              <View class="flex-1 justify-center" style={{minWidth:0}}>
+                <ToolbarTitle title={repo()?(req()?.goal || '新会话'):r.activeRepo()?repoBasename(r.activeRepo()):'仓库开发'}/>
+                <If when={repo()}>
+                  <View class="flex-row flex-wrap items-center gap-x-2" style={{minWidth:0,rowGap:space.xs}}>
+                    <If when={showSessionStatus()}>
+                      <MotionScope active={baseMotionActive}>{renderSessionStatus()}</MotionScope>
                     </If>
-                    <Text class={captionClass} style={chatType.meta}>{r.disconnected()?'连接中断':'已同步'}</Text>
+                    <If when={r.disconnected() || r.snapshot()?.cached}>
+                      <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} font-medium text-destructive shrink-0`}>
+                        {r.snapshot()?.cached?'离线缓存':'连接中断'}
+                      </Text>
+                    </If>
+                    <View class="flex-row items-center gap-2"
+                      style={{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:(localChangeCount()>0?176:112)*textScale()}}>
+                      <Button testID="header-git-branch"
+                        accessibilityLabel={'Git 分支 '+branchContext()}
+                        accessibilityHint="管理 Git 分支"
+                        tooltip={tooltip('管理 Git 分支 '+branchContext())}
+                        onPress={()=>{hapticSelection();r.openGitInspector({section:'branches'});}}
+                        class={'flex-row items-center gap-1 px-1 rounded-md hover:bg-muted/70 active:bg-muted '+focusRingClass}
+                        activeStyle={pressScale()}
+                        style={{flexShrink:1,minWidth:0,minHeight:20,...pressTransition()}}>
+                        <Glyph name="branch" size={12} tone="muted"/>
+                        <If when={r.isRemotePeer}>
+                          <Text testID="remote-peer-header-badge" class={`${typeClass.caption} font-medium text-foreground`}
+                            style={{minWidth:0,flexShrink:1,maxWidth:'32%',numberOfLines:1,textOverflow:'ellipsis'}}>
+                            {r.resolvePeerName(r.peerId)}
+                          </Text>
+                        </If>
+                        <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                          {repoName()}
+                        </Text>
+                        <Text class={captionClass} style={{flexShrink:0}}>/</Text>
+                        <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                          {branchName()}
+                        </Text>
+                      </Button>
+                      <If when={localChangeCount()>0}>
+                        <Button testID="header-git-changes"
+                          accessibilityLabel={'查看 Git 本地改动（'+localChangeCount()+' 项）'}
+                          accessibilityHint="查看本地改动"
+                          tooltip={tooltip('查看本地改动')}
+                          onPress={()=>{hapticSelection();r.openGitInspector({section:'changes'});}}
+                          class={'flex-row items-center px-1 rounded-md hover:bg-muted/70 active:bg-muted '+focusRingClass}
+                          activeStyle={pressScale()}
+                          style={{flexShrink:0,minHeight:20,...pressTransition()}}>
+                          <Text class={captionClass} style={{...tabular,numberOfLines:1}}>
+                            {localChangeCount()+' 项改动'}
+                          </Text>
+                        </Button>
+                      </If>
+                    </View>
                   </View>
                 </If>
               </View>
-            </If>
-          </View>
-
-          <If when={!isWideDiff() && topbar.showMainViewSwitch()}>
-            <View class="shrink-0">
-              <MainViewSwitcher/>
             </View>
-          </If>
-
             <If when={isWideDiff()} else={
-              <Toolbar axis="horizontal" accessibilityLabel="仓库操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
-                <If when={p.compact()} else={<>
-                  <If when={topbar.showDesktopRepoMemory()}>
-                    <View testID="desktop-header-repo-memory">
-                      <IconButton size="md" icon="skill"
-                        label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审)`:'仓库记忆'}
-                        hint={pendingMemoryCount()>0?`${pendingMemoryCount()} 条待审记忆`:'管理仓库长期记忆'}
-                        badge={pendingMemoryBadge()}
-                        tone={pendingMemoryCount()>0?'warning':undefined}
-                        selected={!!p.repoMemoryOpen?.()}
-                        onPress={openRepoMemoryAuto}/>
-                    </View>
-                  </If>
-                  <If when={canTerminal()}>
+              <View class="flex-row flex-wrap items-center justify-end gap-2" style={{maxWidth:'100%'}}>
+                <If when={topbar.showMainViewSwitch()}>
+                  <View class="shrink-0">
+                    <MotionScope active={baseMotionActive}><MainViewSwitcher/></MotionScope>
+                  </View>
+                </If>
+                <Toolbar axis="horizontal" accessibilityLabel="仓库操作" class="flex-row flex-wrap items-center justify-end gap-1" style={{maxWidth:'100%'}}>
+                  <If when={topbar.showDesktopTerminal()}>
                     <IconButton size="md" icon="terminal"
                       label="终端" hint={(desktopTerminalOpen()?'收起终端':'打开终端')+' ('+keymap.label('ctrl+`')+')'}
-                      selected={desktopTerminalOpen()} onPress={()=>desktopTerminalOpen()?closeTerminalView():openTerminal()}/>
+                      expanded={desktopTerminalOpen()} selected={desktopTerminalOpen()} onPress={()=>desktopTerminalOpen()?closeTerminalView():openTerminal()}/>
                   </If>
                   {p.sessionToolbarAction?.()}
                   <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
@@ -1138,35 +1108,10 @@ export function RepositoryWorkbench(p:{
                     <IconButton size="md" icon="panelRight" label="检查器"
                       dot={inspectorAttentionDot()}
                       hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 打开检查器':'打开检查器'}
-                      selected={!!visibleInspector()} onPress={toggleInspector}/>
+                      expanded={!!visibleInspector()} selected={!!visibleInspector()} onPress={toggleInspector}/>
                   </If>
-                </>}>
-                  <>
-                    <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
-                    {p.sessionToolbarAction?.()}
-                    <If when={topbar.showDesktopRepoMemory()}>
-                      <View testID="desktop-compact-header-repo-memory">
-                        <IconButton size="md" icon="skill"
-                          label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审)`:'仓库记忆'}
-                          hint={pendingMemoryCount()>0?`${pendingMemoryCount()} 条待审记忆`:'管理仓库长期记忆'}
-                          badge={pendingMemoryBadge()}
-                          tone={pendingMemoryCount()>0?'warning':undefined}
-                          selected={!!p.repoMemoryOpen?.()}
-                          onPress={openRepoMemoryAuto}/>
-                      </View>
-                    </If>
-                    <If when={topbar.showDesktopMore()}>
-                      <DesktopMoreMenu/>
-                    </If>
-                    <If when={topbar.showDesktopInspector()}>
-                      <IconButton size="md" icon="panelRight" label="检查器"
-                        dot={inspectorAttentionDot()}
-                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 打开检查器':'打开检查器'}
-                        selected={!!visibleInspector()} onPress={toggleInspector}/>
-                    </If>
-                  </>
-                </If>
-              </Toolbar>
+                </Toolbar>
+              </View>
             }>
               <IconButton size="md" icon="arrowLeft" label="返回对话" hint="退出宽屏审查 (Esc)" onPress={r.closeWideDiff}/>
             </If>

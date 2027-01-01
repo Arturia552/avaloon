@@ -1,4 +1,4 @@
-import {batch,cleanup,computed,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type JSX} from 'nsh';
+import {batch,cleanup,computed,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type JSX,type Signal} from 'nsh';
 import {Tabs,type OpenChangeReason} from 'nsh/base';
 import {Menu as DesktopMenu,isAvailable as desktopAvailable} from 'nsh/desktop';
 import {authAccountFingerprint,isAuthLoginActive,type AuthLoginMethod,type AuthProviderId,type AuthStatusSnapshot,type ProviderAuthStatus} from '../shared/auth';
@@ -333,6 +333,7 @@ export function WorkbenchApp(p:{
   remoteStatus?:()=>{name:string;status:string;tone:SemanticTone};
   sessionToolbarAction?:()=>JSX.Element;
   mobileSessionActions?:MobileSessionActions;
+  mobileHeaderHeight?:Signal<number>;
   readOnly?:()=>boolean;
   openingRequirement?:()=>boolean;
   onNavigation?:(nav:WorkbenchNavigation)=>void;
@@ -1478,6 +1479,7 @@ export function WorkbenchApp(p:{
     mobileStageDepth={mobileStageDepth}
     mobileModalOpen={mobile?anyModalOpen:undefined}
     mobileMoreOpen={mobileMoreOpen}
+    mobileHeaderHeight={p.mobileHeaderHeight}
     mobileAgentSheetOpen={mobile?mobileAgentSheetOpen:undefined}
     mobileOptionsSheetOpen={mobile?mobileOptionsSheetOpen:undefined}
     mobileSessionActions={p.mobileSessionActions}
@@ -1623,7 +1625,7 @@ export function WorkbenchApp(p:{
       compact={compact()}
       onClose={closeAuthLogin}
       onSuccess={handleAuthLoginSuccess}/>
-    <AppToaster/>
+    <AppToaster mobileHeaderHeight={p.mobileHeaderHeight?.()}/>
     <If when={platform.desktop}><ConfirmDialogHost/></If>
   </View>;
 }

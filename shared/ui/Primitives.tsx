@@ -844,8 +844,7 @@ export function RemoteStatusPill(p:RemoteStatusPillProps){
     <If when={connecting()} else={<StatusDot tone={info()?.tone??'muted'}/>}>
       <Spinner size={13} ink={statusToneColor(info()?.tone??'primary')}/>
     </If>
-    <Text class={`${typeClass.caption} font-medium`}
-      classList={{'text-foreground':connecting(),'text-muted-foreground':!connecting()}}
+    <Text class={`${typeClass.caption} font-medium text-foreground`}
       style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
       {info()?.status==='正在连接'?'连接中':info()?.status==='正在重连'?'重连中':info()?.status??''}
     </Text>
