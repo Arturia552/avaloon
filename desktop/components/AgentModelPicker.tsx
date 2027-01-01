@@ -1,7 +1,7 @@
-import {batch,cleanup,computed,effect,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type JSX,type ViewRef} from 'nsh';
-import {Button,Toggle,ToggleGroup} from 'nsh/base';
+import {batch,cleanup,computed,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type JSX,type ViewRef} from 'nsh';
+import {Button,Toggle,ToggleGroup,type CommandItem} from 'nsh/base';
 import {
-  Action,AppDialog,AppScroll,Glyph,IconButton,ProviderGlyph,Spinner,
+  Action,AppScroll,Command,Glyph,IconButton,ProviderGlyph,Spinner,type CommandRef,
   captionClass,chatType,color,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,
   mobileTouchSize,motion,pressScale,pressTransition,softShadow,springCurve,tooltip,typeClass,typeScale
 } from '../../shared/ui';
@@ -336,7 +336,7 @@ export interface AgentModelPickerProps{
   disabled:boolean;
   providerDisabled?:boolean;
   layout:'cascade'|'drill'|'stacked'|'session';
-  sessionContext?:{role:'主代理'|'子代理'|'审查员';agentCatalog:RepoStore['agentCatalog'];root:string};
+  sessionContext?:{role:'主代理'|'子代理'|'审查员';onBrowse:()=>void;busy:boolean};
   onModelRef?:(view:ViewRef)=>void;
   softSurface:boolean;
   cardSections?:boolean;
@@ -362,6 +362,165 @@ export interface AgentModelPickerProps{
   renderAlert?:(testID:string,message:()=>string)=>JSX.Element;
   testIDs?:AgentModelPickerTestIDs;
   onChange:(config:AgentConfig)=>void;
+}
+
+export function SessionModelList(p:{
+  catalog:AgentModelCatalogState;
+  config:AgentConfig|null;
+  provider:Provider;
+  providerDisabled:boolean;
+  disabled:boolean;
+  canInherit:boolean;
+  query:string|null;
+  onQuery:(value:string|null)=>void;
+  onBack:()=>void;
+  onProvider:(provider:Provider)=>void;
+  onSelect:(config:AgentConfig|null)=>void;
+}){
+  const touch=!platform.desktop;
+  const narrow=()=>windowSize().width<=360;
+  const searching=computed(()=>p.query!==null);
+  const hasQuery=computed(()=>!!p.query?.trim());
+  const current=()=>p.config?.provider===p.provider;
+  const alert=()=>p.catalog.error() || (current()?p.catalog.warning():'');
+  const modelId=(id:string)=>id==='default'?null:id.slice('model:'.length);
+  const items=computed(()=>{
+    const disabled=p.disabled;
+    const list:CommandItem[]=[];
+    if(p.canInherit && !hasQuery()){
+      list.push({id:'inherit',label:'沿用主代理',checked:!p.config,disabled});
+    }
+    list.push({id:'default',label:'默认模型',keywords:[p.catalog.defaultModelName()],
+      checked:current() && p.config?.model===null,disabled});
+    for(const m of p.catalog.models()){
+      if(m.id==='default')continue;
+      list.push({id:'model:'+m.id,label:m.label || m.id,keywords:[m.id],
+        checked:current() && p.config?.model===m.id,disabled});
+    }
+    return list;
+  });
+  let command:CommandRef|undefined;
+  const focused=signal(false);
+  const composing=linkedSignal(()=>{
+    void searching();
+    return false;
+  });
+  effect(()=>{
+    if(!p.catalog.open() || !focused() || composing())return;
+    if(!searching())return keymap.bind('/',()=>p.onQuery(''),{when:'notEditing'});
+    // Command normally clears a nonempty query before cancelling.
+    return keymap.bind('escape',()=>p.onQuery(null),{when:'always',overFocused:true});
+  });
+  effect(()=>{
+    const search=searching();
+    let cancelled=false;
+    queueMicrotask(()=>{
+      if(cancelled || !p.catalog.open())return;
+      command?.focus();
+      const selected=!search && items().find(item=>item.checked && !item.disabled);
+      if(selected)command?.highlight(selected.id);
+    });
+    return ()=>{cancelled=true;};
+  });
+
+  function choose(id:string){
+    if(p.disabled)return;
+    hapticSelection();
+    if(id==='inherit'){
+      p.onSelect(null);
+      return;
+    }
+    const model=modelId(id);
+    const base=current()?p.config:null;
+    if(base && base.model===model){
+      p.onSelect(base);
+      return;
+    }
+    p.onSelect(p.catalog.resolveModelChange(base??{provider:p.provider,model:null,effort:null},model));
+  }
+
+  return <View style={{minHeight:0,flexShrink:1}}
+    onFocusIn={()=>focused.set(true)} onFocusOut={()=>focused.set(false)}>
+    <View class="flex-row items-center gap-1 mb-2" style={{minWidth:0}}>
+      <ToggleGroup axis="horizontal" accessibilityLabel="模型供应商" disabled={p.disabled || p.providerDisabled}
+        class="flex-row gap-1" style={{minWidth:0,flexShrink:1}}>
+        <Each of={AGENT_PROVIDERS} key={item=>item}>
+          {item=>{
+            const active=()=>p.provider===item();
+            return <If when={active() || !p.providerDisabled}>
+              <Toggle pressed={active()} accessibilityLabel={providerLabels[item()]}
+                class={'flex-row items-center gap-1.5 rounded-lg '+focusRingClass}
+                classList={{'bg-muted':active(),'hover:bg-muted/65 active:bg-accent':!active()}}
+                style={{minHeight:mobileTouchSize()??32,minWidth:0,flexShrink:1,paddingHorizontal:narrow()?6:10}}
+                onChange={e=>{if(e.pressed)p.onProvider(item());}}>
+                <ProviderGlyph provider={item()} size={16} tone={active()?'default':'muted'}/>
+                <Text class={active()?'text-foreground':'text-muted-foreground'}
+                  style={{...typeScale.label,fontWeight:active()?600:500,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  {providerLabels[item()]}
+                </Text>
+              </Toggle>
+            </If>;
+          }}
+        </Each>
+      </ToggleGroup>
+      <View class="flex-1"/>
+      <IconButton icon="search" size="md" touch={touch} label="搜索当前供应商模型"
+        expanded={searching()} onPress={()=>p.onQuery(searching()?null:'')}/>
+    </View>
+    <Command ref={ref=>{command=ref;}} items={items()} accessibilityLabel="模型列表"
+      searchable={searching()} query={p.query??''} onQueryChange={e=>p.onQuery(e.query)}
+      onCompositionChange={e=>composing.set(e.composing)}
+      searchAccessibilityLabel="搜索模型" placeholder="搜索模型"
+      onSelect={e=>choose(e.id)} onCancel={()=>searching()?p.onQuery(null):p.onBack()}
+      loading={p.catalog.modelsLoading()} style={{minHeight:0,flexShrink:1}}
+      searchBarClass="flex-row items-center gap-1.5 rounded-lg bg-background pl-2.5 pr-1 mb-2"
+      searchPrefix={<Glyph name="search" size={16} tone="muted"/>}
+      searchSuffix={<IconButton icon="close" size="md" touch={touch} label="收起搜索" onPress={()=>p.onQuery(null)}/>}
+      searchClass="flex-1 bg-transparent text-foreground placeholder:text-muted-foreground"
+      searchStyle={{...(touch?typeScale.body:typeScale.label),minWidth:0,minHeight:mobileTouchSize()??34,placeholderColor:color.muted}}
+      listStyle={{minHeight:0,flexShrink:1,maxHeight:windowSize().height*0.6}}
+      itemClass="justify-center rounded-lg hover:bg-muted focus:bg-muted active:bg-muted checked:bg-accent disabled:opacity-50"
+      empty={<If when={!alert()}>
+        <Text class={`px-3 py-3 text-center ${captionClass}`}>未找到匹配的模型</Text>
+      </If>}
+      renderItem={entry=>{
+        const inherit=entry.id==='inherit';
+        const isDefault=entry.id==='default';
+        const hint=()=>{
+          if(inherit)return;
+          const inputs=p.provider==='codex'
+            ? p.catalog.optionsFor(modelId(entry.id))?.inputModalities?.map(input=>inputNames[input]??input).join('、')
+            : entry.checked?p.catalog.inputs():undefined;
+          return inputs?'支持输入 '+inputs:undefined;
+        };
+        return <View class="flex-row items-center gap-2 px-3" style={{minHeight:mobileTouchSize()??36}}
+          accessibilityHint={hint()} tooltip={tooltip(hint()?entry.label+'，'+hint():entry.label)}>
+          <Text class="text-foreground" style={{...(touch?typeScale.heading:typeScale.label),fontWeight:500,
+            flexShrink:isDefault?0:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+            {entry.label}
+          </Text>
+          <If when={isDefault && p.catalog.defaultModelName()}>
+            <Text class={captionClass} style={{flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {p.catalog.defaultModelName()}
+            </Text>
+          </If>
+          <View class="flex-1"/>
+          <If when={entry.checked}><Glyph name="check" size={16} tone="primary"/></If>
+        </View>;
+      }}/>
+    <If when={p.catalog.modelsLoading()}>
+      <View class="items-center py-3" accessibilityLiveRegion="polite"><Spinner size={14} tone="muted"/></View>
+    </If>
+    <If when={alert()}>
+      {msg=><Text class={`px-3 py-2 ${typeClass.caption} text-destructive`}>{msg()}</Text>}
+    </If>
+    <If when={!p.catalog.modelsLoading() && !alert() && !hasQuery() && !p.catalog.models().length}>
+      <Text class={`px-3 py-3 text-center ${captionClass}`}>暂无可选模型，可点击刷新</Text>
+    </If>
+    <If when={current() && !hasQuery() && p.catalog.inputs()}>
+      {inputs=><Text class={`px-3 pt-2 ${captionClass}`}>{'当前模型支持输入 '+inputs()}</Text>}
+    </If>
+  </View>;
 }
 
 /** Shared provider, model, and reasoning-effort selector. */
@@ -738,84 +897,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
       const inputs=p.showInputModalities?p.catalog.inputs():undefined;
       return `${providerLabels[p.config.provider]} / ${title()}${inputs?'，支持输入 '+inputs:''}`;
     };
-    const menu=linkedSignal(()=>{
-      void p.catalog.open();
-      void p.disabled;
-      return false;
-    });
-    const canSwitch=()=>!!p.sessionContext && !providerToggleDisabled();
-    const other=createAgentModelCatalog({
-      agentCatalog:()=>p.sessionContext!.agentCatalog,
-      root:()=>p.sessionContext!.root,
-      config:()=>canSwitch()?{provider:p.config.provider==='codex'?'antigravity':'codex',model:null,effort:null}:null,
-      open:()=>menu() && canSwitch(),
-      offline:isOffline
-    });
     const efforts=computed(()=>p.catalog.effortItems().filter(e=>e.id!=='default'));
-    let trigger:ViewRef|undefined;
-
-    function choose(provider:Provider,model:string|null){
-      if(p.disabled || !menu() || (provider!==p.config.provider && !canSwitch()))return;
-      batch(()=>{
-        menu.set(false);
-        if(provider===p.config.provider)selectModel(model);
-        else{
-          hapticSelection();
-          p.onChange({provider,model,effort:null});
-        }
-      });
-    }
-
-    function modelGroup(provider:Provider){
-      const current=()=>provider===p.config.provider;
-      const catalog=()=>current()?p.catalog:other;
-      function row(model:()=>string|null,label:()=>string){
-        const selected=()=>current() && model()===p.config.model;
-        const hint=()=>{
-          if(!p.showInputModalities)return;
-          const inputs=provider==='codex'
-            ? catalog().optionsFor(model())?.inputModalities?.map(input=>inputNames[input]??input).join('、')
-            : selected()?catalog().inputs():undefined;
-          return inputs?`支持输入 ${inputs}`:undefined;
-        };
-        return <Button disabled={p.disabled} selected={selected()} onPress={()=>choose(provider,model())}
-          accessibilityLabel={label()} accessibilityHint={hint()} tooltip={tooltip(hint()?`${label()}，${hint()}`:label())}
-          class={'flex-row items-center gap-2 pl-9 pr-3 rounded-lg disabled:opacity-50 '+focusRingClass}
-          classList={{'bg-accent':selected(),'hover:bg-muted active:bg-muted':!selected()}}
-          style={{minHeight:p.touch?rowHeight():36}}>
-          <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-            {label()}
-          </Text>
-          <If when={model()===null && catalog().defaultModelName()}>
-            <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-              {catalog().defaultModelName()}
-            </Text>
-          </If>
-          <View class="flex-1"/>
-          <If when={selected()}><Glyph name="check" size={16} tone="primary"/></If>
-        </Button>;
-      }
-      return <If when={current() || canSwitch()}>
-        <View>
-          <View class="flex-row items-center gap-2 px-3 pt-3 pb-1">
-            <ProviderGlyph provider={provider} size={16} tone="muted"/>
-            <Text class={captionClass}>{providerLabels[provider]}</Text>
-            <If when={catalog().modelsLoading()}><Spinner size={12} tone="muted"/></If>
-          </View>
-          {row(()=>null,()=>'默认模型')}
-          <Each of={catalog().models().filter(m=>m.id!=='default')} key={m=>m.id}>
-            {m=>row(()=>m().id,()=>m().label || m().id)}
-          </Each>
-          <If when={current() && p.showInputModalities?p.catalog.inputs():undefined}>
-            {value=><Text class={`pl-9 py-1 ${captionClass}`}>{`支持输入 ${value()}`}</Text>}
-          </If>
-          <If when={isOffline()?'':catalog().error()}>{message=>defaultAlert(message)}</If>
-          <If when={!catalog().modelsLoading() && !catalog().models().length && !isOffline() && !catalog().error()}>
-            <Text class={`pl-9 py-1 ${captionClass}`}>暂无可选模型，可点击刷新</Text>
-          </If>
-        </View>
-      </If>;
-    }
 
     function EffortTrack(){
       const width=signal(0);
@@ -908,21 +990,28 @@ export function AgentModelPicker(p:AgentModelPickerProps){
 
     return <View class={p.touch?'':'gap-2'}>
       <View class="flex-row items-center justify-between gap-2">
-        <Button ref={view=>{trigger=view;p.onModelRef?.(view);}} disabled={p.disabled}
-          expanded={menu()} hasPopup accessibilityLabel={`${role()}，${providerLabels[p.config.provider]}，${title()}，切换模型`}
+        <Button ref={p.onModelRef} disabled={p.disabled}
+          accessibilityLabel={`${role()}，${providerLabels[p.config.provider]}，${title()}，切换模型`}
           tooltip={tooltip(titleHint())}
-          onPress={()=>menu.set(true)}
+          onPress={p.sessionContext?.onBrowse}
           class={'flex-row items-center gap-2 rounded-lg px-2 py-1 hover:bg-muted active:bg-muted disabled:opacity-50 '+focusRingClass}
           style={{marginLeft:-8,minWidth:0,flexShrink:1,minHeight:p.touch?rowHeight():32,...pressTransition()}}>
           <ProviderGlyph provider={p.config.provider} size={18} tone="default"/>
           <Text class="text-foreground"
-            style={{...(role()==='主代理'?typeScale.title:{...typeScale.body,fontWeight:500}),
+            style={{...(p.touch?{...typeScale.body,fontWeight:600}:typeScale.title),
               minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
             {title()}
           </Text>
           <Glyph name="chevronDown" size={14} tone="muted"/>
         </Button>
-        <If when={role()==='主代理'}><Text class={captionClass}>主代理</Text></If>
+        <If when={p.sessionContext?.busy} else={
+          <Text class={captionClass}>{role()==='主代理'?'主代理':'独立配置'}</Text>
+        }>
+          <View class="flex-row items-center gap-1" accessibilityLiveRegion="polite">
+            <Spinner size={12} tone="muted"/>
+            <Text class={captionClass}>正在保存</Text>
+          </View>
+        </If>
       </View>
       <If when={p.catalog.effortsLoading()}>
         <View class="flex-row items-center gap-2" accessibilityLiveRegion="polite">
@@ -946,21 +1035,6 @@ export function AgentModelPicker(p:AgentModelPickerProps){
           <EffortTrack/>
         </View>
       </If>
-      <AppDialog open={menu()} accessibilityLabel={role()+'模型'} onOpenChange={e=>menu.set(e.open)}
-        onClose={()=>{if(p.catalog.open())trigger?.focus();}}
-        cardStyle={{width:356,maxHeight:'100%',padding:6,borderRadius:p.touch?20:12,backgroundColor:p.touch?color.paper:color.popover}}>
-        <View class="flex-row items-center pl-3 pr-1 pt-1 pb-2 border-b border-border">
-          <Text class={`flex-1 ${typeClass.heading} text-foreground`}>{role()+'模型'}</Text>
-          <IconButton icon="refresh" size="sm" label="刷新模型" touch={p.touch}
-            busy={p.catalog.loading() || other.loading()} disabled={p.disabled || isOffline()}
-            onPress={()=>{p.catalog.refresh();if(canSwitch())other.refresh();}}/>
-          <IconButton icon="close" size="sm" label="关闭选择器" touch={p.touch} onPress={()=>menu.set(false)}/>
-        </View>
-        <AppScroll style={{minHeight:0,flexShrink:1,maxHeight:Math.max(0,windowSize().height-112)}}>
-          {modelGroup('codex')}
-          {modelGroup('antigravity')}
-        </AppScroll>
-      </AppDialog>
     </View>;
   }
 

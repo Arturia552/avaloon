@@ -18,7 +18,7 @@ import type {QuotaStore} from '../store/quotaStore';
 import {
   APP_SHEET_DETENTS,Action,AppPopover,AppProgress,AppScroll,AppSheet,AppSheetHeader,Glyph,ProviderGlyph,Spinner,StatusDot,
   captionClass,chatType,color,focusRingClass,layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,
-  mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,radius,space,tabular,tooltip,typeClass,typeScale,
+  mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,radius,space,tabular,toneTextClass,tooltip,typeClass,typeScale,
   withAlpha,type SemanticTone
 } from '../../shared/ui';
 
@@ -34,6 +34,18 @@ function sourceNote(item:ProviderQuota,nowMs:number):string{
   return age?`${age}缓存`:'缓存';
 }
 
+function engineQuotaMessage(item:ProviderQuota):string{
+  const name=quotaProviderFullLabel(item.provider);
+  const message=item.message;
+  if(!message)return item.status==='error'?'额度获取失败':quotaStatusLabel(item.status);
+  if(message===name+' 账号已就绪，当前未提供额度数值' || message==='当前套餐未提供剩余额度数值')return '未提供额度数值';
+  if(message==='API Key 按量模式无订阅额度')return 'API Key 无订阅额度';
+  if(message==='无法获取 '+name+' 额度')return '额度获取失败';
+  if(message==='无法读取 '+name+' 账号')return '无法读取账号';
+  if(message==='当前提供商没有 '+name+' 订阅额度')return '当前提供商无订阅额度';
+  return message.startsWith(name+' ')?message.slice(name.length+1):message;
+}
+
 export function QuotaBar(p:{remainingPercent:number;height?:number;accessibilityLabel?:string}){
   const pct=()=>Math.max(0,Math.min(100,Math.round(p.remainingPercent)));
   return <View class="w-full justify-center" style={{minHeight:p.height??5,minWidth:28}}>
@@ -47,10 +59,10 @@ export function QuotaProviderDetail(p:{provider:ProviderQuota;nowMs:number;compa
   const note=computed(()=>sourceNote(item(),p.nowMs));
 
   if(p.mobile){
-    return <View class={layoutSpace.cardGap}>
+    return <View class={p.compact?layoutSpace.inlineGap:layoutSpace.cardGap}>
       <If when={groups().length>0} else={
         <Text class={captionClass}>
-          {item().message || quotaStatusLabel(item().status)}
+          {p.compact?engineQuotaMessage(item()):item().message || quotaStatusLabel(item().status)}
         </Text>
       }>
         <Each of={groups()} key={g=>g.group??'__default__'}>
@@ -64,6 +76,19 @@ export function QuotaProviderDetail(p:{provider:ProviderQuota;nowMs:number;compa
                 {win=>{
                   const sev=()=>quotaSeverity(win().remainingPercent);
                   const countdown=()=>formatResetCountdown(win().resetsAt,p.nowMs);
+                  if(p.compact){
+                    return <View class="gap-1.5">
+                      <View class="flex-row items-center gap-2.5">
+                        <Text class="text-[13px] font-medium text-foreground"
+                          style={{maxWidth:'40%',numberOfLines:1,textOverflow:'ellipsis'}}>{win().label}</Text>
+                        <Text class={`flex-1 ${captionClass}`} style={{...tabular,minWidth:0}}>{countdown()}</Text>
+                        <Text class={`text-[13px] font-semibold ${toneTextClass(sev())}`}
+                          accessibilityLabel={`剩余额度 ${win().remainingPercent}%`}
+                          style={{...tabular,flexShrink:0}}>{win().remainingPercent+'%'}</Text>
+                      </View>
+                      <QuotaBar remainingPercent={win().remainingPercent} accessibilityLabel={win().label+' 剩余额度'}/>
+                    </View>;
+                  }
                   return <View class="flex-row items-center gap-2" style={{minHeight:22}}>
                     <Text class={`${typeClass.label} text-foreground`}
                       style={{minWidth:42,maxWidth:92,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>

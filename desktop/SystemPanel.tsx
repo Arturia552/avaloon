@@ -1,4 +1,5 @@
-import {appInfo,cleanup,Clipboard,computed,effect,Loading,platform,signal,Text,untracked,View,type TextStyle} from 'nsh';
+import {appInfo,Canvas,cleanup,Clipboard,computed,effect,Loading,Path2D,platform,signal,Text,untracked,View,windowSize,type TextStyle} from 'nsh';
+import {Button} from 'nsh/base';
 import {
   authModeLabel,
   authPlanLabel,
@@ -13,9 +14,9 @@ import {
 } from '../shared/auth';
 import {formatRelativeAge,type QuotaProviderId} from '../shared/quota';
 import {
-  Action,AppProgress,AppScroll,AppSelect,AppTab,AppTabs,
-  StatusDot,StatusHint,captionClass,codeFont,color,confirmAlert,dialogStyles,hapticNotify,hapticSelection,
-  layoutSpace,mobileMinimalCardSurface,pushToast,radius,tabular,typeClass,typeScale
+  Action,AppPopover,AppProgress,AppScroll,AppSelect,AppTab,AppTabs,Glyph,
+  StatusDot,StatusHint,captionClass,codeFont,color,confirmAlert,dialogStyles,focusRingClass,hapticNotify,hapticSelection,
+  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,pushToast,radius,tabular,typeClass,typeScale
 } from '../shared/ui';
 import {QuotaDetailBody,QuotaProviderDetail} from './components/QuotaPanel';
 import type {AuthActionKind,AuthStore} from './store/authStore';
@@ -129,17 +130,32 @@ function EngineStatus(p:{label:string;tone:BadgeTone}){
   </If>;
 }
 
-function EngineRow(p:{label:string;status:string;tone:BadgeTone;remote?:boolean}){
-  return <View class="flex-row items-center justify-between gap-2">
-    <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-      <View style={{flexShrink:0}}><StatusDot tone={p.tone}/></View>
-      <Text class={`${p.remote?typeClass.heading:`${typeClass.label} font-semibold`} text-foreground`}
-        style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-        {p.label}
-      </Text>
-    </View>
-    <EngineStatus label={p.status} tone={p.tone}/>
-  </View>;
+const narrowEngineCard=()=>windowSize().width-32<=305;
+
+function AccountMenuAction(p:{
+  label:string;
+  hint:string;
+  disabled:boolean;
+  logout?:boolean;
+  onPress:()=>void;
+}){
+  const path=new Path2D(p.logout
+    ? 'M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5M10 12h11m-5-5 5 5-5 5'
+    : 'M3 7h17l-4-4M21 17H4l4 4');
+  return <Button accessibilityLabel={p.label} accessibilityHint={p.hint} disabled={p.disabled}
+    class={`flex-row items-center gap-3 px-3 rounded-lg active:bg-muted disabled:opacity-50 ${focusRingClass}`}
+    style={{minHeight:mobileTouchSize()??44,...pressTransition()}} activeStyle={pressScale()}
+    onPress={p.onPress}>
+    <Canvas accessible={false} style={{width:18,height:18,pointerEvents:'none'}} draw={cx=>{
+      cx.scale(0.75,0.75);
+      cx.lineWidth=1.75;
+      cx.lineCap='round';
+      cx.lineJoin='round';
+      cx.strokeStyle=p.disabled?color.muted:p.logout?color.error:color.ink;
+      cx.stroke(path);
+    }}/>
+    <Text class={`${typeClass.label} ${p.disabled?'text-muted-foreground':p.logout?'text-destructive':'text-foreground'}`}>{p.label}</Text>
+  </Button>;
 }
 
 function CliEngineRow(p:{
@@ -151,8 +167,8 @@ function CliEngineRow(p:{
   authOffline:boolean;
   busyAction:AuthActionKind|null;
   activeTasks:number;
+  quotaTimedOut:boolean;
   loginModalOpen:boolean;
-  missing:string;
   loginCmd:string;
   remote?:boolean;
   copying:boolean;
@@ -161,6 +177,7 @@ function CliEngineRow(p:{
   onCancelLogin?:()=>void;
   onLogout?:()=>void;
 }){
+  const providerName=authProviderFullLabel(p.id);
   const tone=():BadgeTone=>p.status?.ready?'success':p.status?.version?'warning':'muted';
   const statusLabel=()=>p.status?.unavailable?'状态未知':p.status?.ready?'已就绪':p.status?.version?'需登录':'未安装';
   const isReady=()=>!!p.status?.ready;
@@ -169,8 +186,7 @@ function CliEngineRow(p:{
   const showVersionWarning=()=>!isNotInstalled() && p.status?.versionSupported===false;
   const versionWarningText=()=>{
     const min=p.status?.minVersion?.trim();
-    const label=authProviderFullLabel(p.id);
-    const cliName=label.endsWith(' CLI')?label:`${label} CLI`;
+    const cliName=providerName.endsWith(' CLI')?providerName:`${providerName} CLI`;
     return min
       ? `当前版本低于推荐底线 ${min}，建议升级 ${cliName}`
       : `当前版本过低，建议升级 ${cliName}`;
@@ -180,50 +196,113 @@ function CliEngineRow(p:{
     return isAuthLoginActive(p.activeLogin)?p.activeLogin!:null;
   });
   const canLogin=()=>p.authSupported && (p.auth?p.auth.canLogin:!isNotInstalled()) && !!p.onLogin;
-  const canLogout=()=>p.authSupported && isReady() && (p.auth?p.auth.canLogout:true) && !!p.onLogout;
+  const canLogout=()=>!!p.onLogout;
   const showAccountActions=()=>canLogin() || canLogout();
+  const account=()=>p.auth?.account??p.status?.account;
   const accountInfo=computed(()=>isReady()
-    ? resolveAccountDisplay(p.auth?.account??p.status?.account,p.auth?.authMode??p.status?.authMode)
+    ? resolveAccountDisplay(account(),p.auth?.authMode??p.status?.authMode)
     : {primary:'',tag:'',tooltip:''});
-  const showAccountRow=()=>isReady() && (!!accountInfo().primary || showAccountActions());
+  const showAccountRow=()=>isReady() && (!!accountInfo().primary || showAccountActions() || p.quotaTimedOut);
+  const accountHint=(action:string)=>p.authOffline
+    ? (p.remote?action+'，离线时无法管理账号':'离线时无法管理账号')
+    : action;
   const logoutBusyBlocked=()=>p.activeTasks>0;
   const switchDisabled=()=>p.authOffline || !!p.busyAction || isAuthLoginActive(p.activeLogin);
   const logoutDisabled=()=>p.authOffline || !!p.busyAction || logoutBusyBlocked();
+  const engineLabel=()=>{
+    const version=p.status?.version || providerName;
+    if(!p.remote)return version;
+    const suffix=version.replace(/^(codex(-cli)?|antigravity)\b\s*/i,'');
+    return suffix?providerName+' '+suffix:providerName;
+  };
 
-  return <View testID={'runtime-engine-'+p.id} class="gap-2">
-    <EngineRow label={p.status?.version || p.missing} status={statusLabel()} tone={tone()} remote={p.remote}/>
+  function AccountMenu(){
+    const open=signal(false);
+    const reason=()=>`${p.activeTasks} 项任务运行中，暂不可退出`;
+    return <AppPopover open={open()} onOpenChange={e=>open.set(e.open)}
+      placement="bottom" align="end" offset={4} width={Math.min(224,windowSize().width-24)} padding={5}
+      popupStyle={{borderRadius:16,borderWidth:1,borderColor:color.surfaceHairline}}
+      trigger={
+        <Button testID={'runtime-account-more-'+p.id} accessibilityLabel={providerName+' 更多账号操作'}
+          hasPopup expanded={open()} hitSlop={8}
+          class={`items-center justify-center rounded-full active:bg-muted aria-expanded:bg-muted ${focusRingClass}`}
+          style={{width:32,height:32,marginVertical:-4,flexShrink:0,...pressTransition(true)}} activeStyle={pressScale(true)}>
+          <Glyph name="more" size={22} tone={open()?'default':'muted'}/>
+        </Button>
+      }>
+      <View testID={'runtime-account-menu-'+p.id}>
+        <If when={canLogin()}>
+          <AccountMenuAction label="切换账号" disabled={switchDisabled()}
+            hint={accountHint(`切换 ${providerName} 账号`)}
+            onPress={()=>{open.set(false);p.onLogin?.(true);}}/>
+        </If>
+        <If when={canLogin() && canLogout()}>
+          <View accessible={false} class="mx-2 border-t border-border"/>
+        </If>
+        <If when={canLogout()}>
+          <AccountMenuAction label={p.busyAction==='logout'?'退出中':'退出登录'} logout disabled={logoutDisabled()}
+            hint={logoutBusyBlocked()?reason():accountHint(`退出 ${providerName} 登录`)}
+            onPress={()=>{open.set(false);p.onLogout?.();}}/>
+        </If>
+        <If when={canLogout() && logoutBusyBlocked()}>
+          <View testID={'runtime-logout-busy-hint-'+p.id} class="pl-10 pr-2 pb-2" accessibilityLiveRegion="polite">
+            <Text class={captionClass}>{reason()}</Text>
+          </View>
+        </If>
+      </View>
+    </AppPopover>;
+  }
+
+  return <View testID={'runtime-engine-'+p.id} class={p.remote?'gap-1':'gap-2'}>
+    <View class={p.remote?'flex-row items-center gap-1.5':'flex-row items-center justify-between gap-2'}>
+      <View class={p.remote?'flex-row items-center gap-1.5':'flex-row items-center gap-2 flex-1'}
+        style={{minWidth:0,flexShrink:p.remote?1:undefined}}>
+        <View style={{flexShrink:0}}><StatusDot tone={tone()}/></View>
+        <Text class={`${p.remote && !narrowEngineCard()?typeClass.heading:`${typeClass.label} font-semibold`} text-foreground`}
+          accessibilityLabel={p.remote?engineLabel():undefined}
+          style={{minWidth:0,flexShrink:p.remote?1:undefined,numberOfLines:1,textOverflow:'ellipsis'}}>
+          {engineLabel()}
+        </Text>
+      </View>
+      <EngineStatus label={statusLabel()} tone={tone()}/>
+      <If when={p.remote && isReady() && showAccountActions()}>
+        <View style={{marginLeft:'auto',flexShrink:0}}><AccountMenu/></View>
+      </If>
+    </View>
 
     <If when={showAccountRow()}>
       <View testID={'runtime-auth-row-'+p.id} class={p.remote?'gap-1':'pl-4 gap-1'}>
-        <View class={p.remote?'gap-2':'flex-row flex-wrap items-center justify-end gap-2'} style={{minHeight:p.remote?28:24}}>
-          <View class="flex-row items-center gap-2"
+        <View class={p.remote?'':'flex-row flex-wrap items-center justify-end gap-2'} style={{minHeight:p.remote?20:24}}>
+          <View class={p.remote?'flex-row items-center gap-1.5':'flex-row items-center gap-2'}
             style={p.remote?{minWidth:0}:{minWidth:0,flexGrow:1,flexShrink:1,flexBasis:280}}>
-            <Text class={`${typeClass.caption} ${accountInfo().primary?'text-foreground':'text-muted-foreground'}`}
+            <Text class={`${typeClass.caption} ${!p.remote && accountInfo().primary?'text-foreground':'text-muted-foreground'}`}
+              accessibilityLabel={p.remote?accountInfo().tooltip || '已登录账号':undefined}
               style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
               {accountInfo().primary || '已登录账号'}
             </Text>
             <If when={accountInfo().tag}>
-              {tag=><View class="px-1.5 py-0.5 rounded bg-muted/75" style={{flexShrink:0,maxWidth:124}}>
+              {tag=><View class="px-1.5 py-0.5 rounded bg-muted/75" style={{flexShrink:0,maxWidth:p.quotaTimedOut?'36%':124}}>
                 <Text class={`${typeClass.micro} font-medium text-muted-foreground`}
                   style={{numberOfLines:1,textOverflow:'ellipsis'}}>
-                  {tag()}
+                  {p.remote?authPlanLabel(account()?.plan) || tag():tag()}
                 </Text>
               </View>}
             </If>
+            <If when={p.quotaTimedOut}>
+              <Text class={`${typeClass.caption} text-warning`} style={{marginLeft:'auto',flexShrink:0}}>额度查询超时</Text>
+            </If>
           </View>
-          <If when={showAccountActions()}>
+          <If when={!p.remote && showAccountActions()}>
             <View class="flex-row flex-wrap items-center gap-2" style={{flexShrink:0,maxWidth:'100%'}}>
               <If when={canLogin()}>
-                <Action variant="tonal" size="sm" compact={!p.remote} touch={p.remote} centered
-                  label="切换账号"
-                  hint={p.authOffline?'离线时无法管理账号':`切换 ${authProviderFullLabel(p.id)} 账号`}
+                <Action variant="tonal" size="sm" compact centered label="切换账号"
+                  hint={accountHint(`切换 ${authProviderFullLabel(p.id)} 账号`)}
                   disabled={switchDisabled()}
                   onPress={()=>p.onLogin?.(true)}/>
               </If>
               <If when={canLogout()}>
-                <Action variant="danger" size="sm" compact={!p.remote} touch={p.remote} centered
-                  label="退出登录"
-                  hint={p.authOffline?'离线时无法管理账号':`退出 ${authProviderFullLabel(p.id)} 登录`}
+                <Action variant="danger" size="sm" compact centered label="退出登录"
+                  hint={accountHint(`退出 ${authProviderFullLabel(p.id)} 登录`)}
                   busy={p.busyAction==='logout'} busyLabel="退出中"
                   disabled={logoutDisabled()}
                   onPress={()=>p.onLogout?.()}/>
@@ -231,9 +310,9 @@ function CliEngineRow(p:{
             </View>
           </If>
         </View>
-        <If when={canLogout() && logoutBusyBlocked()}>
+        <If when={!p.remote && canLogout() && logoutBusyBlocked()}>
           <View testID={'runtime-logout-busy-hint-'+p.id}>
-            <Text class={`${typeClass.micro} text-warning`} style={{textAlign:p.remote?'left':'right'}}>
+            <Text class={`${typeClass.micro} text-warning`} style={{textAlign:'right'}}>
               {`当前有 ${p.activeTasks} 项活动任务，请等待完成或先停止后再退出`}
             </Text>
           </View>
@@ -543,16 +622,40 @@ function SystemDetails(p:SystemProps){
     };
   }
 
+  const codexStatus=computed(()=>{
+    const cli=info()?.codex;
+    return cli && engineStatus('codex',cli);
+  });
+  const agyStatus=computed(()=>{
+    const cli=info()?.antigravity;
+    return cli && engineStatus('antigravity',antigravityStatus(cli));
+  });
+  function canLogout(id:AuthProviderId){
+    if(!authSupported())return false;
+    const status=id==='codex'?codexStatus():agyStatus();
+    const auth=p.auth?.provider(id);
+    return !!status?.ready && (!auth || auth.canLogout);
+  }
+
   const quotaUpdated=computed(()=>{
+    if(p.remote && p.quota?.refreshing())return '刷新中';
     const at=p.quota?.snapshot()?.updatedAt;
     return at?formatRelativeAge(at,p.quota!.clockNow())+'更新':'';
   });
+
+  function inlineQuotaTimeout(id:QuotaProviderId){
+    if(!p.remote || !quotaEnabled())return false;
+    const item=p.quota?.provider(id);
+    if(!item || (item.status!=='error' && !item.stale))return false;
+    const status=id==='codex'?codexStatus():agyStatus();
+    return !!status?.ready && (item.message==='额度查询超时' || item.message===authProviderFullLabel(id)+' 额度查询超时');
+  }
 
   function ProviderQuotaBlock(opt:{id:QuotaProviderId}){
     const entry=()=>p.quota?.provider(opt.id)??null;
     const visible=()=>{
       const item=entry();
-      if(!item)return false;
+      if(!item || (!item.windows.length && inlineQuotaTimeout(opt.id)))return false;
       return item.status==='ready' || item.status==='api_key' || item.status==='error';
     };
     return <If when={quotaEnabled() && visible()}>
@@ -561,8 +664,8 @@ function SystemDetails(p:SystemProps){
           <QuotaProviderDetail provider={entry()!} nowMs={p.quota!.clockNow()} compact/>
         </View>
       }>
-        <View testID={'runtime-quota-'+opt.id} class="pt-1">
-          <QuotaProviderDetail provider={entry()!} nowMs={p.quota!.clockNow()} mobile/>
+        <View testID={'runtime-quota-'+opt.id}>
+          <QuotaProviderDetail provider={entry()!} nowMs={p.quota!.clockNow()} mobile compact/>
         </View>
       </If>
     </If>;
@@ -681,12 +784,13 @@ function SystemDetails(p:SystemProps){
             </View>
           </If>
         </View>
-        <View class={p.remote?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:sectionClass}
+        <View class={p.remote?`${narrowEngineCard()?'p-[13px]':layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:sectionClass}
           style={p.remote?mobileMinimalCardSurface():undefined}>
-          <View class="gap-2">
+          <View class={p.remote?'gap-1.5':'gap-2'}>
             <CliEngineRow
               id="codex"
-              status={engineStatus('codex',data().codex)}
+              status={codexStatus()}
+              quotaTimedOut={inlineQuotaTimeout('codex')}
               auth={authSupported()?p.auth?.provider('codex'):null}
               activeLogin={authSupported()?p.auth?.loginFor('codex'):null}
               authSupported={authSupported()}
@@ -694,21 +798,21 @@ function SystemDetails(p:SystemProps){
               busyAction={authSupported()?p.auth?.busyAction('codex')??null:null}
               activeTasks={activeTasks()}
               loginModalOpen={!!p.loginModalOpenFor?.('codex')}
-              missing="Codex"
               loginCmd="codex login"
               remote={p.remote}
               copying={copying()==='codex'}
               onCopy={()=>void copyText('codex','codex login','已复制登录命令')}
               onLogin={p.onOpenLogin?(switchAccount=>p.onOpenLogin!('codex',{switchAccount})):undefined}
               onCancelLogin={()=>void handleCancelLogin('codex')}
-              onLogout={()=>void handleLogout('codex',data().codex)}/>
+              onLogout={canLogout('codex')?()=>void handleLogout('codex',data().codex):undefined}/>
             <ProviderQuotaBlock id="codex"/>
           </View>
           <If when={data().antigravity}>{agy=>
-            <View class="gap-2 pt-3 border-t border-border/60">
+            <View class={(p.remote?'gap-1.5':'gap-2')+' pt-3 border-t border-border/60'}>
               <CliEngineRow
                 id="antigravity"
-                status={engineStatus('antigravity',antigravityStatus(agy()))}
+                status={agyStatus()}
+                quotaTimedOut={inlineQuotaTimeout('antigravity')}
                 auth={authSupported()?p.auth?.provider('antigravity'):null}
                 activeLogin={authSupported()?p.auth?.loginFor('antigravity'):null}
                 authSupported={authSupported()}
@@ -716,14 +820,13 @@ function SystemDetails(p:SystemProps){
                 busyAction={authSupported()?p.auth?.busyAction('antigravity')??null:null}
                 activeTasks={activeTasks()}
                 loginModalOpen={!!p.loginModalOpenFor?.('antigravity')}
-                missing="Antigravity"
                 loginCmd="agy login"
                 remote={p.remote}
                 copying={copying()==='antigravity'}
                 onCopy={()=>void copyText('antigravity','agy login','已复制登录命令')}
                 onLogin={p.onOpenLogin?(switchAccount=>p.onOpenLogin!('antigravity',{switchAccount})):undefined}
                 onCancelLogin={()=>void handleCancelLogin('antigravity')}
-                onLogout={()=>void handleLogout('antigravity',antigravityStatus(agy()))}/>
+                onLogout={canLogout('antigravity')?()=>void handleLogout('antigravity',antigravityStatus(agy())):undefined}/>
               <ProviderQuotaBlock id="antigravity"/>
             </View>
           }</If>

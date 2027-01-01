@@ -1,13 +1,13 @@
-import {computed,effect,platform,reduceMotion,signal,Text,untracked,View,windowSize,type ViewRef} from 'nsh';
-import {Button} from 'nsh/base';
+import {batch,computed,platform,signal,Text,View,windowSize,type ViewRef} from 'nsh';
+import {Button,type OpenChangeReason} from 'nsh/base';
 import {
   AppPopover,AppScroll,AppSheet,AppSheetHeader,Glyph,IconButton,ProviderGlyph,Spinner,
   captionClass,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,
   mobileTouchSize,pressScale,pressTransition,radius,space,typeClass
 } from '../../shared/ui';
-import {modelOptions,type AgentConfig,type AgentOptions,type AgentSelection} from '../../shared/agents';
+import {modelOptions,type AgentConfig,type AgentOptions,type AgentSelection,type Provider} from '../../shared/agents';
 import type {RepoStore} from '../store/repoStore';
-import {AgentModelPicker,createAgentModelCatalog,formatAgentModelShort,formatModelShortName,providerLabels,sessionEffortLabel} from './AgentModelPicker';
+import {AgentModelPicker,SessionModelList,createAgentModelCatalog,formatAgentModelShort,formatModelShortName,providerLabels,sessionEffortLabel} from './AgentModelPicker';
 
 export {formatAgentModelShort,formatModelShortName,providerLabels};
 
@@ -36,48 +36,6 @@ export function quietBarTouchHitSlop(visualHeight:number,target:number|undefined
 
 type OptionSource={agentCatalog:RepoStore['agentCatalog'];root:string;existing?:boolean};
 type SessionRole='主代理'|'子代理'|'审查员';
-
-function RoleEditor(p:OptionSource & {
-  role:SessionRole;
-  open:boolean;
-  retained:boolean;
-  config:AgentConfig;
-  disabled:boolean;
-  inSheet:boolean;
-  change:(config:AgentConfig)=>void;
-  onModelRef:(view:ViewRef)=>void;
-}){
-  const inSheet=p.inSheet;
-  const retained=()=>p.retained;
-  const touch=!platform.desktop;
-  const initialModel=computed<string|null>(()=>{
-    if(!inSheet || !retained())return null;
-    return untracked(()=>p.config.model);
-  });
-  const catalog=createAgentModelCatalog({
-    agentCatalog:()=>p.agentCatalog,
-    root:()=>p.root,
-    config:()=>p.config,
-    open:()=>p.open,
-    retained,
-    pinInitialModel:initialModel
-  });
-  return <AgentModelPicker
-    config={p.config}
-    catalog={catalog}
-    disabled={p.disabled}
-    providerDisabled={p.existing}
-    layout="session"
-    sessionContext={{role:p.role,agentCatalog:p.agentCatalog,root:p.root}}
-    onModelRef={p.onModelRef}
-    softSurface={inSheet}
-    touch={touch}
-    compactTouchProviderHeader={!inSheet}
-    providerIconSize={18}
-    showInputModalities
-    refreshIcon={inSheet}
-    onChange={p.change}/>;
-}
 
 /** Popover/sheet picker for lead, worker and reviewer configurations. */
 export function SessionAgentFields(p:OptionSource & {
@@ -165,15 +123,94 @@ export function SessionAgentFields(p:OptionSource & {
     const cached=p.agentCatalog(p.root,lead.provider,lead.model).options();
     return triggerSummary(lead,!!p.topBar || compactPill() || quietBar(),cached?modelOptions(cached,lead.model):undefined);
   });
-  let leadModel:ViewRef|undefined;
+  const role=signal<SessionRole>('主代理');
+  const browsing=signal<Provider|null>(null);
+  const query=signal<string|null>(null);
+  const pendingReviewer=signal<AgentConfig|null>(null);
+  const isLead=()=>role()==='主代理';
+  const isReviewer=()=>role()==='审查员';
+  const busy=()=>isReviewer() && !!p.reviewerBusy;
+  const disabled=()=>isReviewer()?reviewerDisabled():p.disabled;
+  const providerLocked=()=>!!p.existing && !isReviewer();
+  const canInherit=()=>!isLead() && (isReviewer() || !inheritDisabled());
+  const config=()=>{
+    if(isLead())return p.value.lead;
+    if(!isReviewer())return p.value.worker;
+    return (busy()?pendingReviewer():null)??p.reviewer??null;
+  };
+  const effective=()=>config()??p.value.lead;
+  const choosing=()=>browsing()!==null || !config();
+  const provider=()=>providerLocked()?effective().provider:browsing()??effective().provider;
+  const catalog=createAgentModelCatalog({
+    agentCatalog:()=>p.agentCatalog,
+    root:()=>p.root,
+    config:()=>provider()===effective().provider?effective():{provider:provider(),model:null,effort:null},
+    open,
+    retained:()=>usesSheet()?sheetRetained.visible():open(),
+    pinInitialModel:()=>usesSheet() && config()?.provider===provider()?config()?.model??null:null
+  });
+  let modelButton:ViewRef|undefined;
+  const roleButtons:Partial<Record<SessionRole,ViewRef>>={};
 
-  function changeLead(lead:AgentConfig){
-    p.change({lead,worker:p.value.worker});
+  function focusModel(){
+    if(open() && !choosing())modelButton?.focus();
   }
 
-  function changeReviewer(config:AgentConfig|null){
-    if(reviewerDisabled())return;
-    p.onReviewerChange?.(config);
+  function goHome(){
+    const previous=role();
+    batch(()=>{
+      query.set(null);
+      browsing.set(null);
+      role.set('主代理');
+    });
+    queueMicrotask(()=>{if(open())roleButtons[previous]?.focus();});
+  }
+
+  function showConfig(){
+    batch(()=>{
+      query.set(null);
+      browsing.set(null);
+    });
+    queueMicrotask(focusModel);
+  }
+
+  function back(){
+    if(choosing() && config())showConfig();
+    else goHome();
+  }
+
+  function changeOpen(e:{open:boolean;reason:OpenChangeReason}){
+    if(e.open && p.disabled)return;
+    if(!e.open && e.reason==='cancel'){
+      if(query()!==null){query.set(null);return;}
+      if(choosing() || !isLead()){back();return;}
+    }
+    setOpen(e.open);
+  }
+
+  function onClose(){
+    sheetRetained.onClose();
+    if(open())return;
+    query.set(null);
+    browsing.set(null);
+    pendingReviewer.set(null);
+    role.set('主代理');
+  }
+
+  function change(next:AgentConfig|null){
+    if(disabled() || !open())return;
+    const fromList=choosing();
+    batch(()=>{
+      if(next!==config()){
+        if(isReviewer()){
+          pendingReviewer.set(next);
+          p.onReviewerChange?.(next);
+        }else if(!isLead())p.change({...p.value,worker:next});
+        else if(next)p.change({...p.value,lead:next});
+      }
+      if(!next)goHome();
+      else if(fromList)showConfig();
+    });
   }
 
   function openPicker(){
@@ -219,52 +256,25 @@ export function SessionAgentFields(p:OptionSource & {
   }
 
   const narrowSheet=()=>windowSize().width<=360;
-  const cardClass=(expanded:boolean)=>`${narrowSheet()?'px-3':'px-4'} pt-2 ${expanded?'pb-4':'pb-2'} gap-2`;
-
   function RoleSection(s:{role:'子代理'|'审查员';inSheet:boolean}){
     const reviewer=s.role==='审查员';
-    const config=()=>reviewer?p.reviewer:p.value.worker;
-    const disabled=()=>reviewer?reviewerDisabled():p.disabled;
-    const busy=()=>reviewer && !!p.reviewerBusy;
-    const toggleDisabled=()=>disabled() || (!reviewer && inheritDisabled());
-    let section:ViewRef|undefined;
-    let button:ViewRef|undefined;
-    let model:ViewRef|undefined;
-    let toggled=false;
+    const saving=()=>reviewer && !!p.reviewerBusy;
+    const independent=()=>!!(reviewer?p.reviewer:p.value.worker);
+    const status=()=>saving()?'正在保存':independent()?'独立配置':'沿用主代理';
 
-    function change(next:AgentConfig|null){
-      if(reviewer)changeReviewer(next);
-      else p.change({...p.value,worker:next});
-    }
-
-    function toggle(){
-      if(toggleDisabled())return;
+    function enter(){
       hapticSelection();
-      toggled=true;
-      change(config()?null:{...p.value.lead});
+      batch(()=>{
+        role.set(s.role);
+        if(!independent())browsing.set(p.value.lead.provider);
+      });
+      if(independent())queueMicrotask(focusModel);
     }
 
-    effect(()=>{
-      const expanded=!!config();
-      const saving=busy();
-      if(!open())toggled=false;
-      if(!toggled || saving)return;
-      toggled=false;
-      let cancelled=false;
-      queueMicrotask(()=>{
-        if(cancelled)return;
-        (expanded?model:button)?.focus();
-        section?.reveal({vertical:'nearest',animated:!reduceMotion()});
-      });
-      return ()=>{cancelled=true;};
-    });
-
-    return <View ref={view=>{section=view;}}
-      class={s.inSheet?cardClass(!!config()):'border-t border-border/70 pt-3 gap-2'}
+    return <View class={s.inSheet?`${narrowSheet()?'px-3':'px-4'} py-2`:'border-t border-border/70 pt-3'}
       style={s.inSheet?mobileMinimalCardSurface():undefined}>
-      <Button ref={view=>{button=view;}} disabled={toggleDisabled()} busy={busy()} expanded={!!config()}
-        accessibilityLabel={s.role+(busy()?'，正在保存':config()?'，恢复沿用主代理':'，沿用主代理，点击独立配置')}
-        onPress={toggle}
+      <Button ref={view=>{roleButtons[s.role]=view;}} disabled={reviewer?reviewerDisabled():p.disabled}
+        busy={saving()} accessibilityLabel={s.role+'，'+status()+'，配置模型'} onPress={enter}
         class={'flex-row items-center justify-between gap-2 px-2 rounded-lg hover:bg-muted/65 active:bg-accent disabled:opacity-50 '+focusRingClass}
         style={{marginHorizontal:-space.sm,minHeight:mobileTouchSize()??32,minWidth:0,...pressTransition()}}
         activeStyle={pressScale()}>
@@ -273,48 +283,76 @@ export function SessionAgentFields(p:OptionSource & {
           <Text class={`${typeClass.heading} text-foreground`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{s.role}</Text>
         </View>
         <View class="flex-row items-center gap-1 shrink-0">
-          <If when={busy()} else={
-            <If when={!!config()} else={<>
-              <Text class={captionClass}>沿用主代理</Text>
-              <Glyph name="chevronDown" size={14} tone="muted"/>
-            </>}>
-              <Glyph name="reuse" size={14} tone="primary"/>
-              <Text class={`${typeClass.caption} text-primary`}>恢复沿用</Text>
-            </If>
-          }>
-            <Spinner size={12} tone="muted"/>
-            <Text class={captionClass} accessibilityLiveRegion="polite">正在保存</Text>
-          </If>
+          <If when={saving()}><Spinner size={12} tone="muted"/></If>
+          <Text class={captionClass} accessibilityLiveRegion="polite">{status()}</Text>
+          <If when={!saving()}><Glyph name="chevronDown" size={14} tone="muted"/></If>
         </View>
       </Button>
-      <If when={config()}>
-        {current=><RoleEditor role={s.role} config={current()} disabled={disabled()} existing={!reviewer && p.existing}
-          open={open()} retained={s.inSheet?sheetRetained.visible():open()} inSheet={s.inSheet}
-          root={p.root} agentCatalog={p.agentCatalog} onModelRef={view=>{model=view;}} change={change}/>}
-      </If>
     </View>;
   }
 
   function editorBody(inSheet=false){
-    return <View class={inSheet?`${narrowSheet()?'px-2':'px-4'} pt-1 pb-4 gap-3`:`${layoutSpace.cardPadDesktop} gap-3 bg-popover`}>
-      <View class={inSheet?cardClass(true):undefined} style={inSheet?mobileMinimalCardSurface():undefined}>
-        <RoleEditor role="主代理" config={p.value.lead} disabled={p.disabled} existing={p.existing}
-          open={open()} retained={inSheet?sheetRetained.visible():open()} inSheet={inSheet}
-          root={p.root} agentCatalog={p.agentCatalog} onModelRef={view=>{leadModel=view;}} change={changeLead}/>
-      </View>
-      <RoleSection role="子代理" inSheet={inSheet}/>
-      <If when={showReviewer()}>
-        <RoleSection role="审查员" inSheet={inSheet}/>
+    const nested=()=>choosing() || !isLead();
+    const title=()=>choosing()?role()+'模型':isLead()?'模型与代理设置':role();
+    const bodyClass=()=>inSheet?`${narrowSheet()?'px-2':'px-4'} pt-1 pb-4 gap-3`:`${layoutSpace.cardPadDesktop} gap-3 bg-popover`;
+    return <View style={{minHeight:0,flexShrink:1,maxHeight:inSheet?undefined:popoverMaxHeight()}}>
+      <If when={inSheet || nested()}>
+        <View class={inSheet?'':'border-b border-border shrink-0'}>
+          <AppSheetHeader title={title()} showClose={false}
+            leading={<If when={nested()}>
+              <IconButton icon="back" size="md" touch={touch} round={touch} elevated={touch} label="返回" onPress={back}/>
+            </If>}
+            trailing={<If when={choosing()} else={
+              <IconButton icon="close" size="md" touch={touch} round={touch} elevated={touch}
+                label="关闭模型与代理设置" onPress={()=>setOpen(false)}/>
+            }>
+              <IconButton icon="refresh" size="md" touch={touch} round={touch} elevated={touch}
+                label="刷新模型" busy={catalog.loading()} disabled={disabled()} onPress={()=>catalog.refresh()}/>
+            </If>}/>
+        </View>
+      </If>
+      <If when={choosing()} else={
+        <AppScroll style={{minHeight:0,flexShrink:1}}>
+          <View class={bodyClass()}>
+            <View class={inSheet?`${narrowSheet()?'px-3':'px-4'} pt-2 pb-4`:undefined} style={inSheet?mobileMinimalCardSurface():undefined}>
+              <AgentModelPicker layout="session" config={effective()} catalog={catalog} disabled={disabled()}
+                sessionContext={{role:role(),busy:busy(),onBrowse:()=>browsing.set(effective().provider)}}
+                onModelRef={view=>{modelButton=view;}} softSurface={inSheet} touch={touch} showInputModalities onChange={change}/>
+              <If when={canInherit()}>
+                <View class="mt-3 pt-2 border-t border-border/70">
+                  <Button disabled={disabled()} accessibilityLabel="恢复沿用主代理" onPress={()=>{hapticSelection();change(null);}}
+                    class={'flex-row items-center gap-2 px-2 rounded-lg hover:bg-muted active:bg-accent disabled:opacity-50 '+focusRingClass}
+                    style={{minHeight:mobileTouchSize()??36}}>
+                    <Glyph name="reuse" size={16} tone="primary"/>
+                    <Text class={`${typeClass.label} text-primary`}>恢复沿用主代理</Text>
+                  </Button>
+                </View>
+              </If>
+            </View>
+            <If when={isLead()}>
+              <RoleSection role="子代理" inSheet={inSheet}/>
+              <If when={showReviewer()}><RoleSection role="审查员" inSheet={inSheet}/></If>
+            </If>
+          </View>
+        </AppScroll>
+      }>
+        <View class={bodyClass()} style={{minHeight:0,flexShrink:1}}>
+          <View class={inSheet?'pt-2 px-2.5 pb-3':undefined}
+            style={{...(inSheet?mobileMinimalCardSurface():{}),minHeight:0,flexShrink:1}}>
+            <SessionModelList catalog={catalog} config={config()} provider={provider()} providerDisabled={providerLocked()}
+              disabled={disabled()} canInherit={canInherit()} query={query()} onQuery={value=>query.set(value)}
+              onProvider={value=>browsing.set(value)} onSelect={change} onBack={back}/>
+          </View>
+        </View>
       </If>
     </View>;
   }
 
   const triggerTestID=()=>quietBar()?'composer-agent-trigger':compactPill()?'composer-agent-summary-pill':undefined;
   const triggerHintText=()=>summary().text || providerLabels[p.value.lead.provider];
-  const focusLead=()=>leadModel?.focus();
 
   return <If when={usesSheet()} else={
-    <AppPopover open={open()} onOpen={focusLead} onOpenChange={e=>{if(p.disabled && e.open)return;setOpen(e.open);}}
+    <AppPopover open={open()} onOpen={focusModel} onOpenChange={changeOpen} onClose={onClose}
       placement={p.topBar?'bottom':'top'} align="start" offset={p.topBar?space.sm:(p.popoverOffset?.()??space.sm)} margin={space.md}
       width={popoverWidth()} padding={0}
       trigger={<Button testID={triggerTestID()}
@@ -333,9 +371,7 @@ export function SessionAgentFields(p:OptionSource & {
         style={triggerStyle()}>
         {triggerContent()}
       </Button>}>
-      <AppScroll style={{maxHeight:popoverMaxHeight(),minHeight:0,flexShrink:1}}>
-        {editorBody()}
-      </AppScroll>
+      {editorBody()}
     </AppPopover>
   }>
     <>
@@ -359,18 +395,9 @@ export function SessionAgentFields(p:OptionSource & {
       </If>
       <AppSheet side="bottom" surface="canvas" open={open()} accessibilityLabel="模型与代理设置"
         popupStyle={{maxHeight:'94%'}}
-        onOpen={focusLead}
-        onOpenChange={e=>setOpen(e.open)}
-        onClose={sheetRetained.onClose}>
-        <If when={sheetRetained.visible()}>
-          <View style={{minHeight:0,flexShrink:1}}>
-            <AppSheetHeader title="模型与代理设置" showClose={false}
-              trailing={<IconButton icon="close" size="md" touch={touch} label="关闭模型与代理设置" onPress={()=>setOpen(false)}/>}/>
-            <AppScroll style={{minHeight:0,flexShrink:1}}>
-              {editorBody(true)}
-            </AppScroll>
-          </View>
-        </If>
+        avoidKeyboard={query()!==null}
+        onOpen={focusModel} onOpenChange={changeOpen} onClose={onClose}>
+        <If when={sheetRetained.visible()}>{editorBody(true)}</If>
       </AppSheet>
     </>
   </If>;
