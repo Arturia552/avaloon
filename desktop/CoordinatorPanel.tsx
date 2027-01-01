@@ -4,15 +4,15 @@ import {sameAnalysisGroups} from './components/coordinatorThinkingModel';
 import {TaskStatusHint,TaskWorkspaceBadge,createImageListPrefetcher,diffTaskId,formatTaskSleepSummary,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
 import {CandidateCard,SkipVerificationBadge} from './components/CandidateCard';
 import {createSessionSettingsState} from './components/SessionSettingsPopover';
-import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef,type Signal} from 'nsh';
+import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef,type Signal,type ViewRef} from 'nsh';
 import {activityTitle,hasNonWorktreeWorkspace,isAgentOperation,taskWorkspace,type TaskSpec} from '../shared/tasks';
 import {Button,type TextViewCodeBlock} from 'nsh/base';
 import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skills';
 import {
-  Action,AgentStatus,AgentWelcome,AppInput,AppProgress,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,isMotionLifecycleActive,PillButton,
-  StatusDot,StatusHint,Toolbar,type AgentState,type ControlSize,
+  Action,AgentStatus,AgentWelcome,AppInput,AppProgress,AppScroll,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,isMotionLifecycleActive,PillButton,
+  StatusDot,Toolbar,type AgentState,type ControlSize,
   captionClass,chatType,codeFont,color,easeOutCurve,floatingBottomBackdropSurface,floatingBottomFadeTail,focusRingClass,formatDuration,formatMessageTime,hapticImpact,hapticNotify,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressTransition,
-  scaledLineHeight,softShadow,space,spring,syncLayoutHeight,tabular,textScale,typeClass,typeScale,type SemanticTone
+  radius,scaledLineHeight,softShadow,space,spring,syncLayoutHeight,tabular,textScale,tooltip,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
 import {Message,promoteCodeBlockToCanvas} from './WorkbenchUI';
 import {DiscussionModal,type DiscussionDetail} from './components/DiscussionModal';
@@ -111,8 +111,7 @@ type MessagePart='message'|'confirm';
 export type ThreadRow=
   | {kind:MessagePart;key:string;message:RepoMessage;current:boolean;latestAssistant:boolean}
   | {kind:'planItem'|'planDetail';key:string;plan:TaskSpec;index:number;open:boolean}
-  | {kind:'task';key:string;task:TaskRow}
-  | {kind:'empty'|'live'|'stream'|'question'|'plan'|'planActions'|'board'|'error'|'candidate';key:string};
+  | {kind:'empty'|'live'|'stream'|'question'|'plan'|'planActions'|'error'|'candidate';key:string};
 type MessageRow=Extract<ThreadRow,{message:RepoMessage}>;
 type PlanRow=Extract<ThreadRow,{plan:TaskSpec}>;
 
@@ -172,7 +171,6 @@ export function sameThreadRow(a:ThreadRow,b:ThreadRow):boolean{
       sameTaskDelivery(x,y) &&
       sameAttachments(x.parsedAttachments,y.parsedAttachments) && sameDiscussion(x.discussion,y.discussion));
   }
-  if('task' in a && 'task' in b)return sameTaskRow(a.task,b.task);
   if('plan' in a && 'plan' in b)return a.index===b.index && a.open===b.open && a.plan.title===b.plan.title && a.plan.delivery===b.plan.delivery && a.plan.workspace===b.plan.workspace;
   return true;
 }
@@ -303,9 +301,9 @@ export function requirementStatusLabel(req:Requirement|null|undefined,currentDis
 }
 
 export function taskRowButtonClass(mobile:boolean,compact:boolean):string{
-  const layout='flex-1 flex-row items-center py-1 rounded-[7px]'+(compact?'':' pr-1');
-  const bg=mobile?'bg-transparent':(compact?'hover:bg-muted/50 selected:bg-accent active:bg-accent/60':'hover:bg-muted/60 selected:bg-accent active:bg-accent/60');
-  return layout+' '+bg+' '+focusRingClass;
+  const layout=compact?'flex-col justify-center':'flex-row items-center gap-3';
+  const hover=mobile?'':' hover:bg-muted/50';
+  return `flex-1 ${layout} rounded-lg selected:bg-accent active:bg-accent/60 ${focusRingClass}${hover}`;
 }
 
 function summarizeCoordinatorError(raw:string):{title:string;detail:string}{
@@ -387,7 +385,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const r=p.repo;
   const drop=createComposerDrop(r);
   const showErrorDetail=linkedSignal(()=>{void r.draftKey();return false;});
-  const boardManualToggle=linkedSignal<boolean|null>(()=>{void r.draftKey();return null;});
   const expandedSkills=linkedSignal<Record<string,string>>(()=>{void r.draftKey();return {};});
   const expandedThinking=linkedSignal<Map<string,Set<string>>>(()=>{void r.draftKey();return new Map();});
   const viewedDiscussion=linkedSignal<DiscussionDetail|null>(()=>{void r.draftKey();return null;});
@@ -471,8 +468,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const commandDraft=signal({key:'',text:''});
   const testCommand=()=>commandDraft().key===commandKey()?commandDraft().text:'';
   const {execution,skipModuleVerification,skipFullVerification}=createSessionSettingsState(r);
-  const isBoardCollapsed=computed(()=>boardManualToggle()??
-    (!r.mobile && (execution()==='merged' || execution()==='applied')));
   let milestoneSeq=0,lastMountedMilestone='';
   const deliveredCheckScale=createAnimatedValue(1);
   let lastDeliveryReq=untracked(()=>req()?.id??'');
@@ -656,19 +651,40 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const runningCount=computed(()=>work().filter(t=>t.state==='running').length);
   const waitingCount=computed(()=>work().filter(t=>t.state==='waiting').length);
   const sleepingCount=computed(()=>work().filter(t=>isTaskSleeping(t.state)).length);
+  const stoppedCount=computed(()=>work().filter(t=>t.state==='stopped').length);
+  const boardComplete=computed(()=>work().length>0 && doneCount()===work().length);
   const boardState=computed<AgentState|undefined>(()=>{
     if(execution()==='building' || execution()==='delivering')return 'merge';
     if(runningCount()>1)return 'parallel';
     if(runningCount())return 'dispatch';
     if(waitingCount() || sleepingCount())return 'waiting';
-    if(work().length && doneCount()===work().length)return 'complete';
+    if(boardComplete())return 'complete';
     if(work().some(t=>['failed','inspect','resume_failed'].includes(t.state)))return 'error';
   });
   const boardCount=()=>doneCount()+'/'+work().length;
-  const boardSummary=()=>boardCount()+' 已完成'
-    +(runningCount()>0?' · '+runningCount()+' 项执行中':'')
-    +(sleepingCount()>0?' · '+sleepingCount()+' 项休眠':'');
+  const boardSummary=()=>{
+    if(boardComplete())return boardCount()+' 全部完成';
+    const count=boardCount()+(narrowTaskRow()?'':' 已完成');
+    if(runningCount() || sleepingCount())return count
+      +(runningCount()?' · '+runningCount()+' 项执行中':'')
+      +(sleepingCount()?' · '+sleepingCount()+' 项休眠':'');
+    if(waitingCount())return count+' · '+waitingCount()+' 项等待中';
+    if(stoppedCount())return count+' · '+stoppedCount()+' 项已停止';
+    return count;
+  };
   const boardProgress=()=>Math.round(doneCount()*100/Math.max(1,work().length));
+  const boardPhase=computed(()=>!work().length?'empty':boardComplete()?'complete':
+    execution()==='running' || runningCount()>0?'running':'idle');
+  const boardChoices=new Map<string,{phase:string;open:boolean}>();
+  const boardOpen=linkedSignal(()=>{
+    const key=r.draftKey(),phase=boardPhase(),choice=boardChoices.get(key);
+    if(choice && (choice.phase===phase || (choice.phase==='running' && phase==='idle'))){
+      choice.phase=phase;
+      return choice.open;
+    }
+    boardChoices.delete(key);
+    return phase!=='complete' && phase!=='empty';
+  });
   const viewedTask=computed(()=>{
     const item=r.activeInspector();
     return item?.kind==='diff'?diffTaskId(r):item?.task;
@@ -848,10 +864,14 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const gutter=p.gutter;
   const topOffset=()=>p.topOverlayOffset?.()??(r.mobile?mobileFloatingHeaderOffset(safeArea().top):0);
   const hasHandedOffBanner=computed(()=>r.sessionHandedOff() && !!req());
-  const composerBottomInset=computed(()=>r.mobile && keyboardFrame().height<=0?safeArea().bottom:0);
+  const keyboardOpen=computed(()=>r.mobile && keyboardFrame().height>0);
+  const composerBottomInset=computed(()=>r.mobile && !keyboardOpen()?safeArea().bottom:0);
   const measuredComposerHeight=signal(0);
   const panelWidth=signal(0);
-  const narrowTaskRow=computed(()=>p.compact() || (panelWidth()>0 && panelWidth()<Math.round(540*textScale())));
+  const boardWidth=signal(0);
+  const narrowTaskRow=computed(()=>r.mobile || boardWidth()<=540*textScale());
+  const taskRowHeight=()=>Math.ceil((narrowTaskRow()?56:48)*textScale());
+  const threadHeight=signal(0);
   const composerDockHeight=computed(()=>measuredComposerHeight() || ((r.mobile?104:124)+composerBottomInset()));
   const composerBreathingGap=space.md;
   const threadPaddingTop=computed(()=>(hasHandedOffBanner()?0:topOffset())+space.sm);
@@ -955,10 +975,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         if(open)result.push({kind:'planDetail',key:'delivery:'+plan.key,plan,index,open});
       }
       result.push({kind:'planActions',key:'plan-actions'});
-    }
-    if(work().length){
-      result.push({kind:'board',key:'board'});
-      if(!isBoardCollapsed())for(const task of work())result.push({kind:'task',key:'task:'+task.id,task});
     }
     if(req()?.error)result.push({kind:'error',key:'error'});
     if(showCandidate())
@@ -1111,14 +1127,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     return <DiscussionActions repo={r} message={row().message} start={false} compact={p.compact()}/>;
   }
 
-  function renderTaskCell(item:()=>ThreadRow|undefined){
-    const t=computed<TaskRow>((previous:TaskRow|undefined)=>{
-      const cur=item();
-      return cur && cur.kind==='task'?cur.task:previous!;
-    });
-    return renderTask(t);
-  }
-
   function renderPlanDetailCell(item:()=>ThreadRow|undefined){
     const row=computed<PlanRow>((previous:PlanRow|undefined)=>{
       const cur=item();
@@ -1225,7 +1233,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     return <>
       <If when={kind()==='message'}>{renderMessageCell(key,item)}</If>
       <If when={kind()==='confirm'}>{renderConfirmCell(item)}</If>
-      <If when={kind()==='task'}>{renderTaskCell(item)}</If>
       <If when={kind()==='planItem'}>{renderPlanItemCell(item)}</If>
       <If when={kind()==='planDetail'}>{renderPlanDetailCell(item)}</If>
       <If when={kind()==='empty'}>
@@ -1333,32 +1340,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           <If when={lastMessage()}>{msg=><DiscussionActions repo={r} message={msg()} start compact={p.compact()}/>}</If>
         </If>
       </If>
-      <If when={kind()==='board'}>
-        <View testID="repo-task-board"
-          class={r.mobile?'flex-row items-center pr-3 gap-2':'flex-row items-center rounded-[10px] bg-sidebar/55 border border-border/70 pr-3 gap-2'}
-          style={r.mobile?mobileMinimalCardSurface({tone:'muted',radius:16,shadow:false}):undefined}>
-          <Button accessibilityLabel={(isBoardCollapsed()?'展开':'收起')+boardTitle+'看板'} expanded={!isBoardCollapsed()}
-            onPress={()=>{boardManualToggle.set(!isBoardCollapsed());}}
-            class={`flex-1 flex-row items-center gap-2 pl-3 py-2 ${r.mobile?'rounded-l-[16px]':'rounded-l-[9px]'} hover:bg-muted/60 active:bg-accent/60 `+focusRingClass}
-            style={{minWidth:0,minHeight:r.mobile?mobileTouchSize()??44:undefined,...pressTransition()}}>
-            <View class="shrink-0" style={{transform:[{rotate:isBoardCollapsed()?'0deg':'90deg'}],transitionProperty:'transform',
-              transitionDuration:reduceMotion()?0:isBoardCollapsed()?motion.dismiss:motion.reveal,transitionTimingFunction:easeOutCurve}}>
-              <Glyph name="chevronRight" size={14} tone="muted"/>
-            </View>
-            <If when={boardState()}>{state=><AgentStatus state={state()} size={16} active={!showLiveStatus()}/>}</If>
-            <Text class="shrink-0 text-foreground" style={chatType.role}>{boardTitle}</Text>
-            <Text class={'flex-1 '+captionClass} style={{...tabular,minWidth:0,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
-              {r.mobile?boardCount():boardSummary()}
-            </Text>
-          </Button>
-          <StatusHint label={boardTitle+'进度'} progress={boardProgress()}
-            description={boardSummary()+(waitingCount()?' · '+waitingCount()+' 项等待中':'')}
-            trigger={<View class="justify-center" style={{minHeight:mobileTouchSize()??28}}>
-              <AppProgress value={boardProgress()} tone={doneCount()===work().length?'success':'default'}
-                accessibilityLabel="子任务看板进度" class={p.compact()?'w-14 shrink-0':'w-20 shrink-0'}/>
-            </View>}/>
-        </View>
-      </If>
       <If when={kind()==='error'}>
         <If when={req()?.error}>
           {err=>{
@@ -1396,6 +1377,106 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     </>;
   }
 
+  function TaskDrawer(){
+    const tiny=()=>boardWidth()<=340*textScale();
+    const bodyHeight=signal(0);
+    const rowsHeight=signal(0);
+    const limit=computed(()=>{
+      const height=threadHeight() || windowSize().height;
+      // The dock measurement includes the open list. Reserve only its fixed part.
+      const fixed=composerDockHeight()-bodyHeight();
+      const spare=height-threadPaddingTop()-fixed-76;
+      const row=taskRowHeight();
+      const content=Math.max(row*work().length,rowsHeight());
+      return Math.floor(Math.min(content,4*row,height*0.42,Math.max(row,spare)));
+    });
+    const expanded=computed(()=>boardOpen() && !keyboardOpen());
+    const drag=linkedSignal<number|null>(()=>{void expanded();void keyboardOpen();void boardPhase();return null;});
+    let start=0;
+    let clip:ViewRef|undefined;
+    const preview=(y:number)=>Math.max(0,Math.min(limit(),start-y));
+    function choose(open:boolean){
+      boardChoices.set(r.draftKey(),{phase:boardPhase(),open});
+      boardOpen.set(open);
+    }
+    function settle(open?:boolean){
+      if(drag()===null)return;
+      if(!reduceMotion())clip?.animateLayout({type:'spring',...spring.fluid});
+      batch(()=>{
+        drag.set(null);
+        if(open!==undefined && open!==expanded())choose(open);
+      });
+    }
+    return <View onLayout={e=>boardWidth.set(e.bounds.size.width)}>
+      <View testID="repo-task-board" class="bg-card border border-border overflow-hidden"
+        style={{
+          marginHorizontal:narrowTaskRow()?2:5,marginBottom:-(space.xl+1),paddingBottom:space.xl,
+          borderRadius:radius.composer,boxShadow:softShadow()
+        }}>
+        <View
+          onMoveShouldSetResponderCapture={(e,g)=>{
+            if(keyboardOpen() || g.numberActiveTouches>1 || Math.abs(g.dy)<4 || Math.abs(g.dy)<=Math.abs(g.dx))return false;
+            start=e.pageY-g.dy+(expanded()?limit():0);
+            return true;
+          }}
+          onResponderGrant={e=>{drag.set(preview(e.pageY));return true;}}
+          onResponderMove={e=>{
+            if(e.touches.length>1)settle();
+            else if(drag()!==null)drag.set(preview(e.pageY));
+          }}
+          onResponderRelease={e=>settle(preview(e.pageY)>limit()/2)}
+          onResponderTerminate={()=>settle()}
+          onTouchCancel={()=>settle()}>
+          <Button testID="repo-task-grip" expanded={expanded()}
+            accessibilityLabel={(expanded()?'收起':'展开')+boardTitle+'，'+boardSummary()}
+            tooltip={tooltip('点击或上下拖动以展开或收起')}
+            onPress={()=>{
+              choose(!expanded());
+              if(keyboardOpen())r.blurComposer();
+            }}
+            class={'items-center bg-background/40 hover:bg-muted/50 active:bg-accent/60 '+focusRingClass}
+            style={{paddingTop:7,paddingHorizontal:narrowTaskRow()?space.md:space.lg,cursor:'ns-resize'}}>
+            <View class={drag()===null?'rounded-full bg-muted-foreground/30':'rounded-full bg-primary'}
+              style={{width:34,height:4}}/>
+            <View class="w-full flex-row items-center gap-2" style={{minWidth:0,minHeight:Math.max(42,scaledLineHeight(typeScale.label)+space.md)}}>
+              <If when={!tiny()}>
+                <If when={boardState()} else={<Glyph name="tree" size={18} tone="lead"/>}>
+                  {state=><AgentStatus state={state()} size={18} active={!showLiveStatus()}/>}
+                </If>
+              </If>
+              <Text class="shrink-0 text-foreground" style={chatType.role}>{boardTitle}</Text>
+              <Text class={'flex-1 '+captionClass} style={{...tabular,minWidth:0,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
+                {boardSummary()}
+              </Text>
+              <If when={!tiny()}>
+                <AppProgress value={boardProgress()} tone={boardComplete()?'success':'default'}
+                  accessibilityLabel="执行任务进度" class={narrowTaskRow()?'w-12 shrink-0':'w-20 shrink-0'}/>
+              </If>
+              <View class="shrink-0" style={{transform:[{rotate:expanded()?'180deg':'0deg'}],transitionProperty:'transform',
+                transitionDuration:reduceMotion()?0:motion.move,transitionTimingFunction:easeOutCurve}}>
+                <Glyph name="chevronUp" size={16} tone="muted"/>
+              </View>
+            </View>
+          </Button>
+        </View>
+        <Collapsible open={expanded() || drag()!==null} reveal={drag()===null && !keyboardOpen()} revealSpring={spring.fluid}
+          onLayout={e=>bodyHeight.set(e.bounds.size.height)} content={
+            <View ref={v=>{clip=v;}} class="overflow-hidden" style={{height:drag()??limit()}}>
+              <AppScroll testID="repo-task-list" keyboardShouldPersistTaps="handled" bounces={false} style={{height:limit(),flexShrink:0}}>
+                <View onLayout={syncLayoutHeight(rowsHeight)} style={{paddingHorizontal:narrowTaskRow()?space.xs:space.sm}}>
+                  <Each of={work()} key={task=>task.id}>
+                    {task=><View style={{minWidth:0,minHeight:taskRowHeight()}}>
+                      {renderTask(computed<TaskRow>(task,{equals:sameTaskRow}))}
+                    </View>}
+                  </Each>
+                </View>
+              </AppScroll>
+            </View>
+          }/>
+      </View>
+    </View>;
+  }
+
   function renderTask(t:()=>TaskRow){
     const def=computed(()=>getTaskSpec(t()));
     const progress=computed(()=>{
@@ -1405,7 +1486,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     });
     function CorrectionProgress(){
       return <If when={progress()}>{label=>
-        <Text class={`w-full ${typeClass.caption} ${stageToneClass(state())}`}>{label()}</Text>
+        <Text accessibilityLiveRegion="polite" class={`w-full ${typeClass.caption} ${stageToneClass(state())}`}>{label()}</Text>
       }</If>;
     }
     const openDetail=()=>r.openInspector({kind:'tasks',task:t().id});
@@ -1483,44 +1564,50 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         }
       };
     });
+    const infoBasis=()=>narrowTaskRow()?(tasksHaveMixedWorkspace()?192:160):288;
     return <View testID={'repo-task-row-'+t().id}
-      class={r.mobile?`flex-row flex-wrap items-center gap-x-2 gap-y-1 ${layoutSpace.rowPad}`:'flex-row flex-wrap items-center gap-x-2 gap-y-1 px-2 rounded-[10px]'}
-      classList={r.mobile?undefined:{'py-2':narrowTaskRow(),'py-1':!narrowTaskRow(),'bg-card border border-border':isLive(),'bg-destructive/[0.06]':failed()}}
-      style={{
-        minWidth:0,
-        minHeight:Math.round(40*textScale()),
-        ...(r.mobile?mobileMinimalCardSurface({tone:failed()?'danger':isLive()?'default':'muted',radius:16,shadow:false}):{})
-      }}>
-      <TaskStatusHint task={t()} title={def().title} current={viewedTask()===t().id} execution/>
-      <View role="button" focusable accessibilityLabel={'查看任务 '+def().title} accessibilityHint={taskStage(t())}
-        accessibilityState={{selected:detailOpen()}} onPress={openDetail} onLongPress={targetTask}
-        hitSlop={r.mobile?4:undefined} class={taskRowButtonClass(r.mobile,narrowTaskRow())}
-        style={{minWidth:narrowTaskRow()?120:0,minHeight:mobileTouchSize()??28}}>
-        <View class="flex-1" style={{minWidth:0}}>
-          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-            <Text classList={{'text-foreground':active() || failed(),'text-foreground/90':!active() && !failed()}}
+      class="flex-row flex-wrap items-center justify-end gap-x-1 pl-2 pr-1 border-t border-border/70"
+      style={{flexGrow:1,minWidth:0,alignContent:'center',rowGap:r.mobile?space.sm:space.xs,paddingVertical:3}}>
+      <View class={r.mobile?'flex-row items-center gap-1':'flex-row items-center gap-2'}
+        style={{flexGrow:1,flexShrink:1,flexBasis:infoBasis()*textScale(),minWidth:0}}>
+        <TaskStatusHint task={t()} title={def().title} current={viewedTask()===t().id} execution/>
+        <View role="button" focusable accessibilityLabel={'查看任务 '+def().title} accessibilityHint={sleepSummary() || taskStage(t())}
+          accessibilityState={{selected:detailOpen()}} onPress={openDetail} onLongPress={targetTask}
+          class={taskRowButtonClass(r.mobile,narrowTaskRow())}
+          style={{minWidth:0,minHeight:mobileTouchSize()??(narrowTaskRow()?40:38)}}>
+          <View class="flex-row items-center gap-2" classList={{'flex-1':!narrowTaskRow()}} style={{minWidth:0}}>
+            <Text class="text-foreground"
               style={{...typeScale.label,fontWeight:active() || failed()?600:500,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{def().title}</Text>
             <TaskWorkspaceBadge workspace={def().workspace} mixed={tasksHaveMixedWorkspace()} testID={'task-workspace-'+t().id}/>
           </View>
-          <View class="flex-row items-center gap-1" style={{minWidth:0}}>
-            <Text class={`${typeClass.caption} ${stageToneClass(state())}`}
+          <View class={narrowTaskRow()?'flex-row items-center gap-2':'flex-row items-center gap-3'}
+            style={{minWidth:0,maxWidth:narrowTaskRow()?'100%':'44%'}}>
+            <Text class={`${typeClass.caption} ${isTaskComplete(state())?'text-success':stageToneClass(state())}`}
               style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',...(reduceMotion()?{}:{opacity:stageOpacity,transform:[{translateY:stageLift}]})}}>
               {sleepSummary() || taskStage(t())}
             </Text>
             <If when={dur()>0 || isLive()}>
-              <Text class={`shrink-0 ${captionClass}`} style={{...chatType.meta,...tabular,numberOfLines:1}}>{formatDuration(dur(),isLive())}</Text>
+              <Text class={`shrink-0 ${captionClass}`} style={{...tabular,minWidth:narrowTaskRow()?0:48*textScale(),textAlign:'right',numberOfLines:1}}>
+                {formatDuration(dur(),isLive())}
+              </Text>
             </If>
           </View>
         </View>
       </View>
       <If when={!r.readOnly() && !!t().enabled}>
-        <IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="chat"
+        <IconButton size={narrowTaskRow()?'lg':'md'} touch={r.mobile} icon="chat"
           label="追问此任务"
           hint={'追问此任务：'+def().title}
           selected={r.draftTask()?.id===t().id}
           onPress={followUpTask}/>
       </If>
-      <TaskActions repo={r} task={t()} touch={r.mobile} inlineCompact={narrowTaskRow()}/>
+      <View class="items-center" style={{
+        minWidth:r.readOnly()?0:mobileTouchSize()??(narrowTaskRow()?38:32),
+        maxWidth:'100%',
+        width:narrowTaskRow() && state()==='resume_failed'?'100%':undefined
+      }}>
+        <TaskActions repo={r} task={t()} touch={r.mobile} inlineCompact={narrowTaskRow()}/>
+      </View>
       <CorrectionProgress/>
     </View>;
   }
@@ -1586,11 +1673,11 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       const previous=offset??0;
       const streaming=untracked(showLiveStream);
       const gap=streaming?1:bottomThreshold;
-      if(!viewport || jumping || userDragging || !untracked(atEnd) || content-previous-viewport<=gap)return;
+      if(!viewport || jumping || userDragging || untracked(matchKey) || !untracked(atEnd) || content-previous-viewport<=gap)return;
       // Let native anchoring settle before correcting a gap left by a remeasured row.
       const current=revision;
       void scrollY.getValue().then(y=>{
-        if(!active() || revision!==current || userDragging || !untracked(atEnd) || y<previous)return;
+        if(!active() || revision!==current || userDragging || untracked(matchKey) || !untracked(atEnd) || y<previous)return;
         if(content-y-viewport>gap)listRef?.scrollToEnd({animated:false});
       });
     }
@@ -1638,9 +1725,9 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         }
       }} keyboardShouldPersistTaps="handled" scrollbar={platform.desktop}
       scrollValue={scrollY} scrollEventThrottle={64} alignment="top" initialScrollAtEnd={!matchKey()} estimatedItemSize={Math.round(88*textScale())}
-      maintainVisibleContentPosition={{autoscrollToBottomThreshold:bottomThreshold,animated:!reduceMotion()}}
+      maintainVisibleContentPosition={matchKey() || !atEnd()?undefined:{autoscrollToBottomThreshold:bottomThreshold,animated:!reduceMotion()}}
       contentStyle={{paddingTop:threadPaddingTop(),paddingBottom:threadPaddingBottom(),paddingHorizontal:gutter()}}
-      onLayout={e=>{viewport=e.bounds.size.height;}}
+      onLayout={e=>{viewport=e.bounds.size.height;threadHeight.set(viewport);}}
       onScrollDragStart={e=>{userDragging=true;jumping=false;offset=e.offset.y;revision++;}}
       onScrollDragEnd={e=>{
         userDragging=false;
@@ -1736,6 +1823,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           </If>
           <RepoComposer repo={r} compact={p.compact} gutter={gutter} dragOver={drop.dragOver}
             floating
+            taskDrawer={<Each of={work().length?[r.draftKey()]:[]} key={session=>session}>{()=><TaskDrawer/>}</Each>}
             bottomInset={composerBottomInset}
             agentSheetOpen={p.mobileAgentSheetOpen}
             optionsSheetOpen={p.mobileOptionsSheetOpen}

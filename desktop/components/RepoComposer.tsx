@@ -1,4 +1,4 @@
-import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,fontScale,keyboardFrame,keymap,lifecycle,linkedSignal,motions,Overlay,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type InputRef,type Signal,type ViewRef} from 'nsh';
+import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,fontScale,keyboardFrame,keymap,lifecycle,linkedSignal,motions,Overlay,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type InputRef,type JSX,type Signal,type ViewRef} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   applyPickedSkill,hasLeadingSkillMention,inferCaret,removeSkillMention,skillAtCaret,skillCatalogTtlMs,splitLeadingSkills,type ChatSkill,type SkillWorkflow
@@ -105,6 +105,7 @@ export function RepoComposer(p:{
   centered?:()=>boolean;
   review?:boolean;
   floating?:boolean|(()=>boolean);
+  taskDrawer?:JSX.Element;
   bottomInset?:()=>number;
   agentSheetOpen?:Signal<boolean>;
   optionsSheetOpen?:Signal<boolean>;
@@ -121,7 +122,9 @@ export function RepoComposer(p:{
 }){
   const r=p.repo;
   const editing=r.composerEditing;
-  const composerFocused=signal(false);
+  const focusWithin=signal(false);
+  const drawerFocused=signal(false);
+  const composerFocused=()=>focusWithin() && !drawerFocused();
   const composing=r.composerComposing;
   let compositionEnd:ReturnType<typeof setTimeout>|undefined;
   const caret=signal({start:0,end:0});
@@ -733,7 +736,7 @@ export function RepoComposer(p:{
     </If>;
   }
 
-  return <View onFocusIn={()=>composerFocused.set(true)} onFocusOut={()=>composerFocused.set(false)} style={{
+  return <View onFocusIn={()=>focusWithin.set(true)} onFocusOut={()=>focusWithin.set(false)} style={{
     alignSelf:'center',width:'100%',
     maxWidth:isCentered()?chatLayout.column:undefined,
     paddingHorizontal:r.mobile || p.compact()?space.md:p.gutter(),
@@ -802,6 +805,11 @@ export function RepoComposer(p:{
       <If when={r.mobile && r.picking()}>
         <View class="mb-2"><UploadStatus/></View>
       </If>
+      <If when={p.taskDrawer}>{drawer=>
+        <View onFocusIn={()=>drawerFocused.set(true)} onFocusOut={()=>drawerFocused.set(false)}>
+          {drawer()}
+        </View>
+      }</If>
       <PrismComposerShell active={editing()} busy={composerBusy()} dragOver={isDragOver()} floating={isFloating()} mobilePill={r.mobile}>
       <View testID={editing()?'repo-composer-focused':'repo-composer'}
         ref={v=>{
