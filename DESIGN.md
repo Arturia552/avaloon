@@ -133,40 +133,63 @@ components:
 
 ## Overview
 
-**Creative North Star: "暖纸极简工程台 (Warm Paper Minimalist Atelier)"**
+Avaloon 是供长时间阅读和操作的暖纸极简工程台。让用户先看清当前位置、正在处理的内容和下一步操作。浅色用暖米白画布、浅灰侧栏和白卡，深色用暖炭黑明度分层。黛青用于主操作和当前进度。优先用对齐、留白和字重分组，把描边、阴影和状态色留给确有层级差的内容。
 
-桌面端与 iOS / Android 移动端完全统一为一套「暖纸极简工程台」视觉体系：浅色采用暖米白画布、暖浅灰侧栏与纯白卡片，深色采用低眩光暖炭黑底面，辅以低饱和黛青作为唯一品牌强调与主操作色；全端共享 7 档 `typeScale` 字阶、4px 步进 `space` / `layoutSpace` 间距网格、光学极光减法、iOS 26 原生液态玻璃以及四档速度连续弹簧动力学。
+新增界面时，先从[参考实现索引](#参考实现索引)找同平台、同容器的页面，连同调用处一起读。用 [shared/ui](shared/ui/index.ts) 的公开组件和[共享令牌](shared/ui/tokens.ts)实现。本文负责视觉、布局和组件选型。操作流程、状态转换、焦点、反馈和动效见 [INTERACTION.md](INTERACTION.md)。
 
-用户从左侧选定机器、仓库和需求，在中间与协调员对话并推进计划，在右侧检查器或全屏 Diff 中核对任务记录、代码改动、仓库源码与引用返修。界面以安静的暖纸留白、清晰的图文层次、渐进式信息披露与克制的单色微动效承载长时间高密度研发：后台自动推进状态使用沉稳低饱和黛青（`primary`），而将高注意力的琥珀色（`warning`）与红褐色（`danger`）严格收敛在人工阻塞待决策、警告与错误冲突态。
+### 设计依据与适用范围
 
-- 侧栏保留多机与仓库位置，会话保留问题、思考、计划与紧凑里程碑交付的时间顺序。
-- 协调员发言沿正文边线排版，用户发言采用靠右的淡青暖白渐变气泡。
-- 桌面保持三栏紧凑白卡与 1px 暖灰细描边，右侧统一三页签检查器（`任务记录 / 代码改动 / 源码`）在不遮挡对话的前提下承载任务记录、代码改动审查与源码微编辑；移动端在暖纸画布与 `surface="canvas"` 底部 Sheet 上托起 20px 圆角无边框纯白浮卡与 iOS 26 液态玻璃浮岛。
-- 任务行先给出状态、阶段、耗时与显式追问入口，任务详情、命令输出、已替换任务、候选合成记录与代码差异在检查器内展开；候选处理卡片仅在会话区展示，默认收起状态摘要与主操作，非阻塞 AI 审查勾选项、冲突清单、交付错误详情与次要操作在卡片内按需就地展开。
+以 [Apple Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/) 为首要外部设计依据。下文的**设计目标**指导新增和调整的界面，**当前实现**以仓库组件、令牌和调用条件为准，**场景例外**只适用于所列页面。文中的尺寸是 Avaloon 的 NSH 逻辑单位。各端保留平台字体、输入方式和控件密度，不直接移植 Apple 平台的字号、热区或系统材质。
+
+**设计目标** 先排内容，再放导航和操作。按 [HIG 布局](https://developer.apple.com/design/human-interface-guidelines/layout) 的阅读顺序与分组原则，检查页面能否回答三个问题。
+
+1. **我在哪里？** 侧栏标明当前仓库与会话，顶栏标明当前对象。进入详情后保留对象名称，避免多个区域重复同一大标题。
+2. **发生了什么？** 会话优先展示正文，候选卡先给结论。时间、计数和路径靠近所属对象，长日志与辅助信息放到次级区域。
+3. **接下来能做什么？** 让最相关的动作靠近内容。局部命令留在行或卡内，跨整个视图的高频命令进入工具栏。去掉装饰后仍应看得出阅读顺序和主操作。
+
+专业工作台仅补充参考 [Fluent 2 的间距与邻近关系](https://fluent2.microsoft.design/layout)、[Primer 的主区和辅助栏划分](https://primer.style/product/components/page-layout/) 及 [Carbon 的组件用途、组成与变体写法](https://www.carbondesignsystem.com/building-blocks/core/components/button/guidelines)。不引入它们的主题、控件外观或断点。
 
 ## Colors
 
-全端仅维护单一主题源文件 `shared/theme.json`（浅色与深色双主题），由 `nsh.json`（`shared/theme.json`）与 `mobile/nsh.json`（`../shared/theme.json`）共同引用，不再拆分平台独立主题文件。页首色值为浅色基准，运行时由 NSH 按系统外观自动切换。
+桌面和手机共用 [shared/theme.json](shared/theme.json) 的 `cssVars.light` 和 `cssVars.dark`。页首 YAML 保留浅色基准和典型尺寸。写 `class` 时用主题键，写 `style` 或绘制图形时从 `color` 的响应式属性取值，避免把浅色值写死在页面或在模块加载时缓存。
 
-| 角色 | 浅色基准 | 深色基准 | 在界面上的用法 |
-| --- | --- | --- | --- |
-| 黛青主色与操作 | `action` `#2f6b70` / `hover` `#275b5f` / `active` `#1f4b4f`（配 `#ffffff`）；`primary` `#2f6b70`；`action-soft` `#e3efef`（配 `#24555a`） | `action` `#33767b` / `hover` `#387e83` / `active` `#2a6368`（配 `#ffffff`）；`primary` `#72b7bb`（配 `#111616`）；`action-soft` `#1d3133`（配 `#7fc2c6`） | 实心主按钮使用 `action` 三档黛青与白字；轻主按钮（`tonal`）使用 `action-soft` 三档浅青底与黛青字。`primary` 用于开关选中轨、复选/单选指示器、下划线页签、聚焦边框，以及无需人工介入的后台执行/排队进度与 `StatusDot` 黛青呼吸点。 |
-| 暖纸与暖炭黑中性面 | `background` `#f6f5f1`、`sidebar` `#f0efe9`、`surface-subtle` `#f1f0eb`、`card` / `popover` `#ffffff`、`secondary` `#e9e8e1`、`muted` `#e4e3db`、`accent` `#dfeae9` | `background` `#141514`、`sidebar` / `surface-subtle` `#191b1a`、`card` `#1f2221`、`popover` `#252927`、`secondary` / `surface-elevated` `#262a28`、`muted` `#2a2e2c`、`accent` `#223132` | `background`（`canvas`）承载主会话与移动端 `surface="canvas"` 底部 Sheet，`sidebar`（`rail`）标出导航区，`card`（`paper`）托起纯白卡片与输入面，`accent`（`selected`）标记当前选中项。 |
-| 墨色文字与边界线 | `foreground` `#1e201f`、`muted-foreground` `#5a605d`、`border` `#e3e2db`、`input` `#8c8e86`、`dialog-field` `#868880` | `foreground` `#ecebe6`、`muted-foreground` `#9a9e9a`、`border` `#2c302e`、`input` `#676d69`、`dialog-field` `#676d69` | `foreground` 与 `muted-foreground` 负责正文与次要信息；`border` 用于桌面卡片 1px 细描边与列表分隔线；`input`（浅 `#8c8e86` / 深 `#676d69`）与桌面弹窗专用 `dialog-field`（浅 `#868880` / 深 `#676d69`）均经过调优，保证浅深双主题下的输入框与表单控件描边达到 WCAG 3:1 以上非文本对比度。 |
-| 角色、技能与气泡 | `user-bubble` `#e5eeed`（渐变 `#e9f0ef -> #e1eae9`）；`lead-avatar` `#e2eeee` / `lead-ink` `#24555a`；`task-avatar` `#e3efe8` / `task-ink` `#23654d` | `user-bubble` `#1e2c2d`（渐变 `#223233 -> #1c292a`）；`lead-avatar` `#1d3133` / `lead-ink` `#7fc2c6`；`task-avatar` `#1b2f27` / `task-ink` `#73be9c` | 浅黛青底与黛青字用于协调员头像及已选技能胶囊（`tint-accent` / `lead-ink`），浅松绿底与松绿字用于子任务头像；用户气泡采用极轻斜向渐变。角色旁保留名称。 |
-| 海蓝引用与焦点 | `link` `#275f78` / `link-hover` `#1d495d`、`hit` `#e2eef1`、`ring` `#2f6b70` | `link` `#79b8cf` / `link-hover` `#9bcce0`、`hit` `#1d3038`、`ring` `#6eb5ba` | 可跳转代码引用与行内链接使用 `link`，命中行与代码引用芯片使用 `hit`；键盘焦点轮廓与输入框聚焦边统一使用 `ring` 黛青。 |
-| 松绿、琥珀与红褐 | 文字：`success` `#23654d`、`warning` `#88551f`、`destructive` `#a83b32`；色点：`dot-success` `#2e8564`、`dot-warning` `#bf7a26`、`dot-danger` `#c24c40` | 文字：`success` `#63bd96`、`warning` `#d9a459`、`destructive` `#e28479`；色点：`dot-success` `#57b38c`、`dot-warning` `#d49a4c`、`dot-danger` `#d46e63` | 状态文字与色点分色以兼顾文本对比度与圆点辨识度：后台自动运行与排队用黛青 `primary`（草稿讨论用 `lead`），人工阻塞待决策与跳过验证警告用琥珀 `warning`，完成与待合并用松绿 `success`，失败与冲突用红褐 `danger`；常规就绪、已同步或归档状态用静默中性灰。 |
+**设计目标** 按[语义色彩](https://developer.apple.com/design/human-interface-guidelines/color)和[深色外观](https://developer.apple.com/design/human-interface-guidelines/dark-mode)选前景与底色。两种外观保持相同的信息主次。浅色靠画布、卡片和细边分层，深色让浮层比卡片更亮，避免直接反转色值或只靠黑影分层。新增颜色先检查下表能否表达，确需新增语义时同步定义两套外观。
 
-**状态色语义解耦与克制着色规则。** 状态点旁始终配可读阶段或结果文字，严格区分「AI 后台推进」与「等待用户决策」，杜绝用琥珀警告色渲染正常后台运行态：
-- **后台活动与排队（`primary` 低饱和黛青呼吸/涟漪/静态点，无需用户操作）**：`running`（执行中）、`planning`（规划中）、`building`（处理/验证候选中）、`reports_ready`（汇总报告中）、`delivering`（交付中）、`deleting`（清理中）、`handing_off`（跨机迁移中）以及 `queued` / `waiting`（后台排队等待执行）；草稿讨论进行中（`draft`）使用 `lead` 黛青静态点。
-- **人工阻塞待决策（`warning` 琥珀涟漪/静态点，需用户确认或拍板）**：计划就绪待批准（`ready`）、澄清问题待回答或讨论摘要待确认（`awaitingAnswer` / `awaitingConfirmation`）、人工暂停（`paused`）以及开启跳过验证的风险标记。
-- **完成与待合并（`success` 松绿静态点）**：候选验证通过待合并（`artifact_ready`，「候选已就绪」；内置顾问式 AI `candidateReview` 运行中或给出未提交建议时仍保持松绿就绪态与主交付操作可用，绝不切为琥珀阻塞警告）、已完成（`completed`）及操作成功反馈。
-- **失败与冲突（`danger` 红褐静态点）**：执行失败（`failed` / `inspect`）、整合冲突（`integration_conflict`）、交付中断（`delivery_interrupted`）及网络连接中断。
-- **常规健康与归档（`muted` 静默中性灰或无色点）**：已合并/已应用（仅历史 `applied` 会话）/已停止/已迁移归档态、代理引擎与引擎额度的「已就绪」、桌面顶栏在线正常态的「已同步」（去除绿色色点）、分支短签、个人配对设备标识（`自有 PC` / `本人手机`）、线路徽标（`直连` / `隧道`）与待办计数一律收敛为静默中性文字或浅灰底。
+| 用途 | 主题工具类 | 对应的样式值 |
+| --- | --- | --- |
+| 画布、侧栏、卡片、弹出层 | `bg-background`、`bg-sidebar`、`bg-card`、`bg-popover` | `color.canvas`、`color.rail`、`color.paper`、`color.popover` |
+| 正文、次要文字、分隔线 | `text-foreground`、`text-muted-foreground`、`border-border` | `color.ink`、`color.muted`、`color.line` |
+| 次级底面、悬停底、导航选中底 | `bg-secondary`、`bg-muted`、`bg-accent` | `color.source`、`color.tint`、`color.selected` |
+| 强调色、强调底上的文字 | `bg-primary`、`text-primary-foreground` | `color.accent`、`color.primaryInk` |
+| 实心主操作、轻主操作 | `bg-action` + `text-action-foreground`、`bg-action-soft` + `text-action-soft-foreground` | `color.action` + `color.actionInk`、`color.actionSoft` + `color.actionSoftInk` |
+| 普通输入边、焦点边、链接、命中底 | `border-input`、`focus:border-ring`、`text-link`、`bg-hit` | `color.inputLine`、`color.focus`、`color.link`、`color.hit` |
+| 成功、警告、危险文字 | `text-success`、`text-warning`、`text-destructive` | `color.success`、`color.waiting`、`color.error` |
+
+**容易混淆的映射**
+
+- `color.accent` 取 `primary`，`color.selected` 才取 `accent`。深色主题的 `primary` 为浅黛青，实心按钮的 `action` 保持较深底色配白字。交给 `Action` 处理整组前景、悬停和按下色。
+- 中性面上的状态文字用 `toneTextClass(tone)` 或 `statusToneColor(tone)`，色点用 `StatusDot` 或 `dotToneColor(tone)`。`toneColor('primary')` 取强调底的前景色，在浅色卡片上会得到白色。直接用 `Glyph` 时也要留意这一点。
+- `dialog-field` 是主题键。共享字段在桌面弹窗中自动使用 `border-dialog-field`，无需引入内部的 `dialogFieldClass`。
+
+### 状态色
+
+状态点旁给出可读的阶段或结果。图标角标只提示有变化，具体含义放在入口名称或相邻文字里。按信息本身着色，避免整张卡、标题、按钮和徽章同时着色。
+
+| `SemanticTone` | 适用信息 |
+| --- | --- |
+| `default` / `muted` | 常规内容 / 时间、分支、普通就绪和归档等次要信息 |
+| `lead` / `primary` | 协调员、草稿讨论 / 后台运行、构建、交付和排队 |
+| `warning` | 等待人工决定、暂停、跳过验证等风险提示 |
+| `success` | 完成、候选就绪、明确的成功结果 |
+| `danger` | 失败、冲突、交付中断或破坏性操作 |
+
+侧栏按 `reqStatusTone` 显示会话状态。候选卡把主结论与局部提示分开。普通就绪保持松绿，AI 审查进行中可单独用黛青，建议数用次要文字。若已保留候选但交付出错，卡片的 `settledTone` 可用琥珀提示重试。不要只按一个状态枚举给整个页面套色。
 
 ## Typography
 
-中文界面沿用平台无衬线字体。全端统一从 `shared/ui/tokens.ts` 的 `typeScale`（对象样式）与 `typeClass`（Tailwind 工具类，不含颜色类以便组合 `text-foreground` / `text-muted-foreground`）读取 7 档字阶，并按 `platform.desktop` 自动区分桌面与移动端尺寸。以下数值均为 NSH 逻辑单位。
+**设计目标** 按 [HIG 排版](https://developer.apple.com/design/human-interface-guidelines/typography) 先区分阅读任务。长文用 `body`，标题比正文更醒目，字段名和元信息逐级减弱。同组优先用字重区分主次，少用大号粗体。关键结论、风险说明和恢复操作不能只用 `micro` 或低对比度文字。字号放大时优先让说明换行、操作组换排，避免压缩正文或裁掉唯一能区分两项的文字。
+
+中文界面沿用平台无衬线字体。从 `shared/ui/tokens.ts` 的 `typeScale`（对象样式）与 `typeClass`（Tailwind 工具类，不含颜色类以便组合 `text-foreground` / `text-muted-foreground`）读取 7 档字阶，并按 `platform.desktop` 自动区分桌面与移动端尺寸。以下数值均为 NSH 逻辑单位。
 
 | 档位 | 桌面（字号 / 行高 / 字重） | 手机（字号 / 行高 / 字重） | `typeClass`（桌面 / 手机） | 派生预设与适用场景 |
 | --- | --- | --- | --- | --- |
@@ -174,28 +197,20 @@ components:
 | `title` | 15 / 22，600 | 17 / 24，600 | `text-[15px] leading-[22px] font-semibold` / `text-[17px] leading-[24px] font-semibold` | 会话标题、弹窗与抽屉顶栏（`chatType.title`、`dialogStyles.title`） |
 | `heading` | 14 / 20，600 | 15 / 22，600 | `text-sm leading-5 font-semibold` / `text-[15px] leading-[22px] font-semibold` | 分区标题、卡片标题（`headingClass`） |
 | `body` | 14 / 22，400 | 16 / 24，400 | `text-sm leading-[22px]` / `text-base leading-6` | 对话正文、卡片正文（`chatType.body`） |
-| `label` | 13 / 18，500 | 14 / 20，500 | `text-[13px] leading-[18px] font-medium` / `text-sm leading-5 font-medium` | 字段标签、列表主行（`dialogStyles.label`；发言人 `chatType.role` 在此基础上取 600 字重） |
+| `label` | 13 / 18，500 | 14 / 20，500 | `text-[13px] leading-[18px] font-medium` / `text-sm leading-5 font-medium` | 字段标签、列表主行（`dialogStyles.label`，发言人 `chatType.role` 在此基础上取 600 字重） |
 | `caption` | 12 / 16，400 | 12 / 16，400 | `text-xs leading-4` | 时间、计数、辅助说明（`chatType.meta`、`dialogStyles.description`、`captionClass`） |
-| `micro` | 11 / 16，400 | 12 / 16，400 | `text-[11px] leading-4` / `text-xs leading-4` | 桌面紧凑徽章、分支短签与角标；移动端抬升至 12 / 16 消除 11px 小字 |
+| `micro` | 11 / 16，400 | 12 / 16，400 | `text-[11px] leading-4` / `text-xs leading-4` | 桌面紧凑徽章、分支短签与角标。手机使用 12 / 16 |
 | `pairingCodeType`（特例） | 36 / 48，600 | 36 / 48，600 | 内联样式 `pairingCodeType` | 手机配对 6 位核对码，搭配 `codeFont`、`tabular` 与字距 `2`，按两组三位显示 |
 
-按钮文字按控件尺寸分级（`controlMetrics` / `mobileControlMetrics`）：
-
-| 按钮分级 | 桌面字号 / 字重 | 手机字号 / 字重 |
-| --- | --- | --- |
-| 按钮 L1（`lg`） | 13，600 | 15，600 |
-| 按钮 L2（`md`） | 12，600 | 13，600 |
-| 按钮 L3（`sm` / `compact`） | 11，500-600 | 12，500-600 |
-
-移动端按钮字号按 L1 15、L2 13、L3 12 分级；行内紧凑胶囊（`compact`）、`micro` 字阶与移动端终端快捷键栏（`TerminalKeyBar`）长标签同步升至 12，全端移动端消除 11px 小字。既有 `chatType`、`dialogStyles`、`headingClass`、`captionClass` 均由 `typeScale` / `typeClass` 派生，不再单独维护散落数值。
-
-**代码字规则。** 文件路径、命令、分支短 SHA 和配对码使用平台等宽字体（`codeFontFamily`）：Windows 使用 Consolas，iOS 使用 Menlo，Android 使用 monospace。耗时、行号、额度百分比与变更计数统一使用 `tabular-nums` 等宽数字。
+文件路径、命令、短 SHA 和配对码用 `codeFont`。`codeFontFamily` 在 Windows、iOS、Android 上分别取 Consolas、Menlo、monospace。耗时、行号、额度百分比与变更计数用 `tabular` 或 `tabular-nums` 对齐。NSH 已缩放字号和行高。非文字布局需要实际行高时用 `scaledLineHeight()`，需要给大字预留空间时用 `textScale()`。
 
 ## Spacing & Layout
 
 ### 4px 间距令牌（`space`）
 
-容器留白、块间距与控件组距统一基于 `shared/ui/tokens.ts` 导出的 4px 步进常量 `space`；`chatLayout` 与 `dialogStyles` 的间距数值均由此派生，避免引入 `gap-2.5`、`gap-3.5`、`px-3.5`、`py-2.5` 等半格散值。
+容器留白、块间距与控件组距优先选 `space`。在 `class` 中用对应的 `layoutSpace`。共享控件内部的光学微调沿用组件默认值。
+
+**设计目标** 组内紧，组间松。标题与说明用 `layoutSpace.tightGap`，同排工具用 `layoutSpace.inlineGap`，相邻内容块用 `layoutSpace.cardGap`。同级分区对齐首行和左右边缘。留白已经能分组时省去分隔线，连续列表需要辅助扫读时再加细线，避免每行独立成卡。
 
 | 令牌 | 数值（pt） | Tailwind 步进 | 用途 |
 | --- | --- | --- | --- |
@@ -208,8 +223,6 @@ components:
 | `space.gutter` | 32 | `8` | 宽屏会话最大水平留白（`chatLayout.gutter`） |
 
 ### 语义容器间距预设（`layoutSpace`）
-
-面板、卡片、列表行与底部抽屉直接复用 `shared/ui/tokens.ts` 的 `layoutSpace` 工具类常量，按桌面紧凑 / 手机舒展区分容器密度：
 
 | 令牌 | Tailwind 类名 | 对应步进（pt） | 适用场景 |
 | --- | --- | --- | --- |
@@ -227,279 +240,215 @@ components:
 
 ### 区域布局规则
 
-- **桌面壳层。** 窗口最小尺寸 380 x 420、默认 1180 x 780；隐藏式原生标题栏高 36（`bg-sidebar`），侧栏和会话顶栏最小高度均为 52（`chatLayout.toolbar`）。默认字号下，侧栏初始宽度取窗口的 22%，限制在 224 到 304，可拖宽至 360，折叠后为 56 的图标轨。分栏手柄在悬停或拖动时显现。
-- **会话。** 已有消息的正文和输入区随可用宽度伸缩；居中的新需求输入区最大宽 780。宽屏水平留白在 16 到 32（`space.lg` 至 `space.gutter`）间调整。28 的头像与 12（`space.md`）的间隔给出 40 的正文缩进，问题、计划与任务卡沿这条线排列。发言组间距通常为 20（`space.xl`），紧凑态为 18。
-- **紧凑布局。** 窗口窄于 `max(760, railMin + threadMin + 40)` 时切换为导航抽屉；系统字号放大时随 `textScale()` 自动提高阈值。紧凑态正文边距为 14，内联卡片缩进归零，输入区边距为 12。
-- **检查器停靠条件。** 由 `desktop/WorkbenchApp.tsx` 的 `canDockInspector()` 按实际剩余宽度判定：仅在非移动端、非紧凑态，且扣除当前侧栏宽度、检查器宽度（默认 `440 * scale`，范围 `320` 至 `620 * scale`）与 16pt 分栏手柄宽度后，中栏剩余宽度不小于 `max(threadMin, 420 * scale)` 时允许右侧停靠；空间不足自动转为抽屉，杜绝挤压中栏。停靠侧栏检查器顶栏高 52（`bg-sidebar`），宽屏展开审查顶栏高 44（`chatLayout.inspectorHeader`，`bg-card`），窄桌面右侧抽屉（`AppSheet side="right" surface="card"`）最大宽度放宽至 480、顶栏高 52，移动端检查器占满屏幕并采用顶部悬浮玻璃岛。
-- **代码审查。** 展开宽屏审查后，248 宽的文件清单（`bg-sidebar/50 border-r border-border`）与统一格式 Diff 并排，输入区留在下方。停靠或手机形态通过文件选择器定位（移动端打开 `surface="canvas"` 底部 Sheet）；文件名优先，目录可截断，增删计数保留。
-- **手机工作台。** 侧栏、会话和检查器通过 `MobileEdgeDrawer`（配 `MobileStageDepth` 景深缩放）按需切换。根容器严格避开系统安全区与软键盘高度（`env(keyboard-inset-height)`）。桌面宽屏设置用居中 `AppDialog`；紧凑态/窄桌面与移动端设置、应用设置、引擎额度、发布与队列、跨机迁移/投递、模型与代理设置、执行选项、移动端 Diff 文件清单以及紧凑态讨论详情/摘要等全部底部 Sheet 统一使用 `AppSheet side="bottom" surface="canvas"`；紧凑态复盘使用 `AppSheet side="right" fullScreen surface="canvas"`。触控控件按平台取 iOS 44 / Android 48 目标尺寸，紧凑操作通过 `hitSlop` 补足热区。
+**设计目标** 先确定内容实际可用宽度，再选容器。缩窄时先收起低频工具、让操作换行，再把无法并排的辅助栏移入抽屉，给主内容保留阅读宽度。加宽时可恢复并排检查和分栏对照，避免把短表单拉满窗口。
+
+**当前实现** `platform.desktop` 决定默认字阶和间距，页面的 `compact` 决定内容如何重排，`touch` 影响部分控件的尺寸。窄桌面仍有桌面字阶、鼠标和键盘。复盘按 `compact` 换卡片，候选卡按 `r.mobile` 换卡片，两者不能互换判断条件。
+
+- **桌面壳层** 默认窗口 1180 x 780，最小 380 x 420，隐藏式标题栏高 36。常规布局从左到右为导航、会话和按需停靠的检查器。侧栏与会话顶栏对齐 `chatLayout.toolbar` (52)，会话顶栏用 `bg-background border-b border-border/60`。默认字号下侧栏初宽为窗口的 22%，约束在 224 到 304，折叠为 56。
+- **分栏** 复用 `SplitGroup` 和 `ResizablePanel`。沿用 `WorkbenchApp` 的 `compact()` 与 `canDockInspector()`。扣除实际侧栏、检查器和分栏手柄后，中栏至少保留 `max(threadMin, round(420 * scale))`。不够时使用侧边抽屉。宽屏审查的文件列表初宽 248，可调节，优先保留文件名与增删数。
+- **会话** 宽屏外边距用 `gutter()`，常规取 16 到 32。`chatLayout` 提供头像 28、正文缩进 40、发言组距 20 的基准。协调员正文、问题、计划和任务沿同一阅读线排列。用户气泡靠右，用 `userBubbleSurface()`、16 圆角和右下角 5，常规文本气泡最大宽 76%。协调员和任务头像分别配黛青和松绿，保留角色名。
+- **手机** 导航和检查器复用 `MobileEdgeDrawer` 与 `MobileStageDepth`，给会话保留整屏宽度。顶栏和底部输入区浮在内容上时，滚动区预留实际遮挡高度及安全区。长列表、长对话和宽表格保留合适的滚动方向和提示。
+- **长标题和窄行** 给文本列 `flex-1` 与 `minWidth:0`，需要单行时配 `numberOfLines:1`、`textOverflow:'ellipsis'`。状态、计数和关键按钮用 `shrink-0`。操作组允许 `flex-wrap`，长错误说明和正文允许换行。纵向滚动区给 `AppScroll` 可用高度及 `minHeight:0`，把固定标题和主操作放在滚动区外。
+
+### NSH 布局、响应式状态与性能
+
+- **按容器测量**。用 `class` 组织布局，动态尺寸写入对应的 `style`。窗口级浮层可读 `windowSize()`，分栏内看 `onLayout` 的 `e.bounds.size`。[CoordinatorPanel](desktop/CoordinatorPanel.tsx) 结合 `compact()`、面板实宽与 `textScale()` 判断任务行是否采用窄布局，忽略零宽和不超过 0.5 的微小变化。需要同样的高度过滤时可复用 [syncLayoutHeight](shared/ui/Primitives.tsx)。避免测量后反复改写同一尺寸。
+- **区分原始值与派生值**。本地可写状态用 `signal`，如 `width()` 读取、`width.set(w)` 更新。像 [WorkbenchApp](desktop/WorkbenchApp.tsx) 的 `compact()` 一样按需计算，多个位置共用的派生结果可用 `computed`。不要用 `effect` 维护第二份宽窄状态。封装透传属性时像 `AppInput` 一样用 `split` 保留响应性，避免在初始化时把可变属性读成固定值。
+- **按内容量选择滚动容器**。短表单沿用 `AppScroll`，它封装 `nsh` 的 `Scroll`，桌面默认显示滚动条。持续增长的消息流参考 `CoordinatorPanel` 的虚拟化 `List`，传 `each`、稳定的 `keyExtractor` 和合理的 `estimatedItemSize`。行会被回收复用，按条目 ID 在行外保存展开等状态，避免一次挂载全部历史记录。
 
 ## Elevation & Depth
 
-界面层次依托暖纸与暖炭黑的明度阶梯、1px 暖灰细描边（桌面）与低透明度暖灰弥散投影建立，而非厚重黑影或高饱和光效。以下是 `shared/ui/tokens.ts` 的阴影与材质规格，颜色取自当前主题的 `shadow-*` 与 `surface-*` 令牌：
+| 层次 | 直接使用 | 边界 |
+| --- | --- | --- |
+| 桌面分组卡 | `rounded-[10px] border border-border bg-card` + `layoutSpace.cardPadDesktop` + `layoutSpace.cardGap` | 普通分组靠细边和留白。候选等重点卡片可加 `boxShadow:softShadow()` |
+| 桌面卡内次级区 | `rounded-lg bg-sidebar/55 border border-border/70` + `layoutSpace.rowPad` | 命令、证据和辅助配置退后一层。并列行优先用间隔或分隔线 |
+| 手机内容卡 | `style={mobileMinimalCardSurface()}` 配 `layoutSpace.cardPadMobile` | 默认 20 圆角和轻投影，浅色无描边，深色或 `shadow:false` 时补细边。内嵌块可传 `{tone:'muted',radius:14}` |
+| 局部错误 | 桌面 `bg-destructive/10` 配 `borderWidth:1`、`borderColor:color.tintDangerBorder`，手机 `mobileMinimalCardSurface({tone:'danger'})` | 保留错误说明和恢复入口，限制着色范围 |
+| 菜单与浮层 | `menuSurface(minWidth)`、`popupSurface()`、`elevatedShadow()` | 优先让共享组件提供。桌面弹出面为 `popover` 配细边，手机菜单用 `paper` 和顶部 24 圆角 |
+| 模态层 | `AppDialog` 内置 `dialogSurface()` 和 `dialogShadow()` | 桌面 `surface-subtle`、细边、内高光与 `dialog-scrim`，手机 `paper` 与 `scrim` |
 
-| 层次 | 桌面几何与叠加 | 手机几何 | 使用位置 |
-| --- | --- | --- | --- |
-| 极轻弥散（`diffusedShadow('subtle')`） | - | `0 1px 4px`（浅 `0.04` / 深 `0.18`） | 移动端次级卡片（`tone="muted"`）、错误提示卡、分段玻璃选中块、iOS 26 Sheet 玻璃顶栏按钮 |
-| 轻投影（`softShadow` / `diffusedShadow('card')`） | `0 2px 12px`（浅 `0.055` / 深 `0.22`）+ `0 0 1px` 细轮廓（`surface-hairline`） | `0 2px 10px`（浅 `0.045` / 深 `0.20`） | 桌面内联问题卡/交付卡/胶囊控件、移动端 20px 默认白卡与非 Liquid Glass Sheet 按钮 |
-| 浮岛投影（`diffusedShadow('island')`） | - | `0 2px 12px`（浅 `0.055` / 深 `0.22`） | 移动端悬浮顶栏岛、玻璃分段器与悬浮操作胶囊 |
-| 浮层（`elevatedShadow`） | `0 8px 24px`（浅 `0.08` / 深 `0.34`）+ `0 1px 4px`（浅 `0.04` / 深 `0.18`） | `0 4px 14px`（`shadow-elevated`） | 弹出菜单、选择浮层、Popover、Toast（桌面补 `1px surfaceHairline` 细边；移动端无边框并动态避让安全区与悬浮顶栏）、底部/侧边 Sheet |
-| 模态层（`dialogShadow`） | `0 12px 32px`（浅 `0.11` / 深 `0.42`）+ `0 2px 8px`（浅 `0.045` / 深 `0.20`），外加顶部 1px 内高光与 `surface-hairline-strong` 描边 | `0 8px 20px`（`shadow-dialog`） | 居中弹窗（`AppDialog`），底层叠加 `dialog-scrim`（桌面浅 34% / 深 64%）或 `scrim`（移动浅 26% / 深 56%） |
+共享表面函数已处理主题和阴影，`diffusedShadow` 是内部实现。`sheetClass` 虽然有导出，实际是 10 圆角、16 内边距的无描边卡，不等同于桌面分组卡或手机浮卡。
 
-### 光学极光减法与停靠面收敛
+### Liquid Glass 与内容可读性
 
-- **全仓零 WGSL 着色器**：`shared/ui/Prism.tsx` 彻底移除 `emptyAuraWgsl` / `composerPrismWgsl` 着色器及全部历史极光兼容导出（`PrismaticAuraBackdrop`、`createAuraPointer`、`PRISM_SHADER_RENDER_SCALE`、`createShaderFallback`、`auraFallbackStyle`、`composerFallbackBorderStyle`），仅保留 `PrismComposerShell` 与 `EvidenceScanBeam`；`shared/theme.json` 与 `shared/ui/tokens.ts` 同步清理零引用光晕与光学玻璃表面导出。新需求与空仓欢迎页保持干净暖纸画布，全仓不再保留任何 WGSL 着色器。
-- **输入栏克制承托（`PrismComposerShell`）**：无论居中的新需求输入栏还是底部悬浮输入栏（`floatingComposerSurface`），空闲态均保留 1px `input`（浅 `#8c8e86` / 深 `#676d69`）细边与外层 `softShadow()`（悬浮态为 `0 3px 14px` 轻投影）；聚焦激活时（移动端仅软键盘弹起时）内层切为透明边，由外层 `PrismComposerShell` 切为 1px 低饱和黛青描边（`primary` 浅 28% / 深 34%）与 `0 4px 16px` 柔影；拖拽附件时切为 1px `ring` 聚焦描边（浅 48% / 深 58%），过渡时长 180ms `easeOutCurve`（受 `reduceMotion()` 门控）。
-- **停靠检查器、实色桌面顶栏与跨平台渐隐回退**：停靠检查器使用干净 `bg-background border-l border-border`，宽屏审查为 `bg-card border border-border rounded-[14px]`，窄桌面抽屉为 `bg-card`（`maxWidth: 480`）。桌面会话顶栏采用实色 `bg-background border-b border-border/60`（高 `52pt`，`chatLayout.toolbar`）与侧栏顶栏齐平，不使用悬浮顶栏模糊遮罩。底部悬浮输入栏渐隐底衬（`floatingBottomBackdropSurface`）以及移动端悬浮顶栏/抽屉边缘遮罩（`mobileHeaderBackdropSurface` / `mobileGlassEdgeMask`）按 `supportsBackdropMask()` 分流：仅在原生支持干净遮罩模糊的 iOS 与 macOS 上启用 `backdropFilter: blur(8px | 10px)` 配 Alpha `maskImage` 羽化；在 **Windows 桌面、Linux 与 Android** 上不启用 `backdropFilter` 或 `maskImage`，统一采用多段 `canvas` / `rail` 纯画布透明度渐变无缝融入背景。
+**设计目标** 按 [HIG 材质](https://developer.apple.com/design/human-interface-guidelines/materials) 区分内容与操作。优先将 Liquid Glass 用于独立的导航和操作层，让用户透过控件辨认下方内容的位置。一个功能组共用一层表面，组内按钮保持轻量。不要给玻璃工具栏里的每个图标再套一层玻璃。
 
-### iOS 26 液态玻璃（Liquid Glass）与跨平台回退
+| 区域 | 选择条件与边界 |
+| --- | --- |
+| 会话正文、任务列表、候选结论、表格和表单 | 需要连续阅读、对齐比较或输入时用画布与实底卡。正文中的按钮不改变整块内容的材质 |
+| 悬浮导航、工具组、分段栏 | 优先使用 `regular`，尤其是下方会滚过文字时。保持标签、图标、选中态和焦点清晰。若透出的内容干扰识别，增加底面遮挡或改用实底 |
+| 照片或视频上方的少量控制 | 仅在确需看清下方媒体时考虑 `clear`，先检查最亮和最暗画面下的对比度。不要把 `clear` 当作次级文字或弱化卡片的通用样式 |
 
-- 通过 `supportsLiquidGlass()` 自动识别 `platform.os === 'ios'` 且系统主版本 `>= 26`（或平台显式支持标记）的设备。
-- 支持设备上，`mobileHeaderIslandSurface`、`mobileGlassIslandSurface`、`mobileGlassCardSurface`、`mobileSheetActionSurface` 与移动端 `floatingComposerSurface` 原生注入 `glassEffect: 'regular' | 'clear'` 与语义 `glassTintColor`（`glass-tint` / `glass-tint-selected`），叠加极轻高光描边（`glass-border`）与弥散阴影。
-- 在 Android 与非 Liquid Glass 的 iOS 设备上，自动回退为高透光暖白/暖炭黑纵向微渐变表面 + `1px` 细描边 + `diffusedShadow`，保证视觉层级与可读性一致。
+**当前实现**
+
+- [tokens.ts](shared/ui/tokens.ts) 的 `supportsLiquidGlass()` 仅在 iOS 判断原生能力，优先读取平台标志，再参考系统版本。版本未知且没有标志时也可能返回真。共享表面按判断结果附加 `glassEffect` 和 `glassTintColor`，其他平台沿用各自底色、渐变与边界。
+- 手机悬浮顶栏用 `mobileHeaderIslandSurface()`，操作组用 `mobileGlassIslandSurface()`，抽屉顶栏辅助按钮可用 `mobileSheetActionSurface()`。`mobileHeaderBackdropSurface()`、`mobileGlassEdgeMask()` 和 `floatingBottomBackdropSurface()` 处理边缘渐隐，在 Windows、Linux、Android 上回退到渐变。渐隐本身不代表原生玻璃。
+- `AppPopover surface="glass"` 使用手机顶栏表面。`AppSheet` 的 `glass` 只在全屏侧边面板分支使用，调用 `mobileGlassPanelSurface()` 绘制半透明渐变。底部面板仍按 `surface` 选底。不能从属性名推断各端效果一致。
+
+**场景例外** [RepoInspector](desktop/components/RepoInspector.tsx) 在手机非停靠布局中传入 `mobileGlass`。[公告板卡片](desktop/components/RepoInspectorBoard.tsx) 的 `cardSurface` 目前也用 `mobileGlassCardSurface`，部分弱化条目用 `clear`。新增正文列表按上表选择实底，不沿用这处特例。
 
 ## Shapes
 
-圆角按 `shared/ui/tokens.ts` 的 `radius` 与移动端浮卡规范分层使用：
+优先沿用控件自带的圆角。自定义容器按下表选取 `radius`，注意 `radius.sheet` 的值对应桌面卡片。
+
+**设计目标** 参照 [HIG 工具栏](https://developer.apple.com/design/human-interface-guidelines/toolbars) 的形状关系。嵌套控件贴近外框时让内外弧线同心，转角处与直边保留相近的空隙。内层通常取较小圆角，例如手机 20 圆角卡内的 14 圆角次级块。同排同级控件保持高度、轮廓和图标中心一致。圆形适合单个图标，胶囊适合紧凑工具组，长正文和多行表单保留圆角矩形。
 
 | 层次 | 圆角（pt） | 使用位置 |
 | --- | --- | --- |
-| `radius.sm` / `control` | 6 / 7 | 紧凑按钮、行内徽章、标准桌面按钮与紧凑胶囊 |
-| `radius.md` | 8 | 导航行、表单输入框、桌面弹窗按钮、移动端 L2 按钮 |
-| `radius.sheet` | 10 | 桌面内联主卡片、设置分区白卡、工作区与复盘白卡、移动端 L1 按钮、文件选择项 |
-| `radius.popup` / `composerInner` | 12 | 弹出菜单、Popover、Toast、代码引用芯片、输入框内嵌控件 |
+| `radius.sm` / `radius.control` | 6 / 7 | 紧凑按钮、行内徽章、标准桌面按钮与紧凑胶囊 |
+| `radius.md` | 8 | 导航行、表单输入框、桌面弹窗按钮、触控中号按钮 |
+| `radius.sheet` | 10 | 桌面内联主卡片、设置分区白卡、工作区与复盘白卡、触控大号按钮、文件选择项 |
+| `radius.popup` / `radius.composerInner` | 12 | 弹出菜单、Popover、Toast、代码引用芯片、输入框内嵌控件 |
 | `radius.dialog` | 14 | 桌面居中弹窗、宽屏审查容器、移动端内嵌子卡（错误/审查/任务节点/复盘列表子项） |
-| `radius.bubble` | 16 | 用户气泡（右下角收为 5，最大宽度 76%）、移动端会话计划头/任务行/错误横幅 |
-| `radius.composer` | 18 | 桌面输入栏、桌面侧边/底部 Sheet 顶圆角 |
-| 移动端浮卡默认 | 20 | `mobileMinimalCardSurface()` 默认无边框纯白浮卡（设置卡、额度卡、候选交付卡、问题卡、侧栏仓库分组卡、复盘外层卡、底部 Sheet 浮卡、空态卡） |
-| `radius.composerPill` / 移动 Sheet | 24 | 移动端胶囊输入栏、移动端 `AppSheet` 底部抽屉顶圆角（`rounded-t-[24px]`）、移动端菜单（`menuSurface`）顶圆角、手机配对取景/核对框 |
-
-桌面端卡片在暖纸画布上保持 `1px border-border` 细描边，使三栏与高密度面板边界清晰可辨；移动端 `mobileMinimalCardSurface()` 在浅色暖米白画布上为**无边框纯白浮卡**（仅靠纯白与 `#f6f5f1` 的明度差与 `diffusedShadow('card')` 分层），深色模式下补充 9% 透明度的 `1px surface-hairline` 极细轮廓以维持深炭面层次。所有交互控件键盘焦点统一为 `focusRingClass`（2px 黛青轮廓，向外偏移 1px）。
+| `radius.bubble` | 16 | 用户气泡、移动端会话计划头、任务行与错误横幅 |
+| `radius.composer` | 18 | 桌面输入栏、桌面底部抽屉顶角 |
+| 手机浮卡默认 | 20 | `mobileMinimalCardSurface()`，可按嵌套层次传 `radius` |
+| `radius.composerPill` | 24 | 手机输入栏。手机底部抽屉顶角、配对取景框也取 24 |
 
 ## Components
 
-### 认知负荷与信息密度预算（Cognitive-Load & Density Budgets）
+### 组件复用边界
 
-为避免长时间多代理协作中「主对话流默认堆叠多层详情、浏览源码遮挡对话、首屏暴露低频配置」引发的认知超载，全端严格执行以下分层密度预算：
+按 [AGENTS.md 的选型顺序](AGENTS.md#nsh-组件选型) 查找满足需求的最高优先级组件。[shared/ui/index.ts](shared/ui/index.ts) 同时公开项目封装和框架控件。[Primitives.tsx](shared/ui/Primitives.tsx) 从 `nsh/base` 引入控件，其中 `Select`、`ResizablePanel`、`Collapsible` 等直接转出，`ResizablePanelGroup` 只在内部使用。判断默认值时看实际调用的那一层。
 
-- **会话区唯一候选处理入口（`CandidateCard` 默认收起 + 就地展开）与检查器「任务记录」职责分工**：
-  - **会话区 `CandidateCard`（唯一候选处理入口）**：候选处理卡片仅在会话区时间线展示，桌面端与移动端复用一致的共享组件逻辑并适配各自布局，不再在检查器重复渲染或维护检查器版分支及参数。默认收起为单层精简卡片，展示语义状态点与结论/阶段标题（`artifact_ready` 保持松绿「候选已就绪」）、分支短 SHA（`BranchShaPill`）与跳过验证徽标、单行状态摘要或提示（如非阻塞 AI 审查运行态/建议计数、自动解决冲突、工作区状态引导或交付错误摘要）、「查看改动」入口（继续打开检查器「代码改动」或宽屏差异界面）以及按现有条件保持可用的主操作（合并到分支、重试验证、核对并恢复、继续处理候选、重试解决冲突或停止整合）。目标工作区有未提交改动时，禁用「合并到分支」，提示用户处理本地改动后刷新工作区。
-  - **卡片内按需就地展开详情与次要操作**：卡片内提供就地展开/收起入口，按需展开完整详情与次要操作，无需跳转检查器；展开后承载非阻塞顾问式 AI 审查面板（`CandidateReview`，支持逐条勾选建议并点击「提交所选问题」派发协调员返修，始终不锁定候选或阻塞交付）、自动解决冲突与交付冲突文件清单（点击文件直达对应 Diff）、可展开的交付错误日志详情、工作区状态引导与「刷新工作区」、次要候选操作（验证、简化改动、手动发起 AI 审查等）以及桌面端跨机操作（「迁移会话到其他 PC」与「仅投递补丁到其他 PC」）。
-  - **检查器「任务记录」（`RepoInspectorTasks`）**：不渲染候选处理卡片及其专属展示逻辑，专注承载执行任务列表、二级任务详情（交付说明、改动文件与可折叠命令输出）、已替换任务折叠区以及候选合成记录（展示合成步骤、验证耗时与失败信息，保持现有折叠行为），并按执行任务与合成记录判定空状态以避免空白区域。
-- **统一三页签检查器、对话可见性与统一 `"引用到对话"` 代码反馈（`RepoInspector`：`任务记录 / 代码改动 / 源码`）**：
-  - 检查器统一提供 `任务记录 / 代码改动 / 源码` 三页签分段导航。通过桌面顶栏「更多操作」中的「浏览源码」、命令面板或检查器内切至 `源码` 页签，宽屏桌面下与左侧协调员对话并排停靠，始终保持对话上下文可见，不再以整屏视图遮挡聊天流。
-  - 全端代码反馈统一收敛为 `"引用到对话"` 行号范围芯片与桌面源码直接微编辑（不设 PR 式行内批次批注或通过/需修改审批面板）：在 `代码改动`（Diff）中划选代码行或点击修改块引用按钮（浮现「引用所选行」工具条），或在 `源码`（`SourceReader`，已废除孤立单轮源码问答面板）中划选代码行点击「引用到对话 Lx-Ly」，均统一生成海蓝代码引用芯片（`codeRefs`）挂入主输入栏（`RepoComposer`）交由主协调员处理；桌面端在非活跃执行态下可在 `源码` 页签切换轻量「编辑 / 保存」（`Mod+S`），对存在候选 worktree 的需求自动生成修订提交并刷新待验证状态，或直接写入工作区。
-- **侧栏、顶栏、任务行与输入栏的渐进式披露**：
-  - **侧栏顶部 PC 切换与两层会话树（`RepoSidebar`）**：多 PC 联邦模式使用顶部紧凑 PC 切换条（展示线路徽标与运行数）配合下方两层「仓库 -> 会话」树，消除三层嵌套缩进挤压标题；各仓库下按状态分组顺序（`待你决定`、`进行中`、`排队`、`最近`）直接展示全部会话。
-  - **桌面端与 App 端顶栏降噪及任务行显式追问**：桌面宽屏顶栏保留 `仓库记忆`（含待审角标）、`终端`、`RemoteStatusPill`、`更多操作`（收纳低频的 `浏览源码` 与满足条件时的 `复盘`，仍可通过检查器 `源码` 页签与命令面板 `CommandPaletteDialog` 直达）与 `检查器`（含关注点）；窄桌面保持一致结构（`RemoteStatusPill`、`仓库记忆`、`更多操作` 含浏览源码/终端/复盘、`检查器`）。App 端顶栏移除 `MobileMoreMenu` 中的 `模型与代理`、`检查器` 及底部独立隐藏触发 `SessionAgentFields`，将 `检查器`（携带 `inspectorAttentionDot()` 关注点）直出至顶栏右侧，与 `更多` 组成双按钮液态玻璃胶囊岛（`mobile-header-actions-island`）；`MobileMoreMenu` 仅保留 `仓库记忆`、`终端`、`跨机迁移 / 投递`，且 `mobileMoreDot` 不再重复计入检查器关注点。任务行提供显式可发现的「追问此任务」按钮填充草稿目标，不再仅隐藏于长按手势。
-  - **纯输入卡片、框外极简 3 项无边框轻底栏与移动端芯片收纳（`RepoComposer` / `ComposerSettingsBar`）**：桌面与移动端输入区收敛为纯输入卡片（桌面框内仅留附件、技能与发送/停止控件；App 端加号菜单仅留添加文件、插入技能、选择子任务），移除旧版框内 `SessionSettingsPopover` 齿轮弹窗、代理胶囊以及重复的原生对话横条（`session-read-only`）与跳过验证警告芯片（`composer-skip-verification-tag` / `composer-verification-status`）。会话级控制统一外移至 `PrismComposerShell` 框外正下方暖纸底面的无边框轻底栏（`ComposerSettingsBar`），新旧会话视觉一致，固定最多 3 项（`模型与代理`、`原生对话` 一键直切、`执行选项` 状态透出与弹层/抽屉），App 端 3 项单行容纳零裁切且软键盘弹出时保持贴合框下显示。移动端软键盘弹起且存在已选选项、代码引用、附件、定向任务或前置技能芯片时，框内芯片区自动折叠为单行摘要条（点击按需展开且受限高滚动容器约束），避免挤占中部对话阅读区。
-- **远程访问首屏聚焦、局域网直连默认与自动识别个人设备 SAS 配对卡（`RemotePanel`）**：
-  - 网络层默认采用**零域名局域网直连**（仅枚举标准非回环局域网 IPv4 自动发现「局域网内的 PC」/「附近的 PC」，不依赖第三方虚拟组网），跨网场景按需启用桌面端内置本地 Tunnel 入口（`127.0.0.1:8787` + 托管 `cloudflared`）。
-  - **自动识别个人设备 SAS 配对审批卡**：入站 6 位 SAS 核对审批卡（`pairing-approval-card`）自动根据握手设备类型识别并在卡片头部展示简洁中性徽标（`自有 PC` 或 `本人手机`），人工核对 6 位码一致即可一键授权，无设备类型三选一 Tab，亦无角色单选、仓库白名单复选框或授权有效期限表单。
-  - `RemotePanel` 首屏聚焦远程访问状态与启停卡、配对与自动识别 SAS 授权卡、局域网 PC 快捷配对及已授权个人设备/已配对自有 PC 概览；低频配置（无待确认出站请求时的手动口令粘贴、开机自启与防自动睡眠后台开关、可选 Cloudflare Tunnel 域名/Token 与自定义 `cloudflared` 路径/端口）统一折叠入高级网络与后台运行子面板（有待核对出站连接时自动展开）。
-
-### 桌面三栏紧凑白卡与面板层级
-
-- **仓库与个人多 PC 侧栏（`RepoSidebar`）**：使用 `bg-sidebar`（`#f0efe9` / `#191b1a`）铺底。仓库行从左至右排布展开标记、图标、仓库名、分支与新建需求入口；需求行以语义状态点起头（人工待决策琥珀 `warning`、后台运行/排队黛青 `primary`、待合并松绿 `success`、草稿 `lead`、异常红褐 `danger`），标题单行省略，状态居右，选中行使用低饱和浅青 `bg-accent`（`#dfeae9` / `#223132`）。跨机待办收纳入 `rounded-[10px] bg-card border border-border` 紧凑白卡；待办计数与 `直连` / `隧道` / `离线只读` 线路徽标均收敛为 `bg-muted/80` 或 `bg-card border border-border/70` 中性胶囊。底部整合引擎额度入口（`SidebarQuotaSection`）与设置入口，不插入尚未发送的伪需求占位行。
-- **会话工作区与内联白卡（`CoordinatorPanel`、`CandidateCard`、`CandidateReview`）**：桌面端问题卡、计划项、候选处理卡、计划卡头、子任务看板头部与执行任务行统一采用 `rounded-[10px]`（`radius.sheet`）圆角；主卡片采用纯白紧凑卡片（`bg-card border border-border`，`p-3` / `layoutSpace.cardPadDesktop`，关键决策卡辅以 `softShadow()`）；计划卡头、子任务看板头部、会话区候选卡片展开区内的顾问式 AI 审查建议（`CandidateReview`）以及检查器内嵌命令日志/候选合成记录等辅助区块使用 `bg-sidebar/55 border border-border/70` 轻度退后。执行任务行常态贴底并配显式追问入口，运行行切白卡描边，失败行使用极轻 `bg-destructive/[0.06]`。错误卡片采用 `bg-destructive/10` 叠加 `1px tintDangerBorder`。
-- **引擎额度、运行环境与远程访问（`QuotaPanel`、`SystemPanel`、`RemotePanel`）**：桌面端在 `surface-subtle` 容器上以 `rounded-[10px] border border-border bg-card` 紧凑白卡分组；白卡内的次级子区块（如 `RemotePanel` 入站配对设备信息区与高级网络/后台运行折叠子面板）使用 `rounded-lg bg-sidebar/55 border border-border/70` 退后底面以消除白卡嵌套。代理引擎与额度提供方在正常就绪态去除绿色胶囊，改为静默 `text-muted-foreground` 的「已就绪」文字；额度窗口采用单行右对齐布局（窗口标签 + 右对齐重置倒计时 + 52-56pt 细进度条 + `tabular-nums`「剩余 XX%」）；仅「需登录」「缓存」「获取失败」等异常态使用柔和 `bg-warning/10` 或 `bg-destructive/10` 语义标签。远程配对 6 位 SAS 核对审批卡在桌面端采用干净 `bg-card border border-border` 白底卡配自动识别的 `自有 PC` / `本人手机` 中性徽标，去掉角色范围表单与大面积强调色横幅。
-
-### 移动端 20px 无边框浮卡与 `surface="canvas"` 底部 Sheet 规范
-
-- **20px 无边框纯白浮卡（`mobileMinimalCardSurface`）**：移动端卡片默认取 `radius: 20`、`backgroundColor: color.paper`，浅色模式无边框并叠加 `diffusedShadow('card')`，深色模式附加 `1px` 9% `surface-hairline` 极细边框。`tone="muted"` 使用 `surface-subtle` + `diffusedShadow('subtle')` 用于次级内嵌块与已交付归档态；`tone="danger"` 使用 `tintDanger` + `1px tintDangerBorder` 用于错误卡与异常提示。内嵌子卡（AI 审查建议条目、命令详情、跨机接力目标项、复盘紧凑子项）收至 `14px` 或 `16px`，配对取景框取 `24px`。
-- **`surface="canvas"` 底部 Sheet 覆盖范围（`AppSheet`）**：全端所有底部抽屉统一采用暖纸画布底 `bg-background`（`#f6f5f1` / `#141514`）、顶部 `24px` 圆角（`rounded-t-[24px]`，与移动端菜单 `menuSurface` 顶圆角一致）与居中顶部抓手条（`w-9 h-1 rounded-full bg-muted-foreground/35`），完整覆盖设置（窄桌面与移动端）、应用设置、引擎额度、发布与队列、跨机迁移/投递、模型与代理设置、执行选项（`ExecutionOptionsTrigger`，`APP_SHEET_DETENTS.compact`）、移动端 Diff 改动文件清单及紧凑态讨论详情/摘要，使内部的 20px 纯白浮卡自然浮起于暖纸画布之上。
-- **底部 Sheet 三档稳定高度与退场连续性**：随分页、异步加载或折叠子项动态变化内容的底部 Sheet 采用三档稳定视口高度占比（紧凑 `62%`、常规 `72%`、高面板 `78%`；纯静态短内容自适应且最大不超过 `86%`），杜绝交互中面板高度跳动；关闭抽屉或弹窗时在退场动画完成前保持末帧内容完整渲染，避免关闭瞬间白屏闪烁。
-- **固定底栏与安全区避让**：底部 Sheet 的常驻主提交栏始终贴合可见面板底边，并由容器统一承担单层底部系统安全区与软键盘抬升间距，底栏内部仅保留自身视觉内边距，禁止重复叠加底部安全区留白；移动端长对话与宽代码 Diff 保留原生轻量滚动条指示，不全局隐藏滚动条。
-- **底部 Sheet 顶栏与液态玻璃胶囊（`AppSheetHeader`、`mobileSheetActionSurface`）**：全端所有 `surface="canvas"` 底部 Sheet 统一使用 `shared/ui` 导出的 `AppSheetHeader`（支持 `title`、可选 `titleLeading`、`leading`、`trailing`、`closeLabel`、`onClose`、`showClose`，`showClose` 默认取 `platform.desktop`），彻底移除旧版「完成」文字胶囊。
-  - 移动端（`!platform.desktop`）：不渲染关闭按钮（统一通过顶部抓手条下滑、点击遮罩或系统返回关闭）；标题（`chatType.title`，讨论详情通过 `titleLeading` 附语义 `StatusDot`）居中排布在顶部抓手条下方。无辅助按钮时去除左右占位让标题自由伸展，顶栏收紧至 `44pt`（`chatLayout.inspectorHeader`）；存在 `trailing`（或 `leading`）辅助按钮时维持 `52pt`（`chatLayout.toolbar`）并以对称 `flex-1` 占位保持标题居中。移动端辅助按钮（引擎额度刷新、讨论详情复制）置于 `trailing`，保留 36pt 圆形 `mobileSheetActionSurface()`（全圆角，iOS 26+ 原生 `glassEffect: 'regular'`，Android 降级为柔光暖白/深炭浮层胶囊），并通过 `hitSlop` 对称外扩至 iOS 44 / Android 48 触控热区。
-  - 窄桌面（`platform.desktop`）：顶栏最小高 `44pt`（`chatLayout.inspectorHeader`），标题左对齐（可选 `leading` / `titleLeading` 前置），右侧按需展示轻量 `trailing` 辅助按钮（如讨论详情的紧凑复制按钮）与无边框轻量 `<IconButton size="sm" touch={false} icon="close" label={closeLabel ?? '关闭'} onPress={onClose}/>`。宽屏居中 `AppDialog`、全屏右侧复盘抽屉及侧边检查器/导航抽屉维持各自原有顶栏。
-- **边缘抽屉与悬浮玻璃岛（`MobileEdgeDrawer`、`MobileStageDepth`）**：移动端侧栏与检查器以全屏边缘抽屉呼出，伴随背景主舞台平滑缩放至 `0.97` 与渐进模糊幕布；顶栏控制按钮（含右侧 `检查器` 与 `更多` 双按钮液态玻璃胶囊岛 `mobile-header-actions-island`）、搜索框与检查器分段标签（`AppTabs glass`）以 `mobileHeaderIslandSurface` / `mobileGlassIslandSurface` 悬浮于渐隐画布遮罩之上；移动端 Diff 正文区域使用 `mobileDiffFrostedSurface`（85%-90% 纸白微渐变磨砂底 + 细描边）。
-
-### 按钮、字段与选项卡
-
-标准桌面中号主按钮（`variant="primary"`）高至少 32，字号 12，水平内边距 12，使用黛青 `action` 与白字；标准次按钮使用暖石 `secondary`（`#e9e8e1` / `#262a28`）；卡内次按钮（`shape="card"`）使用柔和中性底 `muted/65` 与 `1px border-border`，自然融入白卡或错误卡。导航切换、展开和关闭使用 `ghost` 轻量按钮。忙碌时禁用重复触发，图标槽切为单色 `Spinner` 或底部 `2pt` `TopProgressBar`。
-
-**移动端按钮分级（`mobileControlMetrics`）。** 移动端普通文本按钮（非 `icon`、非 `shape="composer"`）按三级视觉密度与层级分工，避免所有卡片动作都撑满 44 / 48 视觉高度：
-
-| 分级 | 尺寸 | 视觉最小高度 | 字号 | 圆角 | 内边距（px / py） | 适用场景 |
-| --- | --- | --- | --- | --- | --- | --- |
-| L1 | `lg` | iOS 44 / Android 48 | 15 | 10 | 16 / 10 | 页面主推进、关键确认与主提交动作 |
-| L2 | `md` | 36 | 13 | 8 | 12 / 6 | 卡片内主次操作、`tonal` 轻主操作、悬浮 `PillButton` |
-| L3 | `sm` | 28 | 12 | 7 | 10 / 4 | 次级辅助操作、卡片局部查看、轻量切换 |
-| 行内胶囊 | `compact` | 26 | 12 | 7 | 8 / 2-3 | 任务行右侧高频单操作等极紧凑位置 |
-
-**触控热区与 `hitSlop` 边界。** 所有移动端可点击按钮均须满足 iOS 44 / Android 48 原生触控目标。L1 按钮、纯图标按钮（`icon`）与输入栏圆形按钮（`shape="composer"`）直接保持 44 / 48 触控框尺寸；视觉高度低于平台目标的 L2（36）、L3（28）、行内紧凑胶囊（26）、悬浮 `PillButton`（36）、输入栏草稿芯片移除/定位按钮以及框外极简轻底栏（`ComposerSettingsBar`）按钮均通过 `hitSlop` 补足热区（垂直向上取整对称外扩，普通按钮水平外扩 4 避开 `gap-2` 相邻按钮误触，全宽按钮水平不外扩，`PillButton` 水平外扩 6）。
-
-**单决策区单主按钮与 `tonal` 变体。** 同一卡片或决策区域内最多保留一个实心 `primary` 主按钮；当卡片内存在多行轻主操作（如多条任务恢复重试、迁回当前 PC）或需要次于实心主按钮的强调层级时，使用 `variant="tonal"`（`action-soft` 浅黛青底 + `action-soft-foreground` 深黛青字，悬停与按压逐级加深），避免高饱和实心色块堆叠。
-
-**按压反馈规则。** 桌面端实心主按钮保留顶部内高光与下沿短投影（`primaryShadow`），按下时收起下沿投影仅保留内高光（`primaryPressedShadow`）。移动端实心主按钮移除底部硬投影，仅保留极轻顶部内高光（`primaryTouchShadow`），按压时启用原生缩放（`pressScale()`：常规 0.97、图标 0.94）并切至 `action-active` 变色；当 `reduceMotion()` 开启时省略缩放，保留颜色态反馈。
-
-标准输入框（`AppInput`）与下拉/数字控件留出水平 12、垂直 8 的内边距与高对比 `border-input`（浅 `#8c8e86` / 深 `#676d69`）细边，聚焦时边框转为黛青 `ring`；复选框（`AppCheckbox`）未勾选态使用 `bg-transparent border border-muted-foreground`（勾选态切 `primary`），执行选项弹层/抽屉（`ExecutionOptionsTrigger`）内的开关项保持高对比切换反馈（常规项用 `primary` / `accent`，跳过验证项用柔和 `warning` 态）。输入栏内的文本框由外层统一承托。技能选择器（`SkillPicker`）与命令面板列表项统一采用 `hover:bg-muted` 与 `focus:bg-accent` 反馈。检查器、复盘及设置使用紧凑分段选项卡（`AppTabs variant="segmented"`），选中块在 3pt 内边距上沿 `control-track` 滑移，全端选中文字统一采用沉稳深墨 `font-semibold text-foreground`，不再使用高饱和彩色文字。
-
-### 桌面弹窗与确认弹窗
-
-居中弹窗用 `AppDialog`。底色取 `surface-subtle`（`#f1f0eb` / `#191b1a`），圆角 14，外沿用 1px `surface-hairline-strong` 描边，顶部加 1px 内高光。遮罩 `dialog-scrim` 浅色不透明度 34%、深色 64%。保留淡入与 `spring.fluid` 落位，`reduceMotion()` 开启时直接显示。
-
-从 `shared/ui` 引入 `dialogStyles` 保持弹窗一致密度。容器 `padding` 控制视口留白，默认 16（`space.lg`）。`cardStyle` 可覆盖 `dialogSurface()` 的表面和布局。
-
-| 部位 | 样式与用法 |
-| --- | --- |
-| 标题与说明 | 标题用 `dialogStyles.title` 和 `text-foreground`，15 / 22，600。说明用 `description` 和 `captionClass`，12 / 16。字段标签用 `label`，13 / 18，500。 |
-| 短表单 | 将 `...dialogStyles.form` 展开到 `cardStyle`，内边距 20（`space.xl`），组距 16（`space.lg`）。标签与字段间隔 6。 |
-| 分区弹窗 | 标题行用 `dialogStyles.header`，最小高度 52。滚动内容用 `dialogStyles.body`，组距 12（`space.md`）。两区水平留白均为 20，外层不重复加内边距。 |
-| 分组白卡 | 弹窗内嵌分组（如 `RepoDialogs` 工作区管理卡与迁移验证开关卡）在暖灰 `surface-subtle` 底上统一使用 `rounded-[10px] border border-border bg-card`（`p-3` 或 `rowPad`），不再使用旧无边框 `sheetClass`。 |
-| 表单控件 | `AppInput`、`AppSelect`（含下拉搜索框）、`AppNumberInput` 与 `RadioOption` 在桌面弹窗内自动应用 `dialogFieldClass`：`card` 底、`dialog-field` 描边（浅 `#868880` / 深 `#676d69`）、8 圆角，聚焦用 `ring`。常规单行控件高 36，字号 13。单选（选中边切 `primary`）与复选保留清晰选中指示器。 |
-| 操作区 | `dialogStyles.actions` 让按钮靠右排列，间隔 8（`space.sm`），顶部留 4（`space.xs`），空间不足时换行。若左侧有辅助操作，保留分组，仅对右侧按钮组使用靠右布局。 |
-| 主次与确认操作 | 常规中号 `Action` 高至少 36，字号 13，圆角 8。主操作用 `primary` 黛青和白字，危险确认用 `danger`，次操作用 `secondary` 卡片底和 `border-input` 细描边，取消用 `ghost`。 |
-
-桌面 `AppDialog` 通过 `DesktopDialogContext` 自动应用控件样式；`AppInput variant="plain"`、图标和紧凑按钮保留原样。桌面确认弹窗（`ConfirmDialogHost` 承载桌面端 `confirmAlert`）采用 `AppDialog role="alertdialog"`、`dialogStyles.form`（宽 400）与 `dialogStyles.actions`，其操作按钮移除 `compact`，与其余桌面弹窗统一套用 `dialogStyles.control`（高至少 36、字号 13、圆角 8；取消用 `ghost`、危险操作用 `danger`、默认确认用 `primary`）。移动端与 `presentation="actionSheet"` 仍沿用系统原生 `AlertDialog`；手机、抽屉与弹窗外控件沿用各自规范。
-
-### 输入栏与引用
-
-- **纯输入卡片（`RepoComposer` + `PrismComposerShell`）**：新需求的输入卡片居中（最大宽 780），已有会话的输入卡片贴近底部并配渐隐遮罩（`floatingBottomBackdropSurface`）；两种形态在空闲态均保留 1px `border-input` 描边，聚焦或拖拽附件时内层切为透明边交由 `PrismComposerShell` 承托。桌面输入卡片内仅放置输入框、前置/草稿芯片与纯输入底行（`添加文件`、`插入技能`、粘贴状态/输入预测提示与 `发送 / 停止`），彻底移除旧版框内 `SessionSettingsPopover` 齿轮弹窗与代理胶囊；App 端采用 24px 胶囊输入卡片，同一行放置 `[+]` 添加菜单（仅保留 `添加文件`、`插入技能`、`选择子任务`，移除旧版 `SessionSettingsMenuItems`）、输入框与 `发送 / 停止` 控件。同时去除框内重复的 `session-read-only` 原生对话横条与 `composer-skip-verification-tag` / `composer-verification-status` 跳过验证警告芯片，所有会话状态与配置统一收口至框外轻底栏。
-- **框外正下方极简 3 项无边框轻底栏（`ComposerSettingsBar`）**：紧贴 `PrismComposerShell` 输入框卡片外侧正下方暖纸底面，去掉重描边胶囊形态，采用安静的纯文字 + 小图标无边框底条（默认无框，仅悬停/按下微灰底，激活态以克制状态点与淡色微高亮呈现），新旧会话视觉一致，固定最多 3 项：
-  1. **`模型与代理`（`SessionAgentFields` 无边框轻底栏形态 `quietBar`）**：排布 `[ProviderGlyph] 模型简称 / 推理强度 [chevronDown]`，占弹性宽度（`flexShrink: 1`）并单行省略以防超窄屏裁切；桌面向上弹出 `AppPopover`，移动端弹出 `AppSheet side="bottom" surface="canvas"`（与返回键、模态互斥及通知跳转联动关闭）。
-  2. **`原生对话`**：一键直切编排模式与原生对话；关闭态为静默次要灰字，开启态切为淡黛青微高亮并附 `StatusDot tone="lead"`；受限不可切时禁用并附 `sessionModeError` 提示。
-  3. **`执行选项`（`ExecutionOptionsTrigger`，取代旧版 `SessionSettingsPopover` 齿轮弹窗）**：在原生对话（`sessionReadOnly`）与已交付态（`isDelivered`）自动隐藏；默认静默显示图标 + `选项`，开启跳过验证时呈柔和琥珀态直显 `跳过模块` / `跳过全量` / `已免验证`，仅开启 AI 代码审查时呈柔和黛青直显 `AI 审查`。点击展开弹层/抽屉（桌面向上弹出 `AppPopover`，移动端弹出 `AppSheet side="bottom" surface="canvas"`、`APP_SHEET_DETENTS.compact` + `AppSheetHeader`），收纳桌面运行/暂停态按需的 `暂停执行` / `继续执行`、`启用 AI 代码审查` 以及已有会话（`hasRequirement`）下的 `跳过模块检查` / `跳过全量测试`；跳过模块与跳过全量双端统一一键直切，移除旧版 App 端恢复验证确认框与 `createMobileSkipTagPress`。
-- **响应式、软键盘与触控热区**：桌面宽屏代码审查空闲态（`review && reviewIdle()`）下，框内工具行与框外轻底栏同步收起，聚焦或有草稿后展开；App 端 3 项在常规手机单行内完整排开零裁切，软键盘弹出时轻底栏保持显示在输入框正下方并对齐 `space.md` 水平边距无宽度跳动，按钮通过 `hitSlop` 补足 iOS 44 / Android 48pt 触控热区。
-- **技能、代码引用与草稿芯片**：识别出的前置技能显示为浅黛青可移除胶囊（`skillBadgeSurface` -> `tint-accent` / `lead-ink`）；代码引用（来自 Diff 或检查器 `源码` 页签「引用到对话」）使用浅海蓝底（`hit`）、海蓝等宽路径与行号（`link`）。已选选项、草稿任务（`composer-task-tag`）与代码引用芯片统一收口紧凑高度（桌面 24 / 26pt、紧凑与移动端 28pt），移除按钮（18 / 22pt 圆形）与代码引用定位入口均配置 `hitSlop` 补足 44 / 48pt 触控热区。附件缩略图、已选答案和引用均在发送前就地核对。
-
-### 检查器与复盘
-
-检查器（`RepoInspector`）统一采用 `任务记录 / 代码改动 / 源码` 三页签分段切换，宽屏桌面右侧停靠时始终保留左侧协调员对话可见：「任务记录」（`RepoInspectorTasks`）专注承载执行任务列表、从轻量任务行进入的二级任务详情（详情头部操作组间距收敛为 `gap-3`，包含交付说明、改动文件和可折叠执行命令）、已替换任务折叠区与候选合成记录（展示合成步骤、验证耗时与失败信息），不再渲染候选处理卡片；候选状态摘要、非阻塞顾问式 AI 审查建议勾选面板（`CandidateReview`）、冲突与交付错误详情、刷新工作区、验证、简化改动、交付及桌面端跨机操作统一收敛在会话区 `CandidateCard` 内默认收起并按需就地展开。「代码改动」按文件显示纯净统一 Diff，选择行或修改块可直接生成 `"引用到对话"` 代码引用芯片带回输入栏，移动端通过 `surface="canvas"` 底部 Sheet 文件清单（20px 浮卡）切换文件；「源码」提供仓库/候选文件树阅读、划选行「引用到对话 Lx-Ly」以及桌面端轻量直接编辑保存（`Mod+S`）。手机在详情顶栏通过悬浮玻璃岛（标题使用 `typeClass.heading`）提供返回上一步与关闭入口。
-
-复盘视图（`RetrospectiveDialog` 与 `TokenAnalysis`）的概览先给出总耗时、并行提速、Token 用量与任务计数，再用时间轴说明等待与执行区间；命令热点与 AI 诊断另设选项卡，并全端统一采用分段选项卡 `AppTabs variant="segmented"` 切换。
-
-- **桌面端复盘（`AppDialog`）**：沿用居中弹窗 `surface-subtle` 暖灰底，滚动内容区不再覆盖整片 `bg-card`；顶栏主标题下方附「会话复盘 · 总耗时 XX」元信息行（`tabular-nums`）。所有指标卡、耗时占比卡、执行时间轴表卡、最慢命令表卡、`TokenAnalysis` 折叠卡与 AI 诊断卡（核心结论、瓶颈手风琴、改进建议、新需求草稿预览）统一采用 `rounded-[10px] border border-border bg-card`（`p-3`）纯白紧凑卡；表头用 `bg-sidebar/55 border-y border-border/70`，隔行用 `bg-sidebar/35`；卡内嵌套项（证据块、新需求草稿框与 Token 任务/运行/调用增量项）统一退后为 `rounded-lg bg-sidebar/55 border border-border/70`；错误提示与失败命令卡使用 `bg-destructive/10` / `bg-destructive/[0.06]` 叠加 `1px tintDangerBorder`。
-- **移动端 / 紧凑态复盘（`AppSheet side="right" fullScreen surface="canvas"`）**：全屏铺设暖纸画布 `bg-background`，顶栏直接落于画布（去除旧 `bg-sidebar` 底条），主标题下方保留总耗时摘要、右上角采用 `IconButton size="md" touch` 关闭按钮，分段选项卡撑满全宽（`equal` + `align="stretch"`）。全部外层区块卡使用 20px 无边框纯白浮卡（`mobileMinimalCardSurface()`），内部嵌套列表项（紧凑时间轴行、慢命令项、证据块、草稿预览与 Token 列表项）使用 14px 次级浮卡（`mobileMinimalCardSurface({tone: 'muted', radius: 14})`），错误与失败命令卡使用 `mobileMinimalCardSurface({tone: 'danger'})`。
-- **Token 分析（`TokenAnalysis`）**：折叠卡展开区以 `border-t border-border/60` 与头部自然分隔，仅展示实际统计指标（总计、输入、输出、缓存读取）与可切换的任务/运行/调用增量视图（移除固定「费用估算 / 暂无数据」占位块），上下文占比柱条底槽使用 `bg-secondary/70`。
-
-### 手机配对
-
-配对页（`mobile/PairingView.tsx`）居中单列，最大宽 `400pt`，铺设于暖纸画布之上。标题为 `22 / 30`（`typeClass.display`）半粗，核心取景/核对框为 `24px` 圆角无边框纯白浮卡（`mobileMinimalCardSurface({radius: 24})`），内含四角取景框线（空闲 `border-muted-foreground`，等待授权时切为琥珀 `border-warning`）。空闲态默认居中展示「扫码连接」（`22 / 30`，`typeClass.display`），下方依次为「从相册识别二维码」次操作、按需以 `springLayout('fluid')` 展开的 20px 白卡短码/口令表单，以及 20px 白卡「附近的 PC」局域网发现列表。核对阶段以 `36 / 48`（`pairingCodeType`、`codeFont`、`tabular`、字距 2）突出 6 位码并按两组三位展示，屏幕阅读器逐位朗读；下方说明在 PC 上授权并展示等待状态与取消入口。远程工作台的连接状态仅在异常或重连时通过 `RemoteStatusPill` 或顶部错误浮卡提示，离线时支持查阅缓存记录。
-
-## Motion & Micro-Interactions（流体物理与克制单色动效规范）
-
-### 1. 动效哲学（Tactile Fluid Physics & Optical Restraint）
-
-- **全链路速度连续，零硬切**：所有空间位移、形变、显隐和状态切换均基于物理弹簧模型（`createMotion` / `Animated.spring` / `LayoutAnimation` 物理弹簧），在高频连点、快速取消或手势打断时继承当前速度平滑折返，绝不重置归零或生硬跳变。
-- **每个交互都跟手**：桌面端与移动端统一采用 60 / 120fps UI 线程驱动（`AnimatedValue`、`AnimatedNode`、`PanResponder`、`scrollValue`），避免 JS 逐帧修改布局属性。
-- **全端统一光学减法**：全仓全面弃用高耗能 WGSL 着色器，桌面端与 iOS / Android 共享克制单色循环指示器与物理弹簧手感；光学扫光仅保留单次语义定位与里程碑确认（`EvidenceScanBeam`），绝不干扰连续阅读。
-
-### 2. 四档弹簧动力学矩阵
-
-摒弃无差别的固定时长 `timing` 过渡，所有交互按空间尺度与交互语义归入四档弹簧预设（对应 `shared/ui/tokens.ts` 中的 `spring` 配置）：
-
-| 预设名 | 参数（`stiffness` / `damping` / `mass`） | 阻尼比 | 物理手感 | 适用场景 |
-| --- | --- | --- | --- | --- |
-| `spring.tactile` | `520 / 32 / 0.85` | ~0.76 | 清脆紧致、零拖尾 | 按钮按压回弹、复选框/开关、胶囊与芯片增删、图标状态切换、工具栏微反馈、复制成功轻弹 |
-| `spring.snappy` | `420 / 30 / 1.0` | ~0.73 | 利落跟手、极微呼吸感 | 分段 Tab 选中块滑移、检查器页签内容切换、Menu / Popover / Overlay 进出、浮动引用条、手机配对 6 位码落定、Android 预测返回回弹 |
-| `spring.fluid` | `300 / 28 / 1.0` | ~0.81 | 顺滑饱满、具空间体量 | 弹窗/抽屉/停靠检查器展开收起、移动端边缘抽屉与舞台景深联动、可折叠面板与侧栏分组展开、新问题卡与卡片入场 |
-| `spring.gentle` | `180 / 24 / 1.1` | ~0.85 | 舒缓柔和、无过冲 | 任务执行标志落定、复盘图表柱条展开、数字插值与大跨度视觉定位 |
-
-**仅保留以下非弹簧时序**：
-- **纯透明度/颜色微过渡**（不涉及位移与缩放）：进入 `160ms` `cubic-bezier(0.22, 1, 0.36, 1)`（`easeOutCurve`），退出 `110ms-120ms` `cubic-bezier(0.4, 0, 1, 1)`（`exitCurve`，退出始终快于进入）。
-- **单次光学扫描定位**（`EvidenceScanBeam`）：代码定位 `tone="locate"` 为 `600ms` 减速扫过，里程碑交付 `tone="success"` 为 `420ms` 扫过，单次触发后自然消散。
-- **循环状态动效**：采用下表的克制单色节奏，全端统一表现。
-
-#### 克制单色循环状态动效
-
-`shared/ui/auroraMotion.ts` 已移除历史极光调色板导出 `auroraPalette` 与 `auroraBand`，仅保留纯时序周期 `auroraMotion`（`running: 1800`、`waiting: 3000`、`spin: 1200`、`sweep: 1200`）与强度档位 `auroraIntensity`（`subtle` / `strong`）；各动效组件直接派生当前主题语义色（`dotToneColor`、`statusToneColor`、`toneColor`、`color.accent`、`color.waiting`、`color.success` 等），不再硬编码青紫霓虹色。
-
-| 动效组件 | 调用与周期 | 视觉实现（全端统一） |
+| 需求与来源 | 推荐 | 避免 |
 | --- | --- | --- |
-| 运行呼吸点 | `StatusDot activity="running"`，1800ms | 7pt 语义色心叠加单色同源柔晕（`dotToneColor(tone)`，后台 AI 运行/构建/交付取黛青 `primary` `#2f6b70` / `#72b7bb`），在周期 42% 处微幅呼吸扩亮并轻微缩放色心（`0.96 -> 1.04`）。 |
-| 等待涟漪点 | `StatusDot activity="waiting"`，3000ms | 7pt 色心静止，单色 0.8pt 细环向外温和扩散（后台排队取黛青 `primary`，人工阻塞待决策取琥珀 `warning`），前 22% 淡入、86% 散尽并留白停顿。 |
-| 单色弧线加载 | `Spinner`，1200ms | 默认 14pt；单色圆轨（透明度 0.16 / 0.22）+ 270 度圆头单弧（`lineWidth: 2.2`，透明度 0.78 / 0.92）匀速旋转，取 `toneColor(tone)` 或中性面状态色 `statusToneColor(tone)`。 |
-| 纯色进度条 | `AppProgress` / `TopProgressBar`，1200ms（细条 1150ms） | 纯语义色圆角实条（`primary` / `lead` / `dot-success` / `dot-warning` / `dot-danger`）在淡灰轨道上平滑推进或单色扫过，无多色光棱渐变。 |
-| 协调员编织与步骤标记 | `AgentStatus`（2600ms）/ `CoordinatorThinking` `ThinkingMark` | `AgentStatus` 在 `thinking` / `dispatch` / `parallel` / `merge` 态以黛青 `primary` 绘制椭圆编织与分支节点（`waiting` 待回答问题为琥珀、`complete` 为松绿、`error` 为红褐）；步骤行 `ThinkingMark` 在实时运行步使用 `lead` 黛青，历史完成步为静默中性灰，异常步为红褐。 |
-| 任务状态丝带与对勾 | `inspectorShared` `TaskStatusMark` / `ExecutionTaskMark`，1800ms（等待 4400ms，30fps） | 运行/等待采用双层柔化丝带或圆角线框形变；完成态直接绘制单色松绿圆底描边与实心对勾，移除青紫渐变描边与星芒闪光。 |
+| 单选字段，P0 `AppSelect` 封装 `Select` | [RemotePanel](desktop/RemotePanel.tsx) 用 `compact` 选择本机仓库。只改入口内容可传 `trigger`，需要过滤可用 `searchable`。默认由框架在桌面锚定弹出，在手机显示底部面板 | 因入口样式不同就改用裸 `Select`，或再做一套搜索、键盘选项导航和手机弹层 |
+| 边缘面板，P0 [AppSheet](shared/ui/Dialog.tsx) 封装 `Sheet` | [MobileShell](mobile/MobileShell.tsx) 的应用设置显式传 `side="bottom"` 和 `detents`。`AppSheet` 默认从左侧打开，底部分支默认允许下滑关闭 | 套用框架 `Sheet` 的默认值 (`side="bottom"`、`closeOnSwipe={false}`)，或在侧栏依赖仅底部分支转发的 `footer` |
+| 可调分栏，P0 `SplitGroup` 封装 `ResizablePanelGroup`，直接子项用 P1 `ResizablePanel` | [WorkbenchApp](desktop/WorkbenchApp.tsx) 让侧栏按 `size`、`minSize`、`maxSize` 调整，主栏伸缩。面板 `onResize` 回写 `e.size`，组的必填 `onReset` 恢复默认宽度 | 在组和面板之间插入 `View`，把 `fixed` 当作禁止拖动，或另画手柄处理拖动和双击 |
+| 原位展开，P1 `Collapsible` | `RemotePanel` 的高级网络设置将标题按钮的 `expanded` 和展开区的 `open` 绑定到同一值，详情放入 `content`。需要展开过渡时用 `reveal` 和 `revealSpring` | 假设控件自带触发器，或手动测量详情高度、逐帧裁切 |
 
-`StatusDot` 固定占位 7pt；显式 `activity` 优先，未指定时 `pulse` 为真等价于 `running`，否则为静止实心点。默认使用 `intensity="subtle"` 以保持列表安静，当前焦点可用 `intensity="strong"` 通过 `spring.fluid` 平滑增强呼吸幅度。所有循环仅在 `isMotionLifecycleActive()`（移动端仅前台 `lifecycle() === 'active'`；桌面端在窗口可见且未最小化时允许失焦 `lifecycle() === 'inactive'` 持续运行，最小化、不可见或切入 `background` 时停帧）、所在 `MotionScope` 活跃（桌面主窗由 `trayCtrl.visible() && !mainMinimized()` 门控）且系统未开启 `reduceMotion()` 时运行，其余情况立即停帧于四分之一周期或静态图形，且光晕仅作视觉外扩，绝不改变行高与命中区域。
+**复用已有组合**。手机边缘抽屉需要跟随手势并联动主内容，所以 [MobileEdgeDrawer](shared/ui/Dialog.tsx) 在项目内组合了 `Overlay`、`PanResponder` 和 `Animated`。页面直接复用这个共享组件。普通底部设置面板仍用 `AppSheet`，不要复制抽屉的自定义手势。
 
-### 3. 核心场景微互动规格
+### 组件选型表
 
-#### 3.1 按压、悬停与反馈
-- **外框静止原则**：悬停绝不移动外层命中区域，避免鼠标在边缘抖动或推挤相邻元素；悬停仅驱动背景色、描边、阴影或内部指示元素微变。
-- **按压弹性**：桌面与移动端统一通过 `pressTransition()`（`springSnappy`）响应；移动端在按下瞬间以 `pressScale()`（常规 `0.97`、图标与胶囊 `0.94`）弹性压下，桌面实心主按钮同步收起 `primaryShadow` 下沿投影，松手携带回弹动量复位。
-- **发送按钮激活**：输入框从空到有内容（或附带附件/引用）时，发送按钮以 `spring.tactile` 切换至实心黛青（`action`）。
+从 [shared/ui/index.ts](shared/ui/index.ts) 的公开出口引入。`View`、`Text` 等布局元素来自 `nsh`。共享层也转出了 `Input`、`Select`、`Switch` 等基础控件，常规表单优先用带应用样式的 `App*` 封装。只有同类封装无法表达复合行或特殊输入时才沿用页面的自定义实现。
 
-#### 3.2 选中态滑移与共享游标（Sliding Indicator）
-- **分段选项卡（`AppTabs`）**：选中块测量目标 Tab 位置后沿 `control-track` 平滑滑移并自适应宽度，文字保持沉稳深墨加粗。
-- **侧栏导航与折叠分组（`RepoSidebar`）**：切换需求时选中浅青底平滑过渡；展开/收起跨机待办或仓库分组配合 `spring.fluid` 顺滑推进。
-- **问题卡单选/多选（`QuestionOptions`）**：选中瞬间指示圆点以 `spring.tactile` 从 `scale(0.6)` 弹入，选项底色平滑切至浅青 `bg-accent`。
+自定义行的内容仍按选型顺序组合。例如 `RemotePanel` 的高级设置入口需要同排展示标题、说明和箭头，直接用 `nsh/base` 的 `Button` 承接整行操作。`shared/ui` 没有转出这个控件，普通命令仍用 `Action`。
 
-#### 3.3 共享形变、原位展开与手势接续
-- **锚点定向展开（Menu / Popover / AppOverlay）**：始终从触发锚点方向展开（`scale: 0.95 -> 1` + 锚点侧 `8pt -> 0` + `opacity: 0 -> 1`，`spring.snappy` / `springCurve`）；关闭时反向收拢，任意时刻再次触发直接接续。
-- **弹窗原位聚焦（`AppDialog`）**：遮罩淡入与卡片 `scale(0.96 -> 1) + translateY(10pt -> 0)` 并行以 `spring.fluid` 落位；cleanup 中强制 `.stop()` 防止闪烁。
-- **移动端边缘抽屉与舞台景深（`MobileEdgeDrawer` / `MobileStageDepth`）**：边缘手势 1:1 跟手滑动，同步将底层主舞台平滑缩放至 `0.97` 并驱动三层渐进模糊幕布；松手依据释放速度与位移阈值以 `spring.fluid` 落位或弹回。
-- **底部抽屉与软键盘（`AppSheet`）**：支持原生下滑关闭（`closeOnSwipe`），底距随 `keyboardFrame()` 与安全区取较大值联动。
-- **Android 预测返回**：`MobileShell` 监听 `BackHandler.on('progress')`，随系统返回手势进度 `0..1` 实时驱动轻度水平位移（最多 `16pt`）与缩放（`1 -> 0.945`），取消手势时以 `spring.snappy` 弹回。
+| 需求 | 选用 | 用法与边界 |
+| --- | --- | --- |
+| 提交、确认、卡片命令 | `Action` | 必填 `label`，用 `variant` 和 `onPress`。图文并排用 `leadingIcon` 或 `trailingIcon`，`icon` 会只显示图标 |
+| 工具栏、关闭、复制 | `IconButton` | `icon` 配描述动作的 `label`，按需加 `hint`、`dot` 或 `badge`。消息行的紧凑工具可用 `CompactIconButton` |
+| 正文中的应用内引用、展开 | `InlineAction` | `id` 稳定且唯一，`label` 显示文字。链接色用 `tone="link"`，低强调用 `tone="quiet"`。保留行内基线。外部链接用 `Link` |
+| 非交互图标、提供方标识 | `Glyph`、`ProviderGlyph` | `Glyph name` 取 `SymbolName`，默认尺寸 18。提供方用 `provider`。沿用语义 `tone`，避免字符图标和另一套图标库 |
+| 单行、多行、数字 | `AppInput`、`AppNumberInput` | `AppInput` 默认带边、`layoutSpace.rowPad` 和占位文字色。多行用 `multiline`。`variant="plain"` 留给已有外框或自带样式的输入区。数字步进用 `AppNumberInput` |
+| 选一个值 | `AppSelect` 或 `RadioGroup` + `RadioOption` | 下拉传 `items` (每项含 `value` 和 `title`)、`value`、`onChange`。少量需要并排比较的选项可平铺单选 |
+| 布尔设置、多项勾选 | `AppSwitch`、`AppCheckbox` | 开关用于独立设置，复选用于选中条目。传 `checked` 和 `onChange`，读 `e.checked`。文字用 `label` 或自定义子内容，后者补 `accessibilityLabel` |
+| 同层视图切换 | `AppTabs` + `AppTab` | 默认 `underline`。设置、复盘和检查器显式用 `variant="segmented"`，子项传 `label`、`selected`、`onPress`。`compact` 收紧，`equal` 等分，`glass` 仅作用于分段模式 |
+| 入口命令列表、行上下文操作 | `AppMenu`、`AppContextMenu` | 用 `trigger` 锚定入口，`AppMenuItem` 传 `label`、`onSelect`，分组用 `AppMenuSeparator` |
+| 锚定配置、补充说明 | `AppPopover`、`StatusHint` | 含表单或多种控件的浮层用前者，简短状态解释用后者。已有定位锚点的自定义内容可用 `AppOverlay` |
+| 独立表单、简短确认 | `AppDialog`、`confirmAlert` | 表单按[弹窗与抽屉布局](#弹窗与抽屉布局)分区。确认走已有宿主 `ConfirmDialogHost` 或平台对话框，沿用取消、危险和默认按钮层级 |
+| 边缘面板、底部操作 | `AppSheet`、`AppSheetHeader` | 明确 `side`、`surface`、`open`、`onOpenChange` 和 `accessibilityLabel`。底部面板标题用 `AppSheetHeader` |
+| 行状态、加载、进度 | `StatusDot`、`Spinner`、`AppProgress`、`TopProgressBar` | 点配状态文字，局部加载用旋转指示，任务进度用条形，顶部窄条用后者。按钮忙碌优先用自身 `busy` 和 `busyLabel` |
 
-#### 3.4 滚动与悬浮控件
-- **桌面实色顶栏与底部渐隐遮罩**：桌面会话顶栏采用实色 `bg-background border-b border-border/60` 稳定承载会话标题与高频工具；移动端悬浮顶栏与抽屉边缘通过 `mobileHeaderBackdropSurface` / `mobileGlassEdgeMask` 渐隐承托，全端已有会话底部悬浮输入栏通过 `floatingBottomBackdropSurface` 与内容流平滑过渡（iOS / macOS 启用 `backdropFilter: blur` + `maskImage`，Windows / Linux / Android 使用多段纯画布渐变回退）。
-- **「回到底部 / 新回复」悬浮胶囊**：距底偏移驱动 `opacity` 与位移（`spring.snappy`），新未读计数增加时触发一次轻脉冲（`scale: 1 -> 1.06 -> 1`，`spring.tactile`）。
-- **检查器三页签切换**：切换「任务记录 / 代码改动 / 源码」或进入任务详情时，内容区以 `10pt` 轻移与 `spring.snappy` 过渡，同时保持主对话流不中断。
+### 按钮层级与尺寸
 
-#### 3.5 输入栏、芯片与附件流体排布
-- **物理弹簧布局重排**：增删技能胶囊（`$skill`）、代码引用芯片、已选答案标签、草稿任务标签或附件缩略图时，采用 `springLayout('fluid')` 顺滑让位不跳闪。
-- **输入栏焦点与拖拽状态**：由 `PrismComposerShell` 驱动 1px 单色边框（`primary` / `focus`）与柔影在 `180ms easeOutCurve` 内过渡，空闲立即退静。
+**设计目标** 按 [HIG 按钮](https://developer.apple.com/design/human-interface-guidelines/buttons) 让外观表达动作的重要性。同组按钮用相同尺寸，通过填充和字重区分主次。需要说明对象或后果时显示动词与对象，例如 `合并到分支`。避免用更大的按钮或含义不明的图标推动用户选择。
 
-#### 3.6 对话流、思考态与数字细节
-- **消息与卡片入场**：新消息轻量上浮淡入（`translateY: 6pt/4pt -> 0`，`160-180ms`）；新问题卡以 `translateY(10pt -> 0) + scale(0.98 -> 1)` 配 `spring.fluid` 出现；历史回看滚动不重复播入场动画。
-- **思考态阶段切换**：`CoordinatorThinking` 的 `LiveSummary` 文本变更时执行 `160ms` 轻量交叉淡移（旧文上移 `4pt` 淡出，新文下移 `4pt` 淡入）。
-- **进度与数值对齐**：任务完成数、额度进度条与复盘时间轴统一搭配 `tabular-nums` 等宽数字杜绝水平抖动。
+| 选择 | 合适的位置 | 不适用的场景 |
+| --- | --- | --- |
+| `Action` | 提交、重试等可独立理解的命令。手机跨机面板用全宽主提交，卡内动作保持次级 | 不给每个状态标签加按钮底，也不把危险操作做成默认实心主操作 |
+| `IconButton` | 顶栏或行尾的熟悉操作，如[复盘](desktop/components/RetrospectiveDialog.tsx)的复制、关闭。保留可访问名称和完整命中区 | 当用户只能靠悬停提示才能区分两个动作时，改用可见文字。手机尤其不能依赖悬停 |
+| `InlineAction` | 与正文同基线的短引用或展开入口，如[候选卡](desktop/components/CandidateCard.tsx)的错误详情 | 避免承载唯一的提交、删除入口。手机窄行放不下或与其他链接过近时，移至独立操作行 |
 
-#### 3.7 跨区代码定位与里程碑确认
-- **单次光学扫描（`EvidenceScanBeam`）**：代码引用跳转到 Diff 目标块时触发单次 `600ms` 海蓝微光扫过（`prismSecondary` -> `prismHighlight`）；交付卡首次进入就绪或完成合并时触发单次 `420ms` 松绿微光扫过（`success` -> `prismHighlightSuccess`），不阻塞操作。
-- **行选区浮动引用条**：在 Diff 中划选代码行后，底部「引用所选行」工具条悬浮显现（移动端采用 `mobileGlassIslandSurface({elevated: true})`）。
-- **手机配对 6 位校验码落定**：`PairingView` 收到 6 位码时以 `scale(0.92 -> 1)` + `spring.snappy` 清晰落定并触发 `hapticImpact('rigid')`，四角取景框切为琥珀等待态；PC 授权通过后触发 `hapticNotify('success')` 与成功提示并自动切入工作区。
+同一决策区最多一个实心 `variant="primary"`。次强调或列表内重复操作用 `tonal`。标准次操作用默认 `secondary`，卡内可加 `shape="card"` 取得低对比底和细边。取消、关闭或工具用 `ghost`。纯文字用 `text`，链接色文字用 `subtle`，行尾紧凑操作用 `chip`。危险操作按相同位置选 `danger`、`danger-text` 或 `danger-chip`，保留红褐文字和图标。新代码避免 `Action` 的旧布尔别名和 `run`。
 
-#### 3.8 错误与阻断反馈
-- **轻量物理拒止**：配对异常或校验错误时，错误提示卡通过 `createMotion` 播放克制水平微震（`motions.headShake`，`280ms`）并配合 `hapticNotify('error')`，同时明确展示可恢复说明。
+下表为普通 `Action` 文本按钮的最小高度 / 字号 / 圆角，默认 `size="md"`。图标、文字变体、`ghost`、`compact`、`shape="composer"` 和桌面弹窗另有尺寸逻辑。
 
-### 4. 移动端精密触觉规范（Mobile Haptics）
-
-仅在 `ios` / `android` 平台生效，与视觉弹簧峰值时刻对齐，禁止在滚动、输入打字、后台轮询中触发：
-
-| 级别 | NSH API | 物理语义 | 适用交互 |
+| `size` | `controlMetrics` | `touch` 对应 `mobileControlMetrics` | 常见位置 |
 | --- | --- | --- | --- |
-| 轻刻度 | `Haptics.selection()` | 机械拨盘微步 | 切换 PC、切换 Tab / 单选 / 复选 / 开关、勾选审查问题、打开抽屉/菜单 |
-| 轻触落定 | `Haptics.impact('light')` | 轻盈碰撞 | 新增/移除代码引用芯片与选项标签、展开/收起思考步骤或技能胶囊、点击回到底部胶囊 |
-| 实体触发 | `Haptics.impact('medium')` | 明确按压 | 长按消息气泡呼出操作菜单 |
-| 刚性确认 | `Haptics.impact('rigid')` | 机械锁止 | 手机配对 6 位校验码出现 |
-| 成功结果 | `Haptics.notification('success')` | 任务达成 | 配对授权成功、协调员/交付提交成功、迁回会话成功、复制内容成功 |
-| 警告/阻断 | `Haptics.notification('warning')` | 需注意 | 候选整合冲突、受限操作提示 |
-| 失败/错误 | `Haptics.notification('error')` | 操作失败 | 配对失败、深链异常、迁移/操作失败 |
+| `sm` | 26 / 11 / 6 | 28 / 12 / 7 | 局部工具、辅助操作 |
+| `md` | 32 / 12 / 7 | 36 / 13 / 8 | 常规操作、卡内动作 |
+| `lg` | 38 / 13 / 10 | iOS 44 或 Android 48 / 15 / 10 | 页面主操作、手机底部提交 |
 
-### 5. 工程与无障碍硬约束
+- `IconButton` 默认 `lg`，常规桌面 `sm`、`md`、`lg` 的按钮框分别为 28、32、38，图形为 15、16、18。`iconSize` 只调图形。手机常规按钮显式传 `touch`，底部主操作常配 `size="lg" touch fullWidth`。
+- 以 `mobileTouchSize()` 为触控目标 (iOS 44、Android 48)。`compact` 是独立属性，显式紧凑的普通文本按钮最小高度为 26。`hitSlop` 补偿有上限，不能假定所有小按钮都自动达到目标。优先给主要操作完整空间，检查相邻热区。
+- 保留共享焦点样式。自定义按钮沿用 `focusRingClass` (2px 轮廓、偏移 1px)，行内 `InlineAction` 自带较细轮廓。
 
-1. **全链路 UI 线程执行**：所有高频动画必须运行在 NSH 原生动画图（`AnimatedValue` / `AnimatedNode` / `createMotion` / `LayoutAnimation`），禁止用 `setInterval` 或信号高频驱动 `width` / `height` / `top` / `left`。
-2. **强制中断与清理**：任何在 `effect` 中启动的动画必须返回清理函数调用 `.stop()`，确保快速切换会话、开关抽屉或卸载组件时不残留动画、不回跳。
-3. **后台、最小化与作用域强制停帧**：所有持续循环动画（`StatusDot` 呼吸/涟漪、`AppProgress` / `TopProgressBar` 扫光、`Spinner`、流式光标 `StreamingCaret`、`AgentStatus` / `AgentWelcome` 编织与欢迎动效、`TaskStatusMark` / `ExecutionTaskMark` 丝带、`RepositoryWelcomeFolder` 欢迎动效）与运行中 1 秒耗时读秒必须同时监听 `isMotionLifecycleActive()`、`isMotionActive()`（`MotionScope`）与 `reduceMotion()`（读秒不受 `reduceMotion()` 暂停）：桌面端未最小化且仍在桌面可见的失焦窗口（`lifecycle() === 'inactive'`）继续流畅播放与读秒；一旦最小化、驻留托盘、切入后台（`background`）或被抽屉覆盖，立即零帧消耗并暂停读秒（桌面主窗通过顶层 `MotionScope` 停帧；Toast 自动消失倒计时与后台额度/预测轮询维持失焦暂停）。
-4. **减少动态效果（`reduceMotion()`）降级矩阵**：
-   - 关闭所有弹簧位移、过冲、缩放（`pressScale`、`MobileStageDepth` 缩放、`translate`、`scale`）、水平微震及列表/工具提示的 `transition` 过渡类（`SkillPicker`、`CommandPaletteDialog`、`windowsUpdate`、`Toast`、`SplitGroup`、`RepoComposer`），改为即时落位或极短纯透明度切换。
-   - 暂停所有循环呼吸/旋转/丝带流动：`StatusDot` 直接退回 7pt 静态实心点（不挂载光晕/涟漪层）；不定进度 `AppProgress` 退回 35% 静态实条、`TopProgressBar` 退回 100% 宽 80% 透明度静态细条；`EvidenceScanBeam` 降级为目标区域 `800ms` 静态高亮（`bg-hit` 或 `bg-success/15`）。
-   - 完整保留颜色状态切换、黛青焦点轮廓（`focusRingClass`）、确定进度条数值与语义文字提示，绝不因降级丢失状态可读性。
+### 字段与分段控件
 
-## Do's and Don'ts
+- 普通字段用卡片底、输入边和 8 圆角。字段上方显示标签，说明和错误就近排在字段下方。`AppSelect` 普通桌面最小高 32，紧凑时 28。手机常规取触控目标，紧凑时 34。`minWidth`、`maxWidth` 用于弹出面，触发区留给标题收缩。
+- 标准 `AppSwitch` 选中轨用 `primary`，风险提示放在相邻文案或状态点上。多行复选项可设 `align="start"` 让指示器靠上，保留标签和说明的阅读顺序。
+- 普通分段栏用 `control-track` 底和 3 内边距，选中项以 `control-thumb` 和加粗正文色突出。窄屏可用 `equal` 和短标签，保留完整 `accessibilityLabel`。
 
-### Do
+### 弹窗与抽屉布局
 
-- 坚持全端单一 `shared/theme.json` 暖纸/暖炭黑与黛青令牌，以及全端 7 档 `typeScale` 和 4px `space` / `layoutSpace` 网格。
-- 为状态点配可读文字，严格解耦状态色：后台运行/构建/交付/排队使用低饱和黛青 `primary`，人工阻塞待决策（计划待批、问题待答、暂停）使用琥珀 `warning`，候选就绪（含运行中或带建议的非阻塞顾问式 AI 审查）使用松绿 `success`，失败与冲突使用红褐 `danger`，正常就绪与在线「已同步」态使用静默次要文字。
-- 坚守分层信息密度与渐进式披露：候选处理卡片（`CandidateCard`）仅在会话区展示，默认收起精简摘要与主操作，按需在卡片内就地展开可勾选的非阻塞 AI 审查建议（`CandidateReview`）、冲突与交付错误详情、刷新工作区、验证、简化改动及桌面端跨机操作；右侧检查器（保持对话可见）专注 `任务记录`（执行任务列表、任务详情、已替换任务与候选合成记录）、`代码改动` 与 `源码`，代码反馈统一采用 `"引用到对话"` 行级芯片与桌面源码直接微编辑（`Mod+S`），并将 `RemotePanel` 低频网络与后台项折叠在零域名局域网直连与自动识别个人设备（`自有 PC` / `本人手机`）SAS 配对默认路径之下。
-- 保持纯输入卡片与框外正下方极简 3 项无边框轻底栏（`ComposerSettingsBar`：`模型与代理`、`原生对话` 一键直切、`执行选项` 状态透出与弹层/抽屉），App 端单行容纳且软键盘弹出时保持显示在框下并补足 `hitSlop`；桌面端顶栏将 `浏览源码` 与 `复盘` 收纳至 `更多操作`，App 端顶栏右侧以双按钮液态玻璃胶囊岛（`mobile-header-actions-island`）直出 `检查器` 与 `更多`（`MobileMoreMenu` 仅留仓库记忆、终端、跨机迁移/投递）。
-- 桌面端在三栏、工具弹窗与复盘视图中使用带 1px `border-border` 细描边的 10px 紧凑白卡（卡内子区块退后为 `bg-sidebar/55`）；移动端与紧凑态在暖纸画布、`surface="canvas"` 全部底部 Sheet 与全屏复盘抽屉上使用 20px 无边框纯白浮卡（`mobileMinimalCardSurface`）与液态玻璃浮岛。
-- 把任务阶段、耗时与结果放在同一行，将长命令、日志和错误详情留给展开视图。
-- 让代码引用携带文件路径和行号，使用户能从审查位置直接返修。
-- 所有空间位移、形变与高频微交互使用四档速度连续弹簧，并同时受 `reduceMotion()`、`MotionScope` 与 `isMotionLifecycleActive()` 门控。
+**设计目标** 由任务范围决定浮层。参考 [HIG 弹出层](https://developer.apple.com/design/human-interface-guidelines/popovers) 与[面板](https://developer.apple.com/design/human-interface-guidelines/sheets)，让用户能看出入口、操作对象和返回位置。单个高频命令直接显示按钮，一组低频命令用菜单，需持续对照主内容时优先并排面板，避免串联多个弹窗。
 
-### Don't
+- **锚定少量选项** `AppPopover` 由 `trigger`、相对位置和内容组成。默认在入口下方居中，`offset` 为 `space.sm`，`margin` 为 `space.md`。桌面[执行选项](desktop/components/SessionSettingsPopover.tsx)在输入区上方展开，用 `placement="top" align="start"`。长篇说明和多步表单不要塞进小浮层。
+- **集中完成一项任务** `AppDialog` 适合桌面独立表单或有明确边界的复盘。若仅补充一行说明，留在字段旁或使用 `StatusHint`。不为状态更新单独弹窗。
+- **紧凑空间的附属任务** `AppSheet` 可在底部承载短设置，在侧面承载详情。需要长时间阅读或多段导航时优先全屏或独立视图，避免在短抽屉中叠加滚动区。
 
-- 避免拆分独立移动端主题文件，或硬编码紫晶、霓虹青紫等脱离 `shared/theme.json` 的散落色值。
-- 避免重新引入 WGSL 着色器、已清理的历史极光/光学玻璃导出（`PrismaticAuraBackdrop`、`auroraPalette`、`auroraBand`、`opticalGlassSurface`、`inspectorGlassSurface`），避免用琥珀 `warning` 渲染无需人工介入的后台运行态，或为常规「已就绪」「已同步」状态叠加绿色胶囊/色点。
-- 避免在侧栏插入尚未发送的新需求占位行、在白卡内再嵌套纯白卡片、将候选卡片详情（AI 审查建议、冲突清单与交付错误日志）在主对话流默认直接展开或在检查器「任务记录」中重复渲染候选处理卡片、将非阻塞顾问式 AI 审查渲染为锁定交付的琥珀警告、用孤立源码问答遮挡主会话，或在 `RemotePanel` 中引入第三方虚拟组网及角色权限范围表单。
-- 避免在输入框卡片内恢复旧版 `SessionSettingsPopover` 齿轮弹窗、重复渲染 `session-read-only` 原生对话横条或 `composer-skip-verification-tag` / `composer-verification-status` 跳过验证芯片、在框下平铺重描边多枚胶囊导致视觉碎重或移动端裁切，或在 `MobileMoreMenu` 中重复收纳 `检查器` 与 `模型与代理` 及在 `mobileMoreDot` 中重复计入检查器关注点。
-- 避免将桌面字号、11px 极小字或停靠检查器布局直接套用到手机，避免全局隐藏移动端对话与宽 Diff 滚动条，或遗漏移动端 44 / 48pt 触控热区 `hitSlop` 补偿。
-- 避免在长列表滚动时逐项播放瀑布入场动画、用 JS 帧循环修改布局宽高，或在 `reduceMotion()` 开启后隐藏状态反馈。
+**场景例外** 手机执行选项改用底部面板，但[手机顶栏的更多操作](desktop/RepositoryWorkbench.tsx)只有少量就近命令，`MobileMoreMenu` 仍用 `AppPopover`，按安全区与可用宽度限宽。不要按平台统一替换所有浮层。
+
+| 场景 | 从外到内 |
+| --- | --- |
+| 桌面短表单 | `AppDialog` 的 `padding` 控制视口留白 (默认 16)。`cardStyle` 展开 `dialogStyles.form` (内边距 20、组距 16)。标题、说明、标签分别用 `dialogStyles.title`、`description`、`label`，末尾用 `dialogStyles.actions` 右对齐并允许换行 |
+| 桌面分区弹窗 | 容器限宽限高，纵向排列 `dialogStyles.header` (最小高 52)、可选分段栏、`AppScroll` 内的 `dialogStyles.body` (组距 12)、操作区。标题和正文已带水平 20 留白，外层不再叠 `form` |
+| 手机与紧凑设置 | 显式传 `side="bottom" surface="canvas"`。抓手下放 `AppSheetHeader`，中间 `AppScroll` 配 `layoutSpace.sheetPad`，需要常驻提交时用 `footer`。安全区由一层容器负责，含输入时核对 `avoidKeyboard`，手机底部面板默认关闭该选项 |
+| 长篇详情 | 复盘宽屏用居中弹窗，紧凑态用 `side="right" fullScreen surface="canvas"`，保留独立标题和分段栏。桌面临时检查器用 `side="right" surface="card"`，该处覆盖最大宽度为 480 |
+
+**桌面弹窗上下文。** `AppDialog` 给后代提供 `DesktopDialogContext`。常规 `AppInput`、`AppSelect`、`AppNumberInput` 和 `RadioOption` 自动适配字段边框。普通中号 `Action` 用 `dialogStyles.control` (最小高 36、字号 13、圆角 8)。`AppSelect compact` 仍可收至 28，`AppInput` 随字阶和内边距排版。避免用固定高度批量覆盖。
+
+**底部面板。** `AppSheet` 默认从左侧出现，底部面板省略 `surface` 时为卡片底。多张内容卡并列时显式选画布底。底部顶角桌面 18、手机 24。动态内容按需要选 `APP_SHEET_DETENTS.compact`、`medium`、`tall` (62%、72%、78%)，无档位时默认最大高度 86%。`AppSheetHeader` 在桌面左对齐并默认显示关闭按钮，手机居中，默认不附关闭按钮。手机无辅助按钮时最小高 44，有按钮时 52。按需通过 `leading`、`titleLeading`、`trailing` 布置辅助内容。
+
+### 工作台专用布局
+
+- **侧栏** 按 [HIG 侧栏](https://developer.apple.com/design/human-interface-guidelines/sidebars) 保持层级浅、分组名简短。桌面 `RepoSidebar` 用 `bg-sidebar`，按仓库和会话两级缩进，当前行用 `bg-accent`。标题可截断，保留状态点和关键计数。收窄时沿用折叠导航或抽屉，避免再加一级任务树。
+- **工具栏** 按[操作范围和频率分组](https://developer.apple.com/design/human-interface-guidelines/toolbars)。导航入口靠前，标题占可收缩区，高频命令靠后，低频命令归入更多。桌面 `RepositoryWorkbench` 使用实色顶栏和 `Toolbar`。手机的检查器和更多入口可共用 `mobile-header-actions-island`。只影响一行的工具留在该行。
+- **任务行** 优先展示阶段、耗时、结果和追问入口。长命令和日志留在详情，低频操作收进菜单。
+- **候选卡** 会话区保留一个候选处理入口。先排状态与结论，再排分支、摘要、查看改动和主操作。审查建议、冲突列表、错误详情和次要操作放在卡内展开区。检查器的任务记录承载执行与合成记录，避免重复铺设交付卡。
+- **输入区** 新需求输入区居中，最大宽 `chatLayout.column` (780)，已有会话靠下。复用 `RepoComposer` 内的 `SkillInput`。`PrismComposerShell` 统一承接焦点、拖拽描边与柔影。桌面用 18 圆角，附件、技能与发送工具在框内，`ComposerSettingsBar` 在框下。手机用 24 圆角，设置栏在框内底行的添加和发送之间，收起时隐藏，宽度不足时发送可另起一行。设置栏按条件显示 `SessionAgentFields` 和 `ExecutionOptionsTrigger`。模型摘要可收缩，避免重复铺设配置胶囊。
+- **内容标记** 技能用 `skillBadgeSurface` 和 `lead-ink`，引用用 `hit` 底、`link` 色和等宽路径。附件、选项与任务标签保持紧凑。单色细边和轻投影足以区分输入区，欢迎页保留暖纸留白，不增加极光、霓虹描边或常驻扫光。
+
+## Motion & Micro-Interactions
+
+让位移表达层级关系，悬停保持命中框稳定。状态指示用单色，`EvidenceScanBeam` 只用于单次定位或里程碑提示。共用 `spring.tactile` (控件)、`spring.snappy` (分段与弹出层)、`spring.fluid` (面板与展开)、`spring.gentle` (图表与数值) 及 `motion` 时长令牌。颜色和透明度可用短过渡。减少动态效果时仍要看得见焦点、状态文字和进度。实现与反馈时机见 [INTERACTION.md](INTERACTION.md)。
+
+## 视觉无障碍与验收
+
+以下是按 [HIG 无障碍](https://developer.apple.com/design/human-interface-guidelines/accessibility) 制定的检查目标。共享组件提供部分基础样式，不能据此认定页面已经适配所有系统辅助设置。
+
+| 检查条件 | 应能观察到的结果 |
+| --- | --- |
+| 浅色、深色与不同滚动背景 | 在实际合成底色上检查正文、说明、占位文字、图标和焦点。普通小字以至少 4.5:1 对比度为目标。也检查选中、悬停和错误状态，不能只测主题原色 |
+| 弱化或去掉颜色 | 当前项仍有字重、形状或勾选标记。成功、等待与失败有可读文字或可辨图形，单靠红绿点无法区分的状态需要补充说明 |
+| 放大文字、长名称、窄窗口、手机横竖屏 | 主结论和按钮标签完整可读，焦点轮廓不被圆角或滚动区裁切。首末项能移出悬浮栏遮挡，软键盘出现后仍能看清输入和提交区域 |
+| 平台支持提高对比度或减少透明度时 | 核对相应系统设置下的可读性。必要时改用更实的底面和清晰边界。不要假定 `supportsLiquidGlass()` 同时检测这些偏好 |
+
+## 正反例
+
+下面是桌面设置卡的最小结构。按照 [SystemPanel](desktop/SystemPanel.tsx) 分组，样式类控制间距，文字预设负责字号和颜色。把 `checked` 和 `onChange` 接到页面已有的设置状态。
+
+```tsx
+<View class={`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}>
+  <Text role="header" accessibilityLevel={2} class={headingClass}>复盘规则</Text>
+  <View class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}>
+    <AppSwitch accessibilityLabel="置顶复盘规则" checked={rulePinned()} onChange={e=>rulePinned.set(e.checked)}>
+      <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0}}>置顶规则</Text>
+    </AppSwitch>
+  </View>
+</View>
+```
+
+| 场景 | 推荐 | 避免 |
+| --- | --- | --- |
+| 手机跨机面板的材质 | `PeerHandoffSheet` 在操作模式上用 `AppTabs variant="segmented" equal glass`，设备列表用 `mobileMinimalCardSurface()` | 抽屉、卡片、每个设备行都透出背景 |
+| 桌面复盘的窄窗口布局 | 保留标题、分段栏和内容顺序，按 `compact` 改用右侧全屏面板 | 缩小全部字号，或让浮层挡住标题与关闭按钮 |
+| 复盘增加一项指标 | 沿用 `MetricCard`，说明用 `captionClass`，数值用 `tabular`，明细放次级区 | 新增彩色大标题、独立阴影和多层同色卡片 |
+| 运行环境切换目标机器 | 该页有 2 到 3 台时用分段，超过 3 台用 `AppSelect compact` | 把该数字当全局阈值，或靠缩小字号塞下任意数量的标签 |
+| 搜索框与常规表单 | 侧栏搜索由图标、`AppInput variant="plain"`、清除按钮共用一个边框。独立表单字段沿用默认外框 | 在复合搜索框里再画输入边，或把配对页的自定义 `fieldClass` 套到所有字段 |
+| 手机投递面板 | 主提交放 `footer`，卡内辅助动作用 `tonal`、`secondary` 或 `ghost` | 每行都用实心全宽主按钮，或让长列表把主提交挤出视口 |
+| 手机配对 | 取景框用 24 圆角，六位核对码分两组显示，使用 `pairingCodeType` | 把核对码的 36 字号用于普通计数和页面标题 |
+
+## 参考实现索引
+
+| 要做的界面 | 先看实现及调用处 |
+| --- | --- |
+| 核实组件参数和视觉变体 | [按钮与行内操作](shared/ui/Button.tsx)、[图标](shared/ui/Icon.tsx)、[字段、页签与进度](shared/ui/Primitives.tsx)、[菜单与浮层](shared/ui/Menu.tsx)、[弹窗与抽屉](shared/ui/Dialog.tsx)、[确认宿主](shared/ui/ConfirmDialog.tsx)、[输入外框](shared/ui/Prism.tsx) |
+| 桌面壳层、侧栏和视口变化 | [WorkbenchApp](desktop/WorkbenchApp.tsx) 的 `canDockInspector` 与 `settingsContent`、[RepositoryWorkbench](desktop/RepositoryWorkbench.tsx) 的顶栏和抽屉、[RepoSidebar](desktop/components/RepoSidebar.tsx) 的 `sidebarListRowClass` 与 `reqStatusTone` |
+| 会话、工具行与候选交付 | [CoordinatorPanel](desktop/CoordinatorPanel.tsx) 的卡片位置、[WorkbenchUI](desktop/WorkbenchUI.tsx) 的消息气泡、[CandidateCard](desktop/components/CandidateCard.tsx) 的 `cardSurfaceStyle` 和 [CandidateReview](desktop/components/CandidateReview.tsx) 的内嵌建议 |
+| 输入与配置 | [RepoComposer](desktop/components/RepoComposer.tsx) 的两端布局、[ComposerSettingsBar](desktop/components/ComposerSettingsBar.tsx) 的显示条件、[SessionAgentFields](desktop/components/SessionAgentFields.tsx) 与 [ExecutionOptionsTrigger](desktop/components/SessionSettingsPopover.tsx) 的浮层选择 |
+| 桌面表单、设置与复盘 | [RepoDialogs](desktop/components/RepoDialogs.tsx) 的添加仓库表单、[SystemPanel](desktop/SystemPanel.tsx) 的机器选择与分组、[RemotePanel](desktop/RemotePanel.tsx) 的辅助配置、[RetrospectiveDialog](desktop/components/RetrospectiveDialog.tsx) 的 `cardClass`、`nestedItemClass` 和概览、命令热点两页签 |
+| 手机整页与底部面板 | [MobileShell](mobile/MobileShell.tsx) 调用的 [PairingView](mobile/PairingView.tsx) 展示安全区、取景框和设备行。[Workspace](mobile/Workspace.tsx) 调用的 [PeerHandoffSheet](mobile/PeerHandoffSheet.tsx) 展示等宽分段、单选列表、开关与固定提交栏 |
