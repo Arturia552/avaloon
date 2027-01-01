@@ -23,7 +23,8 @@ export function SkillBadge(p:{
   const hitSlop=()=>{
     const touch=mobileTouchSize();
     if(!touch)return undefined;
-    return {top:3,bottom:3,left:3,right:3};
+    const y=Math.max(4,Math.ceil((touch-height())/2));
+    return {top:y,bottom:y,left:4,right:4};
   };
   return <Button
     accessibilityLabel={p.skill.name}
@@ -62,9 +63,11 @@ export function SkillBadge(p:{
       flexShrink:0,
       opacity:p.expanded?0.95:0.72,
       transform:[{rotate:p.expanded?'180deg':'0deg'}],
-      transitionProperty:'transform, opacity',
-      transitionDuration:reduceMotion()?0:p.expanded?motion.reveal:motion.dismiss,
-      transitionTimingFunction:easeOutCurve
+      ...(reduceMotion()?{}:{
+        transitionProperty:'transform, opacity',
+        transitionDuration:p.expanded?motion.reveal:motion.dismiss,
+        transitionTimingFunction:easeOutCurve
+      })
     }}>
       <Glyph name="chevronDown" size={compact()?12:11} tone="lead" strokeWidth={2.1}/>
     </View>

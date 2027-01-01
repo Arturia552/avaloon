@@ -1,7 +1,7 @@
 import {Animated,Canvas,cleanup,computed,createAnimatedValue,effect,Path2D,platform,reduceMotion,type AnimatedNode,type AnimatedValue,type CanvasRenderingContext2D,type CompositeAnimation} from 'nsh';
 import {iconDefs,type IconDef,type SymbolName} from './icons.generated';
 import {isMotionLifecycleActive} from './Primitives';
-import {color,toneColor,type IconTone} from './tokens';
+import {color,motion,toneColor,type IconTone} from './tokens';
 import type {Provider} from '../agents';
 
 export type {SymbolName};
@@ -35,7 +35,7 @@ export interface ProviderGlyphProps{
 
 /** Renders a provider brand mark on an NSH Canvas. */
 export function ProviderGlyph(p:ProviderGlyphProps){
-  return <Canvas accessible={false} style={{width:p.size??18,height:p.size??18}} draw={cx=>{
+  return <Canvas accessible={false} style={{width:p.size??18,height:p.size??18,pointerEvents:'none',flexShrink:0}} draw={cx=>{
     const size=p.size??18;
     const ink=p.ink??toneColor(p.tone);
     const s=size/24;
@@ -127,8 +127,8 @@ export function Glyph(p:GlyphProps){
       const name=current();
       if(!name)return;
       const value=getPhase();
-      const motion=iconDefs[name].motion;
-      const duration=motion==='spin'?500:motion==='trace'?300:260;
+      const kind=iconDefs[name].motion;
+      const duration=kind==='spin'?motion.locate:kind==='trace'?motion.slow:motion.base;
       let active=true;
       let animation:CompositeAnimation|null=null;
       queueMicrotask(()=>{
@@ -143,7 +143,7 @@ export function Glyph(p:GlyphProps){
       };
     });
   }
-  return <Canvas accessible={false} style={{width:p.size??18,height:p.size??18,pointerEvents:'none'}} draw={cx=>{
+  return <Canvas accessible={false} style={{width:p.size??18,height:p.size??18,pointerEvents:'none',flexShrink:0}} draw={cx=>{
     const def:IconDef=iconDefs[p.name];
     const size=p.size??18;
     const highlighted=!!p.hovered || !!p.selected;

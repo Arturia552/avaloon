@@ -1,5 +1,5 @@
 import {
-  batch,cleanup,computed,effect,keymap,linkedSignal,Overlay,platform,signal,Text,untracked,View,windowSize,
+  batch,cleanup,computed,effect,keymap,linkedSignal,platform,signal,Text,untracked,View,windowSize,
   type Bounds,type InputRef,type JSX,type Point,type ViewRef
 } from 'nsh';
 import type {
@@ -15,8 +15,8 @@ import {
   type InlineDiffDecision
 } from '../../../shared/canvas';
 import {
-  Action,AppCodeEditor,AppInput,Glyph,IconButton,Spinner,StatusDot,
-  codeFont,color,hapticImpact,hapticSelection,popupSurface,pushToast,space,tabular,typeClass,typeScale
+  Action,AppCodeEditor,AppInput,AppOverlay,Glyph,IconButton,StatusDot,
+  codeFont,color,hapticImpact,hapticSelection,pushToast,space,tabular,typeClass,typeScale
 } from '../../../shared/ui';
 
 export type CodeCanvasInlineEditRequest={
@@ -812,14 +812,6 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
     },{when:'always',overFocused:true});
   });
 
-  effect(()=>{
-    if(!promptOpen())return;
-    return keymap.bind('escape',()=>{
-      if(untracked(promptComposing))return;
-      cancelOrClosePrompt();
-    },{when:'always',overFocused:true});
-  });
-
   function renderInlineDiffBlock(block:EditorBlock):JSX.Element{
     const layout=untracked(blockLayoutById).get(block.id);
     if(!layout){
@@ -848,21 +840,23 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
           minWidth:0,
           ...(hasRemoved?{borderBottomWidth:1,borderBottomColor:color.line}:{})
         }}>
-        <View class="flex-row items-center gap-1.5" style={{minWidth:0,flexShrink:1}}>
-          <Text class={`${typeClass.micro} font-semibold text-foreground`} style={{...tabular,numberOfLines:1}}>
+        <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
+          <Text class={`${typeClass.micro} font-semibold text-foreground`} style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
             {`变更 ${layout.hunkIndex}/${layout.totalHunks}`}
           </Text>
-          <View class="px-1.5 rounded bg-muted/80 shrink-0">
+          <View class="px-2 rounded-md bg-muted/80 shrink-0">
             <Text class={`${typeClass.micro} text-muted-foreground`} style={{...codeFont,...tabular,numberOfLines:1}}>
               {formatHunkLineRange(layout.baseStartLine,layout.baseEndLine)}
             </Text>
           </View>
         </View>
         <View class="flex-row items-center gap-1 shrink-0">
-          <Action size="sm" variant="primary" compact leadingIcon="check" label="接受"
+          <Action size="sm" variant="tonal" compact leadingIcon="check" label="接受"
+            accessibilityLabel={`接受变更 ${layout.hunkIndex}/${layout.totalHunks}`}
             disabled={!!p.saving || reviewSaving()}
             onPress={()=>decideHunk(hunkZeroIdx,'accepted')}/>
-          <Action size="sm" variant="ghost" compact leadingIcon="close" label="撤销"
+          <Action size="sm" variant="ghost" compact leadingIcon="close" label="放弃"
+            accessibilityLabel={`放弃变更 ${layout.hunkIndex}/${layout.totalHunks}`}
             disabled={!!p.saving || reviewSaving()}
             onPress={()=>decideHunk(hunkZeroIdx,'rejected')}/>
         </View>
@@ -895,7 +889,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
             <View style={{height:BLOCK_LINE_PT,justifyContent:'center',minWidth:0}}>
               <Text
                 class={`${typeClass.micro} text-muted-foreground`}
-                style={{lineHeight:BLOCK_LINE_PT,numberOfLines:1,textOverflow:'ellipsis'}}>
+                style={{...tabular,lineHeight:BLOCK_LINE_PT,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {`... 还有 ${layout.hiddenRemovedCount} 行已删除内容`}
               </Text>
             </View>
@@ -916,7 +910,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
       class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70"
       style={{minHeight:32}}>
       <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
-        <Text class="text-muted-foreground" style={{...codeFont,...typeScale.caption,numberOfLines:1}}>
+        <Text class="text-muted-foreground" style={{...codeFont,...typeScale.caption,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
           {p.language || 'text'}
         </Text>
         <If when={!reviewActive() && dirty()}>
@@ -926,9 +920,9 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
           </View>
         </If>
         <If when={reviewActive() && !!composedReview()}>
-          <View testID="canvas-inline-review-status" class="flex-row items-center gap-1.5" style={{minWidth:0,flexShrink:1}}>
+          <View testID="canvas-inline-review-status" class="flex-row items-center gap-1" style={{minWidth:0,flexShrink:1}}>
             <Glyph name="skill" size={13} tone="lead" animate={false}/>
-            <Text class={`${typeClass.caption} font-medium text-foreground`} style={{...tabular,numberOfLines:1}}>
+            <Text class={`${typeClass.caption} font-medium text-foreground`} style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
               {`AI 改写预览 · 待审阅 ${composedReview()?.pendingCount??0}/${reviewSession()?.hunks.length??0}`}
             </Text>
           </View>
@@ -939,18 +933,20 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
         <If when={reviewActive()} else={
           <>
             <If when={!!p.canQuote && !!p.onQuoteSelection && !!selectedLines() && hasSelectionText()}>
-              <Action size="sm" variant="tonal" compact leadingIcon="quote"
+              <Action size={platform.desktop?'sm':'md'} variant="tonal" compact={platform.desktop} touch={!platform.desktop} leadingIcon="quote"
+                tabular
                 label={'引用到对话 '+formatLineLabel(selectedLines()!.startLine,selectedLines()!.endLine)}
                 onPress={quoteSelection}/>
             </If>
             <If when={canAiEdit()}>
               <Action size="sm" variant="tonal" compact leadingIcon="skill"
+                tabular
                 label={aiLineBadge()?'AI 改写 '+aiLineBadge():'AI 改写'}
                 hint={'AI 就地改写 ('+keymap.label('mod+k')+')'}
                 selected={promptOpen()}
                 expanded={promptOpen()}
-                disabled={!!p.saving}
-                busy={inlineLoading()}
+                disabled={!!p.saving || inlineLoading()}
+                busy={inlineLoading() && !promptOpen()}
                 busyLabel="AI 改写中"
                 onBind={node=>{aiTriggerRef=node;}}
                 onPress={()=>void openInlinePrompt()}/>
@@ -990,7 +986,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
     <If when={reviewActive() && !!composedReview()}>
       <View
         testID="canvas-inline-review-bar"
-        class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1.5"
+        class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-2"
         style={{
           backgroundColor:color.tintAccentSubtle,
           borderBottomWidth:1,
@@ -1008,7 +1004,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
             </If>
             <If when={(composedReview()?.rejectedCount??0)>0}>
               <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
-                {`已撤销 ${composedReview()?.rejectedCount??0}`}
+                {`已放弃 ${composedReview()?.rejectedCount??0}`}
               </Text>
             </If>
           </View>
@@ -1043,31 +1039,32 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
     </View>
 
     <If when={promptOpen()?promptTarget():null}>
-      {target=><Overlay
+      {target=><AppOverlay
         anchor={overlayAnchor() ?? aiTriggerRef ?? retryTriggerRef ?? toolbarRef ?? undefined}
         placement="bottom"
         align="start"
         offset={space.xs}
         margin={space.md}
+        width={overlayWidth()}
         onPressOutside={()=>{
           if(!inlineLoading())closePrompt();
         }}
-        onCancel={cancelOrClosePrompt}>
+        onCancel={()=>{
+          if(!untracked(promptComposing))cancelOrClosePrompt();
+        }}>
         <View
           testID="canvas-inline-edit-overlay"
+          role="dialog"
+          accessibilityLabel="AI 改写"
           class="gap-2"
-          style={popupSurface({
-            padding:space.md,
-            width:overlayWidth(),
-            overflow:'hidden'
-          })}>
+          style={{padding:space.md}}>
           <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-            <View class="flex-row items-center gap-1.5" style={{minWidth:0,flexShrink:1}}>
+            <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
               <Glyph name="skill" size={14} tone="lead" animate={false}/>
-              <Text class={`${typeClass.label} font-semibold text-foreground`} style={{numberOfLines:1}}>
+              <Text role="header" accessibilityLevel={2} class={`${typeClass.label} font-semibold text-foreground`} style={{numberOfLines:1}}>
                 AI 改写
               </Text>
-              <View class="px-1.5 py-0.5 rounded bg-action-soft shrink-0">
+              <View class="px-2 rounded-md bg-action-soft shrink-0">
                 <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={{...codeFont,...tabular}}>
                   {formatLineLabel(target().startLine,target().endLine)}
                 </Text>
@@ -1103,21 +1100,20 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
             }}/>
 
           <If when={!!inlineError()}>
-            <Text testID="canvas-inline-edit-error" class={`${typeClass.caption} text-destructive`} style={{numberOfLines:3}}>
+            <Text testID="canvas-inline-edit-error" accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>
               {inlineError()}
             </Text>
           </If>
 
           <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-            <View class="flex-row items-center gap-1.5" style={{minWidth:0,flexShrink:1}}>
+            <View class="flex-row items-center gap-1" style={{minWidth:0,flexShrink:1}}>
               <If when={inlineLoading()} else={
-                <Text class={`${typeClass.micro} text-muted-foreground`} style={{numberOfLines:1}}>
+                <Text class={`${typeClass.micro} text-muted-foreground`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                   Enter 提交 · Esc 取消
                 </Text>
               }>
-                <Spinner size={13} tone="primary"/>
-                <Text class={`${typeClass.caption} text-muted-foreground`} style={{numberOfLines:1}}>
-                  正在生成改写...
+                <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-muted-foreground`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  正在生成改写，Esc 可取消
                 </Text>
               </If>
             </View>
@@ -1134,7 +1130,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
             </View>
           </View>
         </View>
-      </Overlay>}
+      </AppOverlay>}
     </If>
   </View>;
 }

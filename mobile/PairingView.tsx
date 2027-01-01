@@ -1,16 +1,16 @@
-import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,keyboardFrame,lifecycle,linkedSignal,motions,reduceMotion,safeArea,signal,Text,token,untracked,View,windowSize,type CompositeAnimation,type JSX} from 'nsh';
+import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,keyboardFrame,lifecycle,linkedSignal,motions,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type CompositeAnimation,type JSX} from 'nsh';
 import {Button} from 'nsh/base';
 import {MobileNative} from 'avaloon-mobile-native';
 import type {LanDiscoveredPeer} from '../shared/remote-protocol';
 import {
-  Action,AppInput,AppScroll,Collapsible,Spinner,StatusDot,StatusHint,captionClass,codeFont,focusRingClass,hapticImpact,headingClass,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,pairingCodeType,space,spring,tabular,typeClass
+  Action,AppInput,AppScroll,Collapsible,EmptyState,Spinner,StatusDot,StatusHint,captionClass,codeFont,createDelayedReveal,focusRingClass,hapticImpact,headingClass,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,pairingCodeType,pressScale,pressTransition,space,spring,tabular,typeClass
 } from '../shared/ui';
 import {MobileActivity} from './MobileActivity';
 import {parsePairingToken} from './pairing';
 
 export type PairingStage=''|'scan'|'album'|'code'|'connecting'|'lan';
 
-const fieldClass=`bg-background border border-border focus:border-ring rounded-[12px] ${layoutSpace.rowPad} ${typeClass.body} text-foreground`;
+const fieldClass=`bg-background border border-input focus:border-ring rounded-[12px] ${layoutSpace.rowPad} ${typeClass.body} text-foreground`;
 const pairingSteps={
   lan:{label:'正在申请配对',description:'请保持两端在同一局域网。'},
   connecting:{label:'正在连接 PC',description:'建立加密连接后请核对校验码。'},
@@ -29,6 +29,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
   const discoveredOnce=linkedSignal(()=>{void discoveryActive();return false;});
   const discoveryError=signal(false);
   const nearby=()=>peers().filter(peer=>!p.paired(peer.pcId));
+  const showInitialDiscovery=createDelayedReveal(()=>!discoveredOnce() && !discoveryError() && discovering());
   const refresh=signal(0);
   effect(()=>{
     if(!discoveryActive())return;
@@ -57,7 +58,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
     queueMicrotask(()=>{void discover();});
     return ()=>{stopped=true;if(timer!==undefined)clearTimeout(timer);};
   });
-  const fieldStyle=()=>({minHeight:mobileTouchSize()??44,placeholderColor:token('muted-foreground')});
+  const fieldStyle=()=>({minHeight:mobileTouchSize()??44});
   const codeReady=()=>MobileNative.isValidShortCode(code());
   const canSubmit=()=>!p.stage && (!!directToken() || (!!domain() && codeReady()));
   const frameSize=()=>Math.min(296,windowSize().width-safeArea().left-safeArea().right-space.xl*2,Math.max(192,windowSize().height*0.4));
@@ -80,14 +81,16 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
   });
   effect(()=>{
     const codeText=p.pending;
+    const reduced=reduceMotion();
     if(!codeText){
       lastPending='';
       return;
     }
-    if(codeText===lastPending)return;
-    lastPending=codeText;
-    hapticImpact('rigid');
-    if(reduceMotion()){
+    if(reduced){
+      if(codeText!==lastPending){
+        lastPending=codeText;
+        hapticImpact('rigid');
+      }
       if(sasDirty){
         let active=true;
         queueMicrotask(()=>{
@@ -99,6 +102,9 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
       }
       return;
     }
+    if(codeText===lastPending)return;
+    lastPending=codeText;
+    hapticImpact('rigid');
     let active=true;
     let anim:CompositeAnimation|null=null;
     queueMicrotask(()=>{
@@ -106,7 +112,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
       sasDirty=true;
       sasScale.set(0.92);sasOpacity.set(0);
       anim=Animated.parallel([
-        Animated.timing(sasOpacity,{toValue:1,duration:160,easing:'easeOut'}),
+        Animated.timing(sasOpacity,{toValue:1,duration:motion.fast,easing:'easeOut'}),
         Animated.spring(sasScale,{toValue:1,...spring.snappy})
       ]);
       void anim.start();
@@ -116,8 +122,10 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
   let lastMsg=untracked(()=>p.message);
   effect(()=>{
     const msg=p.message;
-    if(!msg){
-      lastMsg='';
+    const reduced=reduceMotion();
+    if(!msg || reduced){
+      if(!msg)lastMsg='';
+      else lastMsg=msg;
       if(msgMotionActive){
         let active=true;
         queueMicrotask(()=>{
@@ -131,21 +139,19 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
     }
     if(msg===lastMsg)return;
     lastMsg=msg;
-    if(!reduceMotion()){
-      let active=true;
-      queueMicrotask(()=>{
-        if(!active || viewDisposed)return;
-        msgMotionActive=true;
-        void msgMotion.play(motions.headShake,{duration:280});
-      });
-      return ()=>{
-        active=false;
-        if(msgMotionActive){
-          msgMotionActive=false;
-          queueMicrotask(()=>msgMotion.stop());
-        }
-      };
-    }
+    let active=true;
+    queueMicrotask(()=>{
+      if(!active || viewDisposed)return;
+      msgMotionActive=true;
+      void msgMotion.play(motions.headShake,{duration:motion.base});
+    });
+    return ()=>{
+      active=false;
+      if(msgMotionActive){
+        msgMotionActive=false;
+        queueMicrotask(()=>msgMotion.stop());
+      }
+    };
   });
 
   function applyToken(raw:string):boolean{
@@ -213,7 +219,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
           <View testID="pairing-preview" class="absolute inset-2 rounded-[16px] overflow-hidden" style={{opacity:p.cameraReady?1:0,...frameFade()}}>
             <If when={p.scanner}>{render=>render()()}</If>
           </View>
-          <View class="absolute inset-2 items-center justify-center gap-2"
+          <View class={`absolute inset-2 items-center justify-center ${layoutSpace.inlineGap}`}
             accessibilityElementsHidden={p.cameraReady}
             importantForAccessibility={p.cameraReady?'no-hide-descendants':'auto'}
             style={{pointerEvents:'none',opacity:p.cameraReady?0:1,...frameFade()}}>
@@ -224,7 +230,9 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
         <If when={!p.stage && !p.pending}>
           <If when={p.cameraError} else={
             <Button accessibilityLabel="扫码连接" accessibilityHint="在 PC 远程访问设置中生成二维码" onPress={p.scan}
-              class={`absolute inset-2 items-center justify-center ${layoutSpace.cardGap} px-6 rounded-[18px] active:bg-muted/60 ${focusRingClass}`}>
+              activeStyle={pressScale()}
+              style={pressTransition()}
+              class={`absolute inset-2 items-center justify-center ${layoutSpace.cardGap} px-6 rounded-[16px] active:bg-muted/60 ${focusRingClass}`}>
               <Text class={`${typeClass.display} text-foreground`}>扫码连接</Text>
               <Text class={`${captionClass} text-center`}>在 PC 远程访问设置中生成二维码。</Text>
             </Button>
@@ -234,7 +242,9 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
           </View>}</If>
         </If>
         <If when={p.pending || !p.stage || p.stage==='scan'?null:pairingSteps[p.stage]}>{step=>
-          <MobileActivity label={step().label} description={step().description}/>
+          <View class="w-full items-center px-5">
+            <MobileActivity label={step().label} description={step().description}/>
+          </View>
         }</If>
         <View accessible={false} style={{pointerEvents:'none'}} class={corner()+' top-3.5 left-3.5 border-t-[3px] border-l-[3px] rounded-tl-[10px]'}/>
         <View accessible={false} style={{pointerEvents:'none'}} class={corner()+' top-3.5 right-3.5 border-t-[3px] border-r-[3px] rounded-tr-[10px]'}/>
@@ -290,33 +300,49 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
             </View>
           }/>
       </If>
-      <If when={p.message}>{msg=><View style={msgMotion.style}>
+      <If when={p.message}>{msg=><View style={reduceMotion()?undefined:msgMotion.style}>
         <View class={layoutSpace.rowPad} style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
           <Text accessibilityLiveRegion="polite" class={`${typeClass.label} text-destructive`}>{msg()}</Text>
         </View>
       </View>}</If>
       <If when={!p.stage}>
         <View class={layoutSpace.inlineGap}>
-          <View class="flex-row items-center justify-between">
-            <Text role="header" class={headingClass}>附近的 PC</Text>
-            <Action touch variant="text" label="刷新" busy={discovering()} busyLabel="搜索中" onPress={()=>refresh.set(refresh()+1)}/>
+          <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+            <Text role="header" accessibilityLevel={2} class={headingClass} style={{minWidth:0,flexShrink:1}}>附近的 PC</Text>
+            <Action touch variant="text" label="刷新" disabled={discovering()} busy={discoveredOnce() && discovering()} busyLabel="搜索中" onPress={()=>refresh.set(refresh()+1)}/>
           </View>
           <If when={nearby().length} else={
-            <View class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.cardPadMobile}`} style={mobileMinimalCardSurface()}>
-              <If when={!discoveredOnce() && !discoveryError()}><StatusDot tone="primary" activity="running"/></If>
-              <Text class={captionClass} style={{flexShrink:1}}>{discoveryError()?'搜索失败，请检查本地网络权限后刷新。':
-                !discoveredOnce()?'正在搜索附近的 PC':'未找到附近的 PC。请接入同一局域网并开启 PC 远程访问。'}</Text>
-            </View>
+            <If when={discoveryError()} else={
+              <If when={!discoveredOnce()} else={
+                <View style={mobileMinimalCardSurface()}>
+                  <EmptyState compact align="start" title="未找到附近的 PC" description="请接入同一局域网并开启 PC 远程访问。"/>
+                </View>
+              }>
+                <If when={showInitialDiscovery()}>
+                  <View class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.cardPadMobile}`} style={mobileMinimalCardSurface()}>
+                    <View class="shrink-0"><StatusDot tone="primary" activity="running"/></View>
+                    <Text accessibilityLiveRegion="polite" class={captionClass} style={{minWidth:0,flexShrink:1}}>正在搜索附近的 PC</Text>
+                  </View>
+                </If>
+              </If>
+            }>
+              <View class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad}`} style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
+                <View class="shrink-0"><StatusDot tone="danger"/></View>
+                <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>搜索失败，请检查本地网络权限后刷新。</Text>
+              </View>
+            </If>
           }>
             <View class="px-4 py-1" style={mobileMinimalCardSurface()}>
               <Each of={nearby()} key={peer=>peer.pcId}>{(peer,idx)=>
                 <View class={idx()>0?`flex-row items-center ${layoutSpace.inlineGap} border-t border-border/50 py-3`:`flex-row items-center ${layoutSpace.inlineGap} py-3`}>
                   <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
                     <Text class={headingClass} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{peer().name}</Text>
-                    <Text class={captionClass} style={codeFont}>{new URL(peer().endpoint).host}</Text>
-                    <Text class={captionClass} style={codeFont}>{'指纹 '+peer().pkFingerprint}</Text>
+                    <Text class={captionClass} style={{...codeFont,...tabular}}>{new URL(peer().endpoint).host}</Text>
+                    <Text class={captionClass} style={{...codeFont,...tabular}}>{'指纹 '+peer().pkFingerprint}</Text>
                   </View>
-                  <Action touch variant="secondary" label="申请配对" hint={peer().name} onPress={()=>p.nearby(peer())}/>
+                  <View class="shrink-0">
+                    <Action touch variant="secondary" label="申请配对" hint={peer().name} onPress={()=>p.nearby(peer())}/>
+                  </View>
                 </View>}
               </Each>
             </View>

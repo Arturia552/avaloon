@@ -2,6 +2,7 @@ import {batch,cleanup,computed,effect,linkedSignal,resource,signal,Storage,untra
 import {defaultAgents,normalizeAgentConfig,storedSelection,type AgentConfig,type AgentSelection,type SessionAgents} from '../../shared/agents';
 import type {ChatSkill} from '../../shared/skills';
 import {formatAccessError,type RequestFn} from '../../shared/request';
+import {deferEffect} from '../defer';
 import {createAgentOptionsCache} from './agentOptions';
 import {createCanvasStore,type CanvasStore} from './canvasStore';
 import {createComposerPredictConfigStore} from './composerPredictStore';
@@ -865,7 +866,9 @@ export function createRepoStore(options:{
     const rid=requirement();
     const loaded=hasLoadedSnapshot();
     const idsKey=activeSessionCanvasIdsKey();
-    nav.syncStageSession(root,rid,root && rid && loaded?(idsKey?idsKey.split('\0'):[]):null);
+    return deferEffect(()=>{
+      if(!closed)nav.syncStageSession(root,rid,root && rid && loaded?(idsKey?idsKey.split('\0'):[]):null);
+    });
   });
 
   function dispose(){

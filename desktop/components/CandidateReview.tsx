@@ -3,7 +3,7 @@ import {Button} from 'nsh/base';
 import type {CandidateReviewTarget} from '../../shared/request';
 import {
   Action,AppCheckbox,Glyph,StatusDot,captionClass,chatType,codeFont,color,
-  focusRingClass,formatDuration,hapticImpact,layoutSpace,mobileMinimalCardSurface,
+  focusRingClass,formatDuration,hapticImpact,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
   pressScale,pressTransition,space,tabular,typeClass,typeScale,type SemanticTone
 } from '../../shared/ui';
 import {cardActionRow,CoordinatorAction} from './CoordinatorAction';
@@ -37,7 +37,7 @@ function CandidateReviewHeading(p:{repo:RepoStore;review:CandidateReviewRecord;n
     <View class="flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1" style={{minWidth:0}}>
       <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
         <View style={{flexShrink:0}}><StatusDot tone={tone()}/></View>
-        <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0}}>{candidateReviewLabel(p.review)}</Text>
+        <Text class="flex-1 text-foreground" style={{...chatType.role,...tabular,minWidth:0}}>{candidateReviewLabel(p.review)}</Text>
       </View>
       <If when={!!duration() || p.canReview}>
         <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
@@ -45,7 +45,7 @@ function CandidateReviewHeading(p:{repo:RepoStore;review:CandidateReviewRecord;n
             <Text class={captionClass} style={{...tabular,flexShrink:0}}>{'用时 '+duration()}</Text>
           </If>
           <If when={p.canReview}>
-            <CoordinatorAction repo={p.repo} action="review" variant="chip" size="sm" compact centered touch={p.compact} label="重审"/>
+            <CoordinatorAction repo={p.repo} action="review" variant={p.repo.mobile?'secondary':'chip'} size={p.repo.mobile?'md':'sm'} compact={!p.repo.mobile} centered touch={p.repo.mobile} label="重审"/>
           </If>
         </View>
       </If>
@@ -157,18 +157,18 @@ function CandidateReview(p:ReviewCardProps & {
     <If when={isRunningVisible()} else={
       <If when={isCleanPass()} else={
         <View testID="unified-candidate-review"
-          class={`gap-2 ${r.mobile?'':`rounded-[10px]${desktopNeutralInset()?' bg-sidebar/55 border border-border/70':''} `}${layoutSpace.cardPadDesktop}`}
+          class={`gap-2 ${r.mobile?'':`rounded-lg${desktopNeutralInset()?' bg-sidebar/55 border border-border/70':''} `}${layoutSpace.cardPadDesktop}`}
           style={{minWidth:0,...reviewInsetStyle()}}>
           <CandidateReviewHeading repo={r} review={p.review} now={p.now} canMerge={p.canMerge} compact={p.compact} canReview={canReview()}/>
           <If when={detail()}>
-            {message=><Text class={captionClass} style={{userSelect:'text'}}>{message()}</Text>}
+            {message=><Text accessibilityLiveRegion={isErrorState()?'polite':undefined} class={isErrorState()?`${typeClass.caption} text-foreground`:captionClass} style={{userSelect:'text'}}>{message()}</Text>}
           </If>
 
           <If when={submittedTotal()>0}>
             <Text accessibilityLiveRegion="polite" class={captionClass}>{'已向协调员提交 '+submittedTotal()+' 个问题'}</Text>
           </If>
           <If when={submission()?.status==='failed'}>
-            <Action size="sm" variant="secondary" touch={p.compact} label="重新提交" disabled={unavailable()}
+            <Action size={r.mobile?'md':'sm'} variant="secondary" touch={r.mobile} label="重新提交" disabled={unavailable()}
               busy={r.actionBusy('submit-findings')} busyLabel="正在重新提交" onPress={()=>void submit()}/>
           </If>
           <If when={showIssues()}>
@@ -177,9 +177,14 @@ function CandidateReview(p:ReviewCardProps & {
                 const checked=computed(()=>selectedFindingSet().has(item().id));
                 const location=computed(()=>findingLocation(item()));
                 const jumpTarget=computed(()=>p.openDiff && p.target.candidate?findingTarget(item()):null);
-                const touch=()=>p.compact || r.mobile;
+                const jumpHitSlop=()=>{
+                  const target=mobileTouchSize();
+                  if(!target)return undefined;
+                  const y=Math.max(8,Math.ceil((target-28)/2));
+                  return {top:y,bottom:y,left:4,right:4};
+                };
                 return <View class="gap-1" style={{minWidth:0}}>
-                  <AppCheckbox align="start" touch={p.compact} accessibilityLabel={item().title} accessibilityHint={location()+' '+item().body} checked={checked()} disabled={unavailable()}
+                  <AppCheckbox align="start" touch={r.mobile} accessibilityLabel={item().title} accessibilityHint={location()+' '+item().body} checked={checked()} disabled={unavailable()}
                     onChange={e=>{
                       const id=item().id;
                       const current=selectedFindings();
@@ -188,13 +193,13 @@ function CandidateReview(p:ReviewCardProps & {
                       });
                     }}
                     class={jumpTarget()?'pt-2 pb-1':'py-2'}
-                    style={p.compact?undefined:{minHeight:38}}>
+                    style={r.mobile?undefined:{minHeight:38}}>
                     <View class="flex-1 gap-1" style={{minWidth:0}}>
                       <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0}}>{item().title}</Text>
                       <If when={!jumpTarget()}>
-                        <Text class={captionClass} style={codeFont}>{location()}</Text>
+                        <Text class={captionClass} style={{...codeFont,minWidth:0}}>{location()}</Text>
                       </If>
-                      <Text class="text-foreground" style={{...typeScale.label,fontWeight:400}}>{item().body}</Text>
+                      <Text class="text-foreground" style={{...typeScale.label,fontWeight:400,minWidth:0}}>{item().body}</Text>
                     </View>
                   </AppCheckbox>
                   <If when={jumpTarget()}>{target=>
@@ -202,14 +207,14 @@ function CandidateReview(p:ReviewCardProps & {
                       <Button testID={'candidate-review-finding-jump-'+item().id}
                         accessibilityLabel={'在代码改动中定位 '+location()}
                         accessibilityHint={'跳转到 '+location()}
-                        hitSlop={touch()?{top:8,bottom:8,left:4,right:4}:undefined}
+                        hitSlop={jumpHitSlop()}
                         onPress={()=>{
                           hapticImpact('light');
                           p.openDiff?.(target().path,target().line,'new');
                         }}
                         class={`flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-card border border-border/70 hover:bg-muted active:bg-accent ${focusRingClass}`}
                         activeStyle={pressScale()}
-                        style={{minHeight:touch()?28:24,maxWidth:'100%',minWidth:0,...pressTransition()}}>
+                        style={{minHeight:r.mobile?28:24,maxWidth:'100%',minWidth:0,...pressTransition()}}>
                         <View style={{flexShrink:0}}><Glyph name="fileDiff" size={12} tone="link"/></View>
                         <Text class={`${typeClass.caption} text-link font-medium`}
                           style={{...codeFont,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -225,13 +230,13 @@ function CandidateReview(p:ReviewCardProps & {
           <If when={showSubmit()}>
             <If when={p.compact} else={
               <View class={cardActionRow} style={{minWidth:0}}>
-                <Action size="md" shape="card" variant="primary" centered touch={false} label={'提交所选问题 ('+totalSelected()+')'}
+                <Action size="md" shape="card" variant="primary" centered touch={r.mobile} label={'提交所选问题 ('+totalSelected()+')'}
                   hint="提交给协调员"
                   disabled={unavailable() || totalSelected()===0} busy={r.actionBusy('submit-findings')} busyLabel="正在提交问题" onPress={()=>void submit()}/>
               </View>
             }>
               <View class="gap-2 pt-1" style={{minWidth:0,width:'100%'}}>
-                <Action size="lg" shape="card" variant="primary" centered touch fullWidth label={'提交所选问题 ('+totalSelected()+')'}
+                <Action size={r.mobile?'lg':'md'} shape="card" variant="primary" centered touch={r.mobile} fullWidth label={'提交所选问题 ('+totalSelected()+')'}
                   hint="提交给协调员"
                   disabled={unavailable() || totalSelected()===0} busy={r.actionBusy('submit-findings')} busyLabel="正在提交问题" onPress={()=>void submit()}/>
               </View>
@@ -240,7 +245,7 @@ function CandidateReview(p:ReviewCardProps & {
         </View>
       }>
         <View testID="unified-candidate-review"
-          class={`flex-row items-center justify-between gap-2 ${r.mobile?'':'rounded-[10px] bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad}`}
+          class={`flex-row items-center justify-between gap-2 ${r.mobile?'':'rounded-lg bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad}`}
           style={{minWidth:0,...compactInsetStyle()}}>
           <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
             <View style={{flexShrink:0}}><Glyph name="check" size={13} tone="success"/></View>
@@ -254,7 +259,7 @@ function CandidateReview(p:ReviewCardProps & {
                 <Text class={captionClass} style={{...tabular,flexShrink:0}}>{cleanDuration(p.review)}</Text>
               </If>
               <If when={canReview()}>
-                <CoordinatorAction repo={r} action="review" variant="chip" size="sm" compact centered touch={p.compact} label="重审"/>
+                <CoordinatorAction repo={r} action="review" variant={r.mobile?'secondary':'chip'} size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile} label="重审"/>
               </If>
             </View>
           </If>
@@ -262,7 +267,7 @@ function CandidateReview(p:ReviewCardProps & {
       </If>
     }>
       <View testID="unified-candidate-review"
-        class={`flex-row items-center justify-between gap-2 ${r.mobile?'':'rounded-[10px] bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad}`}
+        class={`flex-row items-center justify-between gap-2 ${r.mobile?'':'rounded-lg bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad}`}
         style={{minWidth:0,...compactInsetStyle()}}>
         <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
           <View style={{flexShrink:0}}><StatusDot tone="primary" pulse/></View>
@@ -274,7 +279,7 @@ function CandidateReview(p:ReviewCardProps & {
           <If when={!!cleanDuration(p.review)}>
             <Text class={captionClass} style={{...tabular,flexShrink:0}}>{cleanDuration(p.review)}</Text>
           </If>
-          <CoordinatorAction repo={r} action="stop-review" variant="danger-chip" size="sm" compact centered touch={p.compact}
+          <CoordinatorAction repo={r} action="stop-review" variant={r.mobile?'danger':'danger-chip'} size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile}
             label="停止"/>
         </View>
       </View>

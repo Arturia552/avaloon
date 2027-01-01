@@ -1,7 +1,7 @@
-import {colorScheme,effect,keymap,platform,Text,View,type InputRef} from 'nsh';
+import {effect,keymap,platform,Text,View,type InputRef} from 'nsh';
 import {Button} from 'nsh/base';
 import type {ChatSkill} from '../../shared/skills';
-import {AppInput,Glyph,color,focusRingClass,hapticImpact,mobileTouchSize,pressScale,pressTransition,skillBadgeSurface,space,tooltip,typeClass,typeScale,withAlpha,type InputProps,type TypeMetric} from '../../shared/ui';
+import {AppInput,Glyph,color,focusRingClass,hapticImpact,mobileTouchSize,pressScale,pressTransition,skillBadgeSurface,space,tooltip,typeClass,typeScale,type InputProps,type TypeMetric} from '../../shared/ui';
 import {SkillStarIcon} from './SkillBadge';
 
 export type ParsedLeadingSkills={skills:ChatSkill[];prefix:string;body:string};
@@ -33,11 +33,13 @@ export function ComposerSkillTags(p:{
   const closeSize=()=>isCompact()?20:18;
   const closeSlop=()=>{
     const touch=mobileTouchSize();
-    return touch
-      ? {top:6,bottom:6,left:2,right:4}
-      : isCompact()
-        ? {top:4,bottom:4,left:2,right:4}
-        : {top:3,bottom:3,left:2,right:2};
+    if(touch){
+      const y=Math.max(6,Math.ceil((touch-closeSize())/2));
+      return {top:y,bottom:y,left:4,right:8};
+    }
+    return isCompact()
+      ? {top:4,bottom:4,left:2,right:4}
+      : {top:3,bottom:3,left:2,right:2};
   };
   return <If when={p.skills().length>0}>
     <View testID="composer-skill-tags" class="flex-row flex-wrap items-center gap-2 px-1 py-1">
@@ -166,7 +168,7 @@ export function SkillInput(p:{
         class={`bg-transparent text-foreground px-2 ${p.mobileMetric?'':typeClass.body}`}
         style={{
           minWidth:0,height:p.height(),paddingTop:0,paddingBottom:0,
-          ...(p.mobileMetric?{...p.mobileMetric,placeholderColor:colorScheme()==='dark'?color.muted:withAlpha(color.muted,0.72)}:{})
+          ...(p.mobileMetric?{...p.mobileMetric,placeholderColor:color.muted}:{})
         }}
         value={p.parsed().body} onChange={e=>p.onChange?.({value:p.parsed().prefix+e.value})}/>
     </View>

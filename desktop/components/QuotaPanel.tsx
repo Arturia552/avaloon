@@ -18,7 +18,7 @@ import type {QuotaStore} from '../store/quotaStore';
 import {
   APP_SHEET_DETENTS,Action,AppPopover,AppProgress,AppScroll,AppSheet,AppSheetHeader,EmptyState,Glyph,ProviderGlyph,SkeletonBlock,Spinner,StatusDot,
   captionClass,chatType,color,createDelayedReveal,focusRingClass,layoutSpace,mobileGlassIslandSurface,mobileMinimalCardSurface,
-  mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,radius,space,tabular,toneTextClass,tooltip,typeClass,typeScale,
+  mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,radius,space,tabular,textScale,tooltip,typeClass,
   type SemanticTone
 } from '../../shared/ui';
 
@@ -48,7 +48,7 @@ function engineQuotaMessage(item:ProviderQuota):string{
 
 export function QuotaBar(p:{remainingPercent:number;height?:number;accessibilityLabel?:string}){
   const pct=()=>Math.max(0,Math.min(100,Math.round(p.remainingPercent)));
-  return <View class="w-full justify-center" style={{minHeight:p.height??5,minWidth:28}}>
+  return <View class="w-full justify-center" style={{minHeight:p.height??4,minWidth:28}}>
     <AppProgress class="w-full" value={pct()} tone={quotaSeverity(pct())} accessibilityLabel={p.accessibilityLabel??'剩余额度'}/>
   </View>;
 }
@@ -77,12 +77,13 @@ export function QuotaProviderDetail(p:{provider:ProviderQuota;nowMs:number;compa
                   const sev=()=>quotaSeverity(win().remainingPercent);
                   const countdown=()=>formatResetCountdown(win().resetsAt,p.nowMs);
                   if(p.compact){
-                    return <View class="gap-1.5">
-                      <View class="flex-row items-center gap-2.5">
+                    return <View class={layoutSpace.tightGap}>
+                      <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
                         <Text class={`${typeClass.label} text-foreground`}
-                          style={{maxWidth:'40%',numberOfLines:1,textOverflow:'ellipsis'}}>{win().label}</Text>
-                        <Text class={`flex-1 ${captionClass}`} style={{...tabular,minWidth:0}}>{countdown()}</Text>
-                        <Text class={`${typeClass.label} font-semibold ${toneTextClass(sev())}`}
+                          style={{minWidth:0,flexShrink:1,maxWidth:'40%',numberOfLines:1,textOverflow:'ellipsis'}}>{win().label}</Text>
+                        <Text class={`flex-1 ${captionClass}`}
+                          style={{...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{countdown()}</Text>
+                        <Text class={`${typeClass.label} font-semibold ${textToneClass(sev())}`}
                           accessibilityLabel={`剩余额度 ${win().remainingPercent}%`}
                           style={{...tabular,flexShrink:0}}>{win().remainingPercent+'%'}</Text>
                       </View>
@@ -208,7 +209,7 @@ function MobileProviderStatusHint(p:{provider:ProviderQuota}){
   return <If when={!meta().normalReady}>
     <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
       <If when={meta().tone==='warning' || meta().tone==='danger'}>
-        <View class={'w-[6px] h-[6px] rounded-full '+(meta().tone==='danger'?'bg-dot-danger':'bg-dot-warning')}/>
+        <StatusDot tone={meta().tone}/>
       </If>
       <Text class={`${typeClass.caption} font-medium`}
         classList={{
@@ -242,7 +243,7 @@ function QuotaLoadingSkeleton(p:{touch:boolean}){
         class={p.touch
           ? `${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`
           : `rounded-[10px] bg-card border border-border ${layoutSpace.rowPad} gap-2`}
-        style={p.touch?mobileMinimalCardSurface():{borderRadius:radius.sheet}}>
+        style={p.touch?mobileMinimalCardSurface():undefined}>
         <View class="flex-row items-center justify-between gap-2">
           <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
             <SkeletonBlock width={iconSize} height={iconSize} radius={Math.ceil(iconSize/2)}/>
@@ -290,13 +291,14 @@ export function QuotaDetailBody(p:{
     item.status==='unauthenticated' && !q.offline() && p.canLogin!==false && !!p.onLogin;
 
   if(p.touch){
-    const showHeaderRow=()=>showTitle() || !!q.machineName() || !!updatedText() || (showRefresh() && !q.offline());
+    const showHeaderRefresh=()=>showRefresh() && !q.offline() && (providers().length>0 || !q.loading());
+    const showHeaderRow=()=>showTitle() || !!q.machineName() || !!updatedText() || showHeaderRefresh();
     return <View class={showTitle()?layoutSpace.cardGap:`${layoutSpace.sheetPad} pt-1 ${layoutSpace.cardGap}`}>
       <If when={showHeaderRow()}>
         <View class="flex-row items-center justify-between gap-2 px-1">
           <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
             <If when={showTitle()}>
-              <Text class={`${typeClass.heading} text-foreground`}>
+              <Text role="header" accessibilityLevel={3} class={`${typeClass.heading} text-foreground`}>
                 引擎额度
               </Text>
             </If>
@@ -311,7 +313,7 @@ export function QuotaDetailBody(p:{
             <If when={updatedText()}>
               {text=><Text class={captionClass} style={tabular}>{text()}</Text>}
             </If>
-            <If when={showRefresh() && !q.offline()}>
+            <If when={showHeaderRefresh()}>
               <Action variant="ghost" size="sm" centered touch icon="refresh"
                 busy={q.refreshing()} busyLabel="刷新中" label="刷新"
                 hint="查询 Codex 和 Antigravity 额度"
@@ -348,9 +350,12 @@ export function QuotaDetailBody(p:{
       </If>
       <If when={!q.loading() && !q.offline() && !!q.error()}>
         <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={mobileMinimalCardSurface({tone:'danger'})}>
-          <Text class={`${typeClass.caption} text-destructive`}>{q.error()}</Text>
+          <View class="flex-row items-center gap-2">
+            <View class="shrink-0"><StatusDot tone="danger"/></View>
+            <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{q.error()}</Text>
+          </View>
           <If when={!providers().length}>
-            <Action size="sm" touch label="重试" onPress={()=>void q.refresh(true)}/>
+            <Action size="md" touch centered label="重试" onPress={()=>void q.refresh(true)}/>
           </If>
         </View>
       </If>
@@ -367,7 +372,8 @@ export function QuotaDetailBody(p:{
                     <ProviderGlyph provider={item().provider} size={16}
                       tone={item().status==='ready'?'default':'muted'}/>
                   </View>
-                  <Text class={`${typeClass.heading} text-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
+                  <Text role="header" accessibilityLevel={4} class={`${typeClass.heading} text-foreground`}
+                    style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                     {quotaProviderFullLabel(item().provider)}
                   </Text>
                 </View>
@@ -381,7 +387,7 @@ export function QuotaDetailBody(p:{
                     <QuotaProviderDetail provider={item()} nowMs={q.clockNow()} mobile/>
                   </View>
                   <View style={{flexShrink:0}}>
-                    <Action variant="tonal" size="sm" touch centered
+                    <Action variant="tonal" size="md" touch centered
                       label="去登录"
                       hint={`登录 ${quotaProviderFullLabel(item().provider)}`}
                       onPress={()=>p.onLogin?.(item().provider)}/>
@@ -395,11 +401,11 @@ export function QuotaDetailBody(p:{
     </View>;
   }
 
-  return <View class={`${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`} style={{backgroundColor:color.surfaceSubtle}}>
+  return <View class={`${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}>
     <View class="flex-row items-center justify-between gap-2 px-1">
       <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
         <If when={showTitle()}>
-          <Text class="text-foreground" style={p.touch?typeScale.heading:chatType.role}>
+          <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>
             引擎额度
           </Text>
         </If>
@@ -417,8 +423,8 @@ export function QuotaDetailBody(p:{
         <If when={(showTitle() || !!q.machineName()) && updatedText()}>
           {text=><Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>{text()}</Text>}
         </If>
-        <If when={!q.offline()}>
-          <Action variant="ghost" size="sm" centered touch={p.touch} icon="refresh"
+        <If when={showRefresh() && !q.offline() && (providers().length>0 || !q.loading())}>
+          <Action variant="ghost" size="sm" centered touch={false} icon="refresh"
             busy={q.refreshing()} busyLabel="刷新中" label="刷新"
             hint="查询 Codex 和 Antigravity 额度"
             onPress={()=>void q.refresh(true)}/>
@@ -431,7 +437,7 @@ export function QuotaDetailBody(p:{
     </If>
 
     <If when={!q.loading() && !providers().length && q.offline()}>
-      <View class="rounded-[10px] bg-card border border-border" style={{borderRadius:radius.sheet}}>
+      <View class="rounded-[10px] bg-card border border-border">
         <EmptyState testID="quota-empty-offline" compact icon="remote"
           title="离线时暂无额度缓存"
           description="恢复连接后会自动同步各引擎额度。"
@@ -441,7 +447,7 @@ export function QuotaDetailBody(p:{
       </View>
     </If>
     <If when={!q.loading() && !providers().length && !q.offline() && !q.error()}>
-      <View class="rounded-[10px] bg-card border border-border" style={{borderRadius:radius.sheet}}>
+      <View class="rounded-[10px] bg-card border border-border">
         <EmptyState testID="quota-empty-uncached" compact icon="retro"
           title="暂无额度数据"
           description="刷新后可查看各引擎剩余额度。"
@@ -453,10 +459,13 @@ export function QuotaDetailBody(p:{
     </If>
     <If when={!q.loading() && !q.offline() && !!q.error()}>
       <View class={`rounded-[10px] bg-destructive/10 ${layoutSpace.rowPad} gap-2`}
-        style={{borderRadius:radius.sheet,borderWidth:1,borderColor:color.tintDangerBorder}}>
-        <Text class={`${typeClass.caption} text-destructive`}>{q.error()}</Text>
+        style={{borderWidth:1,borderColor:color.tintDangerBorder}}>
+        <View class="flex-row items-center gap-2">
+          <View class="shrink-0"><StatusDot tone="danger"/></View>
+          <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:0}}>{q.error()}</Text>
+        </View>
         <If when={!providers().length}>
-          <Action size="sm" touch={p.touch} label="重试" onPress={()=>void q.refresh(true)}/>
+          <Action size="sm" touch={false} label="重试" onPress={()=>void q.refresh(true)}/>
         </If>
       </View>
     </If>
@@ -465,29 +474,29 @@ export function QuotaDetailBody(p:{
       <View class="gap-2">
         <Each of={providers()} key={item=>item.provider}>
           {item=><View testID={'quota-detail-'+item().provider}
-            class={`rounded-[10px] bg-card border border-border ${layoutSpace.rowPad} gap-2`}
-            style={{borderRadius:radius.sheet}}>
+            class={`rounded-[10px] bg-card border border-border ${layoutSpace.rowPad} gap-2`}>
             <View class="flex-row items-center justify-between gap-2">
               <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
                 <View style={{flexShrink:0}}>
                   <ProviderGlyph provider={item().provider} size={15}
                     tone={item().status==='ready'?'default':'muted'}/>
                 </View>
-                <Text class="text-foreground" style={{...chatType.role,numberOfLines:1,textOverflow:'ellipsis'}}>
+                <Text role="header" accessibilityLevel={4} class="text-foreground"
+                  style={{...chatType.role,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                   {quotaProviderFullLabel(item().provider)}
                 </Text>
               </View>
               <ProviderStatusPill provider={item()}/>
             </View>
             <If when={showQuickLogin(item())} else={
-              <QuotaProviderDetail provider={item()} nowMs={q.clockNow()} compact={!p.touch}/>
+              <QuotaProviderDetail provider={item()} nowMs={q.clockNow()} compact/>
             }>
               <View testID={'quota-login-row-'+item().provider} class="flex-row items-center justify-between gap-2">
                 <View class="flex-1" style={{minWidth:0}}>
-                  <QuotaProviderDetail provider={item()} nowMs={q.clockNow()} compact={!p.touch}/>
+                  <QuotaProviderDetail provider={item()} nowMs={q.clockNow()} compact/>
                 </View>
                 <View style={{flexShrink:0}}>
-                  <Action variant="tonal" size="sm" compact touch={p.touch} centered
+                  <Action variant="tonal" size="sm" compact touch={false} centered
                     label="去登录"
                     hint={`登录 ${quotaProviderFullLabel(item().provider)}`}
                     onPress={()=>p.onLogin?.(item().provider)}/>
@@ -556,7 +565,8 @@ export function SidebarQuotaSection(p:{
     if(!p.glass)return undefined;
     const target=mobileTouchSize();
     if(!target || target<=34)return undefined;
-    return {top:Math.max(4,Math.ceil((target-34)/2)),bottom:4,left:0,right:0};
+    const y=Math.max(4,Math.ceil((target-34)/2));
+    return {top:y,bottom:y,left:0,right:0};
   };
   const sheetCircleHitSlop=()=>{
     const target=mobileTouchSize()??44;
@@ -578,12 +588,13 @@ export function SidebarQuotaSection(p:{
           <If when={showTriggerLoading()} else={<Glyph name="retro" size={14} tone="muted"/>}>
             <Spinner size={12} tone="muted"/>
           </If>
-          <Text class={touch()?`${typeClass.label} text-foreground`:`${typeClass.caption} font-medium text-muted-foreground`}>
+          <Text class={touch()?`${typeClass.label} text-foreground`:`${typeClass.caption} font-medium text-muted-foreground`}
+            style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
             引擎额度
           </Text>
         </View>
         <If when={!q.loading()}>
-          <Text class={`${typeClass.micro} text-muted-foreground`}>
+          <Text class={`${typeClass.micro} text-muted-foreground`} style={{flexShrink:0}}>
             {q.offline() && !q.snapshot()?'暂无缓存':q.error()?'暂不可用':'查看'}
           </Text>
         </If>
@@ -598,11 +609,11 @@ export function SidebarQuotaSection(p:{
                 <ProviderGlyph provider={entry().item.provider} size={13} tone="muted"/>
               </View>
               <If when={entry().tightest} else={
-                <Text class={`flex-1 ${captionClass}`} style={{textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>未提供数值</Text>
+                <Text class={`flex-1 ${captionClass}`} style={{minWidth:0,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>未提供数值</Text>
               }>
                 {win=><>
                   <If when={platform.desktop}>
-                    <Text class={captionClass} style={{width:92,numberOfLines:1,textOverflow:'ellipsis'}}>
+                    <Text class={captionClass} style={{width:Math.round(92*textScale()),minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                       {(win().group || quotaProviderLabel(entry().item.provider))+' · '+win().label}
                     </Text>
                   </If>
@@ -647,6 +658,8 @@ export function SidebarQuotaSection(p:{
   function CollapsedTrigger(){
     return <Button testID="sidebar-quota-collapsed-trigger"
       accessibilityLabel="引擎额度"
+      accessibilityHint={summaryTooltip()}
+      busy={showTriggerLoading()}
       expanded={isOpen()}
       hasPopup
       tooltip={tooltip(summaryTooltip())}
@@ -673,7 +686,6 @@ export function SidebarQuotaSection(p:{
         <AppPopover open={isOpen()} onOpenChange={e=>setOpen(e.open)}
           placement={p.collapsed?'right':'top'} align={p.collapsed?'end':'start'} offset={space.sm} margin={space.md}
           width={Math.min(340,windowSize().width-space.xxl)} padding={0}
-          popupStyle={{backgroundColor:color.surfaceSubtle}}
           trigger={p.collapsed?<CollapsedTrigger/>:<ExpandedTrigger asButton/>}>
           <AppScroll style={{maxHeight:windowSize().height*0.7}}>
             <QuotaDetailBody quota={q} touch={false} canLogin={p.canLogin}
@@ -698,7 +710,7 @@ export function SidebarQuotaSection(p:{
               title="引擎额度"
               closeLabel="关闭引擎额度"
               onClose={()=>setOpen(false)}
-              trailing={!q.offline()?(
+              trailing={!q.offline() && !q.loading()?(
                 <Button accessibilityLabel={q.refreshing()?'刷新中':'刷新'}
                   accessibilityHint="查询 Codex 和 Antigravity 额度"
                   disabled={q.refreshing()} busy={q.refreshing()}

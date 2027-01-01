@@ -1,11 +1,11 @@
-import {Animated,batch,cleanup,colorScheme,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type JSX,type PressEvent,type ViewStyle} from 'nsh';
-import {Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,Button,Tab} from 'nsh/base';
+import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type JSX,type PressEvent} from 'nsh';
+import {Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,Button} from 'nsh/base';
 import {
-  AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,AppTabs,EmptyState,Glyph,IconButton,MotionScope,Spinner,StatusDot,
-  captionClass,chatLayout,chatType,color,createDelayedReveal,discussionBadgeSurface,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
+  AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,AppTab,AppTabs,EmptyState,Glyph,IconButton,MotionScope,Spinner,StatusDot,
+  captionClass,chatLayout,chatType,color,createDelayedReveal,discussionBadgeSurface,discussionPillActiveSurface,discussionPillHoverSurface,discussionPillSurface,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,mobileGlassBottomOffset,
   mobileGlassBottomPadBottom,mobileGlassBottomPadTop,mobileGlassEdgeMask,mobileGlassIslandSurface,
-  mobileGlassTopFadeTail,mobileGlassTopOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,space,spring,tabular,textScale,tooltip,typeClass,typeScale,withAlpha,type SemanticTone,type StatusDotProps
+  mobileGlassTopFadeTail,mobileGlassTopOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,radius,space,spring,tabular,textScale,toneTextClass,tooltip,typeClass,typeScale,type SemanticTone,type StatusDotProps
 } from '../../shared/ui';
 import {matchRanges} from './matchRanges';
 import {
@@ -135,11 +135,11 @@ export function sidebarListRowClass(
   if(opts.mobile && opts.compact){
     switch(kind){
       case 'empty-repo':
-        return `flex-1 flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-[10px] bg-transparent ${focusRingClass}`;
+        return `flex-1 flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-[14px] bg-transparent ${focusRingClass}`;
       case 'repo-trigger':
-        return `group flex-1 flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-[10px] bg-transparent ${focusRingClass}`;
+        return `group flex-1 flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-[14px] bg-transparent ${focusRingClass}`;
       case 'session':
-        return `flex-row items-center ${layoutSpace.inlineGap} py-2 rounded-[10px] bg-transparent ${opts.nested?'px-2':'px-3'} ${focusRingClass}`;
+        return `flex-row items-center ${layoutSpace.inlineGap} py-2 rounded-[14px] bg-transparent ${opts.nested?'px-2':'px-3'} ${focusRingClass}`;
     }
   }
   switch(kind){
@@ -300,8 +300,8 @@ function MobileSessionRow(p:{label:string;hint:string;trailingStatus?:string;ton
     class={sidebarListRowClass('session',{mobile:true,compact:p.compact,nested:true})}
     activeStyle={pressScale()}
     style={{
-      minHeight:p.compact?(mobileTouchSize()??44):44,
-      ...(p.compact && p.current?{backgroundColor:color.surfaceSubtle,borderRadius:12}:{}),
+      minHeight:mobileTouchSize()??44,
+      ...(p.current?{backgroundColor:color.selected,borderRadius:p.compact?radius.dialog:radius.md}:{}),
       ...pressTransition()
     }}>
     <View
@@ -633,12 +633,6 @@ function attentionTooltipText(item:CrossPcAttentionItem):string{
   return detail?`${item.badge} · ${detail}`:item.badge;
 }
 
-function attentionToneTextClass(tone:AttentionSeverityTone):string{
-  if(tone==='danger')return 'text-destructive';
-  if(tone==='warning')return 'text-warning';
-  return 'text-success';
-}
-
 function desktopSessionDotActivity(
   item:Pick<Requirement,'state'>,
   attention?:CrossPcAttentionItem
@@ -697,78 +691,6 @@ function estimateAttentionPillClearance(badge:string):number{
   return Math.round((pillWidth+4)*textScale());
 }
 
-function floatingAttentionPillColors(tone:AttentionSeverityTone){
-  const dark=colorScheme()==='dark';
-  if(tone==='danger'){
-    return {
-      bg:withAlpha(color.tintDanger,0.98),
-      hoverBg:withAlpha(color.tintDanger,1),
-      activeBg:withAlpha(color.tintDanger,1),
-      border:color.tintDangerBorder,
-      strongBorder:withAlpha(color.error,dark?0.44:0.36),
-      dark
-    };
-  }
-  if(tone==='warning'){
-    return {
-      bg:withAlpha(color.tintWarning,0.98),
-      hoverBg:withAlpha(color.tintWarningHover,1),
-      activeBg:withAlpha(color.tintWarningActive,1),
-      border:color.tintWarningBorder,
-      strongBorder:color.tintWarningBorderStrong,
-      dark
-    };
-  }
-  return {
-    bg:withAlpha(color.tintSuccess,0.98),
-    hoverBg:withAlpha(color.tintSuccessHover,1),
-    activeBg:withAlpha(color.tintSuccessActive,1),
-    border:color.tintSuccessBorder,
-    strongBorder:color.tintSuccessBorderStrong,
-    dark
-  };
-}
-
-function floatingAttentionPillSurface(tone:AttentionSeverityTone):ViewStyle{
-  const c=floatingAttentionPillColors(tone);
-  return {
-    backgroundColor:c.bg,
-    borderWidth:1,
-    borderColor:c.border,
-    boxShadow:[
-      {x:0,y:1,blur:0,inset:true,color:withAlpha(color.surfaceHighlight,c.dark?0.06:0.70)},
-      {x:0,y:2,blur:6,color:withAlpha(color.shadowSoft,c.dark?0.32:0.09)},
-      {x:0,y:1,blur:2,color:withAlpha(color.shadowElevatedTight,c.dark?0.22:0.05)}
-    ]
-  };
-}
-
-function floatingAttentionPillHoverSurface(tone:AttentionSeverityTone):ViewStyle{
-  const c=floatingAttentionPillColors(tone);
-  return {
-    backgroundColor:c.hoverBg,
-    borderColor:c.strongBorder,
-    boxShadow:[
-      {x:0,y:1,blur:0,inset:true,color:withAlpha(color.surfaceHighlight,c.dark?0.08:0.78)},
-      {x:0,y:3,blur:8,color:withAlpha(color.shadowSoft,c.dark?0.40:0.13)},
-      {x:0,y:1,blur:2,color:withAlpha(color.shadowElevatedTight,c.dark?0.26:0.07)}
-    ]
-  };
-}
-
-function floatingAttentionPillActiveSurface(tone:AttentionSeverityTone):ViewStyle{
-  const c=floatingAttentionPillColors(tone);
-  return {
-    backgroundColor:c.activeBg,
-    borderColor:c.strongBorder,
-    boxShadow:[
-      {x:0,y:1,blur:0,inset:true,color:withAlpha(color.surfaceHighlight,c.dark?0.04:0.55)},
-      {x:0,y:1,blur:2,color:withAlpha(color.shadowElevatedTight,c.dark?0.20:0.05)}
-    ],
-    ...pressScale(true)
-  };
-}
-
 function DesktopSessionAttentionPill(p:{
   rid:string;
   item:CrossPcAttentionItem;
@@ -779,9 +701,12 @@ function DesktopSessionAttentionPill(p:{
   const tone=()=>attentionSeverityTone(p.item.tone);
   const tip=()=>attentionTooltipText(p.item);
   return <View
+    accessible={false}
+    importantForAccessibility="no-hide-descendants"
+    accessibilityElementsHidden
     style={{
       position:'absolute',
-      right:6,
+      right:space.sm,
       top:0,
       bottom:p.hasSnippet?undefined:0,
       height:p.hasSnippet?Math.round(p.rowHeight*textScale()):undefined,
@@ -791,20 +716,23 @@ function DesktopSessionAttentionPill(p:{
     }}>
     <Button
       testID={'sidebar-attention-pill-'+p.rid}
-      accessibilityLabel={`${p.item.title} · ${tip()}`}
+      accessible={false}
+      focusable={false}
+      importantForAccessibility="no-hide-descendants"
+      accessibilityElementsHidden
       tooltip={tooltip(tip())}
       hitSlop={{top:4,bottom:4,left:2,right:2}}
       onPress={p.onPress}
-      class={'flex-row items-center justify-center rounded-full px-2 '+focusRingClass}
-      hoverStyle={floatingAttentionPillHoverSurface(tone())}
-      activeStyle={floatingAttentionPillActiveSurface(tone())}
+      class="flex-row items-center justify-center rounded-full px-2"
+      hoverStyle={discussionPillHoverSurface(tone())}
+      activeStyle={discussionPillActiveSurface(tone())}
       style={{
-        ...floatingAttentionPillSurface(tone()),
+        ...discussionPillSurface({tone:tone()}),
         minHeight:22,
         maxWidth:Math.round(124*textScale()),
         ...pressTransition(true)
       }}>
-      <Text class={attentionToneTextClass(tone())}
+      <Text class={toneTextClass(tone())}
         style={{...typeScale.micro,fontWeight:600,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
         {p.item.badge}
       </Text>
@@ -819,12 +747,12 @@ function CollapsedRepoAttentionBadge(p:{root:string;summary:RepoAttentionSummary
     style={{
       ...discussionBadgeSurface(p.summary.tone),
       minHeight:20,
-      paddingHorizontal:6
+      paddingHorizontal:space.sm
     }}>
     <View accessible={false} class="shrink-0">
       <StatusDot tone={p.summary.tone} activity={p.summary.tone==='warning'?'waiting':'static'}/>
     </View>
-    <Text class={`${typeClass.micro} font-semibold ${attentionToneTextClass(p.summary.tone)}`} style={{...tabular,numberOfLines:1}}>
+    <Text class={`${typeClass.micro} font-semibold ${toneTextClass(p.summary.tone)}`} style={{...tabular,numberOfLines:1}}>
       {String(p.summary.count)}
     </Text>
   </View>;
@@ -980,13 +908,6 @@ export function RepoSidebar(p:{
   const sidebarSearching=signal(false);
   const focusedReqId=signal<string|null>(null);
   const mobileIslandSize=()=>mobileTouchSize()??44;
-  const phoneTabHeight=()=>mobileIslandSize()-8;
-  const phoneTabHitSlop=()=>{
-    const target=mobileTouchSize();
-    if(!target)return undefined;
-    const y=Math.ceil((target-phoneTabHeight())/2);
-    return {top:y,bottom:y,left:0,right:0};
-  };
   const keyboardHeight=()=>keyboardFrame().height;
   const keyboardOpen=computed(()=>keyboardHeight()>0);
   const showPhoneControls=()=>!keyboardOpen();
@@ -1099,7 +1020,7 @@ export function RepoSidebar(p:{
         mobileViewOpacity.set(0.65);
         mobileViewShift.set(initialShift);
         const anim=Animated.parallel([
-          Animated.timing(mobileViewOpacity,{toValue:1,duration:150,easing:'easeOut'}),
+          Animated.timing(mobileViewOpacity,{toValue:1,duration:motion.fast,easing:'easeOut'}),
           Animated.spring(mobileViewShift,{toValue:0,...spring.snappy})
         ]);
         mobileViewAnim=anim;
@@ -1193,7 +1114,7 @@ export function RepoSidebar(p:{
         collapsedOpacity.set(0);
         collapsedShift.set(-8);
         const anim=Animated.parallel([
-          Animated.timing(collapsedOpacity,{toValue:1,duration:150,easing:'easeOut'}),
+          Animated.timing(collapsedOpacity,{toValue:1,duration:motion.fast,easing:'easeOut'}),
           Animated.spring(collapsedShift,{toValue:0,...spring.snappy})
         ]);
         railAnim=anim;
@@ -1204,7 +1125,7 @@ export function RepoSidebar(p:{
         expandedOpacity.set(0);
         expandedShift.set(-14);
         const anim=Animated.parallel([
-          Animated.timing(expandedOpacity,{toValue:1,duration:160,easing:'easeOut'}),
+          Animated.timing(expandedOpacity,{toValue:1,duration:motion.fast,easing:'easeOut'}),
           Animated.spring(expandedShift,{toValue:0,...spring.fluid})
         ]);
         railAnim=anim;
@@ -1263,7 +1184,7 @@ export function RepoSidebar(p:{
 
   function AddRepoButton(){
     return <If when={!isMobile && (federated() || r().repos().length>0 || !query())}>
-      <IconButton size={p.compact()?'lg':'md'} touch={p.compact()} icon="folderPlus" label="添加本地仓库"
+      <IconButton size="md" icon="folderPlus" label="添加本地仓库"
         onPress={()=>{p.onCloseDrawer();(ps?ps.localRepo:r()).openAddRepoDialog();}}/>
     </If>;
   }
@@ -1272,8 +1193,8 @@ export function RepoSidebar(p:{
     const statusDot=()=>p.updateStatusDot?.()??p.apkStatusDot?.();
     return <View class={phone()?'relative self-start items-center justify-center rounded-full overflow-hidden':p.railCollapsed()?'relative self-center':'relative self-start'}
       style={phone()?{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),...mobileGlassIslandSurface()}:undefined}>
-      <IconButton icon="settings" label="设置" round={phone()} touch={isMobile || p.compact()} selected={settingsActive()}
-        hint={isMobile?undefined:'设置 ('+keymap.label('mod+,')+')'} onPress={p.onOpenSettings}/>
+      <IconButton icon="settings" label="设置" round={phone()} touch={isMobile} selected={settingsActive()}
+        hint={isMobile?(statusDot()?'有新状态':undefined):(statusDot()?'设置 (有新状态, '+keymap.label('mod+,')+')':'设置 ('+keymap.label('mod+,')+')')} onPress={p.onOpenSettings}/>
       <If when={statusDot()}>
         {dot=><View class="absolute" style={{top:7,right:7,pointerEvents:'none'}}><StatusDot tone={dot().tone} activity={dot().activity} pulse={dot().pulse}/></View>}
       </If>
@@ -1829,6 +1750,9 @@ export function RepoSidebar(p:{
     return {running,attention,total,dotTone,dotActivity,attentionTone,attentionActivity};
   });
 
+  const mobileActiveHasDot=computed(()=>Boolean(mobileActiveGroups().dotTone));
+  const mobileActiveHasCount=computed(()=>mobileActiveGroups().total>0);
+
   const activeTabA11yLabel=computed(()=>{
     const groups=mobileActiveGroups();
     if(groups.total===0)return '活跃会话，当前无活跃项';
@@ -1891,7 +1815,7 @@ export function RepoSidebar(p:{
       ? (mobileTouchSize()??44)
       : variant==='federated'
         ? 34
-        : (isMobile?44:36);
+        : (isMobile?(mobileTouchSize()??44):36);
     return Math.round((base+(query()?14:0))*textScale());
   }
 
@@ -1951,25 +1875,26 @@ export function RepoSidebar(p:{
 
   function SearchField(){
     const focused=signal(false);
+    const hasResults=()=>federated()?machineEntries().length>0:visibleRepos().length>0;
     return <View class={'flex-1 flex-row items-center '+(phone()
       ? 'gap-2 px-4 rounded-full overflow-hidden'
-      : ('border '+(p.compact()
+      : ('border '+(isMobile
         ? 'gap-2 px-3 rounded-xl bg-card '+(focused()?'border-ring':'border-input')
         : 'gap-2 pl-3 rounded-lg bg-card '+(focused()?'border-ring ':'border-input ')+(filter()?'pr-1':'pr-3'))))}
       onFocusIn={()=>focused.set(true)} onFocusOut={()=>focused.set(false)}
       style={{
         minWidth:0,
-        minHeight:phone()?mobileIslandSize():p.compact()?(mobileTouchSize()??44):32,
+        minHeight:phone()?mobileIslandSize():isMobile?(mobileTouchSize()??44):32,
         ...(phone()?mobileGlassIslandSurface({elevated:focused()}):{})
       }}>
-      <View class="shrink-0"><Glyph name="search" size={p.compact()?16:14} tone="muted"/></View>
+      <View class="shrink-0"><Glyph name="search" size={isMobile?16:14} tone="muted"/></View>
       <AppInput variant="plain" autoFocus={p.compact()} autoCorrect={false} accessibilityLabel="搜索仓库或会话" placeholder="搜索仓库或会话"
-        class={p.compact()?`flex-1 bg-transparent ${typeClass.body} text-foreground py-2`:`flex-1 bg-transparent ${typeClass.caption} text-foreground py-1`}
+        class={isMobile?`flex-1 bg-transparent ${typeClass.body} text-foreground py-2`:`flex-1 bg-transparent ${typeClass.caption} text-foreground py-1`}
         style={{minWidth:0}} value={filter()} onChange={e=>filter.set(e.value)}/>
-      <If when={showSidebarSearching()}>
+      <If when={showSidebarSearching() && hasResults()}>
         <View class="shrink-0"><Spinner size={14} tone="muted"/></View>
       </If>
-      <If when={!p.compact() && !!filter()}>
+      <If when={!isMobile && !!filter()}>
         <IconButton size="sm" icon="close" label="清空搜索" onPress={()=>filter.set('')}/>
       </If>
     </View>;
@@ -2049,13 +1974,13 @@ export function RepoSidebar(p:{
           <View class="flex-row items-center gap-2"
             classList={{'py-1':p.compact(),'justify-between':isMobile,'justify-end':!isMobile}}
             style={{
-              minHeight:p.compact()?56:chatLayout.toolbar,
+              minHeight:chatLayout.toolbar,
               paddingLeft:p.compact()?space.sm:space.md,
               paddingRight:p.compact()?space.sm:space.md
             }}>
             <If when={p.compact()} else={<>
               <If when={isMobile || federated()}>
-                <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:1}}>
+                <Text role="header" accessibilityLevel={2} class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                   {isMobile?'仓库':'工作台'}
                 </Text>
               </If>
@@ -2063,17 +1988,17 @@ export function RepoSidebar(p:{
                 <If when={!!p.onOpenSearch}>
                   <>
                     <AddRepoButton/>
-                    <IconButton size="md" icon="search" label="搜索与命令" hint={'搜索与命令 ('+keymap.label('mod+k')+')'} onPress={p.onOpenSearch}/>
+                    <IconButton size={isMobile?'lg':'md'} touch={isMobile} icon="search" label="搜索与命令" hint={isMobile?undefined:'搜索与命令 ('+keymap.label('mod+k')+')'} onPress={p.onOpenSearch}/>
                   </>
                 </If>
-                <IconButton size="md" icon="sidebar" label="收起导航" hint={'收起导航 ('+keymap.label('mod+b')+')'} onPress={p.onToggleRail}/>
+                <IconButton size={isMobile?'lg':'md'} touch={isMobile} icon="sidebar" label="收起导航" hint={isMobile?undefined:'收起导航 ('+keymap.label('mod+b')+')'} onPress={p.onToggleRail}/>
               </View>
             </>}>
               <>
-                <Text class={`flex-1 ${typeClass.title} text-foreground`} style={{minWidth:0,numberOfLines:1}}>Avaloon</Text>
+                <Text role="header" accessibilityLevel={2} class={`flex-1 ${typeClass.title} text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>Avaloon</Text>
                 <AddRepoButton/>
-                <IconButton touch icon="search" label="搜索仓库或会话" selected={searchOpen()} onPress={()=>searchOpen.set(true)}/>
-                <IconButton touch icon="close" label="关闭导航" onPress={p.onCloseDrawer}/>
+                <IconButton size={isMobile?'lg':'md'} touch={isMobile} icon="search" label="搜索仓库或会话" selected={searchOpen()} onPress={()=>searchOpen.set(true)}/>
+                <IconButton size={isMobile?'lg':'md'} touch={isMobile} icon="close" label="关闭导航" onPress={p.onCloseDrawer}/>
               </>
             </If>
           </View>
@@ -2100,13 +2025,13 @@ export function RepoSidebar(p:{
                       <AccordionHeader>
                         <AccordionTrigger accessibilityLabel={inboxTitle}
                           class={'w-full flex-row items-center justify-between gap-2 py-1 rounded-md '+focusRingClass}>
-                          <View class="flex-row items-center gap-2">
-                            <StatusDot tone={inboxTone()}/>
-                            <Text class={`${typeClass.caption} font-semibold text-foreground`}>{inboxTitle}</Text>
+                          <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+                            <View class="shrink-0"><StatusDot tone={inboxTone()} activity={inboxTone()==='warning'?'waiting':'static'}/></View>
+                            <Text class={`${typeClass.caption} font-semibold text-foreground`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{inboxTitle}</Text>
                           </View>
                           <View class="shrink-0 flex-row items-center gap-2">
                             <View class="px-2 rounded-full bg-muted/85">
-                              <Text class={`${typeClass.micro} font-semibold text-foreground`}>{String(crossPcInbox().length)}</Text>
+                              <Text class={`${typeClass.micro} font-semibold text-foreground`} style={tabular}>{String(crossPcInbox().length)}</Text>
                             </View>
                             <View style={chevronStyle(peerStore.inboxExpanded())}>
                               <Glyph name="chevronRight" size={12} tone="muted"/>
@@ -2194,7 +2119,7 @@ export function RepoSidebar(p:{
                   return <View testID={'machine-group-'+machineId} class="gap-1">
                     <If when={!!query()}>
                       <View class="flex-row items-center justify-between gap-2 px-2 pt-1">
-                        <Text class={`${typeClass.caption} font-semibold text-muted-foreground`}
+                        <Text role="header" accessibilityLevel={3} class={`${typeClass.caption} font-semibold text-muted-foreground`}
                           style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                           {machine().name}
                         </Text>
@@ -2269,10 +2194,11 @@ export function RepoSidebar(p:{
                               <AppContextMenu minWidth={176} trigger={
                                 <View class="flex-row items-center gap-1">
                                   <Button accessibilityLabel={repoEntry().displayName}
+                                    disabled={!canCreate()}
                                     selected={isCurRepo() && !store().requirement()}
                                     onPress={()=>{if(canCreate()){p.onCloseDrawer();void peerStore.startMachineNewRequirement(machineId,root);}}}
-                                    class={'flex-1 flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent selected:bg-accent '+focusRingClass}
-                                    activeStyle={pressScale()}
+                                    class={'flex-1 flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent selected:bg-accent disabled:opacity-50 '+focusRingClass}
+                                    activeStyle={canCreate()?pressScale():undefined}
                                     style={{minWidth:0,minHeight:32,...pressTransition()}}>
                                     {repoLabelContent()}
                                   </Button>
@@ -2536,7 +2462,7 @@ export function RepoSidebar(p:{
                             onPress={()=>openNewReq(root)}
                             class={sidebarListRowClass('empty-repo',{mobile:isMobile,compact:true})}
                             activeStyle={pressScale()}
-                            style={{minWidth:0,minHeight:44,...pressTransition()}}>
+                            style={{minWidth:0,minHeight:mobileTouchSize()??44,...pressTransition()}}>
                             <View accessible={false} class="shrink-0 w-4 items-center justify-center">
                               <Glyph name="folder" size={14} tone="muted"/>
                             </View>
@@ -2550,7 +2476,7 @@ export function RepoSidebar(p:{
                             <AccordionHeader class="flex-row items-center gap-1">
                               <AccordionTrigger accessibilityLabel={name()}
                                 class={sidebarListRowClass('repo-trigger',{mobile:isMobile,compact:true})}
-                                style={{minWidth:0,minHeight:44,...pressTransition()}}>
+                                style={{minWidth:0,minHeight:mobileTouchSize()??44,...pressTransition()}}>
                                 <View accessible={false} class="shrink-0 w-4 items-center justify-center" style={chevronStyle(expanded())}>
                                   <Glyph name="chevronRight" size={12} tone="muted"/>
                                 </View>
@@ -2584,7 +2510,7 @@ export function RepoSidebar(p:{
                     const name=()=>visibleRepoNames()?.get(root)??repo().displayName;
                     const isCurrent=()=>r().activeRepo()===root;
                     const expanded=()=>!!query() || !!r().expandedRepos()[root];
-                    const rowHeight=isMobile?44:36;
+                    const rowHeight=isMobile?(mobileTouchSize()??44):36;
                     const repoAttention=computed(()=>isMobile?undefined:summarizeRepoAttention(root,repo().reqs,attentionByMachine().get('local')));
                     const showCollapsedAttention=()=>!isMobile && !expanded() && !query() && !!repoAttention();
                     const repoA11yLabel=()=>{
@@ -2624,7 +2550,7 @@ export function RepoSidebar(p:{
                             style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
                             {repoLabelContent()}
                           </Button>
-                          <IconButton size="sm" icon="plus" label={'在 '+name()+' 新建会话'} hint="新建会话"
+                          <IconButton size="sm" touch={isMobile} icon="plus" label={'在 '+name()+' 新建会话'} hint="新建会话"
                             onPress={()=>openNewReq(root)}/>
                         </View>
                       }>
@@ -2641,7 +2567,7 @@ export function RepoSidebar(p:{
                               <View style={chevronStyle(expanded())}><Glyph name="chevronRight" size={14} tone="muted"/></View>
                               {repoLabelContent()}
                             </AccordionTrigger>
-                            <IconButton size="sm" icon="plus" label={'在 '+name()+' 新建会话'} hint="新建会话"
+                            <IconButton size="sm" touch={isMobile} icon="plus" label={'在 '+name()+' 新建会话'} hint="新建会话"
                               onPress={()=>openNewReq(root)}/>
                           </AccordionHeader>
                         }>
@@ -2742,7 +2668,7 @@ export function RepoSidebar(p:{
             <If when={p.compact() && searchOpen()}>
               <View class="flex-row items-center gap-2 p-2">
                 <SearchField/>
-                <IconButton touch icon="close" label="关闭搜索" onPress={()=>{batch(()=>{filter.set('');searchOpen.set(false);});}}/>
+                <IconButton size={isMobile?'lg':'md'} touch={isMobile} icon="close" label="关闭搜索" onPress={()=>{batch(()=>{filter.set('');searchOpen.set(false);});}}/>
               </View>
             </If>
           </>
@@ -2785,7 +2711,7 @@ export function RepoSidebar(p:{
                 }}>
                 <View class="flex-row items-center rounded-full overflow-hidden px-4"
                   style={{minHeight:mobileIslandSize(),flexShrink:1,minWidth:0,...mobileGlassIslandSurface()}}>
-                  <Text class={`${typeClass.title} text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>Avaloon</Text>
+                  <Text role="header" accessibilityLevel={2} class={`${typeClass.title} text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>Avaloon</Text>
                 </View>
                 <View class="shrink-0 flex-row items-center rounded-full overflow-hidden"
                   style={{minHeight:mobileIslandSize(),...mobileGlassIslandSurface()}}>
@@ -2841,75 +2767,50 @@ export function RepoSidebar(p:{
                     <View class="gap-2" style={{pointerEvents:'box-none'}}>
                       <View testID="sidebar-mobile-view-switcher" style={{pointerEvents:'auto'}}>
                         <AppTabs variant="segmented" glass equal align="stretch" orientation="horizontal" accessibilityLabel="侧栏视图切换">
-                          <Tab testID="sidebar-mobile-tab-repos"
+                          <AppTab testID="sidebar-mobile-tab-repos"
+                            label="仓库"
                             selected={mobileView()==='repos'}
-                            accessibilityLabel="仓库"
-                            hitSlop={phoneTabHitSlop()}
-                            activeStyle={pressScale()}
-                            class={`group flex-1 flex-row items-center justify-center ${layoutSpace.tightGap} px-3 rounded-full bg-transparent ${focusRingClass}`}
-                            style={{minHeight:phoneTabHeight(),minWidth:0,flexShrink:1,...pressTransition()}}
                             onPress={()=>{
                               if(mobileView()==='repos')return;
                               hapticSelection();
                               setMobileView('repos');
-                            }}>
-                            <Text
-                              style={{...typeScale.label,fontWeight:mobileView()==='repos'?600:500,numberOfLines:1}}
-                              classList={{
-                                'text-foreground':mobileView()==='repos',
-                                'text-muted-foreground group-hover:text-foreground':mobileView()!=='repos'
-                              }}>
-                              仓库
-                            </Text>
-                          </Tab>
-                          <Tab testID="sidebar-mobile-tab-active"
+                            }}/>
+                          <AppTab testID="sidebar-mobile-tab-active"
+                            label="活跃"
                             selected={mobileView()==='active'}
                             accessibilityLabel={activeTabA11yLabel()}
-                            hitSlop={phoneTabHitSlop()}
-                            activeStyle={pressScale()}
-                            class={`group flex-1 flex-row items-center justify-center ${layoutSpace.tightGap} px-3 rounded-full bg-transparent ${focusRingClass}`}
-                            style={{minHeight:phoneTabHeight(),minWidth:0,flexShrink:1,...pressTransition()}}
+                            leading={mobileActiveHasDot()
+                              ? <View testID="sidebar-mobile-tab-active-dot" class="shrink-0">
+                                  <StatusDot tone={mobileActiveGroups().dotTone??'muted'} activity={mobileActiveGroups().dotActivity}/>
+                                </View>
+                              : undefined}
+                            trailing={mobileActiveHasCount()
+                              ? <View testID="sidebar-mobile-tab-active-count"
+                                  class="shrink-0 rounded-full items-center justify-center"
+                                  classList={{
+                                    'bg-action-soft':mobileActiveGroups().running.length>0,
+                                    'bg-destructive/12':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='danger',
+                                    'bg-warning/15':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='warning',
+                                    'bg-success/12':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='success'
+                                  }}
+                                  style={{minWidth:20,paddingHorizontal:space.xs}}>
+                                  <Text class={`${typeClass.micro} font-semibold`}
+                                    classList={{
+                                      'text-action-soft-foreground':mobileActiveGroups().running.length>0,
+                                      'text-destructive':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='danger',
+                                      'text-warning':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='warning',
+                                      'text-success':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='success'
+                                    }}
+                                    style={tabular}>
+                                    {String(mobileActiveGroups().total)}
+                                  </Text>
+                                </View>
+                              : undefined}
                             onPress={()=>{
                               if(mobileView()==='active')return;
                               hapticSelection();
                               setMobileView('active');
-                            }}>
-                            <If when={mobileActiveGroups().dotTone}>
-                              {tone=><View testID="sidebar-mobile-tab-active-dot" class="shrink-0">
-                                <StatusDot tone={tone()} activity={mobileActiveGroups().dotActivity}/>
-                              </View>}
-                            </If>
-                            <Text
-                              style={{...typeScale.label,fontWeight:mobileView()==='active'?600:500,numberOfLines:1}}
-                              classList={{
-                                'text-foreground':mobileView()==='active',
-                                'text-muted-foreground group-hover:text-foreground':mobileView()!=='active'
-                              }}>
-                              活跃
-                            </Text>
-                            <If when={mobileActiveGroups().total>0}>
-                              <View testID="sidebar-mobile-tab-active-count"
-                                class="shrink-0 rounded-full items-center justify-center"
-                                classList={{
-                                  'bg-action-soft':mobileActiveGroups().running.length>0,
-                                  'bg-destructive/12':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='danger',
-                                  'bg-warning/15':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='warning',
-                                  'bg-success/12':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='success'
-                                }}
-                                style={{minWidth:20,paddingHorizontal:space.xs}}>
-                                <Text class={`${typeClass.micro} font-semibold`}
-                                  classList={{
-                                    'text-action-soft-foreground':mobileActiveGroups().running.length>0,
-                                    'text-destructive':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='danger',
-                                    'text-warning':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='warning',
-                                    'text-success':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='success'
-                                  }}
-                                  style={tabular}>
-                                  {String(mobileActiveGroups().total)}
-                                </Text>
-                              </View>
-                            </If>
-                          </Tab>
+                            }}/>
                         </AppTabs>
                       </View>
                       <If when={p.onRemoteSettings ? p.remoteStatus?.() : undefined} else={<SettingsButton/>}>
@@ -2965,16 +2866,16 @@ export function RepoSidebar(p:{
             ...(reduceMotion()?{}:{opacity:collapsedOpacity,transform:[{translateX:collapsedShift}]})
           }}>
           <View class="w-full items-center justify-center" style={{minHeight:chatLayout.toolbar}}>
-            <IconButton icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
+            <IconButton touch={isMobile} icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
           </View>
           <View class="flex-1 items-center gap-2 pt-1">
             <If when={!!p.onOpenSearch}>
-              <IconButton icon="search" label="搜索与命令" hint={'搜索与命令 ('+keymap.label('mod+k')+')'} onPress={p.onOpenSearch}/>
+              <IconButton touch={isMobile} icon="search" label="搜索与命令" hint={isMobile?undefined:'搜索与命令 ('+keymap.label('mod+k')+')'} onPress={p.onOpenSearch}/>
             </If>
             <If when={r().repos().length>0}>
-              <IconButton icon="compose" label="新建会话" selected={!!r().activeRepo() && !r().requirement()} onPress={startPrimaryNewReq}/>
+              <IconButton touch={isMobile} icon="compose" label="新建会话" selected={!!r().activeRepo() && !r().requirement()} onPress={startPrimaryNewReq}/>
             </If>
-            <IconButton icon={addFirstRepo()?'folderPlus':'folder'} label={addFirstRepo()?'添加本地仓库':'仓库'}
+            <IconButton touch={isMobile} icon={addFirstRepo()?'folderPlus':'folder'} label={addFirstRepo()?'添加本地仓库':'仓库'}
               hint={r().repos().length?'仓库 ('+r().repos().length+')':undefined}
               selected={!!r().activeRepo() && !!r().requirement()} dot={collapsedRepoDot()}
               onPress={()=>addFirstRepo()?r().openAddRepoDialog():p.onToggleRail()}/>

@@ -98,28 +98,30 @@ export function MarkdownCanvasView(p:MarkdownCanvasViewProps){
   const styles=computed(()=>buildMarkdownStyles(!!p.compact));
 
   return <View testID="canvas-markdown-view" class="flex-1" style={{minWidth:0,minHeight:0}}>
-    <View class="flex-row items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32}}>
+    <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32,minWidth:0}}>
       <If when={searchOpen()} else={
-        <Text class={captionClass}>Markdown 文档</Text>
+        <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>Markdown 文档</Text>
       }>
         <View class="flex-1 flex-row items-center gap-1" style={{minWidth:0}}>
-          <Glyph name="search" size={13} tone="muted"/>
-          <AppInput variant="plain" submitBehavior="submit" value={query()} placeholder="在文档中查找..."
+          <View class="shrink-0">
+            <Glyph name="search" size={13} tone="muted" animate={false}/>
+          </View>
+          <AppInput autoFocus variant="plain" submitBehavior="submit" value={query()} placeholder="在文档中查找..."
             accessibilityLabel="在画布文档中查找"
             class={`flex-1 ${typeClass.caption} text-foreground`}
-            style={{minWidth:80,minHeight:24}}
+            style={{minWidth:64,minHeight:platform.desktop?24:36}}
             onChange={e=>query.set(e.value)}
             onSubmit={()=>stepMatch(1)}/>
           <If when={!!trimmedQuery()}>
             <Text class={`shrink-0 ${captionClass}`} style={tabular}>
               {matches().length?`${currentIndex()+1}/${matches().length}`:'0/0'}
             </Text>
-            <IconButton size="sm" compact icon="chevronUp" label="上一处匹配" disabled={!matches().length} onPress={()=>stepMatch(-1)}/>
-            <IconButton size="sm" compact icon="chevronDown" label="下一处匹配" disabled={!matches().length} onPress={()=>stepMatch(1)}/>
+            <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="chevronUp" label="上一处匹配" disabled={!matches().length} onPress={()=>stepMatch(-1)}/>
+            <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="chevronDown" label="下一处匹配" disabled={!matches().length} onPress={()=>stepMatch(1)}/>
           </If>
         </View>
       </If>
-      <Action size="sm" compact variant="ghost"
+      <Action size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} variant="ghost"
         leadingIcon={searchOpen()?'close':'search'}
         label={searchOpen()?'关闭查找':'查找'}
         onPress={()=>{

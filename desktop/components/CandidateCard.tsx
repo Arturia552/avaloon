@@ -3,7 +3,7 @@ import {Button} from 'nsh/base';
 import {activityTitle,isAgentOperation} from '../../shared/tasks';
 import {
   Action,AppProgress,Collapsible,EvidenceScanBeam,Glyph,IconButton,InlineAction,StatusDot,
-  captionClass,chatType,codeFont,color,focusRingClass,formatDuration,layoutSpace,mobileMinimalCardSurface,softShadow,
+  captionClass,chatType,codeFont,color,focusRingClass,formatDuration,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,softShadow,
   space,spring,tabular,typeClass,withAlpha,type SemanticTone
 } from '../../shared/ui';
 import {
@@ -37,9 +37,9 @@ function skipSettingLabel(mod?:boolean,full?:boolean){
 }
 
 export function SkipVerificationBadge(p:{module?:boolean;full?:boolean;label?:string}={}){
-  return <View class="flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-warning/12" style={{flexShrink:0}}>
-    <StatusDot tone="warning"/>
-    <Text class={`${typeClass.micro} font-semibold text-warning`}>{p.label??skipSettingLabel(p.module,p.full)}</Text>
+  return <View class="flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-warning/12" style={{maxWidth:'100%',minWidth:0,flexShrink:1}}>
+    <View class="shrink-0"><StatusDot tone="warning"/></View>
+    <Text class={`${typeClass.micro} font-semibold text-warning`} style={{minWidth:0,flexShrink:1}}>{p.label??skipSettingLabel(p.module,p.full)}</Text>
   </View>;
 }
 
@@ -318,7 +318,13 @@ export function CandidateCard(p:CandidateCardProps){
     return '候选已就绪';
   });
 
-  const touch=()=>p.compact || r.mobile;
+  const touch=()=>r.mobile;
+  const conflictFileHitSlop=()=>{
+    const target=mobileTouchSize();
+    if(!target)return undefined;
+    const y=Math.max(8,Math.ceil((target-28)/2));
+    return {top:y,bottom:y,left:4,right:4};
+  };
   const diffHint=()=>p.compact?undefined:'宽屏查看改动';
   const canStopBuild=()=>execution()==='building';
   const hasCandidate=()=>!!req()?.candidate;
@@ -329,7 +335,7 @@ export function CandidateCard(p:CandidateCardProps){
   const warningInsetStyle=():ViewStyle=>{
     const dark=colorScheme()==='dark';
     return {
-      borderRadius:r.mobile?14:10,
+      borderRadius:r.mobile?14:8,
       backgroundColor:withAlpha(color.tintWarning,dark?(r.mobile?0.58:0.52):(r.mobile?0.78:0.74)),
       borderWidth:1,
       borderColor:withAlpha(color.tintWarningBorder,dark?0.30:0.22)
@@ -387,36 +393,37 @@ export function CandidateCard(p:CandidateCardProps){
           <CandidateVisualEvidence repo={r} compact={p.compact} onPreview={p.onPreview}/>
 
           <If when={expanded()?null:collapsedNotice()}>{notice=>
-            <View testID="candidate-conversation-summary" class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-              <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-                <View style={{flexShrink:0}}>
+            <View testID="candidate-conversation-summary" class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+              <View class="flex-row items-start gap-2 flex-1" style={{minWidth:140}}>
+                <View style={{flexShrink:0,marginTop:notice().tone==='success'?1:space.xs}}>
                   <If when={notice().tone==='success'} else={<StatusDot tone={notice().tone} pulse={notice().pulse}/>}>
                     <Glyph name="check" size={13} tone="success"/>
                   </If>
                 </View>
                 <Text class={`flex-1 ${typeClass.caption} `+(notice().tone==='danger'?'text-destructive font-medium':notice().tone==='success'?'text-success font-medium':'text-muted-foreground')}
-                  style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  style={{minWidth:0,...tabular,...(notice().tone==='danger' || notice().tone==='warning'?{}:{numberOfLines:2,textOverflow:'ellipsis'})}}>
                   {notice().text}
                 </Text>
               </View>
               <If when={notice().stopReview} else={
                 <If when={notice().commitWorkspace} else={
-                  <If when={notice().expandLabel}>{label=>
-                    <View style={{flexShrink:0}}>
-                      <Action variant={notice().expandVariant??(notice().tone==='muted'?'chip':'tonal')} size="sm" compact centered touch={touch()}
+                  <If when={notice().expandLabel}>{label=>{
+                    const rawVariant=()=>notice().expandVariant??(notice().tone==='muted'?'chip':'tonal');
+                    return <View style={{flexShrink:0}}>
+                      <Action variant={r.mobile && rawVariant()==='chip'?'secondary':rawVariant()} size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={touch()}
                         label={label()} onPress={()=>setDetailsExpanded(true)}/>
-                    </View>
-                  }</If>
+                    </View>;
+                  }}</If>
                 }>
                   <View testID="candidate-collapsed-commit-workspace" style={{flexShrink:0}}>
-                    <Action variant="tonal" size="sm" compact centered touch={touch()}
+                    <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={touch()}
                       label="提交改动" disabled={r.busy()} busy={commitBusy()} busyLabel="提交中"
                       onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:true})}/>
                   </View>
                 </If>
               }>
                 <View style={{flexShrink:0}}>
-                  <CoordinatorAction repo={r} action="stop-review" variant="danger-chip" size="sm" compact centered touch={touch()}
+                  <CoordinatorAction repo={r} action="stop-review" variant={r.mobile?'danger':'danger-chip'} size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={touch()}
                     label="停止"/>
                 </View>
               </If>
@@ -425,7 +432,7 @@ export function CandidateCard(p:CandidateCardProps){
 
           <If when={expanded()}>
             <If when={settledReqError()}>
-              {err=><Text class={captionClass} style={{numberOfLines:3,textOverflow:'ellipsis',userSelect:'text'}}>{err()}</Text>}
+              {err=><Text accessibilityLiveRegion="polite" class={captionClass} style={{userSelect:'text'}}>{err()}</Text>}
             </If>
 
             <If when={!!visibleReview()}>
@@ -433,7 +440,7 @@ export function CandidateCard(p:CandidateCardProps){
             </If>
 
             <If when={autoResolved()}>{info=><View testID="candidate-auto-resolved-conflicts"
-              class={`${r.mobile?'':'rounded-[10px] '}${layoutSpace.rowPad} gap-2`}
+              class={`${r.mobile?'':'rounded-lg '}${layoutSpace.rowPad} gap-2`}
               style={{minWidth:0,...warningInsetStyle()}}>
               <View class="flex-row items-start gap-2" style={{minWidth:0}}>
                 <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone="warning"/></View>
@@ -443,10 +450,11 @@ export function CandidateCard(p:CandidateCardProps){
               </View>
               <View class="flex-row flex-wrap gap-2" style={{minWidth:0,paddingLeft:p.compact?0:space.lg}}>
                 <Each of={info().paths} key={f=>f}>{path=><Button accessibilityLabel={'查看已解决冲突文件 '+path()}
-                  hitSlop={touch()?{top:8,bottom:8,left:4,right:4}:undefined}
+                  hitSlop={conflictFileHitSlop()}
                   onPress={()=>p.openDiff(path())}
                   class={`flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-card border border-border/70 hover:bg-muted active:bg-muted ${focusRingClass}`}
-                  style={{minHeight:touch()?28:26,maxWidth:'100%',minWidth:0}}>
+                  activeStyle={pressScale()}
+                  style={{minHeight:touch()?28:26,maxWidth:'100%',minWidth:0,...pressTransition()}}>
                   <View style={{flexShrink:0}}><Glyph name="fileDiff" size={12} tone="warning"/></View>
                   <Text class={`${typeClass.caption} text-foreground`}
                     style={{...codeFont,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -457,7 +465,7 @@ export function CandidateCard(p:CandidateCardProps){
             </View>}</If>
 
             <If when={!!guidance().reason}>
-              <View class={`${r.mobile?'':'rounded-[10px] '}${layoutSpace.rowPad} flex-row flex-wrap items-center justify-between gap-2`}
+              <View class={`${r.mobile?'':'rounded-lg '}${layoutSpace.rowPad} flex-row flex-wrap items-center justify-between gap-2`}
                 style={{minWidth:0,...warningInsetStyle()}}>
                 <View class="flex-row items-start gap-2 flex-1" style={{minWidth:180}}>
                   <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone="warning"/></View>
@@ -469,14 +477,14 @@ export function CandidateCard(p:CandidateCardProps){
                   <View class="flex-row flex-wrap items-center gap-2" style={{flexShrink:0}}>
                     <If when={canCommitWorkspace()}>
                       <View testID="candidate-commit-workspace">
-                        <Action variant="primary" size="sm" compact centered touch={touch()}
+                        <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={touch()}
                           leadingIcon="check" label="提交本地改动"
                           disabled={r.busy()} busy={commitBusy()} busyLabel="正在提交改动"
                           onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:true})}/>
                       </View>
                     </If>
                     <If when={canRefreshWorkspace()}>
-                      <Action variant="secondary" size="sm" compact centered touch={touch()}
+                      <Action variant="secondary" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={touch()}
                         leadingIcon="refresh" label="刷新工作区"
                         disabled={r.busy()} busy={refreshBusy()} busyLabel="正在刷新工作区"
                         onPress={()=>void r.refreshWorkspace()}/>
@@ -492,7 +500,7 @@ export function CandidateCard(p:CandidateCardProps){
           }>
             <View class={cardActionRow} style={{minWidth:0,width:p.compact?'100%':undefined}}>
               <CoordinatorAction repo={r} action="resolve" variant="primary"
-                size={p.compact?'lg':'md'} centered={p.compact} touch={touch()} fullWidth={p.compact}
+                size={r.mobile?'lg':'md'} centered={p.compact} touch={touch()} fullWidth={p.compact}
                 label="重试解决冲突"/>
             </View>
           </If>
@@ -501,7 +509,7 @@ export function CandidateCard(p:CandidateCardProps){
             <If when={isCleanReadyRefresh() || hasHandoffActions()}>
               <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
                 <If when={isCleanReadyRefresh()}>
-                  <Action variant="ghost" size="sm" centered touch={touch()}
+                  <Action variant="ghost" size={r.mobile?'md':'sm'} centered touch={touch()}
                     leadingIcon="refresh" label="刷新工作区"
                     disabled={r.busy()} busy={refreshBusy()} busyLabel="正在刷新工作区"
                     onPress={()=>void r.refreshWorkspace()}/>
@@ -517,8 +525,8 @@ export function CandidateCard(p:CandidateCardProps){
               </View>
             </If>
 
-            <If when={activeDeliveryErr()}>{err=><View testID="repo-delivery-error"
-              class={`${r.mobile?layoutSpace.rowPad:`rounded-[10px] ${layoutSpace.rowPad} bg-destructive/10`} gap-2`}
+            <If when={activeDeliveryErr()}>{err=><View testID="repo-delivery-error" accessibilityLiveRegion="polite"
+              class={`${r.mobile?layoutSpace.rowPad:`rounded-lg ${layoutSpace.rowPad} bg-destructive/10`} gap-2`}
               style={{minWidth:0,...dangerInsetStyle()}}>
               <View class="flex-row items-start justify-between gap-2">
                 <View class="flex-row items-start gap-2 flex-1" style={{minWidth:0}}>
@@ -526,16 +534,17 @@ export function CandidateCard(p:CandidateCardProps){
                   <Text class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{err().title}</Text>
                 </View>
                 <View style={{flexShrink:0}}>
-                  <IconButton size="sm" compact touch={touch()} icon="close" label="关闭提示" onPress={r.clearDeliveryError}/>
+                  <IconButton size="sm" compact={!r.mobile} touch={touch()} icon="close" label="关闭提示" onPress={r.clearDeliveryError}/>
                 </View>
               </View>
               <If when={err().conflicts.length>0}>
                 <View class="flex-row flex-wrap gap-2" style={{minWidth:0,paddingLeft:p.compact?0:space.lg}}>
                   <Each of={err().conflicts} key={f=>f}>{path=><Button accessibilityLabel={'查看冲突文件 '+path()}
-                    hitSlop={touch()?{top:8,bottom:8,left:4,right:4}:undefined}
+                    hitSlop={conflictFileHitSlop()}
                     onPress={()=>p.openDiff(path())}
                     class={`flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-card border border-border/70 hover:bg-muted active:bg-muted ${focusRingClass}`}
-                    style={{minHeight:touch()?28:26,maxWidth:'100%',minWidth:0}}>
+                    activeStyle={pressScale()}
+                    style={{minHeight:touch()?28:26,maxWidth:'100%',minWidth:0,...pressTransition()}}>
                     <View style={{flexShrink:0}}><Glyph name="file" size={12} tone="danger"/></View>
                     <Text class={`${typeClass.caption} text-foreground`}
                       style={{...codeFont,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{path()}</Text>
@@ -605,7 +614,7 @@ export function CandidateCard(p:CandidateCardProps){
           </If>
 
           <If when={!!processingHint()}>
-            <Text class={captionClass} style={{opacity:0.88,minWidth:0,numberOfLines:expanded()?2:1,textOverflow:'ellipsis'}}>
+            <Text class={captionClass} style={{...tabular,minWidth:0,numberOfLines:expanded()?2:1,textOverflow:'ellipsis'}}>
               {processingHint()}
             </Text>
           </If>
@@ -636,7 +645,7 @@ export function CandidateCard(p:CandidateCardProps){
             }>
               <View class="flex-row items-center gap-2 pt-1" style={{minWidth:0,width:'100%'}}>
                 <View class="flex-1" style={{minWidth:0}}>
-                  <CoordinatorAction repo={r} action="stop" variant="danger" size="md" centered touch fullWidth
+                  <CoordinatorAction repo={r} action="stop" variant="danger" size="md" centered touch={r.mobile} fullWidth
                     leadingIcon="stop" label="停止整合"/>
                 </View>
               </View>

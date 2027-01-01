@@ -14,7 +14,7 @@ import {DesktopDialogContext} from './Dialog';
 import {Glyph,type SymbolName} from './Icon';
 import {iconDefs} from './icons.generated';
 import {
-  captionClass,codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,headingClass,layoutSpace,menuSurface,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,radius,softShadow,space,spring,statusToneColor,tabular,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
+  captionClass,codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,headingClass,layoutSpace,menuSurface,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,radius,softShadow,space,spring,statusToneColor,tabular,textScale,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
 } from './tokens';
 
 export {
@@ -125,7 +125,7 @@ export function AppInput(p:AppInputProps){
   const inDialog=DesktopDialogContext();
   const field=inDialog
     ? dialogFieldClass
-    : 'bg-card border border-input focus:border-ring rounded-lg '+typeClass.body;
+    : 'bg-card border border-input focus:border-ring rounded-lg disabled:opacity-50 '+typeClass.body;
   const baseStyle=()=>!isPlain() && inDialog
     ? {placeholderColor:color.muted,fontSize:typeScale.label.fontSize,lineHeight:typeScale.label.lineHeight}
     : {placeholderColor:color.muted};
@@ -155,7 +155,7 @@ export type AppTabsProps=Omit<TabsProps,'indicatorClass'> & {
 
 /** Styled tab bar supporting underline, segmented, and mobile glass modes. */
 export function AppTabs(p:AppTabsProps){
-  const [local,rest]=split(p,['variant','compact','align','equal','glass','class','style','indicatorStyle','children']);
+  const [local,rest]=split(p,['variant','compact','align','equal','glass','orientation','class','style','indicatorStyle','children']);
   const variant=()=>local.variant??'underline';
   const segmented=()=>variant()==='segmented';
   const compact=()=>!!local.compact;
@@ -181,6 +181,7 @@ export function AppTabs(p:AppTabsProps){
   const tabsState:TabsState={variant,compact,equal,glass};
   return <TabsCtx.Provider value={tabsState}>
     <Tabs {...rest}
+      orientation={local.orientation??'horizontal'}
       class={'flex-row items-center '+(segmented()
         ? alignClass()+layoutSpace.tightGap+' p-[3px] '+(glass()?'rounded-full overflow-hidden ':'rounded-[11px] bg-control-track/75 ')
         : layoutSpace.tightGap+' ')+(local.class??'')}
@@ -206,6 +207,9 @@ export type AppTabProps=TabProps & {
   icon?:SymbolName;
   iconSize?:number;
   iconOnly?:boolean;
+  leading?:JSX.Element;
+  trailing?:JSX.Element;
+  tabular?:boolean;
   variant?:AppTabsVariant;
   compact?:boolean;
   equal?:boolean;
@@ -217,7 +221,7 @@ export type AppTabProps=TabProps & {
 
 /** Individual tab item inheriting layout and style variant from AppTabs. */
 export function AppTab(p:AppTabProps){
-  const [local,rest]=split(p,['label','icon','iconSize','iconOnly','selected','variant','compact','equal','glass','dot','dotPulse','dotActivity','class','style','hitSlop','accessibilityLabel']);
+  const [local,rest]=split(p,['label','icon','iconSize','iconOnly','leading','trailing','tabular','selected','variant','compact','equal','glass','dot','dotPulse','dotActivity','class','style','hitSlop','accessibilityLabel']);
   const tabs=TabsCtx();
   const segmented=()=>(local.variant??tabs.variant())==='segmented';
   const compact=()=>local.compact??tabs.compact();
@@ -272,21 +276,24 @@ export function AppTab(p:AppTabProps){
     style={local.style?[baseStyle(),pressTransition(iconOnly()),local.style]:[baseStyle(),pressTransition(iconOnly())]}>
     <If when={iconOnly()} else={
       <>
+        <If when={local.leading}>{node=><View class="shrink-0">{node()}</View>}</If>
         <If when={local.icon}>{icon=><View class="shrink-0">
           <Glyph name={icon()} size={resolvedIconSize()} selected={!!local.selected} tone={local.selected?'default':'muted'} animate={false}/>
         </View>}</If>
         <Text
           style={{
             ...labelType(),
+            ...(local.tabular?tabular:{}),
             fontWeight:labelWeight(),
-            ...(segmented()
+            ...(segmented() || equal()
               ? {minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis' as const}
-              : equal()?{numberOfLines:1}:{})
+              : {})
           }}
           classList={{
             'text-foreground':!!local.selected,
             'text-muted-foreground group-hover:text-foreground':!local.selected
           }}>{local.label}</Text>
+        <If when={local.trailing}>{node=><View class="shrink-0">{node()}</View>}</If>
         <If when={local.dot}>{dot=><View class="shrink-0"><StatusDot tone={dot()} pulse={local.dotPulse} activity={local.dotActivity}/></View>}</If>
       </>
     }>
@@ -339,6 +346,7 @@ export function AppCheckbox(p:AppCheckboxProps){
 /** Props for RadioOption. */
 export interface RadioOptionProps{
   checked:boolean;
+  disabled?:boolean;
   label:string;
   onSelect:()=>void;
 }
@@ -346,17 +354,18 @@ export interface RadioOptionProps{
 /** Styled selectable radio pill option with focus ring and mobile haptics. */
 export function RadioOption(p:RadioOptionProps){
   const dialog=DesktopDialogContext();
-  return <Radio checked={p.checked} accessibilityLabel={p.label} onChange={e=>{if(e.checked){hapticSelection();p.onSelect();}}}
-    activeStyle={pressScale()}
+  return <Radio checked={p.checked} disabled={p.disabled} accessibilityLabel={p.label}
+    onChange={e=>{if(!p.disabled && e.checked){hapticSelection();p.onSelect();}}}
+    activeStyle={p.disabled?undefined:pressScale()}
     class={'group flex-row items-center '+layoutSpace.inlineGap+' px-3 py-1 '
-      +(dialog?dialogFieldClass+' checked:border-primary ':'rounded-(--radius) bg-muted/80 ')+'hover:bg-muted checked:bg-accent '+focusRingClass}
+      +(dialog?dialogFieldClass+' checked:border-primary ':'rounded-(--radius) bg-muted/80 disabled:opacity-50 ')+'hover:bg-muted checked:bg-accent '+focusRingClass}
     style={{minHeight:dialog?dialogStyles.control.minHeight:mobileTouchSize()??32,...pressTransition()}}>
-    <View class="w-3.5 h-3.5 rounded-full items-center justify-center"
+    <View accessible={false} class="w-3.5 h-3.5 shrink-0 rounded-full items-center justify-center"
       classList={{'border-primary':p.checked,'border-muted-foreground':!p.checked}}
       style={{borderWidth:1.5}}>
       <If when={p.checked}><View class="w-[7px] h-[7px] rounded-full bg-primary"/></If>
     </View>
-    <Text class="text-foreground" style={{...typeScale.label,fontWeight:p.checked?600:500}}>{p.label}</Text>
+    <Text class="text-foreground" style={{...typeScale.label,minWidth:0,flexShrink:1,fontWeight:p.checked?600:500}}>{p.label}</Text>
   </Radio>;
 }
 
@@ -380,8 +389,12 @@ export function AppSwitch(p:AppSwitchProps){
   const hasLabel=()=>p.children!=null || !!p.label;
   const switchHitSlop=()=>{
     if(!touch)return {top:2,bottom:2,left:0,right:0};
-    const x=hasLabel()?0:(compactTouch()?4:2);
-    return {top:6,bottom:6,left:x,right:x};
+    const target=mobileTouchSize()??44;
+    const trackH=compactTouch()?20:24;
+    const trackW=compactTouch()?36:44;
+    const y=Math.max(6,Math.ceil((target-trackH)/2));
+    const x=hasLabel()?0:Math.max(2,Math.ceil((target-trackW)/2));
+    return {top:y,bottom:y,left:x,right:x};
   };
   const thumbMotion=()=>reduceMotion()?'':' transition-transform';
   return <Switch disabled={p.disabled} checked={p.checked} accessibilityLabel={p.accessibilityLabel??p.label}
@@ -492,7 +505,7 @@ function StatusLight(p:{tone:SemanticTone;waiting:boolean;intensity:AuroraIntens
   const spread=strength('ripple').add(-1);
   const scale=strength('scale').add(-1.1);
   const haloColor=()=>dotToneColor(p.tone);
-  return <View accessible={false} class="relative w-[7px] h-[7px]" style={{pointerEvents:'none'}}>
+  return <View accessible={false} class="relative w-[7px] h-[7px] shrink-0" style={{pointerEvents:'none'}}>
     <View class="absolute inset-0 rounded-full" style={{
       ...(p.waiting
         ? {backgroundColor:'transparent',borderWidth:0.8,borderColor:withAlpha(haloColor(),0.72),opacity:ripple.mul(glow.mul(0.6).add(0.14)),
@@ -507,7 +520,7 @@ function StatusLight(p:{tone:SemanticTone;waiting:boolean;intensity:AuroraIntens
 
 export function StatusDot(p:StatusDotProps){
   const activity=()=>p.activity??(p.pulse?'running':'static');
-  return <If when={activity()!=='static' && !reduceMotion()} else={<View class={'w-[7px] h-[7px] rounded-full '+toneBgClass(p.tone)}/>}>
+  return <If when={activity()!=='static' && !reduceMotion()} else={<View accessible={false} class={'w-[7px] h-[7px] shrink-0 rounded-full '+toneBgClass(p.tone)}/>}>
     <StatusLight tone={p.tone} waiting={activity()==='waiting'} intensity={p.intensity??'subtle'}/>
   </If>;
 }
@@ -521,10 +534,10 @@ export type AppSelectProps=Omit<SelectProps,'popupStyle'|'popupStartingStyle'|'p
 
 /** Styled dropdown select control with themed popup surface and spring motion. */
 export function AppSelect(p:AppSelectProps){
-  const [local,rest]=split(p,['minWidth','maxWidth','compact','class','style','placement','trigger']);
+  const [local,rest]=split(p,['minWidth','maxWidth','compact','class','style','placement','trigger','backdropClass','itemStyle','searchStyle']);
   const touch=mobileTouchSize();
   const dialog=DesktopDialogContext();
-  const field=dialog?dialogFieldClass:'rounded-lg border border-input bg-card';
+  const field=dialog?dialogFieldClass:'rounded-lg border border-input bg-card disabled:opacity-50';
   const searchField=dialog?dialogFieldClass:'bg-card border border-input focus:border-ring rounded-md';
   const minHeight=()=>local.compact?(touch?34:28):dialog?dialogStyles.control.minHeight:touch??32;
   const baseStyle=():ViewStyle=>({minHeight:minHeight(),...pressTransition()});
@@ -570,14 +583,26 @@ export function AppSelect(p:AppSelectProps){
     const minWidth=Math.min(desiredMin,maxWidth);
     return {...menuSurface(minWidth),maxWidth};
   };
+  const edgeForPlacement=():'top'|'bottom'|'left'|'right'=>{
+    const pl=local.placement??'bottom';
+    if(pl==='top')return 'bottom';
+    if(pl==='left')return 'right';
+    if(pl==='right')return 'left';
+    return 'top';
+  };
+  const edgeStyle=()=>popupEdgeStyle(edgeForPlacement());
+  const baseSearchStyle=()=>({placeholderColor:color.muted,...(touch?{minHeight:touch}:{})});
   return <Select {...rest} placement={local.placement??'bottom'}
+    backdropClass={local.backdropClass??'bg-scrim'}
     class={`flex-row items-center ${local.compact?layoutSpace.tightGap:layoutSpace.inlineGap} `+(local.compact?'px-2 py-1 ':'px-3 py-1 ')+field+' hover:bg-muted active:bg-accent '+focusRingClass+(hostExtraClass()?' '+hostExtraClass():'')}
     style={local.style?[baseStyle(),local.style]:baseStyle()}
     popupStyle={popupStyle()}
-    popupStartingStyle={popupEdgeStyle('top')}
-    popupEndingStyle={popupEdgeStyle('top')}
-    searchClass={`${searchField} px-2 py-1 ${typeClass.label} text-foreground mb-1`}
+    popupStartingStyle={edgeStyle()}
+    popupEndingStyle={edgeStyle()}
+    searchClass={`${searchField} px-2 py-1 ${typeClass.label} text-foreground placeholder:text-muted-foreground mb-1`}
+    searchStyle={local.searchStyle?[baseSearchStyle(),local.searchStyle]:baseSearchStyle()}
     itemClass={`flex-row items-center justify-between ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-md ${typeClass.label} text-foreground hover:bg-muted focus:bg-muted selected:bg-accent selected:font-semibold`}
+    itemStyle={local.itemStyle?(touch?[{minHeight:touch},local.itemStyle]:local.itemStyle):(touch?{minHeight:touch}:undefined)}
     trigger={renderTrigger()}/>;
 }
 
@@ -586,7 +611,7 @@ export type AppNumberInputProps=Omit<NumberInputProps,'inputClass'|'decrementBut
 
 /** Styled numeric stepper input with decrement and increment buttons. */
 export function AppNumberInput(p:AppNumberInputProps){
-  const [local,rest]=split(p,['class','style']);
+  const [local,rest]=split(p,['class','style','inputStyle']);
   const dialog=DesktopDialogContext();
   const touch=mobileTouchSize();
   const field=dialog
@@ -595,10 +620,12 @@ export function AppNumberInput(p:AppNumberInputProps){
   const stepBtnWidth=touch?(touch>=48?'w-12':'w-11'):'w-8';
   const stepBtnClass=stepBtnWidth+' self-stretch items-center justify-center text-foreground hover:bg-muted active:bg-accent disabled:text-muted-foreground disabled:opacity-40';
   const baseStyle=():ViewStyle=>({minHeight:dialog?dialogStyles.control.minHeight:touch??36});
+  const baseInputStyle=()=>({...tabular,placeholderColor:color.muted});
   return <NumberInput {...rest}
     class={'flex-row items-center '+field+' overflow-hidden '+(local.class??'')}
     style={local.style?[baseStyle(),local.style]:baseStyle()}
-    inputClass={`flex-1 bg-transparent ${layoutSpace.rowPad} ${dialog?typeClass.label:typeClass.body} text-foreground`}
+    inputClass={`flex-1 min-w-0 bg-transparent ${layoutSpace.rowPad} ${dialog?typeClass.label:typeClass.body} text-foreground placeholder:text-muted-foreground tabular-nums`}
+    inputStyle={local.inputStyle?[baseInputStyle(),local.inputStyle]:baseInputStyle()}
     decrementButtonClass={stepBtnClass}
     incrementButtonClass={stepBtnClass}
     decrementButton={rest.decrementButton??<Glyph name="minus" size={14} tone="default"/>}
@@ -613,7 +640,7 @@ export function AppCodeEditor(p:EditorProps){
     fontSize={local.fontSize??mono.fontSize}
     lineNumbers={local.lineNumbers??true}
     softWrap={local.softWrap??true}
-    class={'bg-card border border-input rounded-lg overflow-hidden '+(local.class??'')}/>;
+    class={'bg-card border border-input focus-within:border-ring rounded-lg overflow-hidden '+(local.class??'')}/>;
 }
 
 /** Props for Spinner. */
@@ -632,7 +659,7 @@ export function Spinner(p:SpinnerProps){
   const size=()=>p.size??14;
   const phase=createAuroraPhase(()=>auroraMotion.spin);
   const angle=phase.mul(2*Math.PI);
-  return <Canvas accessible={false} style={{width:size(),height:size(),pointerEvents:'none'}} draw={cx=>{
+  return <Canvas accessible={false} style={{width:size(),height:size(),pointerEvents:'none',flexShrink:0}} draw={cx=>{
     const ink=p.ink??toneColor(p.tone??'muted');
     const strong=p.intensity==='strong';
     const unit=size()/24;
@@ -804,10 +831,16 @@ export function RemoteStatusPill(p:RemoteStatusPillProps){
     ()=>p.remote?.(),
     ()=>{if(!reduceMotion())void enter.play({...motions.fadeInDown,spring:spring.snappy});}
   );
+  const touch=mobileTouchSize();
+  const pillHitSlop=()=>{
+    if(!touch)return {top:6,bottom:6,left:2,right:2};
+    const y=Math.max(6,Math.ceil((touch-28)/2));
+    return {top:y,bottom:y,left:2,right:2};
+  };
   const label=()=>(info()?.name?info()!.name+' · ':'')+(info()?.status??'');
   const pill=()=><View accessibilityLiveRegion="polite" accessibilityLabel={p.onPress?undefined:label()}
     class={`flex-row items-center ${layoutSpace.tightGap} px-3 rounded-full bg-secondary/90`}
-    style={{minHeight:28,maxWidth:132}}>
+    style={{minHeight:28,maxWidth:Math.round(132*textScale())}}>
     <If when={connecting()} else={<StatusDot tone={info()?.tone??'muted'}/>}>
       <Spinner size={13} ink={statusToneColor(info()?.tone??'primary')}/>
     </If>
@@ -820,7 +853,7 @@ export function RemoteStatusPill(p:RemoteStatusPillProps){
   return <If when={visible()}>
     <View class="shrink-0" style={enter.style}>
       <If when={!!p.onPress} else={pill()}>
-        <Button accessibilityLabel={label()} accessibilityHint="打开远程访问设置" hitSlop={{top:6,bottom:6,left:2,right:2}}
+        <Button accessibilityLabel={label()} accessibilityHint="打开远程访问设置" hitSlop={pillHitSlop()}
           onPress={p.onPress}
           class={'rounded-full hover:opacity-85 active:opacity-75 '+focusRingClass}
           activeStyle={pressScale()}
@@ -836,7 +869,7 @@ export function RemoteStatusPill(p:RemoteStatusPillProps){
 export function createDelayedReveal(active:()=>boolean,delayMs=150):()=>boolean{
   const delay=Number.isFinite(delayMs)?Math.max(0,delayMs):150;
   const isActive=computed(()=>!!active());
-  const revealed=linkedSignal(()=>delay===0 && isActive());
+  const revealed=linkedSignal(()=>isActive() && delay===0);
   let timer:ReturnType<typeof setTimeout>|undefined;
   let disposed=false;
   function clearTimer(){
@@ -848,17 +881,12 @@ export function createDelayedReveal(active:()=>boolean,delayMs=150):()=>boolean{
   cleanup(()=>{
     disposed=true;
     clearTimer();
-    if(untracked(revealed))revealed.set(false);
   });
   if(delay>0){
     effect(()=>{
       const on=isActive();
       clearTimer();
-      if(!on){
-        if(untracked(revealed))revealed.set(false);
-        return;
-      }
-      if(untracked(revealed))return;
+      if(!on)return;
       timer=setTimeout(()=>{
         timer=undefined;
         if(!disposed && untracked(isActive)){
@@ -926,6 +954,7 @@ export type EmptyStateActionVariant='primary'|'secondary'|'tonal'|'ghost';
 /** Props for EmptyState. */
 export interface EmptyStateProps{
   title:string;
+  headingLevel?:number;
   description?:string;
   icon?:SymbolName;
   actionLabel?:string;
@@ -958,7 +987,7 @@ export function EmptyState(p:EmptyStateProps){
     </View>}</If>
     <View class={layoutSpace.tightGap+(centered()?' items-center':' items-start')}
       style={{maxWidth:'100%',minWidth:0}}>
-      <Text class={headingClass+(centered()?' text-center':'')}
+      <Text role="header" accessibilityLevel={p.headingLevel??3} class={headingClass+(centered()?' text-center':'')}
         style={{minWidth:0,maxWidth:centered()?360:'100%'}}>
         {p.title}
       </Text>
@@ -972,7 +1001,7 @@ export function EmptyState(p:EmptyStateProps){
         <Action
           label={p.actionLabel??''}
           variant={p.actionVariant??'secondary'}
-          size={p.compact?'sm':'md'}
+          size={p.compact && platform.desktop?'sm':'md'}
           touch={!platform.desktop}
           centered={centered()}
           busy={p.actionBusy}

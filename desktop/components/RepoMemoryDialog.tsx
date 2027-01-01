@@ -73,6 +73,14 @@ const cardStyle=(compact:boolean,extra?:ViewStyle):ViewStyle|undefined=>compact
   ? (extra?{...mobileMinimalCardSurface(),...extra}:mobileMinimalCardSurface())
   : extra;
 
+const nestedItemClass=(compact:boolean,extra='')=>compact
+  ? `${layoutSpace.rowPad}${extra?' '+extra:''}`
+  : `${layoutSpace.rowPad} rounded-lg bg-sidebar/55 border border-border/70${extra?' '+extra:''}`;
+
+const nestedItemStyle=(compact:boolean):ViewStyle|undefined=>compact
+  ? mobileMinimalCardSurface({tone:'muted',radius:14})
+  : undefined;
+
 const EMPTY_MEMORIES:RepoMemory[]=[];
 
 function RepoMemoryLoadingSkeleton(p:{compact:()=>boolean}){
@@ -81,19 +89,19 @@ function RepoMemoryLoadingSkeleton(p:{compact:()=>boolean}){
     <Each of={[0,1,2]} key="index">{item=><View class={cardClass(p.compact(),'gap-2')} style={cardStyle(p.compact())}>
       <View class="flex-row items-center justify-between gap-2">
         <View class="flex-row items-center gap-1">
-          <SkeletonBlock width={44} height={18} radius={4}/>
-          <If when={item()===0}><SkeletonBlock width={36} height={18} radius={4}/></If>
+          <SkeletonBlock width={44} height={18}/>
+          <If when={item()===0}><SkeletonBlock width={36} height={18}/></If>
         </View>
-        <SkeletonBlock width={48} height={14} radius={4}/>
+        <SkeletonBlock width={48} height={14}/>
       </View>
       <SkeletonBlock width={item()===1?'56%':'68%'} height={18}/>
-      <View class="gap-1.5">
+      <View class="gap-1">
         <SkeletonBlock width="100%" height={14}/>
         <SkeletonBlock width={item()===2?'74%':'86%'} height={14}/>
       </View>
       <View class="flex-row items-center gap-2 pt-1">
-        <SkeletonBlock width={68} height={14} radius={4}/>
-        <SkeletonBlock width={116} height={18} radius={4}/>
+        <SkeletonBlock width={68} height={14}/>
+        <SkeletonBlock width={116} height={18}/>
       </View>
     </View>}</Each>
   </View>;
@@ -111,6 +119,7 @@ function RepoMemoryDialogContent(p:{
   saving:Signal<boolean>;
 }){
   const isOpen=()=>Boolean(p.liveRequest());
+  const isTouch=()=>p.repo().mobile || !platform.desktop;
   const displayRoot=()=>p.retainedRequest().root;
   const timeZone=computed(()=>localeSettings().timeZone);
   const initialReq=untracked(p.liveRequest)??untracked(p.retainedRequest);
@@ -471,11 +480,11 @@ function RepoMemoryDialogContent(p:{
           style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
           {titleText()}
         </Text>
-        <Action variant="ghost" size="sm" compact touch={p.compact()} label="返回列表" disabled={busy()} onPress={closeEditor}/>
+        <Action variant="ghost" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} label="返回列表" disabled={busy()} onPress={closeEditor}/>
       </View>
 
       <If when={supersedeTarget()}>
-        {target=><View class={`rounded-lg bg-sidebar/70 border border-border/70 ${layoutSpace.rowPad} gap-1`}>
+        {target=><View class={nestedItemClass(p.compact(),'gap-1')} style={nestedItemStyle(p.compact())}>
           <Text class={`${typeClass.caption} font-medium text-foreground`}>
             {'将替代: '+target().title}
           </Text>
@@ -486,8 +495,9 @@ function RepoMemoryDialogContent(p:{
       </If>
 
       <If when={promotePayload()}>
-        {payload=><View class={`rounded-lg bg-action-soft/55 border border-border/70 ${layoutSpace.rowPad} gap-1`}>
-          <Text class={`${typeClass.caption} font-medium text-foreground`}>
+        {payload=><View class={p.compact()?`${layoutSpace.rowPad} gap-1`:`rounded-lg bg-action-soft/55 border border-border/70 ${layoutSpace.rowPad} gap-1`}
+          style={nestedItemStyle(p.compact())}>
+          <Text class={`${typeClass.caption} font-medium text-foreground`} style={tabular}>
             {(()=>{
               const item=payload();
               const sessionTitle=resolveSessionTitle(item.requirement);
@@ -506,6 +516,7 @@ function RepoMemoryDialogContent(p:{
           <View class="gap-1">
             <Text class="text-foreground" style={dialogStyles.label}>记忆分类</Text>
             <AppSelect compact accessibilityLabel="记忆分类"
+              disabled={busy()}
               items={[...MEMORY_KIND_ITEMS]}
               value={formKind()}
               minWidth={144}
@@ -538,7 +549,7 @@ function RepoMemoryDialogContent(p:{
         </View>
 
         <If when={canTogglePin()}>
-          <View class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}>
+          <View class={nestedItemClass(p.compact())} style={nestedItemStyle(p.compact())}>
             <AppSwitch accessibilityLabel="置顶记忆" checked={formPinned()} disabled={busy()} onChange={e=>formPinned.set(e.checked)}>
               <View class="flex-1 gap-1" style={{minWidth:0}}>
                 <Text class={`${typeClass.label} text-foreground`}>置顶为高优先级记忆</Text>
@@ -556,13 +567,13 @@ function RepoMemoryDialogContent(p:{
       </If>
 
       <View style={dialogStyles.actions}>
-        <Action variant="ghost" size="sm" touch={p.compact()} label="取消" disabled={busy()} onPress={closeEditor}/>
+        <Action variant="ghost" size={isTouch()?'md':'sm'} touch={isTouch()} label="取消" disabled={busy()} onPress={closeEditor}/>
         <If when={showSaveAndAccept()}>
-          <Action variant="secondary" size="sm" touch={p.compact()} label="仅保存修改"
+          <Action variant="secondary" size={isTouch()?'md':'sm'} touch={isTouch()} label="仅保存修改"
             busy={saveOnlyBusy()} busyLabel="保存中" disabled={busy() || !store.canMutate()}
             onPress={()=>void submitEditor(false)}/>
         </If>
-        <Action variant="primary" size="sm" touch={p.compact()}
+        <Action variant="primary" size={isTouch()?'md':'sm'} touch={isTouch()}
           label={showSaveAndAccept()?'保存并采纳':submitLabel()}
           busy={primarySubmitBusy()} busyLabel="保存中"
           disabled={busy() || !store.canMutate()}
@@ -612,21 +623,27 @@ function RepoMemoryDialogContent(p:{
       return `${layoutSpace.cardPadDesktop} gap-2 rounded-[10px] bg-card border border-border`;
     };
 
+    const touchTarget=mobileTouchSize();
+    const chipMinH=touchTarget?32:22;
+    const chipHitSlop=touchTarget
+      ? {top:Math.ceil((touchTarget-chipMinH)/2),bottom:Math.ceil((touchTarget-chipMinH)/2),left:4,right:4}
+      : undefined;
+
     return <View testID={'repo-memory-card-'+mem().id} class={cardCls()} style={{minWidth:0,...(surfaceStyle()??{})}}>
       <View class="flex-row items-start justify-between gap-2" style={{minWidth:0}}>
         <View class="flex-1 flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
-          <View class={`shrink-0 px-2 rounded ${kindStyle().bg}`}>
+          <View class={`shrink-0 px-2 py-0.5 rounded-md ${kindStyle().bg}`}>
             <Text class={`${typeClass.micro} font-medium ${kindStyle().text}`}>
               {repoMemoryKindLabel(mem().kind)}
             </Text>
           </View>
           <If when={mem().pinned}>
-            <View class="shrink-0 px-2 rounded bg-action-soft">
+            <View class="shrink-0 px-2 py-0.5 rounded-md bg-action-soft">
               <Text class={`${typeClass.micro} font-semibold text-action-soft-foreground`}>置顶</Text>
             </View>
           </If>
           <If when={!isActive()}>
-            <View class={`shrink-0 px-2 rounded ${statusStyle().bg}`}>
+            <View class={`shrink-0 px-2 py-0.5 rounded-md ${statusStyle().bg}`}>
               <Text class={`${typeClass.micro} font-medium ${statusStyle().text}`}>
                 {repoMemoryStatusLabel(mem().status)}
               </Text>
@@ -649,19 +666,15 @@ function RepoMemoryDialogContent(p:{
       </View>
 
       <If when={mem().tags.length>0}>
-        <View class={'flex-row flex-wrap items-center '+(mobileTouchSize()?'gap-2':'gap-1')} style={{minWidth:0}}>
-          <Each of={mem().tags} key={(t,idx)=>t+':'+idx}>{tag=>{
-            const touch=mobileTouchSize();
-            const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
-            return <Button accessibilityLabel={'按标签筛选 #'+tag()}
-              hitSlop={hitSlop}
-              onPress={()=>{hapticSelection();store.search.set('#'+tag());}}
-              class={`px-2 rounded-full bg-secondary/80 hover:bg-muted ${focusRingClass}`}
-              activeStyle={pressScale()}
-              style={{minHeight:touch?26:22,...pressTransition()}}>
-              <Text class={`${typeClass.micro} text-muted-foreground`} style={codeFont}>{'#'+tag()}</Text>
-            </Button>;
-          }}</Each>
+        <View class={'flex-row flex-wrap items-center '+(touchTarget?'gap-2':'gap-1')} style={{minWidth:0}}>
+          <Each of={mem().tags} key={(t,idx)=>t+':'+idx}>{tag=><Button accessibilityLabel={'按标签筛选 #'+tag()}
+            hitSlop={chipHitSlop}
+            onPress={()=>{hapticSelection();store.search.set('#'+tag());}}
+            class={`items-center justify-center px-2 rounded-full bg-secondary/80 hover:bg-muted ${focusRingClass}`}
+            activeStyle={pressScale()}
+            style={{minHeight:chipMinH,...pressTransition()}}>
+            <Text class={`${typeClass.micro} text-muted-foreground`} style={codeFont}>{'#'+tag()}</Text>
+          </Button>}</Each>
         </View>
       </If>
 
@@ -672,8 +685,8 @@ function RepoMemoryDialogContent(p:{
 
         <If when={!!sessionId()}>
           <If when={!!p.onOpenSource} else={
-            <View class="px-2 rounded bg-muted/75" style={{maxWidth:'100%'}}>
-              <Text class={`${typeClass.micro} text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
+            <View class="px-2 py-0.5 rounded-md bg-muted/75" style={{maxWidth:'100%'}}>
+              <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {mem().sourcePostId!=null
                   ? `${sessionTitle() || sessionId()} · 公告板 #${mem().sourcePostId}`
                   : `会话: ${sessionTitle() || sessionId()}`}
@@ -683,7 +696,7 @@ function RepoMemoryDialogContent(p:{
             <Button testID={'repo-memory-source-'+mem().id}
               accessibilityLabel="跳转到记忆来源会话"
               disabled={isMutating()}
-              hitSlop={mobileTouchSize()?{top:3,bottom:3,left:2,right:2}:undefined}
+              hitSlop={chipHitSlop}
               onPress={()=>{
                 if(isMutating())return;
                 hapticSelection();
@@ -693,11 +706,11 @@ function RepoMemoryDialogContent(p:{
                   ...(mem().sourcePostId!=null?{postId:mem().sourcePostId!}:{})
                 });
               }}
-              class={`flex-row items-center gap-1 px-2 rounded bg-hit/75 hover:bg-hit ${focusRingClass}`}
+              class={`flex-row items-center gap-1 px-2 rounded-md bg-hit/75 hover:bg-hit disabled:opacity-45 ${focusRingClass}`}
               activeStyle={pressScale()}
-              style={{maxWidth:'100%',minHeight:mobileTouchSize()?26:22,...pressTransition()}}>
+              style={{maxWidth:'100%',minHeight:chipMinH,...pressTransition()}}>
               <Glyph name={mem().sourcePostId!=null?'chat':'branch'} size={11} tone="link"/>
-              <Text class={`${typeClass.micro} font-medium text-link`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+              <Text class={`${typeClass.micro} font-medium text-link`} style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {mem().sourcePostId!=null
                   ? `${sessionTitle() || sessionId()} · 公告板 #${mem().sourcePostId}`
                   : `会话: ${sessionTitle() || sessionId()}`}
@@ -708,18 +721,18 @@ function RepoMemoryDialogContent(p:{
 
         <If when={!!mem().supersedesId}>
           <If when={prevMemory()} else={
-            <View class="px-2 rounded bg-muted/75">
+            <View class="px-2 py-0.5 rounded-md bg-muted/75">
               <Text class={`${typeClass.micro} text-muted-foreground`} style={codeFont}>
                 {'替代自 '+(mem().supersedesId??'')}
               </Text>
             </View>
           }>
             {prev=><Button accessibilityLabel={'查看被替代记忆 '+prev().title}
-              hitSlop={mobileTouchSize()?{top:3,bottom:3,left:2,right:2}:undefined}
+              hitSlop={chipHitSlop}
               onPress={()=>jumpToRelatedMemory(prev())}
-              class={`px-2 rounded bg-muted/75 hover:bg-muted ${focusRingClass}`}
+              class={`items-center justify-center px-2 rounded-md bg-muted/75 hover:bg-muted ${focusRingClass}`}
               activeStyle={pressScale()}
-              style={{maxWidth:'100%',minHeight:mobileTouchSize()?26:22,...pressTransition()}}>
+              style={{maxWidth:'100%',minHeight:chipMinH,...pressTransition()}}>
               <Text class={`${typeClass.micro} text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
                 {'替代自: '+prev().title}
               </Text>
@@ -729,11 +742,11 @@ function RepoMemoryDialogContent(p:{
 
         <If when={replacedBy()}>
           {next=><Button accessibilityLabel={'查看替代记忆 '+next().title}
-            hitSlop={mobileTouchSize()?{top:3,bottom:3,left:2,right:2}:undefined}
+            hitSlop={chipHitSlop}
             onPress={()=>jumpToRelatedMemory(next())}
-            class={`px-2 rounded bg-action-soft/80 hover:bg-action-soft ${focusRingClass}`}
+            class={`items-center justify-center px-2 rounded-md bg-action-soft/80 hover:bg-action-soft ${focusRingClass}`}
             activeStyle={pressScale()}
-            style={{maxWidth:'100%',minHeight:mobileTouchSize()?26:22,...pressTransition()}}>
+            style={{maxWidth:'100%',minHeight:chipMinH,...pressTransition()}}>
             <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
               {'已被「'+next().title+'」替代'}
             </Text>
@@ -746,32 +759,32 @@ function RepoMemoryDialogContent(p:{
           <If when={isProposed()} else={
             <If when={isActive()} else={
               <View class="flex-row flex-wrap items-center gap-2">
-                <Action variant="tonal" size="sm" compact touch={p.compact()}
+                <Action variant="tonal" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()}
                   label="恢复生效" busy={busyAct()==='restore'} busyLabel="恢复中"
                   disabled={busy() && busyAct()!=='restore'}
                   onPress={()=>void store.restoreMemory(mem().id)}/>
-                <Action variant="ghost" size="sm" compact touch={p.compact()}
+                <Action variant="ghost" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()}
                   leadingIcon="edit" label="编辑"
                   disabled={busy()}
                   onPress={()=>openEditEditor(mem())}/>
               </View>
             }>
               <View class="flex-row flex-wrap items-center gap-2">
-                <Action variant="ghost" size="sm" compact touch={p.compact()}
+                <Action variant="ghost" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()}
                   label={mem().pinned?'取消置顶':'置顶'}
                   busy={busyAct()==='pin'} busyLabel={mem().pinned?'取消中':'置顶中'}
                   disabled={busy() && busyAct()!=='pin'}
                   onPress={()=>void store.setPinned(mem().id,!mem().pinned)}/>
-                <Action variant="ghost" size="sm" compact touch={p.compact()}
+                <Action variant="ghost" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()}
                   leadingIcon="edit" label="编辑"
                   disabled={busy()}
                   onPress={()=>openEditEditor(mem())}/>
-                <Action variant="ghost" size="sm" compact touch={p.compact()}
+                <Action variant="ghost" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()}
                   leadingIcon="reuse" label="替代"
                   hint="以新版本替代此记忆并保留历史追溯"
                   disabled={busy()}
                   onPress={()=>openSupersedeEditor(mem())}/>
-                <Action variant="ghost" size="sm" compact touch={p.compact()}
+                <Action variant="ghost" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()}
                   label="归档" busy={busyAct()==='archive'} busyLabel="归档中"
                   disabled={busy() && busyAct()!=='archive'}
                   onPress={()=>void store.archiveMemory(mem().id)}/>
@@ -779,16 +792,16 @@ function RepoMemoryDialogContent(p:{
             </If>
           }>
             <View class="flex-row flex-wrap items-center gap-2">
-              <Action variant="primary" size="sm" compact touch={p.compact()}
+              <Action variant="tonal" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()}
                 leadingIcon="check" label="一键采纳"
                 busy={busyAct()==='accept'} busyLabel="采纳中"
                 disabled={busy() && busyAct()!=='accept'}
                 onPress={()=>void store.acceptProposal(mem().id)}/>
-              <Action variant="ghost" size="sm" compact touch={p.compact()}
+              <Action variant="ghost" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()}
                 label="忽略" busy={busyAct()==='reject'} busyLabel="处理中"
                 disabled={busy() && busyAct()!=='reject'}
                 onPress={()=>void store.rejectProposal(mem().id)}/>
-              <Action variant="ghost" size="sm" compact touch={p.compact()}
+              <Action variant="ghost" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()}
                 leadingIcon="edit" label="编辑"
                 disabled={busy()}
                 onPress={()=>openEditEditor(mem())}/>
@@ -836,10 +849,19 @@ function RepoMemoryDialogContent(p:{
   const showListBody=computed(()=>!isInitialLoading() && (!store.error() || store.items().length>0));
   const listItems=computed(()=>showListBody()?store.filteredItems():EMPTY_MEMORIES);
 
-  const renderListHeader=()=><View class={p.compact()?`${layoutSpace.sectionGapMobile} pb-4`:'gap-3 pb-3'} style={{minWidth:0}}>
+  const renderListHeader=()=>{
+    const touchTarget=mobileTouchSize();
+    const pillMinH=touchTarget?36:26;
+    const pillHitSlop=touchTarget
+      ? {top:Math.ceil((touchTarget-pillMinH)/2),bottom:Math.ceil((touchTarget-pillMinH)/2),left:2,right:2}
+      : undefined;
+    return <View class={p.compact()?`${layoutSpace.sectionGapMobile} pb-4`:'gap-3 pb-3'} style={{minWidth:0}}>
     <If when={store.offline() || store.readOnly()}>
       <View testID="repo-memory-readonly-banner"
-        class={`flex-row items-center gap-2 ${layoutSpace.rowPad} rounded-[10px] bg-sidebar/70 border border-border/70`}>
+        class={p.compact()
+          ? `flex-row items-center gap-2 ${layoutSpace.rowPad}`
+          : `flex-row items-center gap-2 ${layoutSpace.rowPad} rounded-[10px] bg-sidebar/70 border border-border/70`}
+        style={p.compact()?mobileMinimalCardSurface({tone:'muted',radius:16}):undefined}>
         <View class="shrink-0"><StatusDot tone={store.offline()?'warning':'muted'}/></View>
         <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
           {store.offline()?'当前处于离线状态，联网后可查看最新记忆或执行修改。':'当前为只读模式，仅支持浏览与导出仓库记忆。'}
@@ -848,17 +870,14 @@ function RepoMemoryDialogContent(p:{
     </If>
 
     <View class="gap-2" style={{minWidth:0}}>
-      <View testID="repo-memory-category-bar" class={'flex-row flex-wrap items-center '+(mobileTouchSize()?'gap-2':'gap-1')} style={{minWidth:0}}>
+      <View testID="repo-memory-category-bar" class={'flex-row flex-wrap items-center '+(touchTarget?'gap-2':'gap-1')} style={{minWidth:0}}>
         <Each of={REPO_MEMORY_CATEGORIES} key={cat=>cat.value}>{cat=>{
           const active=()=>store.category()===cat().value;
           const count=()=>store.categoryCounts()[cat().value];
-          const touch=mobileTouchSize();
-          const pillMinH=touch?30:26;
-          const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
           return <Button testID={'repo-memory-cat-'+cat().value}
             accessibilityLabel={`筛选分类 ${cat().label} (${count()})`}
             selected={active()}
-            hitSlop={hitSlop}
+            hitSlop={pillHitSlop}
             onPress={()=>{hapticSelection();store.category.set(cat().value);}}
             class={'flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
             classList={{
@@ -882,35 +901,22 @@ function RepoMemoryDialogContent(p:{
         <If when={store.tab()==='active' && store.hasPinnedInActive()}>
           {(()=>{
             const active=()=>store.pinnedOnly();
-            const touch=mobileTouchSize();
-            const pillMinH=touch?30:26;
-            const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
-            return <Button testID="repo-memory-pinned-only"
+            return <Action testID="repo-memory-pinned-only"
+              size={isTouch()?'md':'sm'}
+              compact={!isTouch()}
+              touch={isTouch()}
+              variant={active()?'tonal':'ghost'}
+              leadingIcon={active()?'check':undefined}
+              label="仅置顶"
               accessibilityLabel={active()?'取消仅看置顶':'仅看置顶记忆'}
               selected={active()}
-              hitSlop={hitSlop}
-              onPress={()=>{hapticSelection();store.pinnedOnly.set(!store.pinnedOnly());}}
-              class={'flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
-              classList={{
-                'bg-action-soft border-primary/35':active(),
-                'bg-muted/60 border-transparent hover:bg-muted':!active()
-              }}
-              activeStyle={pressScale()}
-              style={{minHeight:pillMinH,...pressTransition()}}>
-              <If when={active()}>
-                <Glyph name="check" size={12} tone="action-soft"/>
-              </If>
-              <Text class={active()?'text-action-soft-foreground':'text-muted-foreground'}
-                style={{...typeScale.caption,fontWeight:active()?600:500}}>
-                仅置顶
-              </Text>
-            </Button>;
+              onPress={()=>{hapticSelection();store.pinnedOnly.set(!store.pinnedOnly());}}/>;
           })()}
         </If>
       </View>
 
-      <View class="flex-row items-center gap-2 px-3 py-1 rounded-lg bg-card border border-input focus-within:border-ring"
-        style={{minHeight:p.compact()?38:34}}>
+      <View class={`flex-row items-center gap-2 px-3 py-1 rounded-lg bg-card border ${p.compact()?'border-input':'border-dialog-field'} focus-within:border-ring`}
+        style={{minHeight:isTouch()?(mobileTouchSize()??44):36}}>
         <View class="shrink-0"><Glyph name="search" size={14} tone="muted"/></View>
         <AppInput variant="plain" autoCorrect={false} class={`flex-1 bg-transparent text-foreground ${typeClass.label}`}
           accessibilityLabel="搜索仓库记忆"
@@ -919,7 +925,7 @@ function RepoMemoryDialogContent(p:{
           onChange={e=>store.search.set(e.value)}
           style={{minWidth:0}}/>
         <If when={!!store.search()}>
-          <IconButton size="sm" compact icon="close" label="清空搜索" onPress={()=>store.search.set('')}/>
+          <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="close" label="清空搜索" onPress={()=>store.search.set('')}/>
         </If>
       </View>
     </View>
@@ -927,13 +933,14 @@ function RepoMemoryDialogContent(p:{
     <If when={!!store.error() && !store.items().length}>
       <View class={p.compact()?`${layoutSpace.cardPadMobile} gap-2`:`${layoutSpace.cardPadDesktop} rounded-[10px] bg-destructive/10 gap-2`}
         style={p.compact()?mobileMinimalCardSurface({tone:'danger'}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
-        <Text class="text-destructive" style={{...typeScale.label,fontWeight:400}}>{store.error()}</Text>
+        <Text accessibilityLiveRegion="polite" class={`${typeClass.label} text-destructive`}>{store.error()}</Text>
         <View class="flex-row">
-          <Action size="sm" centered touch={p.compact()} label="重试" busy={store.refreshing()} busyLabel="正在读取" onPress={()=>void store.refresh()}/>
+          <Action size={isTouch()?'md':'sm'} centered touch={isTouch()} label="重试" busy={store.refreshing()} busyLabel="正在读取" onPress={()=>void store.refresh()}/>
         </View>
       </View>
     </If>
   </View>;
+  };
 
   const renderListEmpty=()=><>
     <If when={showInitialSkeleton()}>
@@ -981,11 +988,13 @@ function RepoMemoryDialogContent(p:{
           </View>
           <Toolbar axis="horizontal" accessibilityLabel="仓库记忆操作" class="shrink-0 flex-row items-center gap-1">
             <If when={store.canMutate() && !editor()}>
-              <IconButton size="md" touch icon="plus" tone="primary" label="新建记忆" onPress={openCreateEditor}/>
+              <IconButton size={isTouch()?'md':'sm'} touch={isTouch()} icon="plus" tone="primary" label="新建记忆" onPress={openCreateEditor}/>
             </If>
-            <IconButton size="md" touch icon="copy" busy={store.exporting()} disabled={store.offline() || !displayRoot()}
+            <IconButton size={isTouch()?'md':'sm'} touch={isTouch()} icon="copy" busy={store.exporting()} disabled={store.offline() || !displayRoot()}
               label="复制 Markdown" hint={exportHint()} onPress={()=>void copyMarkdown()}/>
-            <IconButton size="md" touch icon="close" disabled={isMutating()} label="关闭仓库记忆" onPress={handleClose}/>
+            <IconButton size={isTouch()?'md':'sm'} touch={isTouch()} icon="refresh" busy={store.refreshing()} disabled={store.offline() || !displayRoot()}
+              label="刷新仓库记忆" hint="刷新仓库记忆列表" onPress={()=>void store.refresh()}/>
+            <IconButton size={isTouch()?'md':'sm'} touch={isTouch()} icon="close" disabled={isMutating()} label="关闭仓库记忆" onPress={handleClose}/>
           </Toolbar>
         </View>
       </View>
@@ -1004,6 +1013,7 @@ function RepoMemoryDialogContent(p:{
               testID={'repo-memory-tab-'+t().value}
               label={tabLabel()}
               accessibilityLabel={tabLabel()}
+              tabular
               selected={store.tab()===t().value}
               dot={isProposedPending()?'warning':undefined}
               dotActivity={isProposedPending()?'waiting':'static'}
@@ -1035,7 +1045,7 @@ function RepoMemoryDialogContent(p:{
         </View>}
       </List>
     }>
-      {ed=><AppScroll class="flex-1" style={{minHeight:0}}>
+      {ed=><AppScroll class="flex-1" style={{minHeight:0}} keyboardShouldPersistTaps={p.compact()?'handled':undefined}>
         <View class={p.compact()?`px-4 pt-2 pb-5 ${layoutSpace.sectionGapMobile}`:'pt-2 pb-5'}
           style={p.compact()?undefined:dialogStyles.body}>
           {renderEditorCard(ed)}

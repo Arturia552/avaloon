@@ -154,7 +154,7 @@ export function ComposerSettingsBar(p:{
   return <If when={state.showBar()}>
     <View
       testID="composer-settings-bar"
-      class="flex-row items-center"
+      class={r.mobile?'flex-row items-center':'flex-row flex-wrap items-center'}
       style={{
         marginTop:r.mobile?0:space.xs,
         paddingHorizontal:r.mobile?0:space.xs,

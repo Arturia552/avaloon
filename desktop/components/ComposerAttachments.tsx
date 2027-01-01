@@ -1,6 +1,6 @@
 import {Animated,createAnimatedValue,effect,Image,reduceMotion,Text,View,type CompositeAnimation} from 'nsh';
 import {Button} from 'nsh/base';
-import {Action,AppProgress,Glyph,focusRingClass,hapticImpact,layoutSpace,mobileTouchSize,pressScale,pressTransition,radius,softShadow,space,spring,tabular,tooltip,typeClass} from '../../shared/ui';
+import {Action,AppProgress,Glyph,focusRingClass,hapticImpact,layoutSpace,mobileTouchSize,motion,pressScale,pressTransition,radius,softShadow,space,spring,tabular,tooltip,typeClass} from '../../shared/ui';
 import {
   buildDraftAttachmentViewModel,buildDraftPreviewRequest,
   type OpenPreviewFn
@@ -23,7 +23,7 @@ export function ComposerUploadStatus(p:{
         <AppProgress indeterminate tone="primary" accessibilityLabel={label()} class="w-full"/>
       </View>
       <View style={{flexShrink:0}}>
-        <Action variant="ghost" size="sm" centered touch={p.touch()} label="取消上传" onPress={p.onCancel}/>
+        <Action variant="ghost" size={p.touch()?'md':'sm'} centered touch={p.touch()} label="取消上传" onPress={p.onCancel}/>
       </View>
     </View>
   </If>;
@@ -46,11 +46,19 @@ export function ComposerAttachments(p:{
   const badgeInset=()=>p.compact()?space.sm:space.xs;
   const touchSlop=()=>{
     const touch=mobileTouchSize();
-    return touch
-      ? {top:6,bottom:4,left:4,right:6}
-      : p.compact()
-        ? {top:4,bottom:4,left:2,right:4}
-        : {top:3,bottom:3,left:2,right:3};
+    if(touch){
+      const y=Math.max(6,Math.ceil((touch-badgeSize())/2));
+      return {top:y,bottom:y,left:4,right:y};
+    }
+    return p.compact()
+      ? {top:4,bottom:4,left:2,right:4}
+      : {top:3,bottom:3,left:2,right:3};
+  };
+  const mediaPreviewSlop=()=>{
+    const touch=mobileTouchSize();
+    if(!touch)return undefined;
+    const y=Math.max(4,Math.ceil((touch-32)/2));
+    return {top:y,bottom:y,left:4,right:0};
   };
   return <If when={p.files().length>0}>
     <View testID="composer-attachments" class="flex-row flex-wrap items-center gap-2 px-1 py-1">
@@ -72,7 +80,7 @@ export function ComposerAttachments(p:{
               if(!active)return;
               chipOpacity.set(0);chipScale.set(0.88);
               anim=Animated.parallel([
-                Animated.timing(chipOpacity,{toValue:1,duration:150,easing:'easeOut'}),
+                Animated.timing(chipOpacity,{toValue:1,duration:motion.reveal,easing:'easeOut'}),
                 Animated.spring(chipScale,{toValue:1,...spring.snappy})
               ]);
               void anim.start();
@@ -90,7 +98,7 @@ export function ComposerAttachments(p:{
                   borderRadius:radius.composerInner,
                   ...chipMotion()
                 }}>
-                <Glyph name="file" size={13} tone="muted"/>
+                <View accessible={false} style={{flexShrink:0}}><Glyph name="file" size={13} tone="muted"/></View>
                 <Text class={`${typeClass.caption} font-medium text-foreground/90`}
                   style={{flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                   {vm().name}
@@ -118,6 +126,7 @@ export function ComposerAttachments(p:{
                   testID={'composer-media-preview-'+index()}
                   accessibilityLabel={vm().accessibilityLabel}
                   tooltip={tooltip(vm().accessibilityLabel)}
+                  hitSlop={mediaPreviewSlop()}
                   onPress={()=>openDraftPreview(file())}
                   class={'flex-1 flex-row items-center gap-2 px-1 py-1 rounded-lg hover:bg-accent/70 active:bg-accent '+focusRingClass}
                   activeStyle={pressScale()}

@@ -2,14 +2,13 @@ import {batch,cleanup,computed,effect,linkedSignal,signal,Text,untracked,View} f
 import {
   APP_SHEET_DETENTS,Action,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,
   EmptyState,IconButton,RadioGroup,RadioOption,SkeletonBlock,StatusDot,StatusHint,
-  captionClass,chatType,codeFontFamily,createDelayedReveal,hapticNotify,headingClass,layoutSpace,
+  captionClass,chatType,codeFont,createDelayedReveal,hapticNotify,headingClass,layoutSpace,
   mobileMinimalCardSurface,mobileTouchSize,
   pushToast,typeClass
 } from '../shared/ui';
 import {isRequirementHandedOff,type RepoStore,type Requirement} from '../desktop/store/repoStore';
 import type {HandoffTransferResponse,PeerOverviewItem,PeersOverviewResponse} from '../shared/remote-protocol';
 import {formatAccessError,isAbortError,type RequestFn} from '../shared/request';
-import {MobileActivity} from './MobileActivity';
 import {PillBadge} from './PillBadge';
 import type {Binding} from './session';
 
@@ -57,11 +56,11 @@ function HandoffStatus(p:{name:string;reclaiming:boolean}){
   return <StatusHint label={p.reclaiming?'正在迁回当前 PC':'已迁至 '+p.name}
     description={p.reclaiming?'取回会话记录和最新改动。':'当前 PC 只读，可在目标 PC 继续或迁回。'}
     trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileTouchSize()??44}}>
-      <StatusDot tone="warning" activity={p.reclaiming?'running':'static'}/>
+      <View class="shrink-0"><StatusDot tone="warning" activity={p.reclaiming?'running':'static'}/></View>
       <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
         {'已迁至 '+p.name}
       </Text>
-      <PillBadge label="当前 PC 只读" tone="warning"/>
+      <PillBadge label="当前 PC 只读" tone="warning" tabularNums={false}/>
     </View>}/>;
 }
 
@@ -333,7 +332,7 @@ export function PeerHandoffSheet(p:{
             </Text>
           </If>
           <If when={handoff().isHandedOff}>
-            <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface()}>
+            <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={mobileMinimalCardSurface()}>
               <HandoffStatus name={handoffTargetName()} reclaiming={p.reclaiming()}/>
               <Text class={captionClass}>
                 迁回时将同步会话和最新改动。
@@ -351,9 +350,9 @@ export function PeerHandoffSheet(p:{
           </If>
 
           <If when={activeMode()==='patch' && !req()?.candidate}>
-            <View class={`rounded-[16px] bg-warning/[0.09] px-4 py-3 flex-row items-center ${layoutSpace.inlineGap}`}>
-              <StatusDot tone="warning" activity="waiting"/>
-              <Text class={`flex-1 ${typeClass.label} text-warning`}>
+            <View class={`rounded-[16px] bg-tint-warning-subtle border border-tint-warning-border px-4 py-3 flex-row items-center ${layoutSpace.inlineGap}`}>
+              <View class="shrink-0"><StatusDot tone="warning" activity="waiting"/></View>
+              <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-warning`} style={{minWidth:0}}>
                 生成候选提交后才能投递补丁。
               </Text>
             </View>
@@ -363,13 +362,13 @@ export function PeerHandoffSheet(p:{
             <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
               <Text role="header" accessibilityLevel={3} class={headingClass}>目标 PC</Text>
               <If when={availablePeers().length>0}>
-                <Action size="sm" touch variant="ghost" label="刷新列表" leadingIcon="refresh"
+                <Action size="md" touch variant="ghost" label="刷新列表" leadingIcon="refresh"
                   busy={p.peersLoading()} busyLabel="正在刷新" disabled={!p.online()} onPress={p.onRefreshPeers}/>
               </If>
             </View>
             <If when={availablePeers().length>0 && !!p.peersError?.()}>
               <View class={`${layoutSpace.rowPad} flex-row items-center ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
-                <StatusDot tone="danger"/>
+                <View class="shrink-0"><StatusDot tone="danger"/></View>
                 <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{p.peersError?.()}</Text>
               </View>
             </If>
@@ -429,8 +428,7 @@ export function PeerHandoffSheet(p:{
             </If>
 
             <If when={availablePeers().length>0}>
-              <View class="p-2" classList={{'opacity-50':submitting()}}
-                style={{...mobileMinimalCardSurface(),pointerEvents:submitting()?'none':'auto'}}>
+              <View class="p-2" style={mobileMinimalCardSurface()}>
                 <RadioGroup accessibilityLabel="目标 PC" class={layoutSpace.inlineGap}>
                   <Each of={availablePeers()} key={peer=>peer.pcId}>{(peer,idx)=>{
                     const selected=()=>selectedPcId()===peer().pcId;
@@ -438,15 +436,16 @@ export function PeerHandoffSheet(p:{
                     return <View class={idx()>0?`border-t border-border/50 pt-2 ${layoutSpace.tightGap}`:layoutSpace.tightGap}>
                       <RadioOption
                         checked={selected()}
+                        disabled={submitting()}
                         label={peer().name}
                         onSelect={()=>{
                           if(submitting())return;
                           selectPeer(peer().pcId);
                         }}/>
-                      <View class={`pl-3 ${layoutSpace.tightGap}`}>
+                      <View class={`pl-3 ${layoutSpace.tightGap}`} classList={{'opacity-50':submitting()}}>
                         <Text class={captionClass}>{details()}</Text>
                         <If when={peer().matchedRoot}>
-                          {path=><Text class={captionClass} style={{fontFamily:codeFontFamily}}>{path()}</Text>}
+                          {path=><Text class={captionClass} style={codeFont}>{path()}</Text>}
                         </If>
                       </View>
                     </View>;
@@ -486,14 +485,16 @@ export function PeerHandoffSheet(p:{
                 <Text class={`${typeClass.label} text-destructive`} style={{minWidth:0}}>{formatHandoffErrorTitle(err())}</Text>
                 <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-foreground`} style={{minWidth:0}}>{err().message}</Text>
               </View>
-              <IconButton size="sm" compact touch icon="close" label="关闭提示" onPress={()=>setHandoffError(null)}/>
+              <IconButton size="sm" touch icon="close" label="关闭提示" onPress={()=>setHandoffError(null)}/>
             </View>}
           </If>
 
           <If when={submitting()}>
-            <View class="px-4 py-2" style={mobileMinimalCardSurface()}>
-              <MobileActivity label={activeMode()==='handoff'?'正在同步会话与改动':'正在投递候选补丁'}
-                description={activeMode()==='handoff'?'可先收起面板，迁移将在后台继续。':'可先收起面板，投递将在后台继续。'}/>
+            <View class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad}`} style={mobileMinimalCardSurface({tone:'muted',radius:16,shadow:false})}>
+              <View class="shrink-0"><StatusDot tone="primary" activity="running"/></View>
+              <Text accessibilityLiveRegion="polite" class={`flex-1 ${captionClass}`} style={{minWidth:0}}>
+                {activeMode()==='handoff'?'可先收起面板，迁移将在后台继续。':'可先收起面板，投递将在后台继续。'}
+              </Text>
             </View>
           </If>
         </View>

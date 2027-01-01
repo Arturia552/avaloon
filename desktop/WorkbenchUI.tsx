@@ -1,14 +1,13 @@
 import {Animated,cleanup,Clipboard,computed,createAnimatedValue,createMotion,effect,fontScale,Image,linkedSignal,motions,openUrl,platform,reduceMotion,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
-import {
-  Button,
-  type TextViewCodeAction,type TextViewCodeActionEvent,type TextViewCodeBlock,
-  type TextViewDocument,type TextViewImage,type TextViewImageContext,type TextViewLinkPressEvent,type TextViewRef
+import type {
+  TextViewCodeAction,TextViewCodeActionEvent,TextViewCodeBlock,
+  TextViewDocument,TextViewImage,TextViewImageContext,TextViewLinkPressEvent,TextViewRef
 } from 'nsh/base';
 import {canvasKindLabel,prepareChartSpec,supportsViewportSwitch,type CanvasKind,type CanvasSummary} from '../shared/canvas';
 import {matchRanges} from './components/matchRanges';
 import {
-  Action,AppPopover,Collapsible,CompactIconButton,Glyph,IconButton,Spinner,StatusHint,TextView,
-  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,
+  Action,AppPopover,Collapsible,CompactIconButton,Glyph,IconButton,SkeletonBlock,Spinner,StatusHint,TextView,
+  captionClass,chatType,color,createDelayedReveal,easeOutCurve,hapticImpact,hapticNotify,hapticSelection,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,mono,motion,pushToast,radius,softShadow,space,spring,tabular,typeClass,typeScale,userBubbleSurface,
   type SymbolName,type TextViewStyles
 } from '../shared/ui';
 import {prepareOutgoingSkills,splitLeadingSkills,type ChatSkill} from '../shared/skills';
@@ -176,7 +175,7 @@ export function MessageCanvasCards(p:{
   onOpenCanvasStage?:(canvasId:string)=>void;
 }){
   return <If when={p.canvases.length>0}>
-    <View testID="message-canvas-cards" class="self-stretch gap-1.5 pt-1" style={{minWidth:0}}>
+    <View testID="message-canvas-cards" class="self-stretch gap-2 pt-1" style={{minWidth:0}}>
       <Each of={p.canvases} key={c=>c.id}>
         {item=>{
           const stageActive=()=>!!p.activeStageCanvasId && p.activeStageCanvasId===item().id;
@@ -196,13 +195,13 @@ export function MessageCanvasCards(p:{
             <View class="shrink-0">
               <Glyph name={canvasKindIcon(item().kind)} size={15} selected={active()} tone={active()?'default':'muted'} animate={false}/>
             </View>
-            <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+            <View class="flex-1 gap-1" style={{minWidth:0}}>
               <Text class={`${typeClass.label} font-semibold text-foreground`}
                 style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {item().title}
               </Text>
-              <View class="flex-row flex-wrap items-center gap-1.5">
-                <View class="px-1.5 py-0.5 rounded bg-secondary/85">
+              <View class="flex-row flex-wrap items-center gap-2">
+                <View class="px-2 rounded-md bg-secondary/85">
                   <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>
                     {canvasKindLabel(item().kind)}
                   </Text>
@@ -214,7 +213,7 @@ export function MessageCanvasCards(p:{
               </View>
             </View>
             <View class="shrink-0 flex-row items-center gap-1">
-              <Action size="sm" compact
+              <Action size={p.mobile?'md':'sm'} compact={!p.mobile} touch={p.mobile}
                 variant={(hasStage()?stageActive():inspectorActive())?'tonal':'secondary'}
                 leadingIcon={hasStage()?'expand':'panelRight'}
                 label={(hasStage()?stageActive():inspectorActive())?'查看中':'打开画布'}
@@ -618,6 +617,7 @@ function MarkdownInlineImage(p:{
     }
     return repo.messagePreviewLoading(target.path,scope);
   });
+  const showLoading=createDelayedReveal(loading);
 
   const previewError=computed(()=>{
     const target=resolved();
@@ -679,7 +679,7 @@ function MarkdownInlineImage(p:{
         <View class="shrink-0">
           <Glyph name="image" size={16} tone="muted"/>
         </View>
-        <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+        <View class="flex-1 gap-1" style={{minWidth:0}}>
           <Text class={`${typeClass.caption} font-medium text-foreground`}
             style={{numberOfLines:1,textOverflow:'ellipsis'}}>
             {titleText()}
@@ -696,21 +696,18 @@ function MarkdownInlineImage(p:{
     }>
       <View testID="markdown-image-loading"
         accessibilityLabel={'正在加载图片 '+titleText()}
-        class="items-center justify-center gap-2 rounded-[10px] overflow-hidden"
+        class="rounded-[10px] overflow-hidden"
         style={{
-          width:p.small?200:240,
-          height:p.small?104:124,
+          width:dims().width,
+          height:dims().height,
           maxWidth:'100%',
-          paddingHorizontal:space.md,
           borderWidth:1,
           borderColor:borderColor(),
           backgroundColor:surfaceBg()
         }}>
-        <Spinner size={16} tone="muted"/>
-        <Text class={`${typeClass.caption} text-muted-foreground text-center`}
-          style={{maxWidth:'100%',numberOfLines:1,textOverflow:'ellipsis'}}>
-          {titleText()}
-        </Text>
+        <If when={showLoading()}>
+          <SkeletonBlock width="100%" height={dims().height} radius={0}/>
+        </If>
       </View>
     </If>
   }>
@@ -914,11 +911,12 @@ function SendingSpinnerFade(p:{active:boolean;rowKey?:string;onHidden:()=>void})
 }
 
 function SendingSpinner(p:{active:boolean;rowKey?:string}){
+  const delayedActive=createDelayedReveal(()=>p.active);
   let lastKey=untracked(()=>p.rowKey);
-  let lastMounted=untracked(()=>p.active);
+  let lastMounted=untracked(delayedActive);
   const mounted=linkedSignal<boolean>(()=>{
     const rk=p.rowKey;
-    const active=p.active;
+    const active=delayedActive();
     if(rk!==lastKey){
       lastKey=rk;
       lastMounted=active;
@@ -935,8 +933,8 @@ function SendingSpinner(p:{active:boolean;rowKey?:string}){
     return lastMounted;
   });
   return <If when={mounted()}>
-    <SendingSpinnerFade active={p.active} rowKey={p.rowKey} onHidden={()=>{
-      if(!untracked(()=>p.active)){lastMounted=false;mounted.set(false);}
+    <SendingSpinnerFade active={delayedActive()} rowKey={p.rowKey} onHidden={()=>{
+      if(!untracked(delayedActive)){lastMounted=false;mounted.set(false);}
     }}/>
   </If>;
 }
@@ -1111,14 +1109,6 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
     p.onSkillChange?.(next);
   }
 
-  const reuseTouchDim=()=>!p.wide && mobileTouchSize()?36:undefined;
-  const reuseHitSlop=()=>{
-    const touch=mobileTouchSize();
-    if(!touch)return {top:2,bottom:2,left:1,right:1};
-    const dim=reuseTouchDim()??24;
-    const y=Math.min(6,Math.max(4,Math.ceil((touch-dim)/2)));
-    return {top:y,bottom:y,left:1,right:1};
-  };
   const reuseDisabled=()=>!!p.reuseDisabled;
   function pressReuse(){
     if(reuseDisabled())return;
@@ -1145,23 +1135,19 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
   }
 
   function actionBar(){
+    const touchAction=()=>!!p.mobile || !platform.desktop;
     return <View class="shrink-0 flex-row items-center gap-1"
       classList={{'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100':!keepActionsVisible()}}
       style={{
-        minHeight:reuseTouchDim()??24,
+        minHeight:mobileTouchSize()??24,
         ...(reduceMotion()?{}:{transitionProperty:'opacity',transitionDuration:motion.instant,transitionTimingFunction:easeOutCurve})}}>
       <View style={reduceMotion()?undefined:{transform:[{scale:copyPop}]}}>
         <CompactIconButton wide={p.wide} icon={copied()?'check':'copy'} busy={copying()} label={copying()?'正在复制':copied()?'已复制':'复制内容'}
           tone={copied() && !copying()?'success':'muted'} text={copied() && !copying()?'已复制':undefined} onPress={copyBody}/>
       </View>
       <If when={!!p.onReuse}>
-        <Button disabled={reuseDisabled()} accessibilityLabel="放入输入框编辑" tooltip={tooltip('填入草稿')} hitSlop={reuseHitSlop()}
-          onPress={pressReuse}
-          class={'flex-row items-center justify-center gap-1 px-2 py-1 rounded-md hover:bg-muted active:bg-accent disabled:opacity-45 '+focusRingClass}
-          activeStyle={reuseDisabled()?undefined:pressScale(true)}
-          style={{minHeight:reuseTouchDim()??24,minWidth:reuseTouchDim(),...pressTransition(true)}}>
-          <Glyph name="reuse" tone="muted"/>
-        </Button>
+        <IconButton size="sm" compact={!touchAction()} touch={touchAction()} disabled={reuseDisabled()}
+          icon="reuse" label="放入输入框编辑" hint="填入草稿" onPress={pressReuse}/>
       </If>
     </View>;
   }
@@ -1242,12 +1228,12 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
       <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
         <View style={{flexShrink:1,minWidth:0,maxWidth:p.meta?'52%':'78%'}}>
           <Text class="text-foreground"
-            style={{...chatType.role,fontWeight:p.wide?chatType.role.fontWeight:700,numberOfLines:1,textOverflow:'ellipsis'}}>
+            style={{...chatType.role,numberOfLines:1,textOverflow:'ellipsis'}}>
             {displayRole()}
           </Text>
         </View>
         <If when={p.badge}>
-          {badge=><View class="shrink-0 px-2 rounded"
+          {badge=><View class="shrink-0 px-2 rounded-md"
             classList={{'bg-task-avatar/80':!!p.task,'bg-lead-avatar/80':!p.task}}>
             <Text class={`${typeClass.micro} font-medium`}
               classList={{'text-task-ink':!!p.task,'text-lead-ink':!p.task}}
@@ -1305,6 +1291,7 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
                 <View style={{maxWidth:'100%',minWidth:0}}>
                   <View
                     testID={tid('message-outgoing-bubble')}
+                    accessibilityHint="长按可复制或填入草稿"
                     onLongPress={openBubbleMenu}
                     class="bg-user-bubble rounded-2xl px-4 py-2"
                     style={{borderBottomRightRadius:5,maxWidth:'100%',minWidth:0,...userBubbleSurface()}}>
@@ -1315,36 +1302,25 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
               }>
               <View testID={tid('message-bubble-menu')} class="flex-row items-center gap-1">
                 <If when={!!p.body || !p.onReuse}>
-                  <Button
-                    disabled={copying()}
-                    accessibilityLabel={copying()?'正在复制':'复制内容'}
-                    onPress={selectBubbleCopy}
-                    class={`flex-row items-center justify-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-lg hover:bg-muted active:bg-accent disabled:opacity-45 ${focusRingClass}`}
-                    activeStyle={copying()?undefined:pressScale()}
-                    style={{minHeight:mobileTouchSize()??40,borderRadius:radius.md,...pressTransition()}}>
-                    <Glyph name={copied()?'check':'copy'} size={15} tone={copied()?'success':'default'}/>
-                    <Text class={`${typeClass.label} text-foreground`}>
-                      {copying()?'正在复制':'复制'}
-                    </Text>
-                  </Button>
+                  <Action variant="ghost" touch size="md"
+                    leadingIcon={copied()?'check':'copy'}
+                    selected={copied() && !copying()}
+                    busy={copying()} busyLabel="正在复制"
+                    label={copied()?'已复制':'复制'}
+                    hint="复制内容"
+                    onPress={selectBubbleCopy}/>
                 </If>
                 <If when={!!p.onReuse}>
                   <>
                     <If when={!!p.body}>
                       <View accessible={false} class="bg-border/75" style={{width:1,height:16}}/>
                     </If>
-                    <Button
+                    <Action variant="ghost" touch size="md"
                       disabled={reuseDisabled()}
-                      accessibilityLabel="放入输入框编辑"
-                      onPress={selectBubbleReuse}
-                      class={`flex-row items-center justify-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-lg hover:bg-muted active:bg-accent disabled:opacity-45 ${focusRingClass}`}
-                      activeStyle={reuseDisabled()?undefined:pressScale()}
-                      style={{minHeight:mobileTouchSize()??40,borderRadius:radius.md,...pressTransition()}}>
-                      <Glyph name="reuse" size={15} tone={reuseDisabled()?'muted':'default'}/>
-                      <Text class={typeClass.label} classList={{'text-muted-foreground':reuseDisabled(),'text-foreground':!reuseDisabled()}}>
-                        填入草稿
-                      </Text>
-                    </Button>
+                      leadingIcon="reuse"
+                      label="填入草稿"
+                      hint="放入输入框编辑"
+                      onPress={selectBubbleReuse}/>
                   </>
                 </If>
               </View>
@@ -1357,9 +1333,14 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
           <MessageCanvasCards canvases={p.canvases!} activeCanvasId={p.activeCanvasId} activeStageCanvasId={activeStageCanvasId()} mobile={p.mobile} onOpenCanvas={p.onOpenCanvas} onOpenCanvasStage={openCanvasStage()}/>
         </View>
       </If>
-      <If when={!p.mobile || !!p.meta || !!p.time || !!p.footerEnd}>
+      <If when={!p.mobile || !!p.body || !!p.onReuse || !!p.meta || !!p.time || !!p.footerEnd}>
         <View testID={tid('message-outgoing-footer')} class="flex-row flex-wrap items-center justify-end gap-2" style={{maxWidth:'100%',minWidth:0,minHeight:p.mobile?16:24}}>
-          <If when={!p.mobile}>{actionBar()}</If>
+          <If when={!p.mobile} else={
+            <If when={!!p.body || !!p.onReuse}>
+              <CompactIconButton wide={false} icon="more" label="消息操作" hint="复制或填入草稿"
+                onPress={()=>{triggerSelectionHaptic();bubbleMenuOpen.set(true);}}/>
+            </If>
+          }>{actionBar()}</If>
           <If when={p.meta}>{meta=><Text class="text-muted-foreground" style={{...chatType.meta,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{meta()}</Text>}</If>
           <If when={p.time}>{time=><Text testID={tid('message-outgoing-time')} class="shrink-0 text-muted-foreground" style={metaTabular}>{time()}</Text>}</If>
           <If when={!!p.footerEnd}>

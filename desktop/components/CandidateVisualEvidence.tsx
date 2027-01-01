@@ -1,7 +1,7 @@
 import {computed,effect,Image,linkedSignal,Text,untracked,View,type ViewStyle} from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  Action,Glyph,Spinner,captionClass,color,focusRingClass,hapticSelection,
+  Action,Glyph,Spinner,captionClass,color,createDelayedReveal,focusRingClass,hapticSelection,layoutSpace,
   mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,space,tabular,typeClass,typeScale
 } from '../../shared/ui';
 import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
@@ -45,6 +45,7 @@ function EvidenceThumbTile(p:{
   });
   const usableSrc=()=>failed()?undefined:src();
   const loading=()=>p.repo.boardAttachments.previewLoading(canonical());
+  const showSpinner=createDelayedReveal(loading);
   const label=()=>`预览 #${p.item().post.id} · ${p.item().attachment.name}`;
 
   return <Button
@@ -67,7 +68,9 @@ function EvidenceThumbTile(p:{
     <If when={usableSrc()} else={
       <View class="w-full h-full items-center justify-center p-1">
         <If when={loading()} else={<Glyph name="image" size={16} tone="muted"/>}>
-          <Spinner size={14} intensity="subtle" tone="muted"/>
+          <If when={showSpinner()}>
+            <Spinner size={14} intensity="subtle" tone="muted"/>
+          </If>
         </If>
       </View>
     }>
@@ -79,7 +82,7 @@ function EvidenceThumbTile(p:{
     </If>
     <If when={p.showPostTag() && p.overflow()===0}>
       <View class="px-1 rounded bg-background/85"
-        style={{position:'absolute',left:3,bottom:3,pointerEvents:'none'}}>
+        style={{position:'absolute',left:space.xs,bottom:space.xs,pointerEvents:'none'}}>
         <Text class={`${typeClass.micro} font-medium text-foreground`} style={tabular}>
           {'#'+p.item().post.id}
         </Text>
@@ -92,7 +95,7 @@ function EvidenceThumbTile(p:{
           backgroundColor:color.mediaOverflowScrim,
           pointerEvents:'none'
         }}>
-        <Text style={{color:color.mediaOverlayInk,...typeScale.label,fontWeight:700,...tabular}}>
+        <Text style={{color:color.mediaOverlayInk,...typeScale.label,fontWeight:600,...tabular}}>
           {'+'+p.overflow()}
         </Text>
       </View>
@@ -109,9 +112,15 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
   const posts=()=>evidence().posts;
   const latestPost=computed(()=>posts()[0]??null);
   const tasks=r.sessionTasks;
-  const touch=()=>p.compact || r.mobile;
-  const thumbSize=()=>touch()?60:56;
-  const maxVisible=()=>touch()?4:6;
+  const compactThumb=()=>p.compact || r.mobile;
+  const thumbSize=()=>compactThumb()?60:56;
+  const maxVisible=()=>compactThumb()?4:6;
+  const captionHitSlop=()=>{
+    const target=mobileTouchSize();
+    if(!target)return undefined;
+    const y=Math.max(8,Math.ceil((target-24)/2));
+    return {top:y,bottom:y,left:4,right:4};
+  };
   const visibleItems=computed(()=>items().slice(0,maxVisible()));
   const overflowCount=computed(()=>Math.max(0,items().length-maxVisible()));
   const canRework=computed(()=>
@@ -173,7 +182,7 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
 
   return <If when={items().length>0}>
     <View testID="candidate-visual-evidence"
-      class={`${r.mobile?'':'rounded-[10px] bg-sidebar/55 border border-border/70 '}px-3 py-2 gap-2`}
+      class={`${r.mobile?'':'rounded-lg bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad} gap-2`}
       style={{minWidth:0,...containerStyle()}}>
       <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
         <View class="flex-row items-center gap-1" style={{minWidth:0}}>
@@ -187,14 +196,14 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
         </View>
         <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
           <View testID="candidate-visual-jump-post">
-            <Action variant="ghost" size="sm" compact centered touch={touch()}
+            <Action variant="ghost" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile}
               label={posts().length===1 && latestPost()?`查看 #${latestPost()!.id}`:'查看原帖'}
               hint="在公告板定位视觉证据原帖"
               onPress={jumpToLatestPost}/>
           </View>
           <If when={canRework()}>
             <View testID="candidate-visual-rework">
-              <Action variant="tonal" size="sm" compact centered touch={touch()}
+              <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile}
                 leadingIcon="quote" label="带图返修"
                 hint="带原帖说明与视觉截图填入对话输入栏"
                 busy={reworkBusy()} busyLabel="准备中"
@@ -205,7 +214,7 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
         </View>
       </View>
 
-      <View testID="candidate-visual-strip" class="flex-row items-center gap-2" style={{minWidth:0}}>
+      <View testID="candidate-visual-strip" class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
         <Each of={visibleItems()} key={entry=>entry.key}>{(entry,idx)=>
           <EvidenceThumbTile
             item={entry}
@@ -222,9 +231,10 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
       <If when={latestPost()}>{post=>
         <Button testID="candidate-visual-caption"
           accessibilityLabel={`查看原帖 #${post().id} ${latestAuthor()}`}
-          hitSlop={mobileTouchSize()?{top:8,bottom:8,left:4,right:4}:undefined}
+          hitSlop={captionHitSlop()}
           onPress={jumpToLatestPost}
-          class={'flex-row items-center gap-1 rounded-md hover:bg-muted/60 active:bg-muted px-1 py-0.5 '+focusRingClass}
+          class={'flex-row items-center gap-1 rounded-md hover:bg-muted/60 active:bg-muted px-1 py-1 '+focusRingClass}
+          activeStyle={pressScale()}
           style={{minWidth:0,alignSelf:'flex-start',maxWidth:'100%',...pressTransition()}}>
           <Text class={captionClass}
             style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',paddingRight:space.xs}}>

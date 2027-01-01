@@ -6,7 +6,7 @@ import {
   type NativeCanvasEngine,
   type NativeCanvasStageEngineConstructor
 } from '../shared/nativeEngines';
-import {Action,captionClass,headingClass,restoreAppFontScale,space} from '../shared/ui';
+import {Action,AppScroll,captionClass,headingClass,layoutSpace,mobileMinimalCardSurface,restoreAppFontScale,space,typeClass} from '../shared/ui';
 import {MobileShell} from './MobileShell';
 import {createTextShares} from './TextShares';
 
@@ -29,17 +29,25 @@ registerNativeEngines({
 mount(()=>{
   void restoreAppFontScale();
   const shares=createTextShares();
-  return <ErrorBoundary fallback={(err,reset)=><View testID="mobile-error-boundary" class="flex-1 items-center justify-center gap-3 bg-background"
-    style={{
-      paddingTop:`calc(env(safe-area-inset-top) + ${space.xxl}px)`,
-      paddingBottom:`calc(env(safe-area-inset-bottom) + ${space.xxl}px)`,
-      paddingLeft:`calc(env(safe-area-inset-left) + ${space.xxl}px)`,
-      paddingRight:`calc(env(safe-area-inset-right) + ${space.xxl}px)`
-    }}>
-    <Text role="header" accessibilityLevel={1} class={headingClass}>界面出错</Text>
-    <Text class={`${captionClass} text-center`}>本地数据已保存，请重新加载界面。</Text>
-    <Text class={`${captionClass} text-center`} style={{maxWidth:360}}>{err instanceof Error && err.message?err.message:String(err)}</Text>
-    <Action size="lg" touch centered variant="primary" label="重新加载" onPress={reset}/>
+  return <ErrorBoundary fallback={(err,reset)=><View testID="mobile-error-boundary" class="flex-1 bg-background" style={{minHeight:0}}>
+    <AppScroll class="flex-1" style={{minHeight:0}}
+      contentClass={`items-center justify-center ${layoutSpace.cardGap}`}
+      contentStyle={{
+        flexGrow:1,
+        paddingTop:`calc(env(safe-area-inset-top) + ${space.xxl}px)`,
+        paddingBottom:`calc(env(safe-area-inset-bottom) + ${space.xxl}px)`,
+        paddingLeft:`calc(env(safe-area-inset-left) + ${space.xxl}px)`,
+        paddingRight:`calc(env(safe-area-inset-right) + ${space.xxl}px)`
+      }}>
+      <Text role="header" accessibilityLevel={1} class={headingClass}>界面出错</Text>
+      <Text class={`${captionClass} text-center`}>本地数据已保存，请重新加载界面。</Text>
+      <View class={`w-full ${layoutSpace.rowPad}`} style={{maxWidth:360,...mobileMinimalCardSurface({tone:'danger',radius:16})}}>
+        <Text accessibilityLiveRegion="polite" class={`${typeClass.label} text-destructive`} style={{minWidth:0}}>
+          {err instanceof Error && err.message?err.message:String(err)}
+        </Text>
+      </View>
+      <Action size="lg" touch centered variant="primary" label="重新加载" onPress={reset}/>
+    </AppScroll>
   </View>}>
     <MobileShell shares={shares}/>
   </ErrorBoundary>;

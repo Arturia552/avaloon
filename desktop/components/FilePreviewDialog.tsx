@@ -7,7 +7,7 @@ import type {FilePreviewTarget,RepoStore} from '../store/repoStore';
 import {
   Action,AppCodeEditor,AppDialog,AppSheet,IconButton,SkeletonBlock,StatusDot,
   captionClass,chatLayout,codeFont,color,createDelayedReveal,createRetainedValue,dialogStyles,
-  hapticImpact,layoutSpace,mobileMinimalCardSurface,pushToast,space,typeClass,typeScale
+  hapticImpact,layoutSpace,mobileMinimalCardSurface,pushToast,space,tabular,typeClass
 } from '../../shared/ui';
 import {splitPathParts} from './inspectorShared';
 
@@ -76,7 +76,8 @@ function FilePreviewContent(p:{
     if(!key)return res.data;
     return res.key===key?res.data:undefined;
   });
-  const showLoadingSkeleton=createDelayedReveal(()=>source.loading() && loaded()===undefined);
+  const showLoadingSkeleton=createDelayedReveal(()=>source.loading() && loaded()===undefined && !source.error());
+  const isTouch=()=>r.mobile || !platform.desktop;
 
   const range=linkedSignal<EditorRange|null>(()=>{
     void p.liveTarget();
@@ -162,28 +163,28 @@ function FilePreviewContent(p:{
   return <View testID="file-preview-content" class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
     <View
       class={p.inSheet()
-        ? `flex-row items-center justify-between ${layoutSpace.inlineGap} ${layoutSpace.rowPad} border-b border-border/70 bg-card`
+        ? `flex-row items-center justify-between ${layoutSpace.inlineGap} px-4 py-2 border-b border-border/70 bg-card`
         : 'py-3 border-b border-border/60'}
       style={p.inSheet()?{minHeight:chatLayout.toolbar,flexShrink:0}:dialogStyles.header}>
-      <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+      <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
         <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <Text role="header" accessibilityLevel={2} class="text-foreground"
             style={{
-              ...(p.inSheet()?typeScale.heading:dialogStyles.title),
+              ...dialogStyles.title,
               minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'
             }}>
             {pathParts().name || displayTarget().path}
           </Text>
           <If when={loaded()!==undefined}>
-            <View class="shrink-0 px-1.5 py-0.5 rounded bg-muted/80">
+            <View class="shrink-0 px-2 py-0.5 rounded-md bg-muted/80">
               <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>
                 {targetSource()==='candidate'?'候选':'工作区'}
               </Text>
             </View>
           </If>
           <If when={initialLine()!==undefined}>
-            <View class="shrink-0 px-1.5 py-0.5 rounded bg-secondary/80">
-              <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={codeFont}>
+            <View class="shrink-0 px-2 py-0.5 rounded-md bg-secondary/80">
+              <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={{...codeFont,...tabular}}>
                 {'L'+initialLine()}
               </Text>
             </View>
@@ -201,36 +202,36 @@ function FilePreviewContent(p:{
             label={'引用到对话 '+lineLabel(selectedLines()!)}
             onPress={quoteToChat}/>
         </If>
-        <IconButton size={p.inSheet()?'md':'sm'} touch={p.inSheet()} icon="copy"
+        <IconButton size={isTouch()?'md':'sm'} touch={isTouch()} icon="copy"
           label="复制路径" hint="复制文件相对路径"
           onPress={()=>void copyPath()}/>
-        <IconButton size="md" touch={p.inSheet()} icon="close"
+        <IconButton size={isTouch()?'md':'sm'} touch={isTouch()} icon="close"
           label="关闭文件预览" onPress={p.onClose}/>
       </View>
     </View>
 
     <If when={p.inSheet() && canQuote()}>
-      <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap} px-3 py-1.5 border-b border-border/60 bg-sidebar/60`} style={{flexShrink:0}}>
-        <Text class={captionClass} style={codeFont}>{'已选 '+lineLabel(selectedLines()!)}</Text>
-        <Action size="sm" variant="tonal" compact leadingIcon="quote"
+      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap} px-4 py-2 border-b border-border/60 bg-sidebar/60`} style={{flexShrink:0}}>
+        <Text class={captionClass} style={{...codeFont,...tabular,minWidth:0,flexShrink:1}}>{'已选 '+lineLabel(selectedLines()!)}</Text>
+        <Action size={isTouch()?'md':'sm'} variant="tonal" compact={!isTouch()} touch={isTouch()} leadingIcon="quote"
           label={'引用到对话 '+lineLabel(selectedLines()!)}
           onPress={quoteToChat}/>
       </View>
     </If>
 
-    <View class={p.inSheet()?`flex-1 p-2`:`flex-1 ${layoutSpace.cardPadDesktop}`} style={{minWidth:0,minHeight:0}}>
+    <View class={p.inSheet()?'flex-1 px-4 py-3':'flex-1 px-5 py-3'} style={{minWidth:0,minHeight:0}}>
       <If when={showLoadingSkeleton()}>
-        <View testID="file-preview-loading"
+        <View testID="file-preview-loading" accessibilityLabel="正在读取文件" accessibilityLiveRegion="polite"
           class={`flex-1 ${platform.desktop?`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop}`:layoutSpace.cardPadMobile} ${layoutSpace.inlineGap}`}
           style={{minWidth:0,minHeight:0,...(platform.desktop?{}:mobileMinimalCardSurface({radius:16}))}}>
           <Each of={PREVIEW_SKELETON_WIDTHS} key={(_,idx)=>idx}>{w=><View class={`flex-row items-center ${layoutSpace.cardGap}`}>
-            <SkeletonBlock width={28} height={13} radius={4}/>
+            <SkeletonBlock width={28} height={13}/>
             <SkeletonBlock width={w()} height={13}/>
           </View>}</Each>
         </View>
       </If>
 
-      <If when={!!source.error() && loaded()===undefined && !source.loading()}>
+      <If when={!!source.error() && loaded()===undefined}>
         <View testID="file-preview-error"
           class={`${platform.desktop?`rounded-[10px] bg-destructive/10 ${layoutSpace.cardPadDesktop}`:layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}
           style={platform.desktop
@@ -243,8 +244,9 @@ function FilePreviewContent(p:{
             </Text>
           </View>
           <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
-            <Action size="sm" variant="secondary" touch={p.inSheet()} label="重试" onPress={()=>reloadSeq.update(n=>n+1)}/>
-            <Action size="sm" variant="ghost" touch={p.inSheet()} leadingIcon="copy" label="复制路径" onPress={()=>void copyPath()}/>
+            <Action size={isTouch()?'md':'sm'} variant="secondary" touch={isTouch()}
+              busy={source.loading()} busyLabel="正在读取" label="重试" onPress={()=>reloadSeq.update(n=>n+1)}/>
+            <Action size={isTouch()?'md':'sm'} variant="ghost" touch={isTouch()} leadingIcon="copy" label="复制路径" onPress={()=>void copyPath()}/>
           </View>
         </View>
       </If>

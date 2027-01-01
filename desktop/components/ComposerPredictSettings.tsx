@@ -1,7 +1,7 @@
 import {cleanup,computed,effect,platform,Text,untracked,View} from 'nsh';
 import {
   Action,AppSwitch,Radio,RadioGroup,Spinner,StatusDot,
-  captionClass,color,dialogStyles,focusRingClass,hapticSelection,isMobilePlatform,layoutSpace,
+  captionClass,color,createDelayedReveal,dialogStyles,focusRingClass,hapticSelection,headingClass,isMobilePlatform,layoutSpace,
   mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,typeClass,typeScale
 } from '../../shared/ui';
 import type {AgentConfig,Provider} from '../../shared/agents';
@@ -18,6 +18,7 @@ export type ComposerPredictSettingsProps={
   compact?:boolean;
   offline?:boolean;
   machineName?:string;
+  hideMachineBadge?:boolean;
   refreshSeq?:()=>number;
 };
 
@@ -43,6 +44,8 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
   const isOffline=()=>Boolean(p.offline) || p.repo.disconnected();
   const saving=()=>predict().saving();
   const loading=()=>predict().loading();
+  const showSaving=createDelayedReveal(()=>saving());
+  const showInitialLoading=createDelayedReveal(()=>loading() && !saving() && !predict().loaded() && !predict().error());
   const controlsDisabled=()=>isOffline() || saving() || !predict().loaded();
   const catalogRoot=computed(()=>p.repo.activeRepo() || p.repo.repos()[0] || '');
 
@@ -151,7 +154,7 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
       </View>
       <If when={!!onRetry && !isOffline()}>
         <View class="shrink-0">
-          <Action size="sm" variant="ghost" touch={touch()} label="重试"
+          <Action size={touch()?'md':'sm'} variant="ghost" centered touch={touch()} label="重试"
             busy={loading()} busyLabel="重试中"
             disabled={isOffline() || saving()}
             onPress={()=>onRetry?.()}/>
@@ -164,19 +167,24 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
     const checked=()=>opt.mode==='custom'?customMode():!customMode();
     const radioSurface=()=>minimalCard()
       ? (checked()
-        ? 'px-3 py-2.5 rounded-xl border bg-action-soft border-action-soft-foreground/45 '
-        : 'px-3 py-2.5 rounded-xl border bg-background/55 border-border/60 active:bg-muted ')
+        ? `${layoutSpace.rowPad} rounded-[14px] border bg-action-soft border-action-soft-foreground/45 `
+        : `${layoutSpace.rowPad} active:bg-muted `)
       : (checked()
-        ? 'px-3 py-2 rounded-lg border bg-accent/75 border-primary/45 '
-        : 'px-3 py-2 rounded-lg border bg-sidebar/40 border-border/70 hover:bg-muted/70 ');
+        ? `${layoutSpace.rowPad} rounded-lg border bg-accent/75 border-primary/45 `
+        : `${layoutSpace.rowPad} rounded-lg border bg-sidebar/55 border-border/70 hover:bg-muted/70 `);
     return <Radio
       checked={checked()}
       disabled={controlsDisabled()}
       accessibilityLabel={opt.label}
+      accessibilityDescription={opt.detail()}
       onChange={e=>{if(e.checked){hapticSelection();handleSelectMode(opt.mode);}}}
       activeStyle={controlsDisabled()?undefined:pressScale()}
-      class={'flex-row items-start gap-2.5 '+radioSurface()+'disabled:opacity-50 '+focusRingClass}
-      style={{minHeight:minimalCard()?(mobileTouchSize()??44):40,...pressTransition()}}>
+      class={`flex-row items-start ${layoutSpace.inlineGap} `+radioSurface()+'disabled:opacity-50 '+focusRingClass}
+      style={{
+        minHeight:minimalCard()?(mobileTouchSize()??44):40,
+        ...(minimalCard() && !checked()?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):{}),
+        ...pressTransition()
+      }}>
       <View class="mt-0.5 w-4 h-4 rounded-full items-center justify-center shrink-0"
         classList={minimalCard()
           ? {'border-action-soft-foreground':checked(),'border-muted-foreground':!checked()}
@@ -186,7 +194,7 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
           <View class={'w-2 h-2 rounded-full '+(minimalCard()?'bg-action-soft-foreground':'bg-primary')}/>
         </If>
       </View>
-      <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+      <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
         <Text
           classList={minimalCard()
             ? {'text-action-soft-foreground':checked(),'text-foreground':!checked()}
@@ -207,24 +215,17 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
     <View class="flex-row flex-wrap items-center justify-between gap-2 px-1">
       <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
         <Text role="header" accessibilityLevel={3} class={titleClass}>输入栏预测</Text>
-        <If when={machineLabel()}>
-          {name=><View class="px-2 py-0.5 rounded-md bg-muted/75 shrink-0" style={{maxWidth:160}}>
+        <If when={!p.hideMachineBadge && !!machineLabel()}>
+          <View class="px-2 py-1 rounded-md bg-muted/75 shrink-0" style={{maxWidth:160}}>
             <Text class={`${typeClass.micro} font-medium text-muted-foreground`}
               style={{numberOfLines:1,textOverflow:'ellipsis'}}>
-              {name()}
+              {machineLabel()}
             </Text>
-          </View>}
-        </If>
-      </View>
-      <If when={saving() || loading()} else={
-        <If when={isOffline()}>
-          <View class="flex-row items-center gap-1.5 shrink-0">
-            <StatusDot tone="muted"/>
-            <Text class={captionClass}>离线只读</Text>
           </View>
         </If>
-      }>
-        <View accessibilityLiveRegion="polite" class="flex-row items-center gap-1.5 shrink-0">
+      </View>
+      <If when={showSaving() || showInitialLoading()}>
+        <View accessibilityLiveRegion="polite" class={`flex-row items-center ${layoutSpace.inlineGap} shrink-0`}>
           <Spinner size={12} tone="muted"/>
           <Text class={captionClass}>{saving()?'正在保存':'读取中'}</Text>
         </View>
@@ -236,7 +237,7 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
       style={minimalCard()?mobileMinimalCardSurface():undefined}>
       <View class="flex-row items-center justify-between gap-3">
         <View class="flex-1 gap-1" style={{minWidth:0}}>
-          <Text class={`${minimalCard()?typeClass.heading:`${typeClass.label} font-semibold`} text-foreground`}>
+          <Text class={headingClass}>
             开启输入栏预测
           </Text>
           <Text class={captionClass} style={description()}>
@@ -258,10 +259,10 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
         <View testID="composer-predict-offline-hint"
           class={minimalCard()
             ? `flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad}`
-            : `flex-row items-center ${layoutSpace.inlineGap} rounded-lg bg-muted/55 border border-border/60 ${layoutSpace.rowPad}`}
+            : `flex-row items-center ${layoutSpace.inlineGap} rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}
           style={minimalCard()?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
           <View class="shrink-0"><StatusDot tone="muted"/></View>
-          <Text class={`flex-1 ${captionClass}`} style={{minWidth:0}}>{offlineHintText()}</Text>
+          <Text accessibilityLiveRegion="polite" class={`flex-1 ${captionClass}`} style={{minWidth:0}}>{offlineHintText()}</Text>
         </View>
       </If>
 
@@ -272,27 +273,19 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
       <If when={config().enabled}>
         <View class="gap-3 pt-3 border-t border-border/60">
           <View class="gap-2">
-            <View class="flex-row items-center justify-between gap-2">
-              <Text class={subLabelClass()}>预测模型</Text>
-              <If when={customMode() && !!customSummary()}>
-                <Text class={captionClass}
-                  style={{minWidth:0,flexShrink:1,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
-                  {customSummary()}
-                </Text>
-              </If>
-            </View>
-            <RadioGroup accessibilityLabel="预测模型设置" class="gap-2">
+            <Text class={subLabelClass()}>预测模型</Text>
+            <RadioGroup axis="vertical" accessibilityLabel="预测模型设置" class="gap-2">
               {modeOption({
                 mode:'inherit',
-                label:'沿用当前会话主代理（最低推理强度）',
-                detail:()=>'自动沿用当前会话的主代理引擎与模型，并以最低推理强度快速生成预测'
+                label:'沿用主代理',
+                detail:()=>'使用当前会话主代理模型，以最低推理强度快速预测'
               })}
               {modeOption({
                 mode:'custom',
                 label:'指定预测模型',
                 detail:()=>customMode() && customSummary()
                   ? customSummary()
-                  : '固定使用指定的代理引擎、模型与推理强度生成预测'
+                  : '固定使用指定的引擎、模型与推理强度'
               })}
             </RadioGroup>
           </View>

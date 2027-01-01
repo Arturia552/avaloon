@@ -11,8 +11,8 @@ import {
 } from '../../../shared/canvas';
 import {bytesToBase64} from '../../../shared/chat';
 import {
-  Action,AppScroll,AppTab,AppTabs,Spinner,Toolbar,
-  captionClass,color,hapticSelection,headingClass,pushToast,radius,softShadow,space,tabular,typeClass
+  Action,AppScroll,AppTab,AppTabs,IconButton,Spinner,Toolbar,
+  captionClass,color,createDelayedReveal,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,pushToast,radius,softShadow,space,tabular,typeClass
 } from '../../../shared/ui';
 
 export type SandboxWebCanvasViewProps=SandboxCanvasProps & {
@@ -586,15 +586,20 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   function FallbackCard(opt:{title:string;detail:string;canReload?:boolean;cardTestID?:string}){
     return <View testID="canvas-sandbox-fallback" class="flex-1 items-center justify-center p-6 bg-background"
       style={{minHeight:180,paddingBottom:space.xl+(p.bottomInset??0)}}>
-      <View testID={opt.cardTestID??'canvas-sandbox-fallback-card'} class="w-full bg-card border border-border rounded-[12px] p-5 gap-3" style={{maxWidth:460}}>
-        <Text class={`${headingClass} text-foreground`}>{opt.title}</Text>
-        <Text class={`${captionClass} text-muted-foreground`}>{opt.detail}</Text>
-        <View class="flex-row items-center gap-2" style={{flexWrap:'wrap'}}>
+      <View testID={opt.cardTestID??'canvas-sandbox-fallback-card'}
+        accessibilityLiveRegion="polite"
+        class={platform.desktop
+          ? `w-full bg-card border border-border rounded-[10px] ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`
+          : `w-full ${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}
+        style={{maxWidth:460,...(platform.desktop?{}:mobileMinimalCardSurface())}}>
+        <Text role="header" accessibilityLevel={2} class={headingClass}>{opt.title}</Text>
+        <Text class={captionClass}>{opt.detail}</Text>
+        <View class="flex-row flex-wrap items-center gap-2">
           <If when={opt.canReload!==false}>
-            <Action size="sm" variant="secondary" leadingIcon="refresh" label="重新加载" onPress={triggerReload}/>
+            <Action size={platform.desktop?'sm':'md'} touch={!platform.desktop} variant="secondary" leadingIcon="refresh" label="重新加载" onPress={triggerReload}/>
           </If>
           <If when={!!p.onSwitchToSource}>
-            <Action size="sm" variant="primary" leadingIcon="fileCode" label="切到源码" onPress={()=>p.onSwitchToSource?.()}/>
+            <Action size={platform.desktop?'sm':'md'} touch={!platform.desktop} variant="primary" leadingIcon="fileCode" label="切到源码" onPress={()=>p.onSwitchToSource?.()}/>
           </If>
         </View>
       </View>
@@ -605,6 +610,18 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     const svg=cachedMermaidSvg();
     return svg?svgToDataUrl(svg):null;
   });
+
+  const showingWebViewBranch=computed(()=>
+    !(p.kind==='mermaid' && !!cachedSvgDataUrl() && !svgImageFailed())
+    && webViewAvailable()!==false
+    && !webViewError()
+    && !compileError()
+    && !loadTimedOut()
+  );
+  const preparing=computed(()=>showingWebViewBranch() && (remounting() || !sandboxDocument()));
+  const showPreparingIndicator=createDelayedReveal(preparing);
+  const loadingBarActive=computed(()=>showingWebViewBranch() && !remounting() && !!sandboxDocument() && loading());
+  const showLoadingBar=createDelayedReveal(loadingBarActive);
 
   const cachedSvgDimensions=computed(()=>{
     const svg=cachedMermaidSvg();
@@ -683,7 +700,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
 
   return <View testID="canvas-sandbox-root" class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0,minWidth:0}}>
     <If when={!p.hideToolbar}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-border/70 bg-card" style={{minHeight:38,minWidth:0}}>
+      <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/70 bg-card" style={{minHeight:36,minWidth:0}}>
         <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,flexShrink:1}}>
           <If when={canSwitchViewport()}>
             <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="沙箱视口切换">
@@ -693,11 +710,11 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
           </If>
           <If when={p.kind==='mermaid' && !!cachedMermaidSvg()}>
             <Toolbar axis="horizontal" accessibilityLabel="图表缩放控制" class="flex-row items-center gap-1">
-              <Action size="sm" variant="ghost" icon="minus" label="缩小" disabled={zoom()<=MIN_ZOOM} onPress={()=>adjustZoom(-ZOOM_STEP)}/>
+              <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="minus" label="缩小" disabled={zoom()<=MIN_ZOOM} onPress={()=>adjustZoom(-ZOOM_STEP)}/>
               <Text class={`${typeClass.micro} text-muted-foreground px-1`} style={tabular}>{Math.round(zoom()*100)}%</Text>
-              <Action size="sm" variant="ghost" icon="plus" label="放大" disabled={zoom()>=MAX_ZOOM} onPress={()=>adjustZoom(ZOOM_STEP)}/>
+              <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="plus" label="放大" disabled={zoom()>=MAX_ZOOM} onPress={()=>adjustZoom(ZOOM_STEP)}/>
               <If when={zoom()!==1}>
-                <Action size="sm" variant="ghost" label="重置" onPress={()=>{hapticSelection();zoom.set(1);}}/>
+                <Action size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} variant="ghost" label="重置" onPress={()=>{hapticSelection();zoom.set(1);}}/>
               </If>
             </Toolbar>
           </If>
@@ -709,31 +726,39 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
         </View>
         <Toolbar axis="horizontal" accessibilityLabel="沙箱预览操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
           <If when={p.kind==='mermaid' && !!cachedMermaidSvg()}>
-            <Action size="sm" variant="ghost" icon="copy" label="导出 SVG"
+            <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="copy" label="导出 SVG"
               onPress={()=>{const svg=untracked(cachedMermaidSvg);if(svg)void handleExportSvg(svg);}}/>
           </If>
-          <Action size="sm" variant="ghost" icon="refresh" label={p.kind==='mermaid'?'重新渲染':'重载'} onPress={triggerReload}/>
+          <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="refresh" label={p.kind==='mermaid'?'重新渲染':'重载'} onPress={triggerReload}/>
         </Toolbar>
       </View>
     </If>
 
     <If when={!!sandboxDocument()?.warnings.length}>
-      <View class="px-3 py-1.5 bg-sidebar border-b border-border/60">
-        <Text class={`${typeClass.micro} text-muted-foreground`}>
+      <View class="px-3 py-1 bg-warning/10 border-b" style={{borderBottomColor:color.tintWarningBorder}}>
+        <Text class={`${typeClass.caption} text-warning`}>
           安全沙箱已清理：{sandboxDocument()!.warnings.join('；')}
         </Text>
       </View>
     </If>
 
     <If when={runtimeError()}>
-      {err=><View testID="canvas-sandbox-runtime-error" class="flex-row items-center justify-between gap-2 px-3 py-2 border-b border-border/70 bg-card">
+      {err=><View testID="canvas-sandbox-runtime-error" accessibilityLiveRegion="polite"
+        class={platform.desktop
+          ? 'flex-row flex-wrap items-center justify-between gap-2 px-3 py-2 border-b bg-destructive/10'
+          : `mx-3 mt-2 ${layoutSpace.rowPad} flex-row flex-wrap items-center justify-between gap-2`}
+        style={platform.desktop
+          ? {borderBottomColor:color.tintDangerBorder}
+          : mobileMinimalCardSurface({tone:'danger',radius:16})}>
         <Text class={`${typeClass.caption} text-destructive flex-1`} style={{minWidth:0}}>
           运行错误：{err()}
         </Text>
         <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
-          <Action size="sm" variant="ghost" icon="refresh" label="重试" onPress={triggerReload}/>
+          <Action size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop}
+            variant="secondary" leadingIcon="refresh" label="重试" onPress={triggerReload}/>
           <If when={!!p.onSwitchToSource}>
-            <Action size="sm" variant="ghost" icon="fileCode" label="源码" onPress={()=>p.onSwitchToSource?.()}/>
+            <Action size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop}
+              variant="tonal" leadingIcon="fileCode" label="源码" onPress={()=>p.onSwitchToSource?.()}/>
           </If>
         </View>
       </View>}
@@ -747,10 +772,14 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
               <If when={!remounting() && !!sandboxDocument()} else={
                 <View class="flex-1 items-center justify-center gap-2 bg-background p-6"
                   style={{paddingBottom:space.xl+(p.bottomInset??0)}}>
-                  <Spinner size={20} tone="primary"/>
-                  <Text class={`${captionClass} text-muted-foreground`}>
-                    {preparingLabel()}
-                  </Text>
+                  <If when={showPreparingIndicator()}>
+                    <View accessibilityLiveRegion="polite" class="items-center gap-2">
+                      <Spinner size={20} tone="lead"/>
+                      <Text class={captionClass}>
+                        {preparingLabel()}
+                      </Text>
+                    </View>
+                  </If>
                 </View>
               }>
                 <View class={'flex-1 '+(isMobileViewport()?'items-center bg-background p-4':'bg-card')}
@@ -764,9 +793,9 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
                       <SandboxWebView incognito={true}/>
                     </If>
                   </View>
-                  <If when={loading()}>
-                    <View class="px-3 py-1 bg-sidebar border-t border-border/60 flex-row items-center gap-2">
-                      <Spinner size={12} tone="primary"/>
+                  <If when={showLoadingBar()}>
+                    <View accessibilityLiveRegion="polite" class="px-3 py-1 bg-sidebar border-t border-border/60 flex-row items-center gap-2">
+                      <Spinner size={12} tone="lead"/>
                       <Text class={`${typeClass.micro} text-muted-foreground`}>
                         {loadingLabel()}
                       </Text>
@@ -790,7 +819,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
         <FallbackCard title="当前环境不支持沙箱预览" detail="当前平台或配置未启用 WebView，无法渲染交互预览，请切到源码查看。" canReload={false}/>
       </If>
     }>
-      <AppScroll testID="canvas-mermaid-svg-scroll" class="flex-1 bg-card"
+      <AppScroll testID="canvas-mermaid-svg-scroll" class="flex-1 bg-background"
         contentStyle={{flexGrow:1,alignItems:'center',justifyContent:'center',padding:space.lg,paddingBottom:space.lg+(p.bottomInset??0)}}>
         <View class="items-center justify-center rounded-[10px] border border-border/60 p-3"
           style={{backgroundColor:color.paper,maxWidth:zoom()<=1?'100%':undefined}}>

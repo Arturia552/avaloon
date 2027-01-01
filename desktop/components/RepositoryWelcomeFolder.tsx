@@ -1,6 +1,6 @@
 import {Animated,Canvas,cleanup,computed,createAnimatedValue,effect,linkedSignal,Path2D,reduceMotion,signal,untracked,type AnimatedNode,type CompositeAnimation} from 'nsh';
 import {Button} from 'nsh/base';
-import {codeFontFamily,color,focusRingClass,isMotionActive,isMotionLifecycleActive,spring,withAlpha} from '../../shared/ui';
+import {codeFontFamily,color,focusRingClass,isMotionActive,isMotionLifecycleActive,radius,spring,withAlpha} from '../../shared/ui';
 
 const back=new Path2D('M-73 46 L-84 -32 Q-85 -43 -74 -44 L-40 -47 Q-35 -48 -30 -43 L-21 -35 L57 -42 Q67 -43 68 -33 L72 34 L62 47 L-60 58 Q-71 59 -73 46Z');
 const spine=new Path2D('M-84 -32 L-73 46 L-66 1 Q-65 -9 -54 -10 L-70 -12 Q-79 -13 -84 -32Z');
@@ -224,7 +224,7 @@ export function RepositoryWelcomeFolder(p:{mobile:boolean;addFeedback:()=>number
 
   return <Button accessibilityLabel="仓库文件夹" accessibilityHint={reduceMotion()?'高亮文件夹':'播放纸飞机环绕动画'} class={focusRingClass}
     onMouseEnter={()=>{if(!p.mobile)launch();}} onPress={launch}
-    style={{width:p.mobile?248:304,maxWidth:'100%',height:p.mobile?176:216,flexShrink:0,borderRadius:16}}>
+    style={{width:p.mobile?248:304,maxWidth:'100%',height:p.mobile?176:216,flexShrink:0,borderRadius:radius.bubble}}>
     <Canvas accessible={false} style={{width:'100%',height:'100%',pointerEvents:'none'}} draw={(cx,size)=>{
       const inFlight=flying();
       const inGather=gathering();

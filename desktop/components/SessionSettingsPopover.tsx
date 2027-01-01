@@ -157,18 +157,23 @@ export function resolveExecutionOptionsSummary(input:{
 function PopoverActionRow(p:{
   icon:SymbolName;
   label:string;
+  busy?:boolean;
   disabled?:boolean;
   onPress:()=>void;
 }){
+  const isDisabled=()=>!!p.disabled || !!p.busy;
   return <Button
-    disabled={p.disabled}
+    disabled={isDisabled()}
+    busy={p.busy}
     accessibilityLabel={p.label}
-    onPress={()=>{hapticSelection();p.onPress();}}
+    onPress={()=>{if(!isDisabled()){hapticSelection();p.onPress();}}}
     class={`flex-row items-center gap-3 px-3 py-1 rounded-lg hover:bg-muted focus:bg-muted active:bg-accent disabled:opacity-45 ${focusRingClass}`}
-    activeStyle={p.disabled?undefined:pressScale()}
+    activeStyle={isDisabled()?undefined:pressScale()}
     style={{minHeight:mobileTouchSize()??38,borderRadius:radius.md,...pressTransition()}}>
     <View accessible={false} class="w-5 items-center justify-center" style={{flexShrink:0}}>
-      <Glyph name={p.icon} size={16} tone="default"/>
+      <If when={p.busy} else={<Glyph name={p.icon} size={16} tone="default"/>}>
+        <Spinner size={14} tone="muted"/>
+      </If>
     </View>
     <Text class="text-foreground" style={{flexShrink:1,fontSize:typeScale.heading.fontSize,lineHeight:typeScale.heading.lineHeight,fontWeight:500}}>
       {p.label}
@@ -266,7 +271,7 @@ function OptionSettingSwitch(p:{
     }}
     style={{
       minHeight:48,
-      borderRadius:radius.sheet,
+      borderRadius:radius.md,
       borderWidth:1,
       borderColor:activeWarning()
         ? color.tintWarningBorder
@@ -448,7 +453,7 @@ export function ExecutionOptionsTrigger(p:{
             'text-foreground':isMuted() && open(),
             'text-muted-foreground group-hover:text-foreground':isMuted() && !open()
           }}
-          style={{numberOfLines:1,...(p.embedded?{minWidth:0,flexShrink:1,textOverflow:'ellipsis' as const}:{})}}>
+          style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
           {triggerLabel()}
         </Text>
       </If>
@@ -459,7 +464,7 @@ export function ExecutionOptionsTrigger(p:{
     return <View class={layoutSpace.inlineGap}>
       <If when={s.canPause()}>
         <>
-          <PopoverActionRow icon="pause" label="暂停执行" disabled={s.executionDisabled() || r.actionBusy('pause')}
+          <PopoverActionRow icon="pause" label="暂停执行" busy={r.actionBusy('pause')} disabled={s.executionDisabled()}
             onPress={()=>{setOpen(false);void r.sendCoordinator('pause','');}}/>
           <View accessible={false} class="border-t border-border/60"/>
         </>
@@ -481,7 +486,7 @@ export function ExecutionOptionsTrigger(p:{
         onChange={checked=>s.setReviewer(checked)}/>
       <If when={s.hasRequirement()}>
         <View class={layoutSpace.inlineGap}>
-          <Text class={`${typeClass.micro} font-medium text-muted-foreground px-1 pt-1`}>验证控制</Text>
+          <Text role="header" accessibilityLevel={3} class={`${typeClass.micro} font-medium text-muted-foreground px-1 pt-1`}>验证控制</Text>
           <OptionSettingSwitch
             testID="execution-option-skip-module"
             label="跳过模块检查"
@@ -518,7 +523,7 @@ export function ExecutionOptionsTrigger(p:{
         onChange={checked=>s.setReviewer(checked)}/>
       <If when={s.hasRequirement()}>
         <View class={layoutSpace.cardGap}>
-          <Text class={`${typeClass.caption} font-medium text-muted-foreground px-1 pt-1`}>验证控制</Text>
+          <Text role="header" accessibilityLevel={3} class={`${typeClass.caption} font-medium text-muted-foreground px-1 pt-1`}>验证控制</Text>
           <OptionSettingSwitch
             testID="execution-option-skip-module"
             inSheet

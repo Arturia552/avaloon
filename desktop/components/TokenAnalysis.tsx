@@ -1,9 +1,9 @@
-import {computed,linkedSignal,reduceMotion,signal,Text,View} from 'nsh';
+import {computed,linkedSignal,platform,reduceMotion,signal,Text,View} from 'nsh';
 import {Button,Pagination} from 'nsh/base';
 import {Bar,Grid,Plot,PlotAxis,type PlotMotion,type Scale} from 'nsh/base/plot';
 import {
-  Action,AppProgress,AppTab,AppTabs,Collapsible,Glyph,captionClass,chatType,elevatedShadow,focusRingClass,
-  formatDuration,layoutSpace,mobileMinimalCardSurface,motion,spring,tabular,typeClass
+  Action,AppProgress,AppTab,AppTabs,Collapsible,Glyph,captionClass,chatType,controlMetrics,elevatedShadow,focusRingClass,
+  formatDuration,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,mobileTouchSize,motion,pressTransition,spring,tabular,typeClass
 } from '../../shared/ui';
 import {type TaskWorkspace} from '../../shared/tasks';
 import {TokenCost,hasCachedWriteTokens,hasThoughtTokens,type TokenPrices,type TotalSource} from './TokenCost';
@@ -514,7 +514,7 @@ function TaskUsage(p:{tasks:()=>Task[];compact:()=>boolean}){
       <View class="flex-row flex-wrap items-center gap-2">
         <Text class={captionClass}>排序</Text>
         <Each of={metrics} key="index">{m=>
-          <Action size="sm" touch={p.compact()} variant={sort().key===m().key?'tonal':'ghost'}
+          <Action size={!platform.desktop?'md':'sm'} touch={!platform.desktop} variant={sort().key===m().key?'tonal':'ghost'}
             selected={sort().key===m().key} label={m().label+(sort().key===m().key?(sort().descending?' 降序':' 升序'):'')}
             onPress={()=>sort.set({key:m().key,descending:sort().key!==m().key || !sort().descending})}/>
         }</Each>
@@ -522,7 +522,7 @@ function TaskUsage(p:{tasks:()=>Task[];compact:()=>boolean}){
       <Each of={rows()} key={t=>t.taskId}>{task=>
         <View class={nestedItemClass(p.compact())} style={nestedItemStyle(p.compact())}>
           <View class="flex-row flex-wrap justify-between gap-1">
-            <Text class="text-foreground" style={{...chatType.role,flexShrink:1}}>{taskLabel(task())}</Text>
+            <Text class="text-foreground" style={{...chatType.role,minWidth:0,flexShrink:1}}>{taskLabel(task())}</Text>
             <Text class="text-lead-ink" style={{...chatType.role,...tabular}}>{metricHighlight(task(),sort().key)}</Text>
           </View>
           <Text class={captionClass} style={tabular}>{usage(task())}</Text>
@@ -540,7 +540,7 @@ function ModelUsage(p:{models:()=>ModelRow[];compact:()=>boolean;onPricesChange?
         <Each of={p.models()} key={m=>JSON.stringify([m.provider,m.model])}>{model=>
           <View class={nestedItemClass(p.compact())} style={nestedItemStyle(p.compact())}>
             <View class="flex-row flex-wrap justify-between gap-1">
-              <Text class="text-foreground" style={{...chatType.role,flexShrink:1}}>{modelLabel(model())}</Text>
+              <Text class="text-foreground" style={{...chatType.role,minWidth:0,flexShrink:1}}>{modelLabel(model())}</Text>
               <Text class="text-lead-ink" style={{...chatType.role,...tabular}}>{displayTotal(model())}</Text>
             </View>
             <Text class={captionClass} style={tabular}>{model().records+' 条记录 / '+usage(model())}</Text>
@@ -619,7 +619,11 @@ function TokenTimeline(p:{points:()=>Point[];tasks:()=>Map<string,string>;compac
           nextAccessibilityLabel="下一页"
           class="flex-row items-center gap-2"
           itemClass={`px-2 py-1 rounded-md bg-secondary text-foreground hover:bg-muted active:bg-accent disabled:opacity-45 items-center justify-center ${focusRingClass}`}
-          itemStyle={{minHeight:p.compact()?32:26,fontSize:p.compact()?12:11,fontWeight:500}}>
+          itemStyle={{
+            minHeight:mobileTouchSize()??controlMetrics.sm.minHeight,
+            fontSize:!platform.desktop?mobileControlMetrics.sm.fontSize:controlMetrics.sm.fontSize,
+            fontWeight:500
+          }}>
           <Text class={captionClass} style={tabular}>{(start()+1)+'-'+end()+' / '+p.points().length}</Text>
         </Pagination>
       </If>
@@ -671,7 +675,7 @@ function TokenTimeline(p:{points:()=>Point[];tasks:()=>Map<string,string>;compac
     <Text class="text-foreground" style={chatType.role}>调用增量</Text>
     <Each of={page()} key="index">{(point,i)=>
       <View class={nestedItemClass(p.compact())} style={nestedItemStyle(p.compact())}>
-        <Text class="text-foreground" style={chatType.role}>{'#'+(start()+i()+1)+' +'+formatDuration(point().offsetMs)+' / '+attemptLabel(point(),p.tasks())}</Text>
+        <Text class="text-foreground" style={{...chatType.role,...tabular}}>{'#'+(start()+i()+1)+' +'+formatDuration(point().offsetMs)+' / '+attemptLabel(point(),p.tasks())}</Text>
         <Text class={captionClass}>{sourceLabel(point())}</Text>
         <Text class={captionClass} style={tabular}>{'单轮消耗：'+usage(point(),point().thoughtInOutput)}</Text>
         <Text class={captionClass} style={tabular}>{contextLabel(point().contextUsage)}</Text>
@@ -741,10 +745,10 @@ function TokenDetails(p:{data:()=>Breakdown;compact:()=>boolean;onPricesChange?:
       }}</Each>
     </View>
     <AppTabs orientation="horizontal" variant="segmented" equal={p.compact()} accessibilityLabel="Token 明细">
-      <AppTab label={p.compact()?'任务':'任务消耗'} selected={tab()==='tasks'} onPress={()=>tab.set('tasks')}/>
-      <AppTab label={p.compact()?'轮次':'执行轮次'} selected={tab()==='runs'} onPress={()=>tab.set('runs')}/>
-      <AppTab label={p.compact()?'模型':'模型与费用'} selected={tab()==='models'} onPress={()=>tab.set('models')}/>
-      <AppTab label={p.compact()?'调用':'调用与上下文'} selected={tab()==='calls'} onPress={()=>tab.set('calls')}/>
+      <AppTab label={p.compact()?'任务':'任务消耗'} accessibilityLabel="任务消耗" selected={tab()==='tasks'} onPress={()=>{hapticSelection();tab.set('tasks');}}/>
+      <AppTab label={p.compact()?'轮次':'执行轮次'} accessibilityLabel="执行轮次" selected={tab()==='runs'} onPress={()=>{hapticSelection();tab.set('runs');}}/>
+      <AppTab label={p.compact()?'模型':'模型与费用'} accessibilityLabel="模型与费用" selected={tab()==='models'} onPress={()=>{hapticSelection();tab.set('models');}}/>
+      <AppTab label={p.compact()?'调用':'调用与上下文'} accessibilityLabel="调用与上下文" selected={tab()==='calls'} onPress={()=>{hapticSelection();tab.set('calls');}}/>
     </AppTabs>
     <If when={tab()==='tasks'}><TaskUsage tasks={()=>p.data().byTask} compact={p.compact}/></If>
     <If when={tab()==='runs'}>
@@ -773,15 +777,18 @@ export function TokenAnalysis(p:{
 }){
   const open=signal(false);
   const breakdown=()=>p.tokens()?.breakdown;
+  const headerRadius=()=>p.compact()
+    ?(open()?'rounded-t-[20px]':'rounded-[20px]')
+    :(open()?'rounded-t-[9px]':'rounded-[9px]');
   return <View testID="token-analysis"
-    class={p.compact()?'overflow-hidden':'rounded-[10px] border border-border bg-card overflow-hidden'}
+    class={p.compact()?'':'rounded-[10px] border border-border bg-card'}
     style={p.compact()?mobileMinimalCardSurface():undefined}>
     <Button expanded={open()} accessibilityLabel="Token 分析" onPress={()=>open.set(!open())}
-      class={`flex-row items-center ${p.compact()?'px-4 py-3':layoutSpace.rowPad} gap-2 hover:bg-muted/45 `+focusRingClass}
-      style={{minHeight:p.compact()?48:40}}>
-      <Text class="flex-1 text-foreground" style={chatType.role}>Token 分析</Text>
-      <Text class={captionClass}>{breakdown()?summaryHeaderBadge(breakdown()!.summary):p.tokens()?.recorded?'仅汇总':'未记录'}</Text>
-      <Glyph name={open()?'chevronDown':'chevronRight'} size={14} tone="muted"/>
+      class={`flex-row items-center ${p.compact()?'px-4 py-3':layoutSpace.rowPad} ${headerRadius()} gap-2 hover:bg-muted/45 active:bg-accent/60 `+focusRingClass}
+      style={{minHeight:mobileTouchSize()??40,...pressTransition()}}>
+      <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0}}>Token 分析</Text>
+      <Text class={`shrink-0 ${captionClass}`} style={tabular}>{breakdown()?summaryHeaderBadge(breakdown()!.summary):p.tokens()?.recorded?'仅汇总':'未记录'}</Text>
+      <View class="shrink-0"><Glyph name={open()?'chevronDown':'chevronRight'} size={14} tone="muted"/></View>
     </Button>
     <Collapsible open={open()} reveal revealSpring={spring.fluid} content={
       <If when={breakdown()?.summary.records?breakdown():null} else={

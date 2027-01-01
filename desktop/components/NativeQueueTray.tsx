@@ -1,9 +1,9 @@
-import {computed,effect,keyboardFrame,linkedSignal,platform,reduceMotion,Text,untracked,View,windowSize} from 'nsh';
+import {computed,effect,keyboardFrame,linkedSignal,reduceMotion,Text,untracked,View,windowSize} from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  AppScroll,Glyph,Spinner,StatusDot,
+  Action,AppScroll,Glyph,IconButton,Spinner,StatusDot,
   captionClass,color,focusRingClass,hapticImpact,hapticSelection,mobileMinimalCardSurface,mobileTouchSize,
-  pressScale,pressTransition,radius,softShadow,space,springLayout,tabular,tooltip,typeClass
+  pressScale,pressTransition,radius,softShadow,space,springLayout,tabular,typeClass
 } from '../../shared/ui';
 import {getMessageAttachments,getTaskSpec,type QueuedNativeMessage,type RepoStore} from '../store/repoStore';
 
@@ -81,8 +81,6 @@ export function NativeQueueTray(p:{
   const actionsDisabled=computed(()=>r.readOnly() || r.disconnected() || r.busy());
 
   const headerHeight=()=>r.mobile?34:30;
-  const actionHeight=()=>r.mobile?30:24;
-  const iconBtnSize=()=>r.mobile?30:24;
 
   function toggleExpanded(){
     hapticSelection();
@@ -103,6 +101,8 @@ export function NativeQueueTray(p:{
     const promoting=()=>!isPending() && r.actionBusy('promote-queued',r.activeRepo(),r.requirement(),String(item().id));
     const recalling=()=>!isPending() && r.actionBusy('recall-queued',r.activeRepo(),r.requirement(),String(item().id));
     const deleting=()=>!isPending() && r.actionBusy('delete-queued',r.activeRepo(),r.requirement(),String(item().id));
+    const rowActionBusy=()=>promoting() || recalling() || deleting();
+    const rowDisabled=()=>actionsDisabled() || rowActionBusy();
     const promoteLabel=()=>isRunning()?'立即打断':'立即发送';
     const promoteHint=()=>isRunning()?'立即打断当前回复并发送此条':'立即发送此条消息';
 
@@ -110,9 +110,9 @@ export function NativeQueueTray(p:{
       class="flex-row items-center gap-2 border-t border-border/55"
       style={{
         minWidth:0,
-        minHeight:r.mobile?40:34,
+        minHeight:r.mobile?44:34,
         paddingHorizontal:r.mobile?space.md:space.sm,
-        paddingVertical:r.mobile?space.xs+2:space.xs
+        paddingVertical:r.mobile?space.sm:space.xs
       }}>
       <View class="shrink-0 items-center justify-center rounded-full bg-secondary/90"
         style={{minWidth:18,height:18,paddingHorizontal:4}}>
@@ -120,11 +120,11 @@ export function NativeQueueTray(p:{
           {String(index()+1)}
         </Text>
       </View>
-      <View class="flex-1 flex-row items-center gap-1.5" style={{minWidth:0}}>
+      <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
         <If when={!!targetTaskTitle()}>
           <View testID={'native-queue-task-'+item().id}
             accessibilityLabel={'目标任务 '+targetTaskTitle()}
-            class="shrink-0 flex-row items-center gap-1 rounded-md bg-task-avatar/85 px-1.5"
+            class="shrink-0 flex-row items-center gap-1 rounded-md bg-task-avatar/85 px-2"
             style={{minHeight:18,maxWidth:isCompact()?96:140,minWidth:0}}>
             <View accessible={false} style={{flexShrink:0}}>
               <Glyph name="tree" size={11} tone="muted" animate={false}/>
@@ -142,7 +142,7 @@ export function NativeQueueTray(p:{
         <If when={attCount()>0}>
           <View testID={'native-queue-attachments-'+item().id}
             accessibilityLabel={attCount()+' 个附件'}
-            class="shrink-0 flex-row items-center gap-0.5 rounded-md bg-secondary/85 px-1.5"
+            class="shrink-0 flex-row items-center gap-1 rounded-md bg-secondary/85 px-2"
             style={{minHeight:18}}>
             <Glyph name="attach" size={11} tone="muted" animate={false}/>
             <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={tabular}>
@@ -152,81 +152,57 @@ export function NativeQueueTray(p:{
         </If>
       </View>
       <If when={isPending()} else={
-        <View class="shrink-0 flex-row items-center gap-1">
-          <Button testID={'native-queue-promote-'+item().id}
-            disabled={actionsDisabled()}
+        <View class={`shrink-0 flex-row items-center ${r.mobile?'gap-2':'gap-1'}`}>
+          <Action testID={'native-queue-promote-'+item().id}
+            size={r.mobile?'md':'sm'}
+            compact={!r.mobile}
+            touch={r.mobile}
+            variant={isRunning()?'tonal':'secondary'}
+            leadingIcon={isRunning()?'send':'play'}
+            label={promoteLabel()}
+            hint={promoteHint()}
+            disabled={rowDisabled()}
             busy={promoting()}
-            accessibilityLabel={promoteLabel()}
-            accessibilityHint={promoteHint()}
-            hitSlop={queueTouchHitSlop(actionHeight(),2)}
             onPress={()=>{
-              if(actionsDisabled())return;
+              if(rowDisabled())return;
               hapticImpact(isRunning()?'medium':'light');
               p.onPromote?.();
               void r.promoteQueuedMessage(item().id);
-            }}
-            class={'flex-row items-center justify-center gap-1 px-2 rounded-md disabled:opacity-45 '+focusRingClass}
-            classList={{
-              'bg-action-soft/85 hover:bg-action-soft active:bg-action-soft-active':isRunning(),
-              'bg-secondary hover:bg-muted active:bg-accent':!isRunning()
-            }}
-            activeStyle={actionsDisabled()?undefined:pressScale()}
-            style={{minHeight:actionHeight(),borderRadius:radius.sm,...pressTransition()}}>
-            <If when={promoting()} else={
-              <Glyph name={isRunning()?'send':'play'} size={11} tone={isRunning()?'action-soft':'default'} animate={platform.desktop}/>
-            }>
-              <Spinner size={11} tone={isRunning()?'action-soft':'muted'}/>
-            </If>
-            <Text class={`${typeClass.micro} font-semibold`}
-              classList={{
-                'text-action-soft-foreground':isRunning(),
-                'text-foreground':!isRunning()
-              }}
-              style={{numberOfLines:1}}>
-              {promoteLabel()}
-            </Text>
-          </Button>
-          <Button testID={'native-queue-recall-'+item().id}
-            disabled={actionsDisabled()}
+            }}/>
+          <IconButton testID={'native-queue-recall-'+item().id}
+            size="sm"
+            compact={!r.mobile}
+            touch={r.mobile}
+            icon="edit"
+            iconSize={13}
+            label="撤回编辑"
+            hint="撤回并放入输入框编辑"
+            disabled={rowDisabled()}
             busy={recalling()}
-            accessibilityLabel="撤回编辑"
-            accessibilityHint="撤回并放入输入框编辑"
-            tooltip={tooltip('撤回编辑')}
-            hitSlop={queueTouchHitSlop(iconBtnSize(),2)}
             onPress={()=>{
-              if(actionsDisabled())return;
+              if(rowDisabled())return;
               hapticImpact('light');
               void r.recallQueuedMessage(item().id);
-            }}
-            class={'items-center justify-center rounded-md hover:bg-muted active:bg-accent disabled:opacity-45 '+focusRingClass}
-            activeStyle={actionsDisabled()?undefined:pressScale(true)}
-            style={{width:iconBtnSize(),height:iconBtnSize(),borderRadius:radius.sm,...pressTransition(true)}}>
-            <If when={recalling()} else={<Glyph name="edit" size={13} tone="muted" animate={platform.desktop}/>}>
-              <Spinner size={12} tone="muted"/>
-            </If>
-          </Button>
-          <Button testID={'native-queue-delete-'+item().id}
-            disabled={actionsDisabled()}
+            }}/>
+          <IconButton testID={'native-queue-delete-'+item().id}
+            size="sm"
+            compact={!r.mobile}
+            touch={r.mobile}
+            danger
+            icon="trash"
+            iconSize={13}
+            label="删除"
+            hint="从待发送队列删除"
+            disabled={rowDisabled()}
             busy={deleting()}
-            accessibilityLabel="删除"
-            accessibilityHint="从待发送队列删除"
-            tooltip={tooltip('删除')}
-            hitSlop={queueTouchHitSlop(iconBtnSize(),2)}
             onPress={()=>{
-              if(actionsDisabled())return;
+              if(rowDisabled())return;
               hapticImpact('light');
               void r.deleteQueuedMessage(item().id);
-            }}
-            class={'items-center justify-center rounded-md hover:bg-destructive/12 active:bg-destructive/18 disabled:opacity-45 '+focusRingClass}
-            activeStyle={actionsDisabled()?undefined:pressScale(true)}
-            style={{width:iconBtnSize(),height:iconBtnSize(),borderRadius:radius.sm,...pressTransition(true)}}>
-            <If when={deleting()} else={<Glyph name="trash" size={13} tone="danger" animate={platform.desktop}/>}>
-              <Spinner size={12} tone="danger"/>
-            </If>
-          </Button>
+            }}/>
         </View>
       }>
-        <View testID={'native-queue-pending-'+item().id} class="shrink-0 flex-row items-center gap-1 px-1">
+        <View testID={'native-queue-pending-'+item().id} accessibilityLiveRegion="polite" class="shrink-0 flex-row items-center gap-1 px-1">
           <Spinner size={12} tone="muted"/>
           <Text class={captionClass}>入队中</Text>
         </View>
@@ -253,7 +229,7 @@ export function NativeQueueTray(p:{
             ...(!isRunning()?{borderWidth:1,borderColor:color.tintWarningBorder}:{})
           }
           : {
-            borderRadius:radius.popup+2,
+            borderRadius:radius.dialog,
             backgroundColor:color.paper,
             borderWidth:1,
             borderColor:isRunning()?color.line:color.tintWarningBorder,
@@ -289,12 +265,12 @@ export function NativeQueueTray(p:{
           style={tabular}>
           {headerTitle()}
         </Text>
-        <Text class={`shrink-0 ${typeClass.caption}`}
+        <Text class={typeClass.caption}
           classList={{
             'text-muted-foreground':isRunning() && !isInterrupting(),
             'text-warning':!isRunning() || isInterrupting()
           }}
-          style={{numberOfLines:1}}>
+          style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
           {headerStateText()}
         </Text>
         <If when={!expanded()}>
@@ -306,7 +282,7 @@ export function NativeQueueTray(p:{
         <If when={expanded()}>
           <View class="flex-1" style={{minWidth:0}}/>
         </If>
-        <View class="shrink-0 flex-row items-center gap-0.5">
+        <View class="shrink-0 flex-row items-center gap-1">
           <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>
             {expanded()?'收起':'展开'}
           </Text>

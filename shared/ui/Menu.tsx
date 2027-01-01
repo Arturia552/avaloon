@@ -1,7 +1,7 @@
-import {Animated,cleanup,createAnimatedValue,effect,Overlay,platform,reduceMotion,Text,View,type CompositeAnimation,type JSX,type ViewRef,type ViewStyle} from 'nsh';
+import {Animated,cleanup,createAnimatedValue,effect,Overlay,platform,reduceMotion,Text,View,type Bounds,type CompositeAnimation,type JSX,type Point,type ViewRef,type ViewStyle} from 'nsh';
 import {ContextMenu,Menu,MenuItem,MenuSeparator,Popover,type Align,type OpenChangeReason,type Placement} from 'nsh/base';
 import {Glyph,type SymbolName} from './Icon';
-import {hapticSelection,layoutSpace,menuSurface,mobileHeaderIslandSurface,mobileTouchSize,popupEdgeStyle,popupSurface,pressScale,pressTransition,radius,space,spring,typeScale} from './tokens';
+import {hapticSelection,layoutSpace,menuSurface,mobileHeaderIslandSurface,mobileTouchSize,motion,popupEdgeStyle,popupSurface,pressScale,pressTransition,radius,space,spring,typeScale} from './tokens';
 
 function edgeForPlacement(placement?:Placement):'top'|'bottom'|'left'|'right'{
   if(placement==='top')return 'bottom';
@@ -115,7 +115,6 @@ export interface AppMenuItemProps{
 /** Styled menu action item with optional icon, danger styling, and mobile haptics. */
 export function AppMenuItem(p:AppMenuItemProps){
   const compact=()=>p.size==='sm';
-  const labelType=()=>platform.desktop && compact()?typeScale.label:typeScale.heading;
   return <MenuItem disabled={p.disabled} destructive={p.danger} accessibilityLabel={p.accessibilityLabel??p.label} onSelect={()=>{hapticSelection();p.onSelect();}}
     class="flex-row items-center px-3 py-1 rounded-lg disabled:opacity-45"
     classList={{
@@ -128,7 +127,7 @@ export function AppMenuItem(p:AppMenuItemProps){
     style={{minHeight:mobileTouchSize()??(compact()?34:38),borderRadius:radius.md,...pressTransition()}}>
     <If when={p.icon}>{icon=><View accessible={false} class="w-5 items-center justify-center" style={{flexShrink:0}}><Glyph name={icon()} size={!platform.desktop?18:16} tone={p.danger?'danger':'default'}/></View>}</If>
     <Text classList={{'text-destructive':!!p.danger,'text-foreground':!p.danger}}
-      style={{flexShrink:1,fontSize:labelType().fontSize,lineHeight:labelType().lineHeight,fontWeight:500}}>{p.label}</Text>
+      style={{minWidth:0,flexShrink:1,...typeScale.label}}>{p.label}</Text>
   </MenuItem>;
 }
 
@@ -199,7 +198,7 @@ export function AppPopover(p:AppPopoverProps){
 
 /** Props for AppOverlay. */
 export interface AppOverlayProps{
-  anchor:ViewRef;
+  anchor?:ViewRef|Point|Bounds|null;
   placement?:Placement;
   align?:Align;
   offset?:number;
@@ -239,7 +238,7 @@ export function AppOverlay(p:AppOverlayProps){
       animDirty=true;
       opacity.set(0);scale.set(0.95);shift.set(placement==='top'?space.sm:-space.sm);
       anim=Animated.parallel([
-        Animated.timing(opacity,{toValue:1,duration:140,easing:'easeOut'}),
+        Animated.timing(opacity,{toValue:1,duration:motion.instant,easing:'easeOut'}),
         Animated.spring(scale,{toValue:1,...spring.snappy}),
         Animated.spring(shift,{toValue:0,...spring.snappy})
       ]);

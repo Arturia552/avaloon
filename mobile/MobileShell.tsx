@@ -3,9 +3,9 @@ import {BackHandler} from 'nsh/mobile';
 import {Button} from 'nsh/base';
 import {
   APP_SHEET_DETENTS,Action,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppToaster,EmptyState,FontScaleSettings,Glyph,IconButton,MotionScope,
-  captionClass,codeFontFamily,confirmAlert,createDelayedReveal,focusRingClass,hapticNotify,hapticSelection,headingClass,layoutSpace,
+  captionClass,codeFont,confirmAlert,createDelayedReveal,focusRingClass,hapticNotify,hapticSelection,headingClass,layoutSpace,
   mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,pushToast,space,spring,StatusDot,StatusHint,
-  typeClass,typeScale,type SemanticTone
+  tabular,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
 import {isDisconnectErrorMessage} from '../desktop/store/repoStore';
 import {MobileNative} from 'avaloon-mobile-native';
@@ -276,6 +276,17 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     ]);
     void backRebound.start();
   });
+  effect(()=>{
+    if(!reduceMotion())return;
+    backRebound?.stop();
+    backRebound=undefined;
+    queueMicrotask(()=>{
+      if(!closed){
+        backScale.set(1);
+        backShift.set(0);
+      }
+    });
+  });
   let wasActive=untracked(lifecycle)==='active';
   effect(()=>{
     const active=lifecycle()==='active';
@@ -406,6 +417,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     const kb=keyboardHeight();
     return kb>0?Math.max(safeArea().bottom,kb):0;
   });
+  const shellErrorBannerVisible=computed(()=>Boolean(message()));
   function handleWorkspaceStatus(next:string,route?:ActiveRoute){
     batch(()=>{
       activeRoute.set(route);
@@ -413,9 +425,12 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
       if(next==='已加密连接' && isDisconnectErrorMessage(message()))message.set('');
     });
   }
-  const renderRemoteSettings=(close:()=>void)=><View class={`${layoutSpace.sectionGapMobile} bg-background`}>
+  const settingsSectionTitleClass=`${typeClass.label} font-semibold text-muted-foreground`;
+  const renderRemoteSettings=(close:()=>void)=><View class={layoutSpace.sectionGapMobile}>
     <View class={layoutSpace.inlineGap}>
-      <Text role="header" accessibilityLevel={3} class={headingClass}>已配对 PC</Text>
+      <View class="px-1">
+        <Text role="header" accessibilityLevel={3} class={settingsSectionTitleClass}>已配对 PC</Text>
+      </View>
       <If when={bindings().length} else={
         <View style={mobileMinimalCardSurface()}>
           <EmptyState
@@ -441,7 +456,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
                 const route=isCurrent()?activeRoute():undefined;
                 return route?(route.mode==='direct'?'直连':'隧道')+' - '+routeHost(route.url):routeHost(b().url);
               };
-              return <View class={idx()>0?'border-t border-border/50 pt-2 mt-2 px-1 py-1':'px-1 py-1'}>
+              return <View class={idx()>0?'border-t border-border/60 pt-2 mt-2':''}>
                 <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
                   <Button accessibilityLabel={b().name} accessibilityHint={isCurrent()?[status(),address()].filter(Boolean).join('，'):'切换到 '+b().name} selected={isCurrent()} onPress={()=>{
                     batch(()=>{
@@ -449,32 +464,35 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
                       close();
                     });
                   }}
-                    class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-[14px] hover:bg-muted/60 active:bg-muted ${focusRingClass}`}
-                    classList={{'bg-muted/55':isCurrent()}}
+                    class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-[12px] hover:bg-muted/60 active:bg-accent ${focusRingClass}`}
+                    classList={{'bg-accent':isCurrent()}}
                     activeStyle={pressScale()}
                     style={{minWidth:0,minHeight:mobileTouchSize()??44,...pressTransition()}}>
-                    <If when={!isCurrent()}><StatusDot tone="muted"/></If>
+                    <If when={!isCurrent()}><View class="shrink-0"><StatusDot tone="muted"/></View></If>
                     <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
                       <Text class="text-foreground" style={{...typeScale.heading,fontWeight:isCurrent()?600:500,numberOfLines:1,textOverflow:'ellipsis'}}>{b().name}</Text>
                       <If when={address()}>
-                        {h=><Text class={captionClass} style={{fontFamily:codeFontFamily,numberOfLines:1,textOverflow:'ellipsis'}}>{h()}</Text>}
+                        {h=><Text class={captionClass} style={{...codeFont,...tabular,numberOfLines:1,textOverflow:'ellipsis'}}>{h()}</Text>}
                       </If>
                     </View>
-                    <If when={isCurrent()}><Glyph name="check" size={16} tone="default"/></If>
+                    <If when={isCurrent()}><View class="shrink-0"><Glyph name="check" size={16} tone="default"/></View></If>
                   </Button>
-                  <Action size="md" touch centered variant="danger-text" label="移除" hint={'移除已配对的 '+b().name}
-                    disabled={forgetting().includes(b().pc)}
-                    onPress={()=>void forget(b()).catch(e=>message.set(formatAccessError(e)))}/>
+                  <View class="shrink-0">
+                    <Action size="md" touch centered variant="danger-text" label="移除" hint={'移除已配对的 '+b().name}
+                      busy={forgetting().includes(b().pc)} busyLabel="移除中"
+                      disabled={forgetting().includes(b().pc)}
+                      onPress={()=>void forget(b()).catch(e=>message.set(formatAccessError(e)))}/>
+                  </View>
                 </View>
                 <If when={isCurrent()}>
                   <View class="pl-3 pt-1">
                     <StatusHint label={b().name+' - '+status()} description={[address(),connectionDetail()].filter(Boolean).join('\n')}
-                      trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:32}}>
-                        <StatusDot tone={statusTone()} activity={isConnecting()?'running':'static'} intensity={statusEmphasized()?'strong':'subtle'}/>
+                      trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,minHeight:mobileTouchSize()??44}}>
+                        <View class="shrink-0"><StatusDot tone={statusTone()} activity={isConnecting()?'running':'static'} intensity={statusEmphasized()?'strong':'subtle'}/></View>
                         <If when={statusEmphasized()} else={
-                          <Text accessibilityLiveRegion="polite" class={captionClass}>{status()}</Text>
+                          <Text accessibilityLiveRegion="polite" class={captionClass} style={{minWidth:0,flexShrink:1}}>{status()}</Text>
                         }>
-                          <PillBadge label={status()} tone={statusTone()} size="md" live/>
+                          <PillBadge label={status()} tone={statusTone()} size="md" live tabularNums={false}/>
                         </If>
                       </View>}/>
                   </View>
@@ -483,21 +501,24 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
             }}</Each>
           </View>
           <View class="pt-1">
-            <Action size="lg" touch fullWidth centered variant="secondary" label="配对其他 PC" onPress={()=>{
+            <Action size="lg" touch fullWidth centered variant="tonal" leadingIcon="plus" label="配对其他 PC" onPress={()=>{
               hapticSelection();batch(()=>{close();pairing.set(true);message.set('');});
             }}/>
           </View>
         </>
       </If>
     </View>
-    <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={mobileMinimalCardSurface()}>
-      <View class={`flex-row items-center justify-between ${layoutSpace.cardGap}`}>
-        <View class={`flex-row items-center ${layoutSpace.inlineGap} flex-1`} style={{minWidth:0}}>
-          <Text class={headingClass} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-            本地通知
-          </Text>
-          <StatusHint label={'本地通知 - '+noticeSummary().badge} description={noticeSummary().detail}
-            trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:32}}>
+    <View class={layoutSpace.inlineGap}>
+      <View class="px-1">
+        <Text role="header" accessibilityLevel={3} class={settingsSectionTitleClass}>通知提醒</Text>
+      </View>
+      <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={mobileMinimalCardSurface()}>
+        <View class={`flex-row items-center justify-between ${layoutSpace.cardGap}`}>
+          <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap} flex-1`} style={{minWidth:0}}>
+            <Text class={headingClass} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+              本地通知
+            </Text>
+            <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
               <If when={noticeSummary().tone==='warning' || noticeSummary().tone==='danger'} else={
                 <>
                   <StatusDot tone={noticeSummary().tone} activity={notifications.permission()===null?'running':'static'} intensity="subtle"/>
@@ -511,30 +532,36 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
                   <PillBadge label={noticeSummary().badge} tone={noticeSummary().tone} size="md" live tabularNums={false}/>
                 </>
               </If>
-            </View>}/>
+            </View>
+          </View>
+          <View style={{flexShrink:0}}>
+            <AppSwitch accessibilityLabel="本地通知" checked={notifications.enabled()}
+              onChange={e=>void notifications.setEnabled(e.checked).catch(err=>message.set(formatAccessError(err)))}/>
+          </View>
         </View>
-        <View style={{flexShrink:0}}>
-          <AppSwitch accessibilityLabel="本地通知" checked={notifications.enabled()}
-            onChange={e=>void notifications.setEnabled(e.checked).catch(err=>message.set(formatAccessError(err)))}/>
-        </View>
+        <Text accessibilityLiveRegion="polite" class={noticeSummary().tone==='danger'?`${typeClass.label} text-destructive`:captionClass}>
+          {noticeSummary().detail}
+        </Text>
+        <If when={notifications.permission()==='default'}>
+          <Action touch fullWidth variant="tonal"
+            disabled={notifications.requesting()} busy={notifications.requesting()} busyLabel="正在请求权限"
+            label="授予通知权限" onPress={()=>void notifications.requestPermission().catch(err=>message.set(formatAccessError(err)))}/>
+        </If>
+        <If when={notifications.permission()==='denied' && notifications.settingsAvailable()}>
+          <Action touch fullWidth variant="secondary" shape="card" label="前往系统设置"
+            onPress={()=>void notifications.openSettings().then(opened=>{if(!opened)message.set('无法打开系统设置，请手动开启通知权限');}).catch(err=>message.set(formatAccessError(err)))}/>
+        </If>
       </View>
-      <Text accessibilityLiveRegion="polite" class={noticeSummary().tone==='danger'?`${typeClass.label} text-destructive`:captionClass}>
-        {noticeSummary().detail}
-      </Text>
-      <If when={notifications.permission()==='default'}>
-        <Action touch fullWidth variant="secondary"
-          disabled={notifications.requesting()} busy={notifications.requesting()} busyLabel="正在请求权限"
-          label="授予通知权限" onPress={()=>void notifications.requestPermission().catch(err=>message.set(formatAccessError(err)))}/>
-      </If>
-      <If when={notifications.permission()==='denied' && notifications.settingsAvailable()}>
-        <Action touch fullWidth variant="secondary" label="前往系统设置"
-          onPress={()=>void notifications.openSettings().then(opened=>{if(!opened)message.set('无法打开系统设置，请手动开启通知权限');}).catch(err=>message.set(formatAccessError(err)))}/>
-      </If>
     </View>
   </View>;
   return <View class="flex-1 bg-background" style={{minHeight:0,
     ...(reduceMotion()?{}:{transform:[{translateX:backShift},{scale:backScale}]})}}>
-    <If when={loaded()} else={<View class={`flex-1 items-center justify-center ${layoutSpace.cardPadMobile}`} style={{paddingTop:'env(safe-area-inset-top)',paddingBottom:'env(safe-area-inset-bottom)',paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)'}}>
+    <If when={loaded()} else={<View class="flex-1 items-center justify-center" style={{
+      paddingTop:`calc(env(safe-area-inset-top) + ${space.lg}px)`,
+      paddingBottom:`calc(env(safe-area-inset-bottom) + ${space.lg}px)`,
+      paddingLeft:`calc(env(safe-area-inset-left) + ${space.lg}px)`,
+      paddingRight:`calc(env(safe-area-inset-right) + ${space.lg}px)`
+    }}>
       <If when={message()} else={
         <If when={showInitialLoading()}>
           <MobileActivity label="正在加载已配对 PC" description="读取本地保存的配对记录。"/>
@@ -561,11 +588,15 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
             <If when={!stage()}>
               <TextShareBar shares={p.shares}/>
             </If>
-            <If when={!selected() && !stage() && bindings().length>0}>
-              <Action touch centered variant="secondary" label="选择已配对 PC" onPress={()=>void choosePaired().catch(e=>message.set(formatAccessError(e)))}/>
-            </If>
             <If when={!stage()}>
-              <View style={{paddingBottom:keyboardOpen()?0:'env(safe-area-inset-bottom)',paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)'}}>
+              <View class={`pt-2 ${layoutSpace.cardGap}`} style={{
+                paddingBottom:keyboardOpen()?space.sm:`calc(env(safe-area-inset-bottom) + ${space.sm}px)`,
+                paddingLeft:'env(safe-area-inset-left)',
+                paddingRight:'env(safe-area-inset-right)'
+              }}>
+                <If when={!selected() && bindings().length>0}>
+                  <Action touch centered variant="secondary" label="选择已配对 PC" onPress={()=>void choosePaired().catch(e=>message.set(formatAccessError(e)))}/>
+                </If>
                 <Action touch centered variant="ghost" label="应用设置" onPress={()=>appSettings.set(true)}/>
               </View>
             </If>
@@ -577,18 +608,18 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
             importantForAccessibility={pairing()?'no-hide-descendants':'auto'}
             style={{display:pairing()?'none':'flex',flexDirection:'column',minWidth:0,minHeight:0,paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)',paddingBottom:keyboardBottomInset(),position:'relative'}}>
             <Each of={bindings().filter(b=>b.pc===selected())} key={b=>[b.pc,b.host_pk].join('\0')}>
-              {b=><Workspace binding={b()} identity={identity} remoteClient={p.remoteClient} cache={cacheFor(b().pc)} remembered={()=>bindings().some(record=>record.pc===b().pc)} pairedBindings={bindings} onSwitchPc={select} onBinding={updateBinding} handoffTarget={handoffTarget} consumeHandoffTarget={val=>{if(handoffTarget()===val)handoffTarget.set(null);}} pairing={pairing} notifications={notifications} status={handleWorkspaceStatus} error={v=>message.set(v)}
+              {b=><Workspace binding={b()} identity={identity} remoteClient={p.remoteClient} cache={cacheFor(b().pc)} remembered={()=>bindings().some(record=>record.pc===b().pc)} pairedBindings={bindings} onSwitchPc={select} onBinding={updateBinding} handoffTarget={handoffTarget} consumeHandoffTarget={val=>{if(handoffTarget()===val)handoffTarget.set(null);}} pairing={pairing} suppressErrorBanner={shellErrorBannerVisible} notifications={notifications} status={handleWorkspaceStatus} error={v=>message.set(v)}
                 shares={p.shares} apk={apk} remoteSettings={renderRemoteSettings} remoteStatus={remoteStatus} back={fn=>{back=fn;}} link={link} consume={value=>{if(link()===value)link.set(null);}}/>}
             </Each>
-            <If when={message()}>{err=><View style={{position:'absolute',top:mobileFloatingHeaderOffset(safeArea().top)+space.sm,left:space.md,right:space.md,zIndex:30,pointerEvents:'box-none'}}>
+            <If when={message()}>{err=><View style={{position:'absolute',top:mobileFloatingHeaderOffset(safeArea().top)+space.sm,left:safeArea().left+space.md,right:safeArea().right+space.md,zIndex:30,pointerEvents:'box-none'}}>
               <View accessibilityLiveRegion="polite"
                 class={`flex-row items-center justify-between ${layoutSpace.inlineGap} ${layoutSpace.rowPad}`}
                 style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
                 <View class={`flex-row items-center ${layoutSpace.inlineGap} flex-1`} style={{minWidth:0}}>
                   <View style={{flexShrink:0}}><StatusDot tone="danger"/></View>
-                  <Text class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0,numberOfLines:3,textOverflow:'ellipsis'}}>{err()}</Text>
+                  <Text class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{err()}</Text>
                 </View>
-                <IconButton size="sm" compact touch icon="close" label="关闭提示" onPress={()=>message.set('')}/>
+                <IconButton size="sm" touch icon="close" label="关闭提示" onPress={()=>message.set('')}/>
               </View>
             </View>}</If>
           </View>

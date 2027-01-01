@@ -1,5 +1,5 @@
-import {cleanup,computed,effect,signal,Storage,Text,View} from 'nsh';
-import {Action,AppInput,AppProgress,captionClass,chatType,layoutSpace,mobileMinimalCardSurface,tabular,typeClass,typeScale} from '../../shared/ui';
+import {cleanup,computed,effect,platform,signal,Storage,Text,View} from 'nsh';
+import {Action,AppInput,AppProgress,captionClass,chatType,createDelayedReveal,layoutSpace,mobileMinimalCardSurface,tabular,typeClass} from '../../shared/ui';
 
 export type TotalSource='reported'|'legacy_derived'|'mixed';
 export type TokenCostModel={
@@ -159,19 +159,27 @@ export function TokenCost(p:{
     return formatTokenCost(estimate().total);
   }
 
+  const loadingPrices=()=>estimate().rows.length>0 && !loadError() && !prices();
+  const showLoading=createDelayedReveal(loadingPrices);
+  const touch=!platform.desktop;
+
   return <View testID="token-cost"
     class={p.compact
       ? `gap-2 ${layoutSpace.cardPadMobile}`
-      : `gap-2 ${layoutSpace.cardPadDesktop} rounded-[10px] bg-sidebar/75 border border-border/70`}
+      : `gap-2 ${layoutSpace.cardPadDesktop} rounded-lg bg-sidebar/55 border border-border/70`}
     style={p.compact?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
     <View class="flex-row flex-wrap items-center justify-between gap-2">
       <Text class="text-foreground" style={chatType.role}>预估费用 (USD)</Text>
-      <If when={estimate().rows.length>0 && !loadError() && !prices()} else={
-        <Text class={`${typeClass.heading} text-foreground`} style={tabular}>{sessionText()}</Text>
+      <If when={loadingPrices()} else={
+        <Text accessibilityLiveRegion={loadError()?'polite':undefined}
+          class={`${typeClass.heading} ${loadError()?'text-destructive':'text-foreground'}`}
+          style={tabular}>{sessionText()}</Text>
       }>
-        <AppProgress class="w-16" indeterminate accessibilityLabel="正在读取单价"/>
+        <If when={showLoading()}>
+          <AppProgress class="w-16" indeterminate accessibilityLabel="正在读取单价"/>
+        </If>
       </If>
-      <If when={loadError()}><Action size="sm" touch={p.compact} label="重试" onPress={()=>void load()}/></If>
+      <If when={loadError()}><Action size={touch?'md':'sm'} touch={touch} label="重试" onPress={()=>void load()}/></If>
     </View>
     <If when={prices()}>
       <Each of={estimate().rows} key={row=>row.key}>{row=>{
@@ -235,10 +243,10 @@ export function TokenCost(p:{
         }
         return <View class="gap-2">
           <View class="flex-row flex-wrap items-center gap-2">
-            <Text class="flex-1 text-foreground" style={{...typeScale.label,fontWeight:400,minWidth:120}}>{row().label}</Text>
+            <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:120}}>{row().label}</Text>
             <Text class={captionClass} style={tabular}>{formatTokenCost(row().cost,row().issue)}</Text>
             <If when={row().editable && !editing()}>
-              <Action size="sm" touch={p.compact} variant="ghost" label={row().price?'修改单价':'设置单价'} onPress={edit}/>
+              <Action size={touch?'md':'sm'} touch={touch} variant="ghost" label={row().price?'修改单价':'设置单价'} onPress={edit}/>
             </If>
           </View>
           <If when={editing()}>
@@ -247,15 +255,15 @@ export function TokenCost(p:{
               <Each of={activeFields()} key={field=>field.key}>{field=>
                 <View class="flex-1 gap-1" style={{minWidth:90}}>
                   <Text class={captionClass}>{field().label}</Text>
-                  <AppInput autoCorrect={false} spellCheck={false} accessibilityLabel={row().label+' '+field().label+'单价'} readonly={saving()}
+                  <AppInput keyboardType="decimal-pad" autoCorrect={false} spellCheck={false} accessibilityLabel={row().label+' '+field().label+'单价'} readonly={saving()}
                     value={draft()[field().key]} onChange={e=>draft.set({...draft(),[field().key]:e.value})}/>
                 </View>
               }</Each>
             </View>
-            <If when={error()}><Text class={`${typeClass.caption} text-destructive`}>{error()}</Text></If>
-            <View class="flex-row justify-end gap-2">
-              <Action size="sm" touch={p.compact} variant="ghost" label="取消" disabled={saving()} onPress={()=>editing.set(false)}/>
-              <Action size="sm" touch={p.compact} variant="primary" label="保存单价" busy={saving()} busyLabel="保存中" onPress={()=>void save()}/>
+            <If when={error()}><Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>{error()}</Text></If>
+            <View class="flex-row flex-wrap justify-end gap-2">
+              <Action size={touch?'md':'sm'} touch={touch} variant="ghost" label="取消" disabled={saving()} onPress={()=>editing.set(false)}/>
+              <Action size={touch?'md':'sm'} touch={touch} variant="primary" label="保存单价" busy={saving()} busyLabel="保存中" onPress={()=>void save()}/>
             </View>
           </If>
         </View>;

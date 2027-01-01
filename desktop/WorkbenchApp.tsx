@@ -6,7 +6,7 @@ import type {RequestFn} from '../shared/request';
 import {
   APP_SHEET_DETENTS,AppDialog,AppScroll,AppSheet,AppSheetHeader,AppTab,AppTabs,AppToaster,ConfirmDialogHost,FontScaleSettings,IconButton,MobileEdgeDrawer,ResizablePanel,SplitGroup,
   chatLayout,chatType,confirmAlert,confirmAlertOpen,createMobileEdgeOpenResponder,createMobileStageDepth,createRetainedValue,dialogStyles,
-  layoutSpace,pushToast,space,textScale,type SemanticTone
+  hapticSelection,layoutSpace,pushToast,space,textScale,typeClass,type SemanticTone
 } from '../shared/ui';
 import {SystemPanel,type RuntimeMachineOption} from './SystemPanel';
 import {WindowsUpdateSettings,type UpdateStatusDot,type WindowsUpdate} from './windowsUpdate';
@@ -1006,8 +1006,8 @@ export function WorkbenchApp(p:{
           {label:commands.openRuntime.label(),shortcut:composing?undefined:commands.openRuntime.shortcut,onSelect:commands.openRuntime.run},
           {type:'separator'},
           {role:'hide'},
-          {role:'hideOthers'},
-          {role:'showAll'},
+          platform.os==='macos' && {role:'hideOthers'},
+          platform.os==='macos' && {role:'showAll'},
           {type:'separator'},
           {role:'quit'}
         ]
@@ -1096,45 +1096,61 @@ export function WorkbenchApp(p:{
 
   const settingsContent=(dialog=false,inSheet=false)=>{
     const mobileSheet=inSheet && mobile;
+    const hasAppSection=()=>platform.os!=='web' || !!p.windowsUpdate || !!p.apkSettings;
+    const sectionTitleClass=`${typeClass.label} font-semibold text-muted-foreground`;
     return <>
-      <If when={inSheet} else={
-        <View class={dialog?undefined:'flex-row items-center justify-between px-4'}
-          style={dialog?dialogStyles.header:{minHeight:chatLayout.toolbar}}>
-          <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>{settingsTitle()}</Text>
-          <IconButton size="md" touch={compact()} icon="close" label={'关闭'+settingsTitle()} onPress={closeSettings}/>
-        </View>
-      }>
-        <AppSheetHeader title={settingsTitle()} closeLabel={'关闭'+settingsTitle()} onClose={closeSettings}/>
-      </If>
-      <If when={multiTab()}>
-        <View class={dialog?'pb-2':'px-4 pb-2'} style={dialog?dialogStyles.body:undefined}>
-          <AppTabs variant="segmented" orientation="horizontal" accessibilityLabel="设置分类"
-            align={mobileSheet?'stretch':undefined} equal={mobileSheet}>
-            <AppTab label={shortSettingsTabs()?'环境':'运行环境'} accessibilityLabel="运行环境" selected={displayTab()==='runtime'}
-              dot={updateStatusDot()?.tone} dotActivity={updateStatusDot()?.activity} dotPulse={updateStatusDot()?.pulse}
-              onPress={()=>settingsTab.set('runtime')}/>
-            <If when={!!p.remoteSettings}>
-              <AppTab label={shortSettingsTabs()?'远程':'远程访问'} accessibilityLabel="远程访问" selected={displayTab()==='remote'} onPress={()=>settingsTab.set('remote')}/>
-            </If>
-          </AppTabs>
-        </View>
-      </If>
+      <View class="border-b border-border/60" style={{flexShrink:0}}>
+        <If when={inSheet} else={
+          <View class={dialog?undefined:'flex-row items-center justify-between px-4'}
+            style={dialog?dialogStyles.header:{minHeight:chatLayout.toolbar}}>
+            <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>{settingsTitle()}</Text>
+            <IconButton size="md" touch={mobile} icon="close" label={'关闭'+settingsTitle()} onPress={closeSettings}/>
+          </View>
+        }>
+          <AppSheetHeader title={settingsTitle()} closeLabel={'关闭'+settingsTitle()} onClose={closeSettings}/>
+        </If>
+        <If when={multiTab()}>
+          <View class={dialog?'pb-3':'px-4 pb-3'} style={dialog?dialogStyles.body:undefined}>
+            <AppTabs variant="segmented" orientation="horizontal" accessibilityLabel="设置分类"
+              glass={mobileSheet}
+              align={inSheet?'stretch':undefined} equal={inSheet}>
+              <AppTab label={shortSettingsTabs()?'环境':'运行环境'} accessibilityLabel="运行环境" selected={displayTab()==='runtime'}
+                dot={updateStatusDot()?.tone} dotActivity={updateStatusDot()?.activity} dotPulse={updateStatusDot()?.pulse}
+                onPress={()=>{if(settingsTab()!=='runtime'){hapticSelection();settingsTab.set('runtime');}}}/>
+              <If when={!!p.remoteSettings}>
+                <AppTab label={shortSettingsTabs()?'远程':'远程访问'} accessibilityLabel="远程访问" selected={displayTab()==='remote'}
+                  onPress={()=>{if(settingsTab()!=='remote'){hapticSelection();settingsTab.set('remote');}}}/>
+              </If>
+            </AppTabs>
+          </View>
+        </If>
+      </View>
       <AppScroll style={{flexGrow:1,flexShrink:1,minHeight:0}}>
-        <View class={dialog?(multiTab()?'pt-1 pb-5':'pt-3 pb-5'):mobileSheet?(multiTab()?'px-4 pt-2 pb-5':'px-4 pt-1 pb-5'):(multiTab()?'pt-2 '+layoutSpace.sheetPad:layoutSpace.cardPadMobile)}
+        <View class={dialog?'pt-4 pb-5':'px-4 pt-3 pb-5'}
           style={dialog?dialogStyles.body:undefined}>
           <If when={displayTab()!==null}>
             <>
               <If when={displayTab()==='runtime'}>
-                <View class={layoutSpace.sectionGap}>
-                  <If when={platform.os!=='web'}><FontScaleSettings/></If>
-                  <If when={p.windowsUpdate}>{update=><WindowsUpdateSettings update={update()} compact={compact()}/>}</If>
-                  {p.apkSettings?.()}
+                <View class="gap-4">
+                  <If when={hasAppSection()}>
+                    <View class="gap-2">
+                      <View class="px-1">
+                        <Text role="header" accessibilityLevel={3} class={sectionTitleClass}>应用</Text>
+                      </View>
+                      <View class={mobile?layoutSpace.sectionGapMobile:layoutSpace.sectionGapDesktop}>
+                        <If when={platform.os!=='web'}><FontScaleSettings/></If>
+                        <If when={p.windowsUpdate}>{update=><WindowsUpdateSettings update={update()} compact={compact()}/>}</If>
+                        {p.apkSettings?.()}
+                      </View>
+                    </View>
+                  </If>
                   <SystemPanel
                     root={()=>runtimeMachineId()==='local'?localRepo.activeRepo():(peerStore?.getStore(runtimeMachineId()).activeRepo()??'')}
                     targetKey={runtimeMachineId}
                     request={runtimeRequest()}
                     remote={mobile}
                     remoteMachineName={runtimeMachineName()}
+                    compact={compact()}
                     hideAppVersion={!!p.windowsUpdate}
                     quota={systemPanelQuota()}
                     auth={authStore}
@@ -1148,16 +1164,17 @@ export function WorkbenchApp(p:{
                       return !!modal && modal.provider===id && modal.machineId===runtimeMachineId();
                     }}
                     onOpenLogin={(id,opts)=>openAuthLogin({provider:id,machineId:runtimeMachineId(),switchAccount:opts?.switchAccount})}
-                    onAuthMutated={handleSystemAuthMutated}/>
-                  <ComposerPredictSettings
-                    repo={runtimeStore()}
-                    open={settingsOpen() && activeTab()==='runtime'}
-                    inSheet={mobileSheet}
-                    remote={mobile}
-                    compact={compact()}
-                    offline={runtimeOffline()}
-                    machineName={runtimeTargetName()}
-                    refreshSeq={systemRefreshSeq}/>
+                    onAuthMutated={handleSystemAuthMutated}
+                    afterEngines={()=><ComposerPredictSettings
+                      repo={runtimeStore()}
+                      open={settingsOpen() && activeTab()==='runtime'}
+                      inSheet={mobileSheet}
+                      remote={mobile}
+                      compact={compact()}
+                      offline={runtimeOffline()}
+                      machineName={runtimeTargetName()}
+                      hideMachineBadge
+                      refreshSeq={systemRefreshSeq}/>}/>
                 </View>
               </If>
               <If when={displayTab()==='remote'}>
@@ -1443,7 +1460,10 @@ export function WorkbenchApp(p:{
 
   return <View class="flex-1 bg-background" style={{position:'relative'}}
     onAuxClick={mobile?undefined:e=>{if(e.button==='back' && !confirmAlertOpen())navigation.back();}}
-    onLayout={e=>{if(e.bounds.size.width>0)width.set(e.bounds.size.width);}}>
+    onLayout={e=>{
+      const w=e.bounds.size.width;
+      if(w>0 && Math.abs(w-untracked(width))>0.5)width.set(w);
+    }}>
     {repositoryWorkspace()}
 
     <If when={mobile} else={
@@ -1467,7 +1487,7 @@ export function WorkbenchApp(p:{
         onOpenChange={e=>{if(!e.open)closeSettings();}}
         onClose={retainedTab.clear}
         cardStyle={{
-          width:Math.min(600,Math.max(320,width()-space.gutter)),
+          width:Math.min(620,Math.max(320,width()-space.gutter)),
           ...(mobile?{minHeight:settingsDialogHeight()}:{height:settingsDialogHeight()}),
           maxHeight:'85%',
           overflow:'hidden',
@@ -1476,7 +1496,7 @@ export function WorkbenchApp(p:{
         {settingsContent(!mobile)}
       </AppDialog>
     }>
-      <AppSheet side="bottom" surface="canvas" open={settingsOpen()} accessibilityLabel={settingsTitle()}
+      <AppSheet side="bottom" surface="canvas" avoidKeyboard open={settingsOpen()} accessibilityLabel={settingsTitle()}
         detents={APP_SHEET_DETENTS.tall}
         onOpenChange={e=>{if(!e.open)closeSettings();}}
         onClose={retainedTab.clear}>

@@ -1,7 +1,7 @@
 import {Animated,Canvas,cleanup,computed,createAnimatedValue,effect,Path2D,reduceMotion,signal,type AnimatedNode,type CanvasRenderingContext2D,type CompositeAnimation} from 'nsh';
 import {brandPaths,iconDefs} from './icons.generated';
 import {isMotionActive,isMotionLifecycleActive} from './Primitives';
-import {color,statusToneColor,withAlpha,type SemanticTone} from './tokens';
+import {color,motion,statusToneColor,withAlpha,type SemanticTone} from './tokens';
 
 const body=new Path2D(brandPaths.body),tail=new Path2D(brandPaths.tail);
 const eyes=new Path2D(brandPaths.eyes),nose=new Path2D(brandPaths.nose),whiskers=new Path2D(brandPaths.whiskers);
@@ -214,7 +214,7 @@ export function AgentStatus(p:{state:AgentState;size?:number;active?:boolean;ton
       if(!active || disposed)return;
       started=true;
       arrival.set(0);
-      animation=Animated.timing(arrival,{toValue:1,duration:state==='merge'?600:360,easing:'easeOut'});
+      animation=Animated.timing(arrival,{toValue:1,duration:state==='merge'?motion.locate:motion.slow,easing:'easeOut'});
       void animation.start();
     });
     return ()=>{

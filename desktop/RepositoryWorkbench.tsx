@@ -4,7 +4,7 @@ import {
   Action,AppMenu,AppMenuItem,AppMenuSeparator,AppPopover,AppScroll,AppSheet,AppTab,AppTabs,Glyph,IconButton,MobileEdgeDrawer,MobileStageDepth,MotionScope,RemoteStatusPill,ResizablePanel,Spinner,SplitGroup,StatusDot,StatusHint,Toolbar,TopProgressBar,
   captionClass,chatLayout,chatType,codeFont,color,createMobileEdgeOpenResponder,createMobileStageDepth,focusRingClass,hapticSelection,headingClass,layoutSpace,
   mobileFloatingHeaderFadeTail,mobileFloatingHeaderOffset,mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileHeaderBackdropSurface,mobileHeaderIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
-  pressScale,pressTransition,radius,softShadow,space,spring,springLayout,tabular,textScale,tooltip,typeClass,typeScale,type MobileStageDepthController,type SemanticTone,type SymbolName
+  pressScale,pressTransition,radius,softShadow,space,spring,springLayout,syncLayoutHeight,tabular,textScale,tooltip,typeClass,typeScale,type MobileStageDepthController,type SemanticTone,type SymbolName
 } from '../shared/ui';
 import {CoordinatorPanel,createComposerDrop,requirementStateTone,requirementStatusLabel} from './CoordinatorPanel';
 import {CanvasStageStatusBar} from './components/CanvasStageStatusBar';
@@ -614,14 +614,16 @@ export function RepositoryWorkbench(p:{
   const headerHeight=computed(()=>measuredHeaderHeight() || (r.mobile?mobileHeaderOffset():chatLayout.toolbar));
 
   function MobileMenuItem(item:{icon:SymbolName;label:string;detail?:string;hint:string;disabled?:boolean;warning?:boolean;onPress:()=>void}){
-    return <Button disabled={item.disabled} accessibilityLabel={item.label} accessibilityHint={item.hint}
-      class={`flex-row items-center ${layoutSpace.cardGap} ${layoutSpace.rowPad} rounded-full hover:bg-muted active:bg-muted/80 disabled:opacity-45 ${focusRingClass}`}
-      style={{minHeight:mobileIslandSize(),...pressTransition()}} activeStyle={pressScale()}
-      onPress={()=>batch(()=>{moreOpen.set(false);item.onPress();})}>
+    const itemRadius=()=>Math.max(radius.md,mobileIslandSize()/2-space.sm);
+    const a11yLabel=()=>item.detail?`${item.label}，${item.detail}`:item.label;
+    return <Button disabled={item.disabled} accessibilityLabel={a11yLabel()} accessibilityHint={item.hint}
+      class={`flex-row items-center ${layoutSpace.cardGap} ${layoutSpace.rowPad} hover:bg-muted active:bg-muted/80 disabled:opacity-45 ${focusRingClass}`}
+      style={{minHeight:mobileIslandSize(),borderRadius:itemRadius(),...pressTransition()}} activeStyle={pressScale()}
+      onPress={()=>{hapticSelection();batch(()=>{moreOpen.set(false);item.onPress();});}}>
       <View style={{flexShrink:0}}><Glyph name={item.icon} size={18}/></View>
-      <Text class="text-foreground" style={{...typeScale.heading,fontWeight:500,minWidth:0,flexShrink:item.detail?0:1}}>{item.label}</Text>
+      <Text class="text-foreground" style={{...typeScale.heading,fontWeight:500,minWidth:0,flexShrink:1}}>{item.label}</Text>
       <If when={item.detail}>
-        {detail=><Text class={captionClass} style={{marginLeft:'auto',flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{detail()}</Text>}
+        {detail=><Text class={captionClass} style={{...tabular,marginLeft:'auto',flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{detail()}</Text>}
       </If>
       <If when={item.warning}>
         <View testID="mobile-more-handoff-dot" accessible={false}><StatusDot tone="warning"/></View>
@@ -670,7 +672,9 @@ export function RepositoryWorkbench(p:{
             <MobileMenuItem icon="terminal" label="终端" hint="打开仓库终端" onPress={openTerminal}/>
           </If>
           <If when={topbar.showHandoff()}>
-            <MobileMenuItem icon="remote" label="跨机迁移 / 投递" hint="向其他 PC 迁移会话或投递补丁"
+            <MobileMenuItem icon="remote" label="跨机迁移 / 投递"
+              detail={topbar.handoffWarning()?'已迁出':undefined}
+              hint="向其他 PC 迁移会话或投递补丁"
               warning={topbar.handoffWarning()} onPress={mobileActions!.openHandoff}/>
           </If>
         </View>
@@ -678,10 +682,10 @@ export function RepositoryWorkbench(p:{
     </AppPopover>;
   }
 
-  function DesktopMoreMenu(opt:{touch?:boolean}){
+  function DesktopMoreMenu(){
     return <AppMenu open={desktopMoreOpen()} onOpenChange={e=>desktopMoreOpen.set(e.open)}
       placement="bottom" align="end" minWidth={204}
-      trigger={<IconButton size="md" touch={opt.touch} icon="more" label="更多操作"
+      trigger={<IconButton size="md" icon="more" label="更多操作"
         expanded={desktopMoreOpen()} selected={topbar.desktopMoreSelected()}/>}>
       <>
         <If when={topbar.showDesktopGit()}>
@@ -713,9 +717,7 @@ export function RepositoryWorkbench(p:{
         paddingHorizontal:p.compact()?space.lg:space.gutter,paddingTop:space.xxl,paddingBottom:space.xxl+(r.mobile?safeArea().bottom:0)
       }}>
       <View class="items-center" style={{width:'100%',maxWidth:420,flexShrink:0,gap:p.compact()?space.lg:space.xl}}>
-        <View accessible={false} style={{pointerEvents:'none'}}>
-          <RepositoryWelcomeFolder mobile={r.mobile} addFeedback={addFeedback}/>
-        </View>
+        <RepositoryWelcomeFolder mobile={r.mobile} addFeedback={addFeedback}/>
         <View class="items-center gap-2" style={{width:'100%'}}>
           <Text role="header" accessibilityLevel={2} class={`text-center ${typeClass.display} text-foreground`}>
             {r.mobile?'尚未添加仓库':'从 Git 仓库开始'}
@@ -726,7 +728,7 @@ export function RepositoryWorkbench(p:{
         </View>
         <If when={!r.mobile}>
           <View style={{width:'100%',maxWidth:280}}>
-            <Action variant="primary" size="lg" centered touch={p.compact()} fullWidth={p.compact()}
+            <Action variant="primary" size="lg" centered fullWidth={p.compact()}
               leadingIcon="plus" label="添加本地仓库" onPress={addRepository}/>
           </View>
         </If>
@@ -850,22 +852,12 @@ export function RepositoryWorkbench(p:{
         </View>
         <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
           <If when={statusSummary().hasDetail}>
-            <Button accessibilityLabel={statusDetailOpen()?'收起详情':'查看详情'}
-              hitSlop={mobileTouchSize()?{top:6,bottom:6,left:1,right:1}:{top:4,bottom:4,left:1,right:1}}
-              onPress={()=>statusDetailOpen.set(!statusDetailOpen())}
-              class={'items-center justify-center px-2 rounded-md hover:bg-muted/60 active:bg-muted/80 '+focusRingClass}
-              activeStyle={pressScale()}
-              style={{minHeight:24,...pressTransition()}}>
-              <Text class={`${typeClass.caption} font-medium text-muted-foreground`}>{statusDetailOpen()?'收起详情':'查看详情'}</Text>
-            </Button>
+            <Action variant="text" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
+              label={statusDetailOpen()?'收起详情':'查看详情'}
+              expanded={statusDetailOpen()}
+              onPress={()=>statusDetailOpen.set(!statusDetailOpen())}/>
           </If>
-          <Button accessibilityLabel="关闭提示" tooltip={tooltip('关闭提示')}
-            hitSlop={mobileTouchSize()?{top:6,bottom:6,left:1,right:6}:{top:4,bottom:4,left:1,right:4}} onPress={()=>r.setStatus('')}
-            class={'items-center justify-center rounded-full hover:bg-muted/60 active:bg-muted/80 '+focusRingClass}
-            activeStyle={pressScale(true)}
-            style={{width:24,height:24,...pressTransition(true)}}>
-            <Glyph name="close" size={14} tone="muted"/>
-          </Button>
+          <IconButton size="sm" compact={!r.mobile} touch={r.mobile} round icon="close" label="关闭提示" onPress={()=>r.setStatus('')}/>
         </View>
       </View>
       <If when={statusDetailOpen() && statusSummary().hasDetail}>
@@ -903,15 +895,17 @@ export function RepositoryWorkbench(p:{
       </Text>
     </View>;
 
+    const mobileRemoteHitSlop=()=>{
+      const padY=Math.max(space.sm,Math.ceil((mobileIslandSize()-typeScale.caption.lineHeight)/2));
+      return {top:padY,bottom:padY,left:1,right:space.sm};
+    };
+
     return <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column',position:'relative'}}>
       <If when={!r.mobile} else={
         <If when={!mobileTerminalOpen()}>
           <MotionScope active={baseMotionActive}>
             <View testID="mobile-floating-header"
-            onLayout={e=>{
-              const h=e.bounds.size.height;
-              if(h>0 && Math.abs(h-measuredHeaderHeight())>0.5)measuredHeaderHeight.set(h);
-            }}
+            onLayout={syncLayoutHeight(measuredHeaderHeight)}
             style={{
               position:'absolute',
               top:0,
@@ -970,8 +964,8 @@ export function RepositoryWorkbench(p:{
                           <Button
                             accessibilityLabel={(mobileRemoteInfo()?.name?mobileRemoteInfo()!.name+' · ':'')+(mobileRemoteInfo()?.status??'')}
                             accessibilityHint="打开远程访问设置"
-                            hitSlop={{top:8,bottom:8,left:1,right:8}}
-                            onPress={p.onRemoteSettings}
+                            hitSlop={mobileRemoteHitSlop()}
+                            onPress={()=>{hapticSelection();p.onRemoteSettings?.();}}
                             class={'flex-row items-center rounded-full hover:opacity-85 active:opacity-75 '+focusRingClass}
                             activeStyle={pressScale()}
                             style={{flexShrink:1,minWidth:0,...pressTransition()}}>
@@ -1027,9 +1021,9 @@ export function RepositoryWorkbench(p:{
             if(isWideDiff())r.closeWideDiff();
           }}
           onLayout={e=>{
-            const h=e.bounds.size.height;
-            columnWidth.set(e.bounds.size.width);
-            if(h>0 && Math.abs(h-measuredHeaderHeight())>0.5)measuredHeaderHeight.set(h);
+            const w=e.bounds.size.width;
+            if(w>0 && Math.abs(w-untracked(columnWidth))>0.5)columnWidth.set(w);
+            syncLayoutHeight(measuredHeaderHeight)(e);
           }}
           style={{position:'absolute',top:0,left:0,right:0,flexDirection:'column',zIndex:20,pointerEvents:'box-none'}}>
           <View accessible={false} class="bg-background border-b border-border/60"
@@ -1042,7 +1036,7 @@ export function RepositoryWorkbench(p:{
               paddingRight:titleGutter()
             }}>
             <If when={!p.showRail()}>
-              <Action variant="ghost" centered touch={p.compact()} icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
+              <Action variant="ghost" centered icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
             </If>
 
           <View class="flex-1 justify-center" style={{minWidth:0,paddingVertical:space.xs}}>
@@ -1050,7 +1044,7 @@ export function RepositoryWorkbench(p:{
             <If when={repo()}>
               <View class="flex-row items-center gap-2" style={{minWidth:0,overflow:'hidden'}}>
                 <If when={r.isRemotePeer}>
-                  <View testID="remote-peer-header-badge" class="px-2 rounded bg-muted/80 border border-border/60" style={{flexShrink:0,maxWidth:160}}>
+                  <View testID="remote-peer-header-badge" class="px-2 rounded-md bg-muted/80 border border-border/60" style={{flexShrink:0,maxWidth:160}}>
                     <Text class={`${typeClass.micro} font-medium text-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
                       {r.resolvePeerName(r.peerId)+(r.snapshot()?.cached?'（离线缓存）':'')}
                     </Text>
@@ -1062,7 +1056,7 @@ export function RepositoryWorkbench(p:{
                   tooltip={tooltip('管理 Git 分支')}
                   hitSlop={p.compact()?{top:8,bottom:8,left:4,right:4}:undefined}
                   onPress={()=>{hapticSelection();r.openGitInspector({section:'branches'});}}
-                  class={'flex-row items-center gap-1 px-1 rounded hover:bg-muted/70 active:bg-muted '+focusRingClass}
+                  class={'flex-row items-center gap-1 px-1 rounded-md hover:bg-muted/70 active:bg-muted '+focusRingClass}
                   activeStyle={pressScale()}
                   style={{flexShrink:1,minWidth:0,minHeight:20,...pressTransition()}}>
                   <Glyph name="branch" size={12} tone="muted"/>
@@ -1071,7 +1065,7 @@ export function RepositoryWorkbench(p:{
                   </Text>
                 </Button>
                 <If when={req()?.handoffFromPc}>
-                  {fromPc=><View class="px-2 rounded bg-muted/80 border border-border/60" style={{flexShrink:1,minWidth:0,maxWidth:160}}>
+                  {fromPc=><View class="px-2 rounded-md bg-muted/80 border border-border/60" style={{flexShrink:1,minWidth:0,maxWidth:160}}>
                     <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
                       {'迁移自 '+r.resolvePeerName(fromPc())}
                     </Text>
@@ -1084,7 +1078,7 @@ export function RepositoryWorkbench(p:{
                     tooltip={tooltip('查看本地改动')}
                     hitSlop={p.compact()?{top:8,bottom:8,left:4,right:4}:undefined}
                     onPress={()=>{hapticSelection();r.openGitInspector({section:'changes'});}}
-                    class={'flex-row items-center gap-1 px-1.5 rounded bg-warning/12 hover:bg-warning/20 active:bg-warning/25 '+focusRingClass}
+                    class={'flex-row items-center gap-1 px-2 rounded-md bg-warning/12 hover:bg-warning/20 active:bg-warning/25 '+focusRingClass}
                     activeStyle={pressScale()}
                     style={{flexShrink:0,minHeight:20,...pressTransition()}}>
                     <StatusDot tone="warning"/>
@@ -1151,7 +1145,7 @@ export function RepositoryWorkbench(p:{
                     {p.sessionToolbarAction?.()}
                     <If when={topbar.showDesktopRepoMemory()}>
                       <View testID="desktop-compact-header-repo-memory">
-                        <IconButton size="md" touch icon="skill"
+                        <IconButton size="md" icon="skill"
                           label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审)`:'仓库记忆'}
                           hint={pendingMemoryCount()>0?`${pendingMemoryCount()} 条待审记忆`:'管理仓库长期记忆'}
                           badge={pendingMemoryBadge()}
@@ -1161,10 +1155,10 @@ export function RepositoryWorkbench(p:{
                       </View>
                     </If>
                     <If when={topbar.showDesktopMore()}>
-                      <DesktopMoreMenu touch/>
+                      <DesktopMoreMenu/>
                     </If>
                     <If when={topbar.showDesktopInspector()}>
-                      <IconButton size="md" touch icon="panelRight" label="检查器"
+                      <IconButton size="md" icon="panelRight" label="检查器"
                         dot={inspectorAttentionDot()}
                         hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 打开检查器':'打开检查器'}
                         selected={!!visibleInspector()} onPress={toggleInspector}/>
@@ -1173,7 +1167,7 @@ export function RepositoryWorkbench(p:{
                 </If>
               </Toolbar>
             }>
-              <IconButton size="md" touch={p.compact()} icon="arrowLeft" label="返回对话" hint="退出宽屏审查 (Esc)" onPress={r.closeWideDiff}/>
+              <IconButton size="md" icon="arrowLeft" label="返回对话" hint="退出宽屏审查 (Esc)" onPress={r.closeWideDiff}/>
             </If>
           </View>
           <If when={showStatusNotice()}>
@@ -1307,15 +1301,12 @@ export function RepositoryWorkbench(p:{
   </SplitGroup>;
 
   return <View class="flex-1 bg-background" style={{minWidth:0,minHeight:0,flexDirection:'column'}}
-    onLayout={r.mobile?undefined:e=>{
-      const h=e.bounds.size.height;
-      if(h>0 && Math.abs(h-workspaceHeight())>0.5)workspaceHeight.set(h);
-    }}>
-    <ErrorBoundary fallback={(err,reset)=><View class="flex-1 items-center justify-center p-6 gap-3 bg-background">
-      <Text class={headingClass}>工作区界面出错</Text>
-      <Text class={captionClass}>重新加载不会丢失会话数据。</Text>
+    onLayout={r.mobile?undefined:syncLayoutHeight(workspaceHeight)}>
+    <ErrorBoundary fallback={(err,reset)=><View accessibilityLiveRegion="polite" class="flex-1 items-center justify-center p-6 gap-3 bg-background">
+      <Text role="header" accessibilityLevel={2} class={`${headingClass} text-center`}>工作区界面出错</Text>
+      <Text class={`${captionClass} text-center`}>重新加载不会丢失会话数据。</Text>
       <Text class={captionClass} style={{maxWidth:520,textAlign:'center'}}>{err instanceof Error && err.message ? err.message : String(err)}</Text>
-      <Action variant="primary" centered label="重新加载" onPress={reset}/>
+      <Action variant="primary" centered touch={r.mobile} label="重新加载" onPress={reset}/>
     </View>}>
       {r.mobile
         ? horizontalWorkspace()

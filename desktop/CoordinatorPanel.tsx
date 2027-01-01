@@ -10,9 +10,9 @@ import {Button,type TextViewCodeBlock} from 'nsh/base';
 import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skills';
 import {
   Action,AgentStatus,AgentWelcome,AppInput,AppProgress,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,isMotionLifecycleActive,PillButton,
-  StatusDot,StatusHint,Toolbar,type AgentState,
+  StatusDot,StatusHint,Toolbar,type AgentState,type ControlSize,
   captionClass,chatType,codeFont,color,easeOutCurve,floatingBottomBackdropSurface,floatingBottomFadeTail,focusRingClass,formatDuration,formatMessageTime,hapticImpact,hapticNotify,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressTransition,
-  scaledLineHeight,softShadow,space,spring,tabular,textScale,typeClass,typeScale,type SemanticTone
+  scaledLineHeight,softShadow,space,spring,syncLayoutHeight,tabular,textScale,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
 import {Message,promoteCodeBlockToCanvas} from './WorkbenchUI';
 import {DiscussionModal,type DiscussionDetail} from './components/DiscussionModal';
@@ -245,44 +245,44 @@ function DiscussionActions(p:{repo:RepoStore;message:RepoMessage;start:boolean;c
       <If when={p.start} else={
         <If when={status()==='confirmed'} else={
           <>
-            <Action size={p.compact?'md':'sm'} variant="primary" centered touch={p.compact}
+            <Action size={r.mobile?'md':'sm'} variant="primary" centered touch={r.mobile}
               label="确认摘要"
               disabled={disabled()} busy={r.actionBusy('confirm-discussion')}
               busyLabel="正在确认摘要" onPress={()=>void r.confirmDiscussion(messageId,false)}/>
             <If when={!planBlocked()}>
-              <Action size={p.compact?'md':'sm'} variant="secondary" centered touch={p.compact}
+              <Action size={r.mobile?'md':'sm'} variant="secondary" centered touch={r.mobile}
                 label="确认并生成计划"
                 disabled={disabled()} busy={r.actionBusy('plan-discussion')}
                 busyLabel="正在生成计划" onPress={()=>void r.planDiscussion(messageId)}/>
             </If>
-            <Action size={p.compact?'md':'sm'} variant="ghost" centered touch={p.compact} label="提出修改"
+            <Action size={r.mobile?'md':'sm'} variant="ghost" centered touch={r.mobile} label="提出修改"
               hint="填写修改意见" disabled={disabled()} onPress={r.focusComposer}/>
           </>
         }>
-          <Action size={p.compact?'lg':'md'} shape="card" variant="primary" centered touch={p.compact} fullWidth={p.compact}
+          <Action size={r.mobile?'lg':'md'} shape="card" variant="primary" centered touch={r.mobile} fullWidth={p.compact}
             label="生成执行计划"
             disabled={disabled()} busy={r.actionBusy('plan-discussion')}
             busyLabel="正在生成计划" onPress={()=>void r.planDiscussion(messageId)}/>
-          <Action size={p.compact?'md':'sm'} variant="ghost" centered touch={p.compact} label="继续讨论"
+          <Action size="md" variant="ghost" centered touch={r.mobile} label="继续讨论"
             hint="补充说明" disabled={disabled()} onPress={r.focusComposer}/>
         </If>
       }>
-        <Action size={p.compact?'lg':'md'} shape="card" variant="primary" centered touch={p.compact} fullWidth={p.compact}
+        <Action size={r.mobile?'lg':'md'} shape="card" variant="primary" centered touch={r.mobile} fullWidth={p.compact}
           label={status()==='confirmed'?'按计划开始开发':'确认摘要并开始开发'}
           disabled={disabled()} busy={r.actionBusy('start')}
           busyLabel="正在启动开发" onPress={()=>void r.confirmDiscussion(messageId,true)}/>
-        <Action size={p.compact?'md':'sm'} variant="ghost" centered touch={p.compact} label="提出修改"
+        <Action size="md" variant="ghost" centered touch={r.mobile} label="提出修改"
           hint="填写修改意见" disabled={disabled()} onPress={r.focusComposer}/>
       </If>
     </Toolbar>;
   }}</Each>;
 }
 
-function SkipVerificationAndMerge(p:{repo:RepoStore;candidate?:string|null;label:string;disabled?:boolean;touch?:boolean}){
+function SkipVerificationAndMerge(p:{repo:RepoStore;candidate?:string|null;label:string;size?:ControlSize;fullWidth?:boolean;disabled?:boolean;touch?:boolean}){
   // Key the button by SHA so an old press handler keeps its displayed candidate.
   return <Each of={p.candidate?[p.candidate]:[]}>{item=>{
     const candidate=item();
-    return <Action shape="card" variant="secondary" size="md" centered touch={p.touch} label={p.label} busy={p.repo.actionBusy('skip-test-and-merge')} busyLabel="正在合并到分支" disabled={p.repo.busy() || p.disabled}
+    return <Action shape="card" variant="secondary" size={p.size??'md'} fullWidth={p.fullWidth} centered touch={p.touch} label={p.label} busy={p.repo.actionBusy('skip-test-and-merge')} busyLabel="正在合并到分支" disabled={p.repo.busy() || p.disabled}
       onPress={()=>void p.repo.sendCoordinator('skip-test-and-merge','',undefined,undefined,candidate)}/>;
   }}</Each>;
 }
@@ -1089,8 +1089,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             {renderMessageAttachments(m,outgoing,onLongPress)}
             <If when={taskTitle() || deliveryLabel()}>
               <View class="flex-row flex-wrap items-center justify-end gap-2 pt-1">
-                <If when={taskTitle()}>{title=><View testID={'message-task-tag-'+key()} accessibilityLabel={'消息目标任务 '+title()} class="px-2 py-1 rounded-md bg-muted/75 border border-border/60" style={{maxWidth:'100%'}}>
-                  <Text class={`${typeClass.caption} font-medium text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{title()}</Text>
+                <If when={taskTitle()}>{title=><View testID={'message-task-tag-'+key()} accessibilityLabel={'消息目标任务 '+title()} class="px-2 py-1 rounded-md bg-muted/75 border border-border/60" style={{maxWidth:'100%',minWidth:0}}>
+                  <Text class={`${typeClass.caption} font-medium text-muted-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{title()}</Text>
                 </View>}</If>
                 <If when={deliveryLabel()}>{label=><Text accessibilityLiveRegion="polite" class={captionClass} style={{maxWidth:'100%'}}>{label()}</Text>}</If>
               </View>
@@ -1141,7 +1141,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     const idx=()=>row().index;
     const open=()=>row().open;
     const preview=computed(()=>(t().delivery??'').trimStart().split(/[\r\n]/,1)[0]?.trimEnd());
-    return <View class={r.mobile?'overflow-hidden':'rounded-[10px] bg-card border border-border'}
+    return <View class={r.mobile?'':'rounded-[10px] bg-card border border-border'}
       style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({tone:'default',radius:16,shadow:false}):{})}}>
       <If when={!!preview()} else={
         <View class={`flex-row items-start ${layoutSpace.inlineGap} ${r.mobile?'':'rounded-[9px] '}${layoutSpace.rowPad}`} style={{minWidth:0}}>
@@ -1161,7 +1161,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           accessibilityLabel={(open()?'收起':'展开')+'计划项 '+t().title}
           accessibilityHint={(open()?'收起':'展开')+'交付说明'}
           expanded={open()}
-          hitSlop={p.compact()?{top:2,bottom:2,left:4,right:4}:undefined}
+          hitSlop={r.mobile?{top:2,bottom:2,left:4,right:4}:undefined}
           onPress={()=>togglePlanTask(t().key)}
           class={`flex-row items-start ${layoutSpace.inlineGap} ${r.mobile?'rounded-[16px]':'rounded-[9px]'} ${layoutSpace.rowPad} ${focusRingClass}`}
           classList={r.mobile
@@ -1170,7 +1170,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
               'bg-muted/50 hover:bg-muted/75 active:bg-muted':open(),
               'bg-transparent hover:bg-muted/50 active:bg-muted/75':!open()
             }}
-          style={{minWidth:0,...(p.compact()?{minHeight:mobileTouchSize()??40}:undefined),...pressTransition()}}>
+          style={{minWidth:0,...(r.mobile?{minHeight:mobileTouchSize()??44}:undefined),...pressTransition()}}>
           <Text class="shrink-0 text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16}}>
             {(idx()+1)+'.'}
           </Text>
@@ -1231,7 +1231,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       <If when={kind()==='empty'}>
         <View class="py-10 items-center">
           <AgentWelcome size={72}/>
-          <Text role="header" accessibilityLevel={2} class={`${typeClass.body} font-medium text-muted-foreground text-center`}>
+          <Text role="header" accessibilityLevel={2} class={`${typeClass.display} text-foreground text-center`}>
             {emptyTitle()}
           </Text>
         </View>
@@ -1261,7 +1261,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
               <AgentStatus state="waiting" size={16}/>
               <Text class={headingClass} style={{minWidth:0,maxWidth:'100%',flexShrink:1,userSelect:'text'}}>{q().prompt}</Text>
-              <If when={!q().mergeCandidate}><Text class={`shrink-0 px-2 rounded bg-muted/80 ${typeClass.caption} font-medium text-muted-foreground`}>
+              <If when={!q().mergeCandidate}><Text class={`shrink-0 px-2 rounded-md bg-muted/80 ${typeClass.caption} font-medium text-muted-foreground`}>
                 {q().mode==='multiple'?'多选':'单选'}
               </Text></If>
               <If when={!!q().mergeCandidate && skipFullVerification()}>
@@ -1282,13 +1282,13 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
                   <View class="flex-row flex-wrap items-center gap-2" style={{flexShrink:0}}>
                     <If when={!r.readOnly() && !r.disconnected() && !!r.repo()?.branch}>
                       <View testID="merge-question-commit-workspace">
-                        <Action variant="tonal" size="sm" compact centered touch={p.compact()}
+                        <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile}
                           leadingIcon="check" label="提交本地改动"
                           disabled={r.busy()} busy={r.actionBusy('commit-workspace')} busyLabel="正在提交改动"
                           onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:false})}/>
                       </View>
                     </If>
-                    <Action variant="secondary" size="sm" compact centered touch={p.compact()} leadingIcon="refresh" label="刷新工作区"
+                    <Action variant="secondary" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile} leadingIcon="refresh" label="刷新工作区"
                       disabled={r.busy()} busy={r.actionBusy('refresh-workspace')} busyLabel="正在刷新工作区"
                       onPress={()=>void r.refreshWorkspace()}/>
                   </View>
@@ -1296,17 +1296,18 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
               </If>
               <If when={!skipFullVerification()} else={
                 <View class={cardActionRow}>
-                  <CoordinatorAction repo={r} action="merge" variant="primary" size={p.compact()?'lg':'md'} fullWidth={p.compact()} centered touch={p.compact()}
+                  <CoordinatorAction repo={r} action="merge" variant="primary" size={r.mobile?'lg':'md'} fullWidth={p.compact()} centered touch={r.mobile}
                     label={platform.os==='android'?'免验证并合并':'跳过验证并合并'} disabled={mergeQuestionDisabled()}/>
                 </View>
               }>
                 <AppInput keyboardType="ascii-capable" autoCorrect={false} spellCheck={false} accessibilityLabel="候选验证命令" placeholder="验证命令" value={testCommand()}
+                  style={codeFont}
                   onChange={e=>commandDraft.set({key:commandKey(),text:e.value})}/>
                 <View class={cardActionRow}>
-                  <Action shape="card" variant="primary" size={p.compact()?'lg':'md'} fullWidth={p.compact()} centered touch={p.compact()} label="验证通过后合并"
+                  <Action shape="card" variant="primary" size={r.mobile?'lg':'md'} fullWidth={p.compact()} centered touch={r.mobile} label="验证通过后合并"
                     busy={r.actionBusy('test-and-merge')} busyLabel="正在验证并合并" disabled={r.busy() || mergeQuestionDisabled() || !testCommand().trim()}
                     onPress={()=>void r.sendCoordinator('test-and-merge',testCommand())}/>
-                  <SkipVerificationAndMerge repo={r} candidate={q().mergeCandidate} touch={p.compact()}
+                  <SkipVerificationAndMerge repo={r} candidate={q().mergeCandidate} size={r.mobile?'lg':'md'} fullWidth={p.compact()} touch={r.mobile}
                     label={platform.os==='android'?'免验证并合并':'跳过验证并合并'} disabled={mergeQuestionDisabled()}/>
                 </View>
               </If>
@@ -1317,16 +1318,16 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       <If when={kind()==='plan'}>
         <View testID="repo-plan-card" class={r.mobile?layoutSpace.rowPad:`rounded-[10px] bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}
           style={r.mobile?mobileMinimalCardSurface({tone:'muted',radius:16,shadow:false}):undefined}>
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-foreground" style={chatType.role}>执行计划</Text>
-            <Text class={captionClass}>{planned().length+' 项任务'}</Text>
+          <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+            <Text class="text-foreground" style={{...chatType.role,minWidth:0}}>执行计划</Text>
+            <Text class={`shrink-0 ${captionClass}`} style={tabular}>{planned().length+' 项任务'}</Text>
           </View>
         </View>
       </If>
       <If when={kind()==='planActions'}>
         <If when={discussionPlan()} else={
           <View class={cardActionRow}>
-            <CoordinatorAction repo={r} action="start" size={p.compact()?'lg':'md'} centered={p.compact()} fullWidth={p.compact()} touch={p.compact()} label="按计划开始开发" variant="primary" disabled={req()?.state==='planning'}/>
+            <CoordinatorAction repo={r} action="start" size={r.mobile?'lg':'md'} centered={p.compact()} fullWidth={p.compact()} touch={r.mobile} label="按计划开始开发" variant="primary" disabled={req()?.state==='planning'}/>
           </View>
         }>
           <If when={lastMessage()}>{msg=><DiscussionActions repo={r} message={msg()} start compact={p.compact()}/>}</If>
@@ -1334,12 +1335,12 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       </If>
       <If when={kind()==='board'}>
         <View testID="repo-task-board"
-          class={r.mobile?'flex-row items-center overflow-hidden pr-3 gap-2':'flex-row items-center rounded-[10px] bg-sidebar/55 border border-border/70 overflow-hidden pr-3 gap-2'}
+          class={r.mobile?'flex-row items-center pr-3 gap-2':'flex-row items-center rounded-[10px] bg-sidebar/55 border border-border/70 pr-3 gap-2'}
           style={r.mobile?mobileMinimalCardSurface({tone:'muted',radius:16,shadow:false}):undefined}>
           <Button accessibilityLabel={(isBoardCollapsed()?'展开':'收起')+boardTitle+'看板'} expanded={!isBoardCollapsed()}
             onPress={()=>{boardManualToggle.set(!isBoardCollapsed());}}
-            class={'flex-1 flex-row items-center gap-2 pl-3 py-2 hover:bg-muted/60 '+focusRingClass}
-            style={{minWidth:0,minHeight:p.compact()?mobileTouchSize()??44:undefined}}>
+            class={`flex-1 flex-row items-center gap-2 pl-3 py-2 ${r.mobile?'rounded-l-[16px]':'rounded-l-[9px]'} hover:bg-muted/60 active:bg-accent/60 `+focusRingClass}
+            style={{minWidth:0,minHeight:r.mobile?mobileTouchSize()??44:undefined,...pressTransition()}}>
             <View class="shrink-0" style={{transform:[{rotate:isBoardCollapsed()?'0deg':'90deg'}],transitionProperty:'transform',
               transitionDuration:reduceMotion()?0:isBoardCollapsed()?motion.dismiss:motion.reveal,transitionTimingFunction:easeOutCurve}}>
               <Glyph name="chevronRight" size={14} tone="muted"/>
@@ -1363,15 +1364,15 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           {err=>{
             const parsed=()=>summarizeCoordinatorError(err());
             return <View style={{minWidth:0}}>
-              <View class={r.mobile?layoutSpace.cardPadMobile:`${layoutSpace.cardPad} rounded-[10px] bg-destructive/10`}
+              <View accessibilityLiveRegion="polite" class={r.mobile?layoutSpace.cardPadMobile:`${layoutSpace.cardPad} rounded-[10px] bg-destructive/10`}
                 style={r.mobile?mobileMinimalCardSurface({tone:'danger',radius:16}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
-                <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-                  <AgentStatus state="error" size={16}/>
+                <View class="flex-row items-start gap-2" style={{minWidth:0}}>
+                  <View class="shrink-0 mt-0.5"><AgentStatus state="error" size={16}/></View>
                   <Text class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
                     {parsed().title}
                     <If when={!!parsed().detail}>
                       {' '}
-                      <InlineAction id="coord-err-detail" size={12} tone="link" expanded={showErrorDetail()}
+                      <InlineAction id="coord-err-detail" size={typeScale.caption.fontSize} tone="link" expanded={showErrorDetail()}
                         label={showErrorDetail()?'收起详情':'查看详情'}
                         onPress={()=>showErrorDetail.set(!showErrorDetail())}/>
                     </If>
@@ -1493,8 +1494,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       <TaskStatusHint task={t()} title={def().title} current={viewedTask()===t().id} execution/>
       <View role="button" focusable accessibilityLabel={'查看任务 '+def().title} accessibilityHint={taskStage(t())}
         accessibilityState={{selected:detailOpen()}} onPress={openDetail} onLongPress={targetTask}
-        hitSlop={narrowTaskRow()?4:undefined} class={taskRowButtonClass(r.mobile,narrowTaskRow())}
-        style={{minWidth:narrowTaskRow()?120:0,minHeight:mobileTouchSize()??(narrowTaskRow()?44:28)}}>
+        hitSlop={r.mobile?4:undefined} class={taskRowButtonClass(r.mobile,narrowTaskRow())}
+        style={{minWidth:narrowTaskRow()?120:0,minHeight:mobileTouchSize()??28}}>
         <View class="flex-1" style={{minWidth:0}}>
           <View class="flex-row items-center gap-2" style={{minWidth:0}}>
             <Text classList={{'text-foreground':active() || failed(),'text-foreground/90':!active() && !failed()}}
@@ -1513,13 +1514,13 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         </View>
       </View>
       <If when={!r.readOnly() && !!t().enabled}>
-        <IconButton size="sm" compact touch={p.compact() || r.mobile} icon="chat"
+        <IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="chat"
           label="追问此任务"
           hint={'追问此任务：'+def().title}
           selected={r.draftTask()?.id===t().id}
           onPress={followUpTask}/>
       </If>
-      <TaskActions repo={r} task={t()} touch={p.compact() || r.mobile} inlineCompact={narrowTaskRow()}/>
+      <TaskActions repo={r} task={t()} touch={r.mobile} inlineCompact={narrowTaskRow()}/>
       <CorrectionProgress/>
     </View>;
   }
@@ -1670,17 +1671,17 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           ? {marginHorizontal:gutter(),marginTop:topOffset()+space.sm,...mobileMinimalCardSurface({radius:16})}
           : {paddingHorizontal:gutter(),marginTop:topOffset()}}>
         <View class="flex-row items-center gap-2 flex-1" style={{minWidth:200}}>
-          <StatusDot tone="warning"/>
+          <View class="shrink-0"><StatusDot tone="warning"/></View>
           <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0}}>
             {'会话已迁移至 '+r.resolvePeerName(req()?.handoffToPc || '其他 PC')+'。当前 PC 只读。'}
           </Text>
         </View>
-        <View class="shrink-0 flex-row items-center gap-2">
+        <View class="shrink-0 flex-row flex-wrap items-center gap-2" style={{maxWidth:'100%'}}>
           <If when={req()?.handoffToPc}>
-            {targetId=><Action variant="secondary" size="sm" centered label="前往目标 PC"
+            {targetId=><Action variant="secondary" size={r.mobile?'md':'sm'} centered touch={r.mobile} label="前往目标 PC"
               onPress={()=>r.jumpToPeer(targetId())}/>}
           </If>
-          <Action variant="primary" size="sm" centered
+          <Action variant="primary" size={r.mobile?'md':'sm'} centered touch={r.mobile}
             busy={r.actionBusy('handoff-reclaim')} busyLabel="正在迁回"
             label={r.isRemotePeer?'迁回当前 PC':'迁回本机'}
             onPress={()=>void r.reclaimSession()}/>
@@ -1698,16 +1699,13 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           <View class="flex-1 items-center justify-center px-6 overflow-hidden"
             style={{minHeight:0,paddingTop:topOffset(),paddingBottom:composerDockHeight()}}>
             <If when={windowSize().height-topOffset()-composerDockHeight()>156}><AgentWelcome size={76}/></If>
-            <Text role="header" accessibilityLevel={2} class={`${typeClass.body} font-medium text-muted-foreground text-center`}>
+            <Text role="header" accessibilityLevel={2} class={`${typeClass.display} text-foreground text-center`}>
               {emptyTitle()}
             </Text>
           </View>
         </If>
         <View testID="floating-composer-dock" class="absolute" {...drop.refs}
-          onLayout={e=>{
-            const h=e.bounds.size.height;
-            if(h>0 && Math.abs(h-measuredComposerHeight())>0.5)measuredComposerHeight.set(h);
-          }}
+          onLayout={syncLayoutHeight(measuredComposerHeight)}
           style={{left:0,right:0,bottom:0,zIndex:16,pointerEvents:'box-none'}}>
           <View accessible={false} class="absolute" style={{
             top:-floatingBottomFadeTail,
@@ -1718,16 +1716,22 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             ...floatingBottomBackdropSurface({mobile:r.mobile})
           }}/>
           <If when={!!matchKey()}>
-            <View testID="thread-search" class="flex-row items-center gap-2 rounded-xl bg-card border border-border pl-3 pr-1 py-1"
-              style={{marginHorizontal:gutter()}}>
-              <Glyph name="search" size={14} tone="muted"/>
+            <View testID="thread-search"
+              class={r.mobile
+                ? 'flex-row items-center gap-2 pl-3 pr-1 py-1'
+                : 'flex-row items-center gap-2 rounded-xl bg-card border border-border pl-3 pr-1 py-1'}
+              style={{
+                marginHorizontal:gutter(),
+                ...(r.mobile?mobileMinimalCardSurface({radius:14}):{})
+              }}>
+              <View class="shrink-0"><Glyph name="search" size={14} tone="muted"/></View>
               <Text class={`flex-1 ${captionClass}`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{r.messageSearch().join(' ')}</Text>
-              <Text class={captionClass} style={tabular}>{(matchIndex()+1)+' / '+searchKeys().length}</Text>
+              <Text class={`shrink-0 ${captionClass}`} style={tabular}>{(matchIndex()+1)+' / '+searchKeys().length}</Text>
               <If when={searchKeys().length>1}>
-                <IconButton size="sm" icon="chevronUp" label="上一条匹配消息" onPress={()=>moveMatch(-1)}/>
-                <IconButton size="sm" icon="chevronDown" label="下一条匹配消息" onPress={()=>moveMatch(1)}/>
+                <IconButton size="sm" touch={r.mobile} icon="chevronUp" label="上一条匹配消息" onPress={()=>moveMatch(-1)}/>
+                <IconButton size="sm" touch={r.mobile} icon="chevronDown" label="下一条匹配消息" onPress={()=>moveMatch(1)}/>
               </If>
-              <IconButton size="sm" icon="close" label="关闭消息定位" onPress={()=>r.messageSearch.set([])}/>
+              <IconButton size="sm" touch={r.mobile} icon="close" label="关闭消息定位" onPress={()=>r.messageSearch.set([])}/>
             </View>
           </If>
           <RepoComposer repo={r} compact={p.compact} gutter={gutter} dragOver={drop.dragOver}
@@ -1747,10 +1751,10 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           <View testID="thread-scroll-pill" class="absolute items-center" style={{left:0,right:0,bottom:composerDockHeight()+space.md,zIndex:18,pointerEvents:'box-none'}}>
             <View style={reduceMotion()?undefined:{opacity:pillOpacity,transform:[{translateY:pillLift},{scale:pillScale}]}}>
               <If when={unread()>0} else={
-                <IconButton round elevated size="md" touch={p.compact()} icon="down" tone="default"
+                <IconButton round elevated size="md" touch={r.mobile} icon="down" tone="default"
                   label="回到底部" onPress={()=>{hapticImpact('light');scrollToBottom();}}/>
               }>
-                <PillButton elevated touch={p.compact()} icon="down"
+                <PillButton elevated touch={r.mobile} icon="down"
                   label={'查看最新回复 ('+unread()+')'}
                   onPress={()=>{hapticImpact('light');scrollToBottom();}}/>
               </If>
@@ -1761,7 +1765,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     }>
       <View class="flex-1 justify-end items-center pb-5" style={{paddingHorizontal:gutter(),paddingTop:topOffset()}}>
         <If when={windowSize().height>520}><AgentWelcome size={windowSize().height>720?108:76}/></If>
-        <Text role="header" accessibilityLevel={2} class={`${typeClass.body} font-medium text-muted-foreground`} style={{textAlign:'center'}}>
+        <Text role="header" accessibilityLevel={2} class={`${typeClass.display} text-foreground`} style={{textAlign:'center'}}>
           {emptyTitle()}
         </Text>
       </View>

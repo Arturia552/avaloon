@@ -1,8 +1,8 @@
-import {Animated,cleanup,computed,createAnimatedValue,effect,keymap,platform,reduceMotion,signal,Text,View,windowSize,type CompositeAnimation,type Signal} from 'nsh';
-import {Dialog,type CommandItem} from 'nsh/base';
+import {cleanup,computed,effect,keymap,platform,reduceMotion,signal,Text,View,windowSize,type Signal} from 'nsh';
+import type {CommandItem} from 'nsh/base';
 import {
-  AppTab,AppTabs,Command,Glyph,IconButton,Spinner,StatusDot,
-  captionClass,color,createRetainedOpen,dialogBackdropClass,dialogStyles,dialogSurface,focusRingClass,layoutSpace,space,spring,tabular,typeClass,
+  AppDialog,AppTab,AppTabs,Command,EmptyState,Glyph,IconButton,Spinner,StatusDot,
+  captionClass,color,createDelayedReveal,createRetainedOpen,dialogStyles,focusRingClass,layoutSpace,space,tabular,textScale,typeClass,
   type CommandRef,type SemanticTone,type StatusDotProps,type SymbolName
 } from '../../shared/ui';
 import {
@@ -123,49 +123,14 @@ function CommandPaletteContent(p:{
   repo:()=>RepoStore;
   peerStore?:PeerStore;
   actions:()=>PaletteAction[];
-  width:()=>number;
+  paletteWidth:()=>number;
   topOffset:()=>number;
 }){
   const query=signal('');
   const category=signal<PaletteCategory>('all');
-  const opacity=createAnimatedValue(1);
-  const lift=createAnimatedValue(0);
-  const scale=createAnimatedValue(1);
   let cmdRef:CommandRef|undefined;
 
-  let animDirty=false;
-  let dialogDisposed=false;
-  cleanup(()=>{dialogDisposed=true;cmdRef=undefined;});
-
-  effect(()=>{
-    if(!p.open())return;
-    if(reduceMotion()){
-      if(animDirty){
-        let active=true;
-        queueMicrotask(()=>{
-          if(!active || dialogDisposed)return;
-          animDirty=false;
-          opacity.set(1);lift.set(0);scale.set(1);
-        });
-        return ()=>{active=false;};
-      }
-      return;
-    }
-    let active=true;
-    let anim:CompositeAnimation|null=null;
-    queueMicrotask(()=>{
-      if(!active || dialogDisposed)return;
-      animDirty=true;
-      opacity.set(0);lift.set(10);scale.set(0.97);
-      anim=Animated.parallel([
-        Animated.timing(opacity,{toValue:1,duration:150,easing:'easeOut'}),
-        Animated.spring(lift,{toValue:0,...spring.snappy}),
-        Animated.spring(scale,{toValue:1,...spring.snappy})
-      ]);
-      void anim.start();
-    });
-    return ()=>{active=false;anim?.stop();};
-  });
+  cleanup(()=>{cmdRef=undefined;});
 
   const tokens=computed(()=>query().trim().toLowerCase().split(/\s+/).filter(Boolean));
 
@@ -362,23 +327,15 @@ function CommandPaletteContent(p:{
     return {items,meta,searching};
   });
 
-  const paletteWidth=()=>Math.min(600,Math.max(340,p.width()-space.gutter));
   const listHeight=()=>Math.min(420,Math.max(160,windowSize().height-p.topOffset()-160));
+  const showSearchingSpinner=createDelayedReveal(()=>built().searching);
 
   function handleSelect(id:string){
     if(!p.open())return;
     built().meta.get(id)?.run();
   }
 
-  return <View testID="command-palette-dialog" class="overflow-hidden"
-    style={{
-      ...dialogSurface(),
-      width:paletteWidth(),
-      maxHeight:Math.max(280,windowSize().height-p.topOffset()-40),
-      flexDirection:'column',
-      ...(reduceMotion()?{}:{opacity,transform:[{translateY:lift},{scale}]})
-    }}>
-        <Command
+  return <Command
           ref={ref=>{cmdRef=ref;}}
           accessibilityLabel="搜索会话、消息、公告板、记忆或命令"
           searchAccessibilityLabel="搜索会话、消息、公告板、记忆或命令"
@@ -397,9 +354,9 @@ function CommandPaletteContent(p:{
           style={{minHeight:0,flexDirection:'column'}}
           searchBarClass="flex-row items-center gap-2 px-5 py-3 min-h-[52px]"
           searchPrefix={<Glyph name="search" size={16} tone="muted"/>}
-          searchSuffix={<If when={built().searching || !!query()}>
+          searchSuffix={<If when={showSearchingSpinner() || !!query()}>
             <View class="flex-row items-center gap-1">
-              <If when={built().searching}>
+              <If when={showSearchingSpinner()}>
                 <Spinner size={14} tone="muted"/>
               </If>
               <If when={!!query()}>
@@ -413,12 +370,11 @@ function CommandPaletteContent(p:{
           listStyle={platform.desktop?{height:listHeight()}:{maxHeight:listHeight()}}
           itemClass={`group ${layoutSpace.rowPad} rounded-lg hover:bg-muted/75 focus:bg-accent active:bg-accent`+(reduceMotion()?'':' transition')+' '+focusRingClass}
           renderGroup={g=><View class="px-3 pt-3 pb-1">
-            <Text class={captionClass} style={dialogStyles.description}>{g.heading}</Text>
+            <Text class={captionClass}>{g.heading}</Text>
           </View>}
-          empty={<View class="py-10 px-4 items-center gap-2">
-            <Text class="text-foreground" style={dialogStyles.label}>无匹配结果</Text>
-            <Text class={captionClass} style={dialogStyles.description}>换个关键词或切换底部分类</Text>
-          </View>}
+          empty={<EmptyState title="无匹配结果" description="换个关键词或切换底部分类"
+            actionLabel={query()?'清空搜索':undefined}
+            onAction={query()?()=>{query.set('');cmdRef?.focus();}:undefined}/>}
           renderItem={entry=>{
             const info=()=>built().meta.get(entry.id);
             const sourceBadge=()=>searchMatchSourceMeta(info()?.matchSource);
@@ -441,7 +397,7 @@ function CommandPaletteContent(p:{
                   <View class="flex-row items-center gap-1" style={{minWidth:0}}>
                     <If when={sourceBadge()}>
                       {src=><View testID={'palette-match-source-'+item().matchSource}
-                        class={`shrink-0 px-1 rounded ${src().bg}`}>
+                        class={`shrink-0 px-1 rounded-md ${src().bg}`}>
                         <Text class={`${typeClass.micro} font-medium ${src().text}`}>{src().label}</Text>
                       </View>}
                     </If>
@@ -472,7 +428,7 @@ function CommandPaletteContent(p:{
               </View>
             </View>}</If>;
           }}
-          footer={<View class="flex-row items-center justify-between gap-2 px-5 py-2 border-t border-border/70">
+          footer={<View class="flex-row flex-wrap items-center justify-between gap-2 px-5 py-2 border-t border-border/70">
             <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="结果分类">
               <AppTab testID="palette-cat-all" label="全部" accessibilityLabel="筛选 全部"
                 selected={category()==='all'} onPress={()=>category.set('all')}/>
@@ -483,13 +439,12 @@ function CommandPaletteContent(p:{
               <AppTab testID="palette-cat-repos" label="仓库" accessibilityLabel="筛选 仓库"
                 selected={category()==='repos'} onPress={()=>category.set('repos')}/>
             </AppTabs>
-            <If when={paletteWidth()>=460}>
-              <Text class={captionClass} style={dialogStyles.description}>
+            <If when={p.paletteWidth()>=Math.round(460*textScale())}>
+              <Text class={`${captionClass} shrink-0`}>
                 Enter 打开  Esc 关闭
               </Text>
             </If>
-          </View>}/>
-  </View>;
+          </View>}/>;
 }
 
 export function CommandPaletteDialog(p:{
@@ -510,20 +465,22 @@ export function CommandPaletteDialog(p:{
     return reopened?cur+1:cur;
   });
   const topOffset=()=>Math.min(96,Math.max(44,Math.round(windowSize().height*0.11)));
+  const paletteWidth=()=>Math.min(600,Math.max(340,p.width()-space.gutter));
 
-  return <Dialog open={p.open()} animation={reduceMotion()?'none':'fade'} closeOnEscape closeOnBackdropPress
+  return <AppDialog open={p.open()} testID="command-palette-dialog"
     accessibilityLabel="搜索与命令"
+    align="top"
+    topOffset={topOffset()}
+    padding={space.lg}
+    closeOnEscape
+    closeOnBackdropPress
     onOpenChange={e=>{if(!e.open)p.onClose();}}
     onClose={retained.onClose}
-    backdropClass={dialogBackdropClass}
-    style={{
-      width:'100%',height:'100%',
-      alignItems:'center',justifyContent:'flex-start',
-      pointerEvents:'box-none',
-      paddingTop:topOffset(),
-      paddingBottom:space.xxl,
-      paddingLeft:space.lg,
-      paddingRight:space.lg
+    cardStyle={{
+      width:paletteWidth(),
+      maxHeight:Math.max(280,windowSize().height-topOffset()-40),
+      overflow:'hidden',
+      flexDirection:'column'
     }}>
     <Each of={retained.visible()?[openGen()]:[]} key={g=>g}>
       {()=><CommandPaletteContent
@@ -532,8 +489,8 @@ export function CommandPaletteDialog(p:{
         repo={p.repo}
         peerStore={p.peerStore}
         actions={p.actions}
-        width={p.width}
+        paletteWidth={paletteWidth}
         topOffset={topOffset}/>}
     </Each>
-  </Dialog>;
+  </AppDialog>;
 }

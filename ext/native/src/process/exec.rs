@@ -358,7 +358,8 @@ async fn run_separated_with_log_async(
     let mut stdout = Vec::new();
     let outcome = {
         let read_stdout = async {
-            let mut buf = [0u8; 8192];
+            // Inline buffers multiply across nested joins and the native request future.
+            let mut buf = vec![0u8; 8192];
             loop {
                 let n = pipes.stdout.read(&mut buf).await?;
                 if n == 0 {
@@ -370,7 +371,7 @@ async fn run_separated_with_log_async(
             }
         };
         let read_stderr = async {
-            let mut buf = [0; 8192];
+            let mut buf = vec![0; 8192];
             loop {
                 let n = pipes.stderr.read(&mut buf).await?;
                 if n == 0 {

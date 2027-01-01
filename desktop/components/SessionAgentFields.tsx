@@ -2,7 +2,7 @@ import {batch,computed,platform,signal,Text,View,windowSize,type ViewRef} from '
 import {Button,type OpenChangeReason} from 'nsh/base';
 import {
   AppPopover,AppScroll,AppSheet,AppSheetHeader,Glyph,IconButton,ProviderGlyph,Spinner,
-  captionClass,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,
+  captionClass,createDelayedReveal,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,
   mobileTouchSize,pressScale,pressTransition,radius,space,typeClass
 } from '../../shared/ui';
 import {modelOptions,type AgentConfig,type AgentOptions,type AgentSelection,type Provider} from '../../shared/agents';
@@ -80,9 +80,9 @@ export function SessionAgentFields(p:OptionSource & {
     : p.topBar
       ? ('flex-row items-center gap-2 px-2 bg-transparent hover:bg-muted/60 active:bg-accent/65 '+focusRingClass)
       : quietBar()
-        ? ('group flex-row items-center gap-1 rounded-lg '+(p.embedded?'px-1.5 ':'px-2 ')+focusRingClass)
+        ? ('group flex-row items-center gap-1 rounded-lg px-2 '+focusRingClass)
         : compactPill()
-          ? ('flex-row items-center justify-center gap-1 px-2.5 rounded-full bg-secondary/75 border border-border/60 hover:bg-muted active:bg-accent '+focusRingClass)
+          ? ('flex-row items-center justify-center gap-1 px-3 rounded-full bg-secondary/75 border border-border/60 hover:bg-muted active:bg-accent '+focusRingClass)
           : ('flex-row items-center justify-center gap-1 px-2 hover:bg-muted active:bg-accent '+focusRingClass);
   const triggerStyle=()=>({
     minHeight:stackedTopBar()?20:p.topBar?(mobileTouchSize()??44):quietBar()?quietBarHeight():compactPill()?(p.compact?28:26):p.compact?36:32,
@@ -149,6 +149,7 @@ export function SessionAgentFields(p:OptionSource & {
     retained:()=>usesSheet()?sheetRetained.visible():open(),
     pinInitialModel:()=>usesSheet() && config()?.provider===provider()?config()?.model??null:null
   });
+  const showRefreshBusy=createDelayedReveal(()=>catalog.loading() && !catalog.modelsLoading());
   let modelButton:ViewRef|undefined;
   const roleButtons:Partial<Record<SessionRole,ViewRef>>={};
 
@@ -226,7 +227,7 @@ export function SessionAgentFields(p:OptionSource & {
         ? `${typeClass.label} ${open()?'text-foreground':'text-muted-foreground group-hover:text-foreground'}`
         : `${compactPill()?typeClass.micro:typeClass.caption} font-medium text-foreground`;
     return <>
-      <View accessibilityLabel={providerLabels[p.value.lead.provider]} class="shrink-0">
+      <View accessible={false} class="shrink-0">
         <ProviderGlyph provider={p.value.lead.provider}
           size={compactPill()?13:p.topBar && !stackedTopBar()?18:16}
           tone={p.disabled?'muted':'default'}/>
@@ -242,7 +243,7 @@ export function SessionAgentFields(p:OptionSource & {
         </Text>
       </If>
       <If when={!!p.value.worker && !compactPill() && !quietBar()}>
-        <View class={(stackedTopBar()?'px-1 rounded bg-secondary':'px-2 rounded bg-secondary')+' shrink-0'}>
+        <View class={(stackedTopBar()?'px-1 rounded-md bg-secondary':'px-2 rounded-md bg-secondary')+' shrink-0'}>
           <Text class={(stackedTopBar()?typeClass.micro:typeClass.caption)+' font-medium text-muted-foreground'}
             style={{numberOfLines:1,textOverflow:'ellipsis'}}>
             子代理独立
@@ -285,7 +286,7 @@ export function SessionAgentFields(p:OptionSource & {
         <View class="flex-row items-center gap-1 shrink-0">
           <If when={saving()}><Spinner size={12} tone="muted"/></If>
           <Text class={captionClass} accessibilityLiveRegion="polite">{status()}</Text>
-          <If when={!saving()}><Glyph name="chevronDown" size={14} tone="muted"/></If>
+          <If when={!saving()}><Glyph name="chevronRight" size={14} tone="muted"/></If>
         </View>
       </Button>
     </View>;
@@ -307,7 +308,7 @@ export function SessionAgentFields(p:OptionSource & {
                 label="关闭模型与代理设置" onPress={()=>setOpen(false)}/>
             }>
               <IconButton icon="refresh" size="md" touch={touch} round={touch} elevated={touch}
-                label="刷新模型" busy={catalog.loading()} disabled={disabled()} onPress={()=>catalog.refresh()}/>
+                label="刷新模型" busy={showRefreshBusy()} disabled={disabled() || catalog.loading()} onPress={()=>catalog.refresh()}/>
             </If>}/>
         </View>
       </If>
@@ -321,10 +322,11 @@ export function SessionAgentFields(p:OptionSource & {
               <If when={canInherit()}>
                 <View class="mt-3 pt-2 border-t border-border/70">
                   <Button disabled={disabled()} accessibilityLabel="恢复沿用主代理" onPress={()=>{hapticSelection();change(null);}}
+                    activeStyle={disabled()?undefined:pressScale()}
                     class={'flex-row items-center gap-2 px-2 rounded-lg hover:bg-muted active:bg-accent disabled:opacity-50 '+focusRingClass}
-                    style={{minHeight:mobileTouchSize()??36}}>
-                    <Glyph name="reuse" size={16} tone="primary"/>
-                    <Text class={`${typeClass.label} text-primary`}>恢复沿用主代理</Text>
+                    style={{minHeight:mobileTouchSize()??36,...pressTransition()}}>
+                    <Glyph name="reuse" size={16} tone="lead"/>
+                    <Text class={`${typeClass.label} text-lead-ink`}>恢复沿用主代理</Text>
                   </Button>
                 </View>
               </If>
@@ -337,7 +339,7 @@ export function SessionAgentFields(p:OptionSource & {
         </AppScroll>
       }>
         <View class={bodyClass()} style={{minHeight:0,flexShrink:1}}>
-          <View class={inSheet?'pt-2 px-2.5 pb-3':undefined}
+          <View class={inSheet?'pt-2 px-3 pb-3':undefined}
             style={{...(inSheet?mobileMinimalCardSurface():{}),minHeight:0,flexShrink:1}}>
             <SessionModelList catalog={catalog} config={config()} provider={provider()} providerDisabled={providerLocked()}
               disabled={disabled()} canInherit={canInherit()} query={query()} onQuery={value=>query.set(value)}
@@ -394,7 +396,6 @@ export function SessionAgentFields(p:OptionSource & {
         </Button>
       </If>
       <AppSheet side="bottom" surface="canvas" open={open()} accessibilityLabel="模型与代理设置"
-        popupStyle={{maxHeight:'94%'}}
         avoidKeyboard={query()!==null}
         onOpen={focusModel} onOpenChange={changeOpen} onClose={onClose}>
         <If when={sheetRetained.visible()}>{editorBody(true)}</If>

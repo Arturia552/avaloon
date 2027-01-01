@@ -1282,6 +1282,9 @@ async fn supervise_loop(
 ) {
     let mut backoff_attempt = 0u32;
     let mut restart_count = 0u32;
+    let auto_protocol = std::env::var_os("TUNNEL_TRANSPORT_PROTOCOL")
+        .is_none_or(|protocol| protocol == "auto");
+    let mut retry_http2 = false;
 
     loop {
         if stop_cancel.is_cancelled() {
@@ -1300,7 +1303,10 @@ async fn supervise_loop(
             }
         });
 
-        let cmd = build_tunnel_command(&binary_path, &token);
+        let mut cmd = build_tunnel_command(&binary_path, &token);
+        if retry_http2 {
+            cmd.env("TUNNEL_TRANSPORT_PROTOCOL", "http2");
+        }
         let spawn_result = ProcessTree::spawn(cmd, Stdio::null(), &attempt_cancel).await;
 
         let mut diag = AttemptDiag::default();
@@ -1464,8 +1470,12 @@ async fn supervise_loop(
         restart_count = restart_count.saturating_add(1);
 
         let reason = diag.last_stderr_error.unwrap_or(exit_detail);
+        retry_http2 = auto_protocol
+            && !retry_http2
+            && reason.contains("control stream error: context deadline exceeded");
+        let fallback = if retry_http2 { "，改用 HTTP/2" } else { "" };
         log::warn!(
-            "cloudflared 异常退出，将在 {:?} 后第 {} 次重启: {}",
+            "cloudflared 异常退出，将在 {:?} 后第 {} 次重启{fallback}: {}",
             delay,
             restart_count,
             reason

@@ -1,8 +1,8 @@
-import {Canvas,colorScheme,computed,Image,linkedSignal,signal,Text,View} from 'nsh';
+import {Canvas,colorScheme,computed,Image,linkedSignal,platform,signal,Text,View} from 'nsh';
 import {sanitizeSvg} from '../../../shared/canvas';
 import {
   Action,AppScroll,AppTab,AppTabs,Glyph,IconButton,
-  captionClass,color,radius,space,tabular,typeClass
+  captionClass,color,hapticSelection,headingClass,radius,space,tabular,textScale,typeClass
 } from '../../../shared/ui';
 
 type SvgBackdrop='light'|'dark'|'checker';
@@ -74,6 +74,7 @@ export function SvgCanvasView(p:SvgCanvasViewProps){
   const frameHeight=computed(()=>Math.max(60,Math.round((natural().height*zoom())/100)));
 
   function stepZoom(delta:number){
+    hapticSelection();
     zoom.set(Math.max(ZOOM_MIN,Math.min(ZOOM_MAX,zoom()+delta)));
   }
 
@@ -85,23 +86,25 @@ export function SvgCanvasView(p:SvgCanvasViewProps){
   };
 
   return <View testID="canvas-svg-view" class="flex-1" style={{minWidth:0,minHeight:0}}>
-    <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32}}>
+    <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32,minWidth:0}}>
       <View class="flex-row items-center gap-1">
-        <IconButton size="sm" compact icon="minus" label="缩小" disabled={zoom()<=ZOOM_MIN} onPress={()=>stepZoom(-ZOOM_STEP)}/>
-        <Action size="sm" compact variant="ghost" label={`${zoom()}%`} hint="重置为 100%" onPress={()=>zoom.set(100)}/>
-        <IconButton size="sm" compact icon="plus" label="放大" disabled={zoom()>=ZOOM_MAX} onPress={()=>stepZoom(ZOOM_STEP)}/>
+        <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="minus" label="缩小" disabled={zoom()<=ZOOM_MIN} onPress={()=>stepZoom(-ZOOM_STEP)}/>
+        <Action size={platform.desktop?'sm':'md'} compact={platform.desktop} touch={!platform.desktop} variant="ghost"
+          tabular minWidth={Math.round(48*textScale())} label={`${zoom()}%`} hint="重置为 100%" onPress={()=>{hapticSelection();zoom.set(100);}}/>
+        <IconButton size="sm" compact={platform.desktop} touch={!platform.desktop} icon="plus" label="放大" disabled={zoom()>=ZOOM_MAX} onPress={()=>stepZoom(ZOOM_STEP)}/>
       </View>
 
       <AppTabs variant="segmented" compact accessibilityLabel="SVG 背景底色">
-        <AppTab label="棋盘" selected={backdrop()==='checker'} onPress={()=>backdrop.set('checker')}/>
-        <AppTab label="浅底" selected={backdrop()==='light'} onPress={()=>backdrop.set('light')}/>
-        <AppTab label="深底" selected={backdrop()==='dark'} onPress={()=>backdrop.set('dark')}/>
+        <AppTab label="棋盘" selected={backdrop()==='checker'} onPress={()=>{hapticSelection();backdrop.set('checker');}}/>
+        <AppTab label="浅底" selected={backdrop()==='light'} onPress={()=>{hapticSelection();backdrop.set('light');}}/>
+        <AppTab label="深底" selected={backdrop()==='dark'} onPress={()=>{hapticSelection();backdrop.set('dark');}}/>
       </AppTabs>
     </View>
 
     <If when={sanitized().warnings.length>0}>
-      <View testID="canvas-svg-warnings" class="px-3 py-1 border-b border-warning/30 bg-warning/10 flex-row flex-wrap items-center gap-2">
-        <Text class={`${typeClass.micro} text-warning`}>
+      <View testID="canvas-svg-warnings" class="px-3 py-1 border-b bg-warning/10 flex-row flex-wrap items-center gap-2"
+        style={{borderBottomColor:color.tintWarningBorder}}>
+        <Text class={`${typeClass.caption} text-warning`}>
           {'安全净化已过滤：'+sanitized().warnings.join('；')}
         </Text>
       </View>
@@ -146,19 +149,19 @@ export function SvgCanvasView(p:SvgCanvasViewProps){
         </Text>
       </AppScroll>
     }>
-      <View class="flex-1 items-center justify-center p-6 gap-3"
+      <View accessibilityLiveRegion="polite" class="flex-1 items-center justify-center p-6 gap-3"
         style={{paddingBottom:space.xl+(p.bottomInset??0)}}>
-        <Glyph name="image" size={24} tone="muted"/>
-        <Text class={`${typeClass.heading} text-foreground`}>无法渲染 SVG</Text>
+        <Glyph name="image" size={24} tone="muted" animate={false}/>
+        <Text role="header" accessibilityLevel={2} class={`${headingClass} text-center`}>无法渲染 SVG</Text>
         <Text class={`${captionClass} text-center`} style={{maxWidth:360}}>
           {loadError() || '未检测到有效的 <svg> 根节点，可查看源码或带错返修。'}
         </Text>
-        <View class="flex-row items-center gap-2">
+        <View class="flex-row flex-wrap items-center justify-center gap-2">
           <If when={!!p.onSwitchToSource}>
-            <Action size="sm" variant="secondary" label="查看源码" onPress={p.onSwitchToSource!}/>
+            <Action size={platform.desktop?'sm':'md'} touch={!platform.desktop} variant="secondary" label="查看源码" onPress={p.onSwitchToSource!}/>
           </If>
           <If when={!!(p.onRepairError??p.onReportError)}>
-            <Action size="sm" variant="tonal" label="带错返修"
+            <Action size={platform.desktop?'sm':'md'} touch={!platform.desktop} variant="tonal" label="带错返修"
               onPress={()=>(p.onRepairError??p.onReportError)!(loadError() || 'SVG 缺少有效根节点或无法解码')}/>
           </If>
         </View>

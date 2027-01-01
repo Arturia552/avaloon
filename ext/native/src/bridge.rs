@@ -1185,6 +1185,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_request_fits_the_task_stack() {
+        let request = Workbench::route_value("/auth/status".into(), Value::Null);
+        let bytes = size_of_val(&request);
+        assert!(bytes < 32 * 1024, "native request future is {bytes} bytes");
+    }
+
+    #[test]
     fn agent_options_dir_falls_back_to_state_dir_for_absent_or_blank_root() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let st = State::open(dir.path())?;

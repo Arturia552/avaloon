@@ -3,11 +3,12 @@ import {Button} from 'nsh/base';
 import type {GitChangeStatus,GitDiffResponse,GitStatusEntry,GitStatusResponse} from '../../../shared/git';
 import {formatAccessError} from '../../../shared/request';
 import {
-  Action,AppInput,AppScroll,EmptyState,IconButton,StatusDot,
+  Action,AppInput,AppScroll,EmptyState,IconButton,ResizablePanel,SplitGroup,StatusDot,
   captionClass,codeFont,confirmAlert,focusRingClass,hapticImpact,hapticNotify,hapticSelection,
-  layoutSpace,mobileTouchSize,pressScale,pressTransition,pushToast,space,tabular,typeClass
+  headingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,pushToast,space,tabular,typeClass
 } from '../../../shared/ui';
 import type {RepoStore} from '../../store/repoStore';
+import {deferEffect} from '../../defer';
 import {splitPathParts} from '../inspectorShared';
 import {GitDiffViewer,GitNoticeBanner,gitCardClass,gitCardStyle,gitChangeBadge} from './gitShared';
 
@@ -58,6 +59,8 @@ export function GitChangesView(p:{
   onOpenBranches:()=>void;
 }){
   const r=p.repo;
+  const isTouch=()=>r.mobile || !platform.desktop;
+  const listWidth=signal(300);
   const commitMessage=linkedSignal(()=>{void p.root;return '';});
   const busyKey=signal('');
   const actionError=signal('');
@@ -85,10 +88,10 @@ export function GitChangesView(p:{
     }
     if(key===appliedInitialFile || !list.length)return;
     const matched=findEntryForInitialFile(list,target!);
-    if(matched){
+    if(matched)return deferEffect(()=>{
       appliedInitialFile=key;
       selected.set(matched);
-    }
+    });
   });
 
   // Clear selection if the selected file disappeared from its group after staging/discard/commit.
@@ -103,7 +106,7 @@ export function GitChangesView(p:{
           ? untrackedEntries()
           : unstagedEntries();
     if(!list.some(e=>e.path===cur.path)){
-      selected.set(null);
+      return deferEffect(()=>{if(selected()===cur)selected.set(null);});
     }
   });
 
@@ -134,8 +137,8 @@ export function GitChangesView(p:{
     const sel=selected();
     if(!sel || !p.root || r.disconnected())return false as const;
     return {
-      key:`${p.root}\0${sel.scope}\0${sel.path}\0${diffTick()}`,
-      targetKey:`${p.root}\0${sel.scope}\0${sel.path}`,
+      refresh:diffTick(),
+      targetKey:diffTargetKey(),
       root:p.root,
       path:sel.path,
       staged:sel.scope==='staged',
@@ -145,33 +148,21 @@ export function GitChangesView(p:{
 
   const diffRes=resource(
     diffReqKey,
-    async(req,{signal:abort}):Promise<{key:string;targetKey:string;data:GitDiffResponse}>=>{
+    async(req,{signal:abort}):Promise<{targetKey:string;data:GitDiffResponse}>=>{
       const data=await r.git.diff({
         root:req.root,
         path:req.path,
         staged:req.staged,
         ...(req.untracked?{untracked:true}:{})
       },{signal:abort});
-      return {key:req.key,targetKey:req.targetKey,data};
+      return {targetKey:req.targetKey,data};
     }
   );
 
-  // Retain loaded diff during in-place refresh of the same file/scope so DiffView keeps scroll position.
-  const retainedDiff=linkedSignal<GitDiffResponse|undefined>(()=>{
-    void diffTargetKey();
-    return undefined;
+  const currentDiff=computed(()=>{
+    const result=diffRes();
+    return result?.targetKey===diffTargetKey()?result.data:undefined;
   });
-
-  let lastAppliedDiffRes:{key:string;targetKey:string;data:GitDiffResponse}|undefined;
-  effect(()=>{
-    const req=diffReqKey();
-    const res=diffRes();
-    if(!req || !res || res===lastAppliedDiffRes || res.key!==req.key || res.targetKey!==diffTargetKey())return;
-    lastAppliedDiffRes=res;
-    retainedDiff.set(res.data);
-  });
-
-  const currentDiff=computed<GitDiffResponse|undefined>(()=>retainedDiff());
 
   async function runMutation(
     key:string,
@@ -296,7 +287,7 @@ export function GitChangesView(p:{
     const stageBusy=computed(()=>busyKey()==='stage:'+entry().path);
     const unstageBusy=computed(()=>busyKey()==='unstage:'+entry().path);
     const discardBusy=computed(()=>busyKey()==='discard:'+entry().path);
-    const touchMinH=()=>p.compact || !platform.desktop?(mobileTouchSize()??44):34;
+    const touchMinH=()=>isTouch()?(mobileTouchSize()??44):34;
 
     return <View class={`flex-row items-center ${layoutSpace.tightGap} rounded-lg px-2 py-1`}
       classList={{'bg-accent':active(),'hover:bg-muted/70':!active()}}
@@ -306,13 +297,13 @@ export function GitChangesView(p:{
         onPress={()=>selectEntry(entry(),scope)}
         class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} py-1 rounded-md `+focusRingClass}
         activeStyle={pressScale()}
-        style={{minWidth:0,minHeight:touchMinH()-4,...pressTransition()}}>
-        <View class={`shrink-0 px-1.5 py-0.5 rounded ${badge().bg}`}>
+        style={{minWidth:0,minHeight:isTouch()?touchMinH():touchMinH()-4,...pressTransition()}}>
+        <View class={`shrink-0 px-2 py-1 rounded-md ${badge().bg}`}>
           <Text class={`${typeClass.micro} font-semibold ${badge().text}`} style={codeFont}>
             {badge().short}
           </Text>
         </View>
-        <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+        <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
           <Text class={`${typeClass.label} text-foreground`}
             style={{...codeFont,fontWeight:active()?600:400,minWidth:0,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
             {parts().name || entry().path}
@@ -325,27 +316,27 @@ export function GitChangesView(p:{
           </If>
         </View>
       </Button>
-      <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
+      <View class={`shrink-0 flex-row items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
         <If when={entry().status!=='D' && !isDir()}>
-          <IconButton size="sm" compact touch={p.compact} icon="fileCode" iconSize={13}
+          <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="fileCode" iconSize={13}
             label={'查看全文 '+entry().path} hint="查看全文"
             onPress={()=>r.openFilePreview(entry().path,undefined,{workspaceOnly:true})}/>
         </If>
         <If when={scope==='staged'}>
-          <IconButton size="sm" compact touch={p.compact} icon="minus" iconSize={13}
+          <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="minus" iconSize={13}
             label={'取消暂存 '+entry().path} hint="取消暂存"
             busy={unstageBusy()} disabled={writeBlocked()}
             onPress={()=>unstageEntry(entry())}/>
         </If>
         <If when={scope==='unstaged' || scope==='untracked' || scope==='conflict'}>
-          <IconButton size="sm" compact touch={p.compact} icon="plus" iconSize={13}
+          <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="plus" iconSize={13}
             label={(scope==='conflict'?'标记已解决 ':'暂存 ')+entry().path}
             hint={scope==='conflict'?'暂存以标记已解决':'暂存'}
             busy={stageBusy()} disabled={writeBlocked()}
             onPress={()=>stageEntry(entry())}/>
         </If>
         <If when={scope==='unstaged' || scope==='untracked'}>
-          <IconButton size="sm" compact touch={p.compact} icon="trash" iconSize={13} danger
+          <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="trash" iconSize={13} danger
             label={(scope==='untracked'?'删除未跟踪文件 ':'丢弃改动 ')+entry().path}
             hint={scope==='untracked'?'删除文件':'丢弃改动'}
             busy={discardBusy()} disabled={writeBlocked()}
@@ -361,7 +352,7 @@ export function GitChangesView(p:{
     scope:ChangeScope;
     items:()=>GitStatusEntry[];
     tone:'default'|'danger';
-    headerActions:()=>JSX.Element;
+    headerActions?:()=>JSX.Element;
   }){
     return <If when={opts.items().length>0}>
       <View testID={opts.testID}
@@ -372,16 +363,17 @@ export function GitChangesView(p:{
             <If when={opts.tone==='danger'}>
               <StatusDot tone="danger"/>
             </If>
-            <Text class={`${typeClass.heading} ${opts.tone==='danger'?'text-destructive':'text-foreground'}`}>
+            <Text role="header" accessibilityLevel={3}
+              class={`${typeClass.heading} ${opts.tone==='danger'?'text-destructive':'text-foreground'}`}>
               {opts.title}
             </Text>
-            <View class="px-1.5 py-0.5 rounded bg-muted/80">
+            <View class="px-2 py-1 rounded-md bg-muted/80">
               <Text class={`${typeClass.micro} text-muted-foreground font-medium`} style={tabular}>
                 {String(opts.items().length)}
               </Text>
             </View>
           </View>
-          {opts.headerActions()}
+          {opts.headerActions?.()}
         </View>
         <View class={layoutSpace.tightGap} style={{minWidth:0}}>
           <Each of={opts.items()} key={item=>opts.scope+':'+item.path}>
@@ -398,8 +390,8 @@ export function GitChangesView(p:{
     return <View testID="git-commit-card"
       class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.cardGap}`}
       style={{minWidth:0,...gitCardStyle(p.mobileGlass)}}>
-      <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
-        <Text class={`${typeClass.heading} text-foreground`}>提交改动</Text>
+      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+        <Text role="header" accessibilityLevel={3} class={headingClass}>提交改动</Text>
         <If when={st()}>
           {s=><Text class={captionClass} style={tabular}>
             {`已暂存 ${s().stagedCount} · 未暂存 ${s().unstagedCount} · 未跟踪 ${s().untrackedCount}`}
@@ -408,18 +400,18 @@ export function GitChangesView(p:{
       </View>
 
       <If when={!!st()?.detached}>
-        <GitNoticeBanner testID="git-commit-detached" tone="warning" compact={p.compact}
+        <GitNoticeBanner testID="git-commit-detached" tone="warning" compact={p.compact} mobileGlass={p.mobileGlass}
           text="当前处于游离 HEAD，请先切换到本地分支后再提交。"
           actionLabel="切换分支" onAction={p.onOpenBranches}/>
       </If>
 
       <If when={!!st()?.hasConflicts}>
-        <GitNoticeBanner testID="git-commit-conflicts" tone="danger" compact={p.compact}
+        <GitNoticeBanner testID="git-commit-conflicts" tone="danger" compact={p.compact} mobileGlass={p.mobileGlass}
           text={`存在 ${st()!.conflictCount} 个合并冲突，请解决并暂存后再提交。`}/>
       </If>
 
       <If when={!st()?.detached && !st()?.hasConflicts && (!!st()?.merging || !!st()?.rebasing)}>
-        <GitNoticeBanner tone="warning" compact={p.compact}
+        <GitNoticeBanner tone="warning" compact={p.compact} mobileGlass={p.mobileGlass}
           text={st()?.merging?'正在合并中，请先完成或中止合并。':'正在变基中，请先完成或中止变基。'}/>
       </If>
 
@@ -443,19 +435,19 @@ export function GitChangesView(p:{
       <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
         <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
           <If when={(st()?.stagedCount??0)>0} else={
-            <Action size="sm" variant="primary" touch={p.compact}
+            <Action size={isTouch()?'md':'sm'} variant="primary" touch={isTouch()}
               leadingIcon="check" label="一键暂存并提交"
               disabled={!canCommitAll()}
               busy={busyKey()==='commit-all'} busyLabel="提交中"
               onPress={()=>void submitCommit(true)}/>
           }>
-            <Action size="sm" variant="primary" touch={p.compact}
+            <Action size={isTouch()?'md':'sm'} variant="primary" touch={isTouch()}
               leadingIcon="check" label={`提交已暂存 (${st()!.stagedCount})`}
               disabled={!canCommitStaged()}
               busy={busyKey()==='commit'} busyLabel="提交中"
               onPress={()=>void submitCommit(false)}/>
             <If when={hasUnstagedOrUntracked()}>
-              <Action size="sm" variant="secondary" touch={p.compact}
+              <Action size={isTouch()?'md':'sm'} variant="secondary" touch={isTouch()}
                 label="暂存全部并提交"
                 disabled={!canCommitAll()}
                 busy={busyKey()==='commit-all'} busyLabel="提交中"
@@ -464,7 +456,7 @@ export function GitChangesView(p:{
           </If>
         </View>
         <If when={hasUnstagedOrUntracked()}>
-          <Action size="sm" variant="ghost" compact touch={p.compact}
+          <Action size={isTouch()?'md':'sm'} variant="ghost" compact={!isTouch()} touch={isTouch()}
             leadingIcon="plus" label="全部暂存"
             disabled={writeBlocked()} busy={busyKey()==='stage-all'} busyLabel="暂存中"
             onPress={stageAll}/>
@@ -480,7 +472,7 @@ export function GitChangesView(p:{
         gap:space.md
       }}>
       <If when={!!actionError()}>
-        <GitNoticeBanner tone="danger" compact={p.compact} text={actionError()}
+        <GitNoticeBanner tone="danger" compact={p.compact} mobileGlass={p.mobileGlass} text={actionError()}
           actionLabel="关闭" onAction={()=>actionError.set('')}/>
       </If>
 
@@ -503,8 +495,7 @@ export function GitChangesView(p:{
             title:'合并冲突',
             scope:'conflict',
             items:conflictEntries,
-            tone:'danger',
-            headerActions:()=><View/>
+            tone:'danger'
           })}
 
           {renderGroupCard({
@@ -513,8 +504,8 @@ export function GitChangesView(p:{
             scope:'staged',
             items:stagedEntries,
             tone:'default',
-            headerActions:()=><View class={`flex-row items-center ${layoutSpace.tightGap}`}>
-              <Action size="sm" compact variant="ghost" touch={p.compact}
+            headerActions:()=><View class={`flex-row flex-wrap items-center ${layoutSpace.tightGap}`}>
+              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
                 leadingIcon="minus" label="全部取消暂存"
                 disabled={writeBlocked()} busy={busyKey()==='unstage-all'} busyLabel="取消中"
                 onPress={unstageAll}/>
@@ -527,12 +518,12 @@ export function GitChangesView(p:{
             scope:'unstaged',
             items:unstagedEntries,
             tone:'default',
-            headerActions:()=><View class={`flex-row items-center ${layoutSpace.tightGap}`}>
-              <Action size="sm" compact variant="ghost" touch={p.compact}
+            headerActions:()=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
+              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
                 leadingIcon="plus" label="全部暂存"
                 disabled={writeBlocked()} busy={busyKey()==='stage-unstaged'} busyLabel="暂存中"
                 onPress={()=>stageGroup('stage-unstaged',unstagedEntries())}/>
-              <Action size="sm" compact variant="danger-text" touch={p.compact}
+              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="danger-text" touch={isTouch()}
                 label="丢弃全部"
                 disabled={writeBlocked()} busy={busyKey()==='discard-unstaged'} busyLabel="丢弃中"
                 onPress={()=>void confirmDiscardPaths(unstagedEntries().map(e=>e.path),false)}/>
@@ -545,12 +536,12 @@ export function GitChangesView(p:{
             scope:'untracked',
             items:untrackedEntries,
             tone:'default',
-            headerActions:()=><View class={`flex-row items-center ${layoutSpace.tightGap}`}>
-              <Action size="sm" compact variant="ghost" touch={p.compact}
+            headerActions:()=><View class={`flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
+              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
                 leadingIcon="plus" label="全部暂存"
                 disabled={writeBlocked()} busy={busyKey()==='stage-untracked'} busyLabel="暂存中"
                 onPress={()=>stageGroup('stage-untracked',untrackedEntries())}/>
-              <Action size="sm" compact variant="danger-text" touch={p.compact}
+              <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="danger-text" touch={isTouch()}
                 label="全部删除"
                 disabled={writeBlocked()} busy={busyKey()==='discard-untracked'} busyLabel="删除中"
                 onPress={()=>void confirmDiscardPaths(untrackedEntries().map(e=>e.path),true)}/>
@@ -584,11 +575,11 @@ export function GitChangesView(p:{
           <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap} pb-1 border-b border-border/60`} style={{flexShrink:0,minWidth:0}}>
             <View class={`flex-1 flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
               <If when={showBack}>
-                <IconButton size="sm" compact touch={p.compact} icon="back" label="返回改动列表"
+                <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="back" label="返回改动列表"
                   onPress={()=>{hapticSelection();selected.set(null);}}/>
               </If>
               <If when={badge()}>
-                {b=><View class={`shrink-0 px-1.5 py-0.5 rounded ${b().bg}`}>
+                {b=><View class={`shrink-0 px-2 py-1 rounded-md ${b().bg}`}>
                   <Text class={`${typeClass.micro} font-medium ${b().text}`}>
                     {SCOPE_LABELS[cur().scope]+' · '+b().label}
                   </Text>
@@ -607,21 +598,21 @@ export function GitChangesView(p:{
                 </If>
               </View>
             </View>
-            <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
+            <View class={`shrink-0 flex-row flex-wrap items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
               <If when={canPreviewFile()}>
-                <Action size="sm" compact variant="secondary" touch={p.compact}
+                <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="secondary" touch={isTouch()}
                   leadingIcon="fileCode" label="查看全文"
                   onPress={()=>r.openFilePreview(cur().path,undefined,{workspaceOnly:true})}/>
               </If>
               <If when={cur().scope==='staged' && !!matchedEntry()}>
-                <Action size="sm" compact variant="ghost" touch={p.compact}
+                <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
                   leadingIcon="minus" label="取消暂存"
                   busy={busyKey()==='unstage:'+cur().path} busyLabel="取消中"
                   disabled={writeBlocked()}
                   onPress={()=>unstageEntry(matchedEntry()!)}/>
               </If>
               <If when={cur().scope!=='staged' && !!matchedEntry()}>
-                <Action size="sm" compact variant="tonal" touch={p.compact}
+                <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="tonal" touch={isTouch()}
                   leadingIcon="plus" label={cur().scope==='conflict'?'标记解决':'暂存'}
                   busy={busyKey()==='stage:'+cur().path}
                   busyLabel={cur().scope==='conflict'?'处理中':'暂存中'}
@@ -629,7 +620,7 @@ export function GitChangesView(p:{
                   onPress={()=>stageEntry(matchedEntry()!)}/>
               </If>
               <If when={cur().scope==='unstaged' || cur().scope==='untracked'}>
-                <IconButton size="sm" compact touch={p.compact} icon="trash" danger
+                <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="trash" danger
                   label={cur().scope==='untracked'?'删除未跟踪文件':'丢弃改动'}
                   busy={busyKey()==='discard:'+cur().path}
                   disabled={writeBlocked()}
@@ -662,14 +653,17 @@ export function GitChangesView(p:{
         {renderDetailPane(true)}
       </If>
     }>
-      <View class={`flex-1 flex-row ${layoutSpace.cardGap}`} style={{minWidth:0,minHeight:0}}>
-        <View style={{width:300,flexShrink:0,minHeight:0}}>
+      <SplitGroup axis="horizontal" class="flex-1" subtleHandle
+        handleAccessibilityLabel="调整改动文件列表宽度" onReset={()=>listWidth.set(300)}
+        style={{minWidth:0,minHeight:0}}>
+        <ResizablePanel size={listWidth()} minSize={224} maxSize={460}
+          onResize={e=>listWidth.set(e.size)} class="pr-2" style={{minWidth:0,minHeight:0}}>
           {renderListPane()}
-        </View>
-        <View class="flex-1" style={{minWidth:0,minHeight:0}}>
+        </ResizablePanel>
+        <ResizablePanel class="flex-1 pl-2" style={{minWidth:0,minHeight:0}}>
           {renderDetailPane(false)}
-        </View>
-      </View>
+        </ResizablePanel>
+      </SplitGroup>
     </If>
   </View>;
 }

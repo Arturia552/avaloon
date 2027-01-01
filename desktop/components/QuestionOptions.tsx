@@ -107,19 +107,20 @@ export function DiscussionSummary(p:{id?:string;round:DiscussionRound;current:bo
 
 /** Single- or multi-choice question option list rendered inside the coordinator thread. */
 export function QuestionOptions(p:{compact?:boolean;question:()=>ChoiceQuestion;selected:()=>number[];disabled:()=>boolean;toggle:(index:number)=>void}){
-  const optionClass=()=>p.compact
-    ? `group flex-row items-center ${layoutSpace.cardGap} px-4 py-3 rounded-xl bg-secondary/70 active:bg-accent checked:bg-accent ${focusRingClass}`
-    : `group flex-row items-start ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-lg bg-muted/65 hover:bg-muted checked:bg-accent ${focusRingClass}`;
+  const isMobile=!platform.desktop;
+  const optionClass=()=>isMobile
+    ? `group flex-row items-center ${layoutSpace.cardGap} px-4 py-3 rounded-xl bg-secondary/70 active:bg-accent checked:bg-accent disabled:opacity-45 ${focusRingClass}`
+    : `group flex-row items-start ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-lg bg-muted/65 hover:bg-muted active:bg-accent checked:bg-accent disabled:opacity-45 ${focusRingClass}`;
   function optionText(opt:()=>string,idx:()=>number,checked:()=>boolean){
     const recommendation=()=>recommendationForOption(p.question(),idx());
     return <View class="flex-1 gap-1" style={{minWidth:0}}>
       <View class={p.compact?'gap-1':'flex-row flex-wrap items-center gap-2'}>
         <Text class="text-foreground"
-          style={{...(p.compact?typeScale.heading:typeScale.label),fontWeight:checked()?600:500,maxWidth:'100%'}}>
+          style={{...(isMobile?typeScale.heading:typeScale.label),fontWeight:checked()?600:500,minWidth:0,flexShrink:1,maxWidth:'100%'}}>
           {opt()}
         </Text>
         <If when={recommendation()}>
-          <Text class={`px-2 rounded bg-secondary ${typeClass.caption} font-medium text-muted-foreground`} style={{alignSelf:'flex-start'}}>推荐</Text>
+          <Text class={`px-2 rounded-md bg-action-soft ${typeClass.caption} font-medium text-action-soft-foreground`} style={{alignSelf:'flex-start'}}>推荐</Text>
         </If>
       </View>
       <If when={recommendation()}>{reason=><Text class={captionClass}>{reason()}</Text>}</If>
@@ -132,7 +133,7 @@ export function QuestionOptions(p:{compact?:boolean;question:()=>ChoiceQuestion;
         {(opt,idx)=>{
           const checked=()=>p.selected().includes(idx());
           return <AppCheckbox checked={checked()} disabled={p.disabled()} accessibilityLabel={opt()}
-            align={p.compact?'center':'start'} compact={p.compact} touch={!platform.desktop}
+            align={isMobile?'center':'start'} compact={isMobile} touch={isMobile}
             onChange={()=>p.toggle(idx())}
             class={optionClass()}
             style={platform.desktop?{minHeight:38}:undefined}>
@@ -166,10 +167,10 @@ export function QuestionOptions(p:{compact?:boolean;question:()=>ChoiceQuestion;
           return <Radio checked={checked()} disabled={p.disabled()} accessibilityLabel={opt()}
             onChange={e=>{if(e.checked){hapticSelection();p.toggle(idx());}}}
             class={optionClass()}
-            activeStyle={pressScale()}
+            activeStyle={p.disabled()?undefined:pressScale()}
             style={{minHeight:platform.desktop?38:(mobileTouchSize()??44),...pressTransition()}}>
-            <View style={{height:p.compact?undefined:scaledLineHeight(typeScale.label),justifyContent:'center',flexShrink:0}}>
-              <View class={p.compact?'w-[18px] h-[18px] rounded-full items-center justify-center':'w-4 h-4 rounded-full items-center justify-center'}
+            <View style={{height:isMobile?undefined:scaledLineHeight(typeScale.label),justifyContent:'center',flexShrink:0}}>
+              <View class={isMobile?'w-[18px] h-[18px] rounded-full items-center justify-center':'w-4 h-4 rounded-full items-center justify-center'}
                 classList={{'border-primary':checked(),'border-muted-foreground':!checked()}}
                 style={{borderWidth:1.5}}>
                 <If when={checked()}><View class="w-2.5 h-2.5 rounded-full bg-primary" style={reduceMotion()?undefined:{transform:[{scale:pop}]}}/></If>

@@ -1,9 +1,9 @@
-import {cleanup,computed,keyboardFrame,platform,signal,Text,untracked,View} from 'nsh';
+import {cleanup,computed,keyboardFrame,platform,signal,Text,untracked,View,type ViewStyle} from 'nsh';
 import {Application} from 'nsh/desktop';
 import {readFile,stat} from 'fs/promises';
 import {MobileNative} from 'avaloon-mobile-native';
 import type {RepoStore} from '../desktop/store/repoStore';
-import {Action,captionClass,confirmAlert,layoutSpace,pushToast,space} from '../shared/ui';
+import {Action,captionClass,confirmAlert,layoutSpace,pushToast,space,tabular} from '../shared/ui';
 
 async function readSharedText(path:string){
   if(platform.os==='android')return MobileNative.readAndroidSharedText(path);
@@ -98,14 +98,22 @@ export function TextShareBar(p:{shares:TextShares;repo?:RepoStore;pcName?:string
       reviewing=false;
     }
   }
+  const barStyle=():ViewStyle=>repo()
+    ? {paddingBottom:keyboardOpen()?space.sm:`calc(env(safe-area-inset-bottom) + ${space.sm}px)`}
+    : {
+      paddingLeft:`calc(env(safe-area-inset-left) + ${space.md}px)`,
+      paddingRight:`calc(env(safe-area-inset-right) + ${space.md}px)`
+    };
   return <If when={pending().length>0}>
-    <View class={`flex-row items-center bg-card ${layoutSpace.rowPad} ${layoutSpace.inlineGap}`}
-      style={repo()?{paddingBottom:keyboardOpen()?space.sm:'calc(env(safe-area-inset-bottom) + 8px)'}:undefined}>
-      <Text accessibilityLiveRegion="polite" class={`flex-1 ${captionClass}`}>{`${pending().length} 条分享待处理，${hint()}`}</Text>
-      <If when={!!p.choose && !!repo()?.repos().length}>
-        <Action touch variant="ghost" label="选择会话" onPress={()=>p.choose?.()}/>
-      </If>
-      <Action touch variant="secondary" label="查看分享" onPress={()=>void review()}/>
+    <View class={`flex-row flex-wrap items-center justify-between border-t border-border/60 bg-card ${layoutSpace.rowPad} ${layoutSpace.inlineGap}`}
+      style={barStyle()}>
+      <Text accessibilityLiveRegion="polite" class={`flex-1 ${captionClass}`} style={{...tabular,minWidth:140,maxWidth:'100%'}}>{`${pending().length} 条分享待处理，${hint()}`}</Text>
+      <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{flexShrink:0}}>
+        <If when={!!p.choose && !!repo()?.repos().length}>
+          <Action touch variant="ghost" label="选择会话" onPress={()=>p.choose?.()}/>
+        </If>
+        <Action touch variant="secondary" label="查看分享" onPress={()=>void review()}/>
+      </View>
     </View>
   </If>;
 }

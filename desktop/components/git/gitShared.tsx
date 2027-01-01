@@ -1,13 +1,13 @@
 import {Animated,cleanup,computed,createAnimatedValue,effect,linkedSignal,platform,reduceMotion,resource,signal,Text,untracked,View,type CompositeAnimation,type ViewStyle} from 'nsh';
-import {Button,DiffView,type DiffHunk,type DiffLineRange,type DiffViewRef} from 'nsh/base';
+import {Button,type DiffHunk,type DiffViewRef} from 'nsh/base';
 import type {GitChangeStatus} from '../../../shared/git';
 import {formatAccessError} from '../../../shared/request';
 import {
-  Action,AppSwitch,CompactIconButton,EmptyState,Glyph,IconButton,SkeletonBlock,StatusDot,
-  captionClass,codeFont,color,createDelayedReveal,focusRingClass,formatMessageTime,hapticImpact,
-  layoutSpace,mobileGlassIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
-  pushToast,radius,softShadow,space,spring,supportsDesktopBackdropBlur,tabular,textScale,typeClass,
-  type SemanticTone
+  Action,AppSwitch,CompactIconButton,DiffView,EmptyState,Glyph,IconButton,SkeletonBlock,StatusDot,
+  captionClass,codeFont,color,createDelayedReveal,elevatedShadow,focusRingClass,formatMessageTime,hapticImpact,
+  layoutSpace,mobileGlassIslandSurface,mobileMinimalCardSurface,mobileTouchSize,motion,
+  pushToast,radius,space,spring,supportsDesktopBackdropBlur,tabular,textScale,typeClass,
+  type DiffLineRange,type SemanticTone
 } from '../../../shared/ui';
 import {createDiffViewIndex,lineSpan,selectedLineCodeReference} from '../../store/diffReference';
 import type {RepoStore} from '../../store/repoStore';
@@ -76,7 +76,7 @@ export function GitDiffSkeleton(p:{mobileGlass?:boolean;testID?:string}){
     </View>
     <View class={layoutSpace.inlineGap} style={{minWidth:0}}>
       <Each of={DIFF_SKELETON_WIDTHS} key={(_,idx)=>idx}>{w=><View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
-        <SkeletonBlock width={28} height={12} radius={4}/>
+        <SkeletonBlock width={28} height={12}/>
         <SkeletonBlock width={w()} height={13}/>
       </View>}</Each>
     </View>
@@ -125,11 +125,12 @@ export function GitNoticeBanner(p:{
   actionLabel?:string;
   onAction?:()=>void;
   compact?:boolean;
+  mobileGlass?:boolean;
   testID?:string;
 }){
-  const mobileBanner=!platform.desktop;
+  const mobileBanner=()=>!!p.mobileGlass || !platform.desktop;
   const surface=():ViewStyle=>{
-    if(mobileBanner){
+    if(mobileBanner()){
       if(p.tone==='danger')return mobileMinimalCardSurface({tone:'danger',radius:16});
       if(p.tone==='muted')return mobileMinimalCardSurface({tone:'muted',radius:16});
       if(p.tone==='warning')return {borderRadius:16,backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder};
@@ -143,7 +144,7 @@ export function GitNoticeBanner(p:{
   const dotTone=():SemanticTone=>p.tone;
   const textCls=()=>p.tone==='danger'?'text-destructive':p.tone==='warning'?'text-foreground/90':'text-foreground';
   return <View testID={p.testID}
-    class={`flex-row items-center justify-between ${layoutSpace.inlineGap} ${mobileBanner?'':'rounded-[10px] '}${layoutSpace.rowPad}`}
+    class={`flex-row items-center justify-between ${layoutSpace.inlineGap} ${mobileBanner()?'':'rounded-[10px] '}${layoutSpace.rowPad}`}
     style={{minWidth:0,...surface()}}>
     <View class={`flex-1 flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
       <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone={dotTone()}/></View>
@@ -154,7 +155,7 @@ export function GitNoticeBanner(p:{
     </View>
     <If when={!!p.actionLabel && !!p.onAction}>
       <View class="shrink-0">
-        <Action size="sm" compact variant="secondary" touch={p.compact}
+        <Action size={mobileBanner()?'md':'sm'} compact={!mobileBanner()} variant="secondary" touch={mobileBanner()}
           label={p.actionLabel!} onPress={p.onAction}/>
       </View>
     </If>
@@ -290,6 +291,8 @@ export function GitDiffViewer(p:{
   }
 
   const hasSelection=computed(()=>!!selection());
+  const isTouch=()=>r.mobile || !platform.desktop;
+  const mobileCard=()=>!!p.mobileGlass || !platform.desktop;
   const showDiffSkeleton=createDelayedReveal(()=>!!p.loading && !p.patch);
   const bottomInset=computed(()=>diffContentBottomInset(!!p.mobileGlass,p.bottomInset?.()??0,hasSelection()));
   const barOpacity=createAnimatedValue(1);
@@ -317,7 +320,7 @@ export function GitDiffViewer(p:{
       barAnimDirty=true;
       barOpacity.set(0);barLift.set(10);barScale.set(0.95);
       anim=Animated.parallel([
-        Animated.timing(barOpacity,{toValue:1,duration:150,easing:'easeOut'}),
+        Animated.timing(barOpacity,{toValue:1,duration:motion.fast,easing:'easeOut'}),
         Animated.spring(barLift,{toValue:0,...spring.snappy}),
         Animated.spring(barScale,{toValue:1,...spring.snappy})
       ]);
@@ -338,18 +341,14 @@ export function GitDiffViewer(p:{
           <Text class={captionClass}>忽略空白</Text>
         </AppSwitch>
         <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
-          <If when={!!p.path && !!p.onOpenFullFile}>
-            <Action size="sm" compact variant="ghost" touch={p.compact} leadingIcon="fileCode"
-              label="查看全文" onPress={()=>p.onOpenFullFile?.(p.path!)}/>
-          </If>
-          <CompactIconButton wide={!p.compact} icon="chevronUp" label="上一处改动" onPress={()=>void view()?.previousHunk()}/>
-          <CompactIconButton wide={!p.compact} icon="chevronDown" label="下一处改动" onPress={()=>void view()?.nextHunk()}/>
+          <CompactIconButton wide={!isTouch()} icon="chevronUp" label="上一处改动" onPress={()=>void view()?.previousHunk()}/>
+          <CompactIconButton wide={!isTouch()} icon="chevronDown" label="下一处改动" onPress={()=>void view()?.nextHunk()}/>
         </View>
       </View>
     </If>
 
     <If when={!!p.truncated}>
-      <GitNoticeBanner tone="warning" compact={p.compact}
+      <GitNoticeBanner tone="warning" compact={p.compact} mobileGlass={p.mobileGlass}
         text="差异较长已截断，可选择单个文件查看完整差异。"/>
     </If>
 
@@ -358,7 +357,7 @@ export function GitDiffViewer(p:{
     </If>
 
     <If when={!!p.error && !p.loading}>
-      <GitNoticeBanner tone="danger" compact={p.compact} text={p.error!}
+      <GitNoticeBanner tone="danger" compact={p.compact} mobileGlass={p.mobileGlass} text={p.error!}
         actionLabel={p.onRetry?'重试':undefined} onAction={p.onRetry}/>
     </If>
 
@@ -370,8 +369,10 @@ export function GitDiffViewer(p:{
     </If>
 
     <If when={!!p.patch}>
-      <View class={'flex-1 overflow-hidden bg-card border border-border '+(p.mobileGlass?'rounded-t-[20px]':'rounded-[10px]')}
-        style={{minWidth:0,minHeight:0,...(p.mobileGlass?{borderBottomWidth:0}:{})}}>
+      <View class={'flex-1 overflow-hidden '+(mobileCard()?'':'bg-card border border-border rounded-[10px]')}
+        style={mobileCard()
+          ? {...mobileMinimalCardSurface({radius:20}),borderBottomLeftRadius:0,borderBottomRightRadius:0,borderBottomWidth:0,minWidth:0,minHeight:0}
+          : {minWidth:0,minHeight:0}}>
         <DiffView class="flex-1" patch={p.patch} ignoreWhitespace={ignoreWhitespace()} layout="unified"
           inline="wordAlt" lineHeight={r.mobile?24:22}
           contentInset={{bottom:bottomInset()}}
@@ -405,7 +406,7 @@ export function GitDiffViewer(p:{
               <View class={`shrink-0 flex-row items-center ${layoutSpace.inlineGap}`}>
                 <GitStatPair added={f.added} removed={f.deleted} binary={f.binary} compact={r.mobile}/>
                 <If when={!!p.onOpenFullFile}>
-                  <IconButton size="sm" compact touch={r.mobile} icon="fileCode" iconSize={13}
+                  <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="fileCode" iconSize={13}
                     label={'查看全文 '+f.path} hint="查看全文"
                     onPress={()=>p.onOpenFullFile?.(f.path)}/>
                 </If>
@@ -413,7 +414,7 @@ export function GitDiffViewer(p:{
             </View>;
           }}
           renderHunkActions={h=><If when={!r.readOnly()}>
-            <IconButton round elevated={!r.mobile} size="sm" compact touch={r.mobile} icon="quote" iconSize={13} tone="default"
+            <IconButton round elevated={!r.mobile} size="sm" compact={!isTouch()} touch={isTouch()} icon="quote" iconSize={13} tone="default"
               disabled={referencing()!==null} busy={referencing()===h.index}
               label="引用此修改块" hint="引用到对话"
               onPress={()=>void reference(h)}/>
@@ -444,7 +445,9 @@ export function GitDiffViewer(p:{
               ? mobileGlassIslandSurface({elevated:true})
               : {
                   ...(supportsDesktopBackdropBlur()?{backdropFilter:'blur(8px)'}:{}),
-                  boxShadow:softShadow()
+                  borderWidth:1,
+                  borderColor:color.surfaceHairline,
+                  boxShadow:elevatedShadow()
                 }),
             ...(reduceMotion()?{}:{opacity:barOpacity,transform:[{translateY:barLift},{scale:barScale}]})
           }}>
@@ -453,11 +456,11 @@ export function GitDiffViewer(p:{
             {info().summary}
           </Text>
           <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
-            <Action variant="primary" size="sm" centered touch={p.compact}
+            <Action variant="primary" size={isTouch()?'md':'sm'} centered touch={isTouch()}
               label="引用所选行" disabled={referencing()!==null}
               busy={referencing()===-1} busyLabel="引用中"
               onPress={()=>void reference()}/>
-            <Action variant="ghost" size="sm" centered touch={p.compact}
+            <IconButton size="sm" compact={!isTouch()} touch={isTouch()}
               icon="close" label="清除选择"
               disabled={referencing()!==null}
               onPress={()=>{view()?.setSelectedLines(null);selection.set(null);}}/>

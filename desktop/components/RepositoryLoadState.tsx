@@ -313,9 +313,9 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
 
           <View testID="repo-load-path"
             class={r.mobile
-              ? 'flex-row items-center gap-2 px-3 py-2 rounded-[12px] bg-sidebar/65 border border-border/60'
-              : 'flex-row items-center gap-2 px-3 py-2 rounded-lg bg-sidebar/55 border border-border/70'}
-            style={{minWidth:0}}>
+              ? `flex-row items-center gap-2 ${layoutSpace.rowPad}`
+              : `flex-row items-center gap-2 ${layoutSpace.rowPad} rounded-lg bg-sidebar/55 border border-border/70`}
+            style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):{})}}>
             <View class="flex-1 gap-1" style={{minWidth:0}}>
               <If when={showBaseName()}>
                 <Text class={`${typeClass.label} text-foreground`}
@@ -328,7 +328,7 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
               </Text>
             </View>
             <View style={{flexShrink:0}}>
-              <IconButton size="sm" compact touch={r.mobile}
+              <IconButton size="sm" compact={!r.mobile} touch={r.mobile}
                 icon={copied()?'check':'copy'}
                 tone={copied()?'success':'muted'}
                 label={copied()?'已复制仓库路径':'复制仓库路径'}
@@ -360,8 +360,10 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
               </Text>
             }>
               <View testID="repo-load-error-box"
-                class={r.mobile?'p-3 rounded-[14px] gap-2':'p-3 rounded-lg gap-2'}
-                style={{backgroundColor:color.tintDanger,borderWidth:1,borderColor:color.tintDangerBorder}}>
+                class={r.mobile?'p-3 gap-2':'p-3 rounded-lg gap-2'}
+                style={r.mobile
+                  ? mobileMinimalCardSurface({tone:'danger',radius:14,shadow:false})
+                  : {backgroundColor:color.tintDanger,borderWidth:1,borderColor:color.tintDangerBorder}}>
                 <Text accessibilityLiveRegion="polite" class={`${typeClass.label} text-destructive`}
                   style={{
                     minWidth:0,
@@ -371,7 +373,7 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
                   {errSummary().first}
                 </Text>
                 <If when={errSummary().hasDetail}>
-                  <Action variant="text" size="sm" compact
+                  <Action variant="text" size="sm" compact={!r.mobile} touch={r.mobile}
                     label={errorExpanded()?'收起详情':'查看详情'}
                     expanded={errorExpanded()}
                     trailingIcon={errorExpanded()?'chevronUp':'chevronDown'}
@@ -392,7 +394,7 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
 
           <If when={phase()==='remote_connecting' && !!p.onRemoteSettings}>
             <View class={actionContainerClass()}>
-              <Action variant="ghost" size={p.compact()?'md':'sm'} centered touch={p.compact()} fullWidth={p.compact()}
+              <Action variant="ghost" size={r.mobile?'md':'sm'} centered touch={r.mobile} fullWidth={p.compact()}
                 leadingIcon="remote" label="远程设置" onPress={p.onRemoteSettings}/>
             </View>
           </If>
@@ -400,14 +402,14 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
           <If when={phase()==='remote_offline'}>
             <View class={actionContainerClass()}>
               <If when={!!p.onRemoteSettings} else={
-                <Action variant="secondary" size="md" centered touch={p.compact()} fullWidth={p.compact()}
+                <Action variant="secondary" size="md" centered touch={r.mobile} fullWidth={p.compact()}
                   leadingIcon="refresh" label="重试打开" onPress={retryOpen}/>
               }>
-                <Action variant="primary" size={p.compact()?'lg':'md'} centered touch={p.compact()} fullWidth={p.compact()}
+                <Action variant="primary" size={r.mobile?'lg':'md'} centered touch={r.mobile} fullWidth={p.compact()}
                   leadingIcon="remote" label="远程设置" onPress={p.onRemoteSettings}/>
               </If>
               <If when={!p.showRail()}>
-                <Action variant="secondary" size="md" centered touch={p.compact()} fullWidth={p.compact()}
+                <Action variant="secondary" size="md" centered touch={r.mobile} fullWidth={p.compact()}
                   leadingIcon="sidebar" label="切换仓库" onPress={p.onToggleRail}/>
               </If>
             </View>
@@ -415,17 +417,17 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
 
           <If when={phase()==='error'}>
             <View class={actionContainerClass()}>
-              <Action variant="primary" size={p.compact()?'lg':'md'} centered touch={p.compact()} fullWidth={p.compact()}
+              <Action variant="primary" size={r.mobile?'lg':'md'} centered touch={r.mobile} fullWidth={p.compact()}
                 leadingIcon="refresh" label="重试打开" onPress={retryOpen}/>
               <If when={!p.showRail()}>
-                <Action variant="secondary" size="md" centered touch={p.compact()} fullWidth={p.compact()}
+                <Action variant="secondary" size="md" centered touch={r.mobile} fullWidth={p.compact()}
                   leadingIcon="sidebar" label="切换仓库" onPress={p.onToggleRail}/>
               </If>
               <If when={isLocalDesktop()}>
                 <>
-                  <Action variant="ghost" size="md" centered touch={p.compact()} fullWidth={p.compact()}
+                  <Action variant="ghost" size="md" centered touch={r.mobile} fullWidth={p.compact()}
                     label="添加本地仓库" onPress={r.openAddRepoDialog}/>
-                  <Action variant="danger-text" size="md" centered touch={p.compact()} fullWidth={p.compact()}
+                  <Action variant="danger-text" size="md" centered touch={r.mobile} fullWidth={p.compact()}
                     disabled={removing()} busy={removing()} busyLabel="正在移除"
                     label="从列表移除" onPress={()=>void r.removeRepo(root())}/>
                 </>

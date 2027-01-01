@@ -697,7 +697,7 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
   onBinding?:(binding:Binding)=>void;
   pairedBindings?:()=>Binding[];onSwitchPc?:(pc:string,target?:{root?:string;req?:string})=>void;
   handoffTarget?:()=>{pc:string;root?:string;req?:string}|null;consumeHandoffTarget?:(val:{pc:string;root?:string;req?:string})=>void;
-  pairing?:()=>boolean;notifications?:NotificationController;apk?:ReturnType<typeof createApkUpdate>;
+  pairing?:()=>boolean;suppressErrorBanner?:()=>boolean;notifications?:NotificationController;apk?:ReturnType<typeof createApkUpdate>;
   remoteSettings?:(close:()=>void)=>JSX.Element;remoteStatus?:()=>{name:string;status:string;tone:import('../shared/ui').SemanticTone};back:(handler:()=>boolean)=>void;status:(status:string,route?:ActiveRoute)=>void;error:(message:string)=>void}){
   const pc=()=>p.binding.pc;
   let closed=false;
@@ -965,7 +965,7 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
   const isHandedOff=computed(()=>readRequirementHandoff(repo.selectedRequirement()).isHandedOff);
   const showHandoffErrorBanner=computed<HandoffSessionError|null>(()=>{
     const err=currentHandoffError();
-    if(!err || handoffOpen() || (p.pairing?.()??false))return null;
+    if(!err || handoffOpen() || (p.pairing?.()??false) || (p.suppressErrorBanner?.()??false))return null;
     if(!activeSessionHeaderVisible() || !sessionVisible())return null;
     return err;
   });
@@ -1011,10 +1011,10 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
                 {err().message}
               </Text>
             </View>
-            <IconButton size="sm" compact touch icon="close" label="关闭跨机失败提示" onPress={dismissHandoffError}/>
+            <IconButton size="sm" touch icon="close" label="关闭跨机失败提示" onPress={dismissHandoffError}/>
           </View>
           <View class={`flex-row flex-wrap items-center justify-end ${layoutSpace.inlineGap}`}>
-            <Action size="sm" touch variant="secondary" shape="card"
+            <Action size="md" touch variant="secondary" shape="card"
               label="重新打开跨机面板"
               onPress={()=>openHandoff(err().mode)}/>
           </View>

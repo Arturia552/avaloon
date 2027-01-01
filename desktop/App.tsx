@@ -15,7 +15,7 @@ import type {RemotePeerSummary} from '../shared/remote-protocol';
 import {isTerminalStreamEvent} from '../shared/terminal';
 import {
   Action,MotionScope,TitleBar,captionClass,easeOutCurve,headingClass,motion,
-  pushToast,restoreAppFontScale
+  pushToast,restoreAppFontScale,typeClass
 } from '../shared/ui';
 import appIcon from './icon.png';
 
@@ -196,7 +196,7 @@ function App(){
                 ...(reduceMotion()?{}:{transitionProperty:'opacity',transitionDuration:motion.instant,transitionTimingFunction:easeOutCurve})
               }}>
               <Image accessible={false} src={appIcon} style={{width:16,height:16,borderRadius:4}}/>
-              <Text class="text-xs font-semibold text-foreground" style={{lineHeight:16}}>Avaloon</Text>
+              <Text class={`${typeClass.caption} font-semibold text-foreground`}>Avaloon</Text>
             </View>
             <If when={windowsUpdate}>
               {update=><WindowsUpdateTitleBarButton update={update()} focused={windowFocused()} onOpenDetails={()=>navigation?.openSettings('runtime')}/>}
@@ -204,11 +204,11 @@ function App(){
           </View>
         </TitleBar>
         <View class="flex-1" style={{minHeight:0}}>
-          <ErrorBoundary fallback={(err,reset)=><View class="flex-1 items-center justify-center p-6 gap-3 bg-background">
-            <Text class={headingClass}>界面出错</Text>
-            <Text class={captionClass}>数据已自动保存。请重新加载界面。</Text>
+          <ErrorBoundary fallback={(err,reset)=><View accessibilityLiveRegion="polite" class="flex-1 items-center justify-center p-6 gap-3 bg-background">
+            <Text role="header" accessibilityLevel={1} class={`${headingClass} text-center`}>界面出错</Text>
+            <Text class={`${captionClass} text-center`}>数据已自动保存。请重新加载界面。</Text>
             <Text class={captionClass} style={{maxWidth:520,textAlign:'center'}}>{err instanceof Error && err.message ? err.message : String(err)}</Text>
-            <Action variant="primary" label="重新加载" onPress={reset}/>
+            <Action variant="primary" centered label="重新加载" onPress={reset}/>
           </View>}>
             <WorkbenchApp request={request} remoteSettings={()=><RemotePanel/>} layoutStorage={layoutStorage}
               windowsUpdate={windowsUpdate} onQuit={trayCtrl.quit} onNavigation={nav=>{navigation=nav;}}/>

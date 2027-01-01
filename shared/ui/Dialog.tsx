@@ -6,7 +6,7 @@ import {
 import {AlertDialog,Dialog,Sheet,type AlertDialogOptions,type AlertDialogResult,type OpenChangeReason,type Placement,type SheetDetent} from 'nsh/base';
 import {isAvailable as desktopAvailable,titleBar} from 'nsh/desktop';
 import {IconButton} from './Button';
-import {chatLayout,chatType,dialogBackdropClass,dialogSurface,elevatedShadow,hapticSelection,isMobilePlatform,layoutSpace,mobileDrawerBackdropSurface,mobileGlassBackdropSurface,mobileGlassPanelSurface,space,spring,supportsBackdropMask,type MobileGlassSurfaceVariant} from './tokens';
+import {chatLayout,chatType,dialogBackdropClass,dialogSurface,elevatedShadow,hapticSelection,isMobilePlatform,layoutSpace,mobileDrawerBackdropSurface,mobileGlassBackdropSurface,mobileGlassPanelSurface,motion,space,spring,supportsBackdropMask,type MobileGlassSurfaceVariant} from './tokens';
 
 export const DesktopDialogContext=context<boolean>(false);
 
@@ -61,6 +61,10 @@ export interface AppDialogProps{
   backdropTestID?:string;
   /** Outer viewport padding around the dialog card in points (default 16). */
   padding?:number;
+  /** Vertical alignment of the dialog card within the viewport (default "center"). */
+  align?:'center'|'top';
+  /** Top offset in points when align is "top" (defaults to padding). */
+  topOffset?:number;
   /** Additional layout/surface styles merged onto the dialog card. */
   cardStyle?:ViewStyle;
   /** Whether Escape or Android back closes the dialog natively (default true). */
@@ -104,7 +108,7 @@ export function AppDialog(p:AppDialogProps){
       animDirty=true;
       opacity.set(0);lift.set(10);scale.set(0.96);
       anim=Animated.parallel([
-        Animated.timing(opacity,{toValue:1,duration:160,easing:'easeOut'}),
+        Animated.timing(opacity,{toValue:1,duration:motion.fast,easing:'easeOut'}),
         Animated.spring(lift,{toValue:0,...spring.fluid}),
         Animated.spring(scale,{toValue:1,...spring.fluid})
       ]);
@@ -115,17 +119,20 @@ export function AppDialog(p:AppDialogProps){
       anim?.stop();
     };
   });
+  const isTop=()=>p.align==='top';
+  const pad=()=>p.padding??space.lg;
+  const topPad=()=>isTop()?(p.topOffset??pad()):pad();
   return <Dialog role={p.role} open={isOpen()} animation={reduceMotion()?'none':'fade'}
     closeOnEscape={p.closeOnEscape??true} closeOnBackdropPress={p.closeOnBackdropPress??true}
     accessibilityLabel={p.accessibilityLabel} accessibilityDescription={p.accessibilityDescription}
     onOpenChange={p.onOpenChange} onCancel={p.onCancel} onClose={p.onClose}
     android={{statusBarTranslucent:true}}
     backdropClass={dialogBackdropClass} backdropTestID={p.backdropTestID}
-    style={{width:'100%',height:'100%',alignItems:'center',justifyContent:'center',pointerEvents:'box-none',
-      paddingTop:`calc(env(safe-area-inset-top) + ${p.padding??16}px)`,
-      paddingBottom:`calc(env(safe-area-inset-bottom) + ${p.padding??16}px)`,
-      paddingLeft:`calc(env(safe-area-inset-left) + ${p.padding??16}px)`,
-      paddingRight:`calc(env(safe-area-inset-right) + ${p.padding??16}px)`}}>
+    style={{width:'100%',height:'100%',alignItems:'center',justifyContent:isTop()?'flex-start':'center',pointerEvents:'box-none',
+      paddingTop:`calc(env(safe-area-inset-top) + ${topPad()}px)`,
+      paddingBottom:`calc(env(safe-area-inset-bottom) + ${pad()}px)`,
+      paddingLeft:`calc(env(safe-area-inset-left) + ${pad()}px)`,
+      paddingRight:`calc(env(safe-area-inset-right) + ${pad()}px)`}}>
     <View testID={p.testID} style={{
       ...dialogSurface(p.cardStyle),
       ...(reduceMotion()?{}:{opacity,transform:[{translateY:lift},{scale}]})
@@ -262,17 +269,60 @@ function resolveSheetTopInset():number|`env(${string})`{
 
 /** Styled bottom or side sheet with configurable safe-area and keyboard inset handling. */
 export function AppSheet(p:AppSheetProps){
+  const [footerProps]=split(p,['footer','footerClass','footerStyle']);
   const side=()=>p.side??'left';
-  if(side()==='bottom'){
-    const [footerProps]=split(p,['footer','footerClass','footerStyle']);
-    const bg=()=>p.surface==='sidebar'?'bg-sidebar':p.surface==='canvas'?'bg-background':'bg-card';
-    const topRadius=isMobilePlatform()?'rounded-t-[24px]':'rounded-t-[18px]';
-    const safeAreaMode=():AppSheetSafeArea=>p.safeAreaEdges??'all';
-    const applyVertical=()=>safeAreaMode()==='all';
-    const applyHorizontal=()=>safeAreaMode()!=='none';
-    const avoidKb=()=>p.avoidKeyboard??!isMobilePlatform();
-    const hasDetents=()=>!!p.detents?.length;
-    return <Sheet side="bottom" open={p.open} onOpenChange={p.onOpenChange}
+  const isBottom=()=>side()==='bottom';
+  const bottomBg=()=>p.surface==='sidebar'?'bg-sidebar':p.surface==='canvas'?'bg-background':'bg-card';
+  const topRadius=isMobilePlatform()?'rounded-t-[24px]':'rounded-t-[18px]';
+  const bottomSafeAreaMode=():AppSheetSafeArea=>p.safeAreaEdges??'all';
+  const bottomApplyVertical=()=>bottomSafeAreaMode()==='all';
+  const bottomApplyHorizontal=()=>bottomSafeAreaMode()!=='none';
+  const bottomAvoidKb=()=>p.avoidKeyboard??!isMobilePlatform();
+  const hasDetents=()=>!!p.detents?.length;
+
+  const isGlass=()=>!!p.glass && !!p.fullScreen;
+  const sideSafeAreaMode=():AppSheetSafeArea=>p.safeAreaEdges??(isGlass()?'horizontal':'all');
+  const sideApplyVertical=()=>sideSafeAreaMode()==='all';
+  const sideApplyHorizontal=()=>sideSafeAreaMode()!=='none';
+  const sideAvoidKb=()=>p.avoidKeyboard!==false;
+  const sideBg=()=>p.surface==='card'?'bg-card':p.surface==='canvas'?'bg-background':'bg-sidebar';
+  const glassVariant=():MobileGlassSurfaceVariant=>p.surface==='card' || p.surface==='canvas'?'card':'sidebar';
+  const sideClass=()=>isGlass()
+    ? 'h-full overflow-hidden'
+    : p.fullScreen
+      ? 'h-full '+sideBg()
+      : side()==='right'
+        ? 'h-full '+sideBg()+' rounded-l-[18px] overflow-hidden'
+        : 'h-full '+sideBg()+' rounded-r-[18px] overflow-hidden';
+
+  return <If when={isBottom()} else={
+    <Sheet side={side()} open={p.open} onOpenChange={p.onOpenChange}
+      onOpen={p.onOpen} onClose={p.onClose} onCancel={p.onCancel}
+      closeOnEscape={p.closeOnEscape??true} closeOnBackdropPress={p.closeOnBackdropPress??true}
+      accessibilityLabel={p.accessibilityLabel}
+      backdropClass={isGlass()?undefined:'bg-scrim'}
+      backdropStyle={isGlass()
+        ? (p.backdropStyle?{...mobileGlassBackdropSurface(),...p.backdropStyle}:mobileGlassBackdropSurface())
+        : p.backdropStyle}
+      popupClass={sideClass()}
+      popupStyle={{
+        width:p.fullScreen?'100%':'86%',
+        maxWidth:p.fullScreen?undefined:340,
+        ...(isGlass()
+          ? mobileGlassPanelSurface({variant:glassVariant()})
+          : !p.fullScreen?{boxShadow:elevatedShadow()}:{}),
+        ...(sideApplyVertical()?{
+          paddingTop:resolveSheetTopInset(),
+          paddingBottom:resolveSheetBottomInset(sideAvoidKb())
+        }:{}),
+        ...(sideApplyHorizontal() && (p.fullScreen || side()!=='right')?{paddingLeft:'env(safe-area-inset-left)'}:{}),
+        ...(sideApplyHorizontal() && (p.fullScreen || side()!=='left')?{paddingRight:'env(safe-area-inset-right)'}:{}),
+        ...p.popupStyle
+      }}>
+      {p.children}
+    </Sheet>
+  }>
+    <Sheet side="bottom" open={p.open} onOpenChange={p.onOpenChange}
       onOpen={p.onOpen} onClose={p.onClose} onCancel={p.onCancel}
       detents={p.detents} detent={p.detent} defaultDetent={p.defaultDetent}
       onDetentChange={p.onDetentChange}
@@ -284,57 +334,18 @@ export function AppSheet(p:AppSheetProps){
       {...footerProps}
       accessibilityLabel={p.accessibilityLabel} backdropClass="bg-scrim"
       backdropStyle={p.backdropStyle}
-      popupClass={'w-full '+bg()+' '+topRadius+' overflow-hidden'}
+      popupClass={'w-full '+bottomBg()+' '+topRadius+' overflow-hidden'}
       popupStyle={{
         ...(hasDetents()?{}:{maxHeight:'86%'}),
         flexDirection:'column',
         boxShadow:elevatedShadow(),
-        ...(applyVertical()?{paddingBottom:resolveSheetBottomInset(avoidKb())}:{}),
-        ...(applyHorizontal()?{paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)'}:{}),
+        ...(bottomApplyVertical()?{paddingBottom:resolveSheetBottomInset(bottomAvoidKb())}:{}),
+        ...(bottomApplyHorizontal()?{paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)'}:{}),
         ...p.popupStyle
       }}>
       {p.children}
-    </Sheet>;
-  }
-  const isGlass=()=>!!p.glass && !!p.fullScreen;
-  const safeAreaMode=():AppSheetSafeArea=>p.safeAreaEdges??(isGlass()?'horizontal':'all');
-  const applyVertical=()=>safeAreaMode()==='all';
-  const applyHorizontal=()=>safeAreaMode()!=='none';
-  const avoidKb=()=>p.avoidKeyboard!==false;
-  const bg=()=>p.surface==='card'?'bg-card':p.surface==='canvas'?'bg-background':'bg-sidebar';
-  const glassVariant=():MobileGlassSurfaceVariant=>p.surface==='card' || p.surface==='canvas'?'card':'sidebar';
-  const sideClass=()=>isGlass()
-    ? 'h-full overflow-hidden'
-    : p.fullScreen
-      ? 'h-full '+bg()
-      : side()==='right'
-        ? 'h-full '+bg()+' rounded-l-[18px] overflow-hidden'
-        : 'h-full '+bg()+' rounded-r-[18px] overflow-hidden';
-  return <Sheet side={side()} open={p.open} onOpenChange={p.onOpenChange}
-    onOpen={p.onOpen} onClose={p.onClose} onCancel={p.onCancel}
-    closeOnEscape={p.closeOnEscape??true} closeOnBackdropPress={p.closeOnBackdropPress??true}
-    accessibilityLabel={p.accessibilityLabel}
-    backdropClass={isGlass()?undefined:'bg-scrim'}
-    backdropStyle={isGlass()
-      ? (p.backdropStyle?{...mobileGlassBackdropSurface(),...p.backdropStyle}:mobileGlassBackdropSurface())
-      : p.backdropStyle}
-    popupClass={sideClass()}
-    popupStyle={{
-      width:p.fullScreen?'100%':'86%',
-      maxWidth:p.fullScreen?undefined:340,
-      ...(isGlass()
-        ? mobileGlassPanelSurface({variant:glassVariant()})
-        : !p.fullScreen?{boxShadow:elevatedShadow()}:{}),
-      ...(applyVertical()?{
-        paddingTop:resolveSheetTopInset(),
-        paddingBottom:p.fullScreen?resolveSheetBottomInset(avoidKb()):'env(safe-area-inset-bottom)'
-      }:{}),
-      ...(applyHorizontal() && (p.fullScreen || side()!=='right')?{paddingLeft:'env(safe-area-inset-left)'}:{}),
-      ...(applyHorizontal() && (p.fullScreen || side()!=='left')?{paddingRight:'env(safe-area-inset-right)'}:{}),
-      ...p.popupStyle
-    }}>
-    {p.children}
-  </Sheet>;
+    </Sheet>
+  </If>;
 }
 
 /** Props for the unified bottom AppSheet header bar. */
@@ -422,7 +433,7 @@ export function AppSheetHeader(p:AppSheetHeaderProps){
       <View class="flex-1 flex-row items-center justify-end gap-1" style={{minWidth:36}}>
         {trailing}
         <If when={close}>
-          <IconButton size="sm" touch={false} icon="close" label={p.closeLabel??'关闭'} onPress={p.onClose}/>
+          <IconButton size="md" round touch icon="close" label={p.closeLabel??'关闭'} onPress={p.onClose}/>
         </If>
       </View>
     </View>;

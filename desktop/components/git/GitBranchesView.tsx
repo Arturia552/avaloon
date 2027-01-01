@@ -1,10 +1,10 @@
-import {batch,cleanup,computed,effect,linkedSignal,platform,resource,signal,Text,untracked,View} from 'nsh';
+import {batch,cleanup,computed,linkedSignal,platform,resource,signal,Text,untracked,View} from 'nsh';
 import type {GitBranchesResponse,GitLocalBranch,GitRemoteBranch,GitStatusResponse} from '../../../shared/git';
 import {formatAccessError} from '../../../shared/request';
 import {
   Action,AppCheckbox,AppInput,AppScroll,AppSelect,EmptyState,Glyph,IconButton,SkeletonBlock,StatusDot,
   captionClass,codeFont,color,confirmAlert,createDelayedReveal,hapticImpact,hapticNotify,hapticSelection,
-  layoutSpace,mobileTouchSize,pushToast,radius,space,tabular,typeClass
+  headingClass,layoutSpace,mobileTouchSize,pushToast,radius,space,tabular,typeClass
 } from '../../../shared/ui';
 import type {RepoStore} from '../../store/repoStore';
 import {GitNoticeBanner,gitCardClass,gitCardStyle,gitSubCardClass,gitSubCardStyle} from './gitShared';
@@ -20,6 +20,7 @@ export function GitBranchesView(p:{
   onStatusChange:(next:GitStatusResponse,opts?:{refreshBranches?:boolean;refreshHistory?:boolean;refreshGithub?:boolean})=>void;
 }){
   const r=p.repo;
+  const isTouch=()=>r.mobile || !platform.desktop;
   const localSeq=signal(0);
   const busyKey=signal('');
   const actionError=signal('');
@@ -34,35 +35,24 @@ export function GitBranchesView(p:{
   const reqKey=computed(()=>{
     if(!p.root || r.disconnected())return false as const;
     return {
-      key:`${p.root}\0${p.refreshSeq()}\0${localSeq()}`,
+      refresh:p.refreshSeq(),
+      local:localSeq(),
       root:p.root
     };
   });
 
   const branchesRes=resource(
     reqKey,
-    async(req,{signal:abort}):Promise<{key:string;root:string;data:GitBranchesResponse}>=>{
+    async(req,{signal:abort}):Promise<{root:string;data:GitBranchesResponse}>=>{
       const data=await r.git.branches({root:req.root},{signal:abort});
-      return {key:req.key,root:req.root,data};
+      return {root:req.root,data};
     }
   );
 
-  // Retain previous branch list during same-repo refresh so scroll position stays intact.
-  const retainedData=linkedSignal<GitBranchesResponse|null>(()=>{
-    void p.root;
-    return null;
+  const data=computed(()=>{
+    const result=branchesRes();
+    return result?.root===p.root?result.data:undefined;
   });
-
-  let lastAppliedBranchesRes:{key:string;root:string;data:GitBranchesResponse}|undefined;
-  effect(()=>{
-    const req=reqKey();
-    const res=branchesRes();
-    if(!req || !res || res===lastAppliedBranchesRes || res.key!==req.key || res.root!==p.root)return;
-    lastAppliedBranchesRes=res;
-    retainedData.set(res.data);
-  });
-
-  const data=computed<GitBranchesResponse|undefined>(()=>retainedData()??undefined);
   const showInitialSkeleton=createDelayedReveal(()=>branchesRes.loading() && !data());
 
   const writeBlocked=computed(()=>
@@ -312,7 +302,7 @@ export function GitBranchesView(p:{
       gap:space.md
     }}>
     <If when={r.disconnected() && !data()}>
-      <GitNoticeBanner tone="muted" compact={p.compact}
+      <GitNoticeBanner tone="muted" compact={p.compact} mobileGlass={p.mobileGlass}
         text="当前离线，重连后可查看和管理分支。"/>
     </If>
 
@@ -321,33 +311,33 @@ export function GitBranchesView(p:{
     </If>
 
     <If when={!!branchesRes.error() && !branchesRes.loading()}>
-      <GitNoticeBanner tone="danger" compact={p.compact}
+      <GitNoticeBanner tone="danger" compact={p.compact} mobileGlass={p.mobileGlass}
         text={formatAccessError(branchesRes.error(),'读取分支列表失败')}
         actionLabel="重试" onAction={()=>localSeq.update(n=>n+1)}/>
     </If>
 
     <If when={!!actionError()}>
-      <GitNoticeBanner tone="danger" compact={p.compact} text={actionError()}
+      <GitNoticeBanner tone="danger" compact={p.compact} mobileGlass={p.mobileGlass} text={actionError()}
         actionLabel="关闭" onAction={()=>actionError.set('')}/>
     </If>
 
     <If when={!!data()?.writeBlockedReason && !p.suppressBlockedBanner}>
-      <GitNoticeBanner testID="git-branches-write-blocked" tone="warning" compact={p.compact}
+      <GitNoticeBanner testID="git-branches-write-blocked" tone="warning" compact={p.compact} mobileGlass={p.mobileGlass}
         text={data()!.writeBlockedReason!}/>
     </If>
 
     <If when={data()}>
       {res=><>
         <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.cardGap}`} style={gitCardStyle(p.mobileGlass)}>
-          <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
-            <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
-              <Glyph name="branch" size={15} tone="muted"/>
-              <Text class={`${typeClass.heading} text-foreground`}>分支管理</Text>
+          <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+            <View class={`flex-1 flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+              <View class="shrink-0"><Glyph name="branch" size={15} tone="muted"/></View>
+              <Text role="header" accessibilityLevel={3} class={headingClass}>分支管理</Text>
               <Text class={captionClass} style={tabular}>
                 {`本地 ${res().local.length} · 远程 ${res().remote.length}`}
               </Text>
             </View>
-            <Action size="sm" variant={createOpen()?'ghost':'tonal'} compact touch={p.compact}
+            <Action size={isTouch()?'md':'sm'} variant={createOpen()?'ghost':'tonal'} compact={!isTouch()} touch={isTouch()}
               leadingIcon={createOpen()?'close':'plus'}
               label={createOpen()?'取消新建':'新建分支'}
               disabled={writeBlocked() && !createOpen()}
@@ -370,29 +360,30 @@ export function GitBranchesView(p:{
                   submitBehavior="submit"
                   onSubmit={()=>void createBranch()}/>
                 <If when={!!newBranchName().trim() && localNames().has(newBranchName().trim())}>
-                  <Text class={`${typeClass.caption} text-destructive`}>已存在同名本地分支</Text>
+                  <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>已存在同名本地分支</Text>
                 </If>
               </View>
 
               <View class={layoutSpace.tightGap}>
                 <Text class={`${typeClass.label} text-foreground`}>起点（可选）</Text>
                 <AppSelect compact accessibilityLabel="选择分支起点"
+                  disabled={writeBlocked()}
+                  class="disabled:opacity-50"
                   items={startPointItems()} value={startPoint()}
-                  style={writeBlocked()?{opacity:0.5,pointerEvents:'none'}:undefined}
                   onChange={e=>{if(!writeBlocked())startPoint.set(String(e.value??''));}}/>
               </View>
 
-              <AppCheckbox compact={p.compact} touch={p.compact}
+              <AppCheckbox compact={isTouch()} touch={isTouch()}
                 checked={switchAfterCreate() || res().detached || !res().current}
                 disabled={writeBlocked() || res().detached || !res().current}
                 label={res().detached?'创建并切换（游离 HEAD 下自动切换）':'创建并切换到新分支'}
                 onChange={e=>switchAfterCreate.set(e.checked)}/>
 
-              <View class={`flex-row items-center justify-end ${layoutSpace.inlineGap}`}>
-                <Action size="sm" variant="ghost" touch={p.compact} label="取消"
+              <View class={`flex-row flex-wrap items-center justify-end ${layoutSpace.inlineGap}`}>
+                <Action size={isTouch()?'md':'sm'} variant="ghost" touch={isTouch()} label="取消"
                   disabled={busyKey()==='create-branch'}
                   onPress={()=>createOpen.set(false)}/>
-                <Action size="sm" variant="primary" touch={p.compact}
+                <Action size={isTouch()?'md':'sm'} variant="primary" touch={isTouch()}
                   leadingIcon="plus"
                   label={switchAfterCreate() || res().detached?'创建并切换':'仅创建分支'}
                   disabled={!canCreate()}
@@ -415,7 +406,7 @@ export function GitBranchesView(p:{
           class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
           style={gitCardStyle(p.mobileGlass)}>
           <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
-            <Text class={`${typeClass.heading} text-foreground`}>本地分支</Text>
+            <Text role="header" accessibilityLevel={3} class={headingClass}>本地分支</Text>
             <Text class={captionClass} style={tabular}>{filteredLocal().length+' 个'}</Text>
           </View>
           <If when={filteredLocal().length>0} else={
@@ -438,7 +429,7 @@ export function GitBranchesView(p:{
           }>
             <View class={layoutSpace.inlineGap}>
               <Each of={filteredLocal()} key={b=>b.name}>{branch=>{
-                const touchMinH=()=>p.compact || !platform.desktop?(mobileTouchSize()??44):undefined;
+                const touchMinH=()=>isTouch()?(mobileTouchSize()??44):undefined;
                 const checkoutBusy=()=>busyKey()==='checkout:'+branch().name;
                 const deleteBusy=()=>busyKey()==='delete:'+branch().name;
                 const mobileCard=!!p.mobileGlass || !platform.desktop;
@@ -470,26 +461,26 @@ export function GitBranchesView(p:{
                         {branch().name}
                       </Text>
                       <If when={branch().isCurrent}>
-                        <View class="px-1.5 py-0.5 rounded bg-action-soft">
+                        <View class="px-2 py-1 rounded-md bg-action-soft">
                           <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`}>当前</Text>
                         </View>
                       </If>
                       <If when={!!branch().worktreePath}>
-                        <View class="px-1.5 py-0.5 rounded bg-warning/15">
+                        <View class="px-2 py-1 rounded-md bg-warning/15">
                           <Text class={`${typeClass.micro} font-medium text-warning`}>worktree 占用</Text>
                         </View>
                       </If>
                     </View>
-                    <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
+                    <View class={`shrink-0 flex-row items-center ${isTouch()?layoutSpace.inlineGap:layoutSpace.tightGap}`}>
                       <If when={!branch().isCurrent}>
-                        <Action size="sm" compact variant="secondary" touch={p.compact}
+                        <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="secondary" touch={isTouch()}
                           label="切换"
                           hint={branch().worktreePath?'该分支已被其他 worktree 占用':undefined}
                           disabled={writeBlocked() || !!branch().worktreePath}
                           busy={checkoutBusy()} busyLabel="切换中"
                           onPress={()=>checkoutLocal(branch())}/>
                       </If>
-                      <IconButton size="sm" compact touch={p.compact} icon="trash" danger
+                      <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="trash" danger
                         label={'删除分支 '+branch().name}
                         hint={branch().canDelete?'删除分支 (-d)':(branch().deleteBlockedReason??'不可删除此分支')}
                         disabled={!branch().canDelete || writeBlocked()}
@@ -535,7 +526,7 @@ export function GitBranchesView(p:{
           class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
           style={gitCardStyle(p.mobileGlass)}>
           <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
-            <Text class={`${typeClass.heading} text-foreground`}>远程跟踪分支</Text>
+            <Text role="header" accessibilityLevel={3} class={headingClass}>远程跟踪分支</Text>
             <Text class={captionClass} style={tabular}>{filteredRemote().length+' 个'}</Text>
           </View>
           <If when={filteredRemote().length>0} else={
@@ -562,9 +553,9 @@ export function GitBranchesView(p:{
                 const rowBusy=()=>busyKey()==='checkout-remote:'+rb().name;
                 return <View class={`${gitSubCardClass(p.mobileGlass)} flex-row items-center justify-between ${layoutSpace.inlineGap}`}
                   style={{minWidth:0,...gitSubCardStyle(p.mobileGlass)}}>
-                  <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+                  <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
                     <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
-                      <View class="shrink-0 px-1.5 py-0.5 rounded bg-muted/80">
+                      <View class="shrink-0 px-2 py-1 rounded-md bg-muted/80">
                         <Text class={`${typeClass.micro} text-muted-foreground`} style={codeFont}>
                           {rb().remote}
                         </Text>
@@ -578,7 +569,7 @@ export function GitBranchesView(p:{
                       <Text class={captionClass} style={codeFont}>{rb().head.slice(0,7)}</Text>
                     </If>
                   </View>
-                  <Action size="sm" compact variant="ghost" touch={p.compact}
+                  <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
                     label={hasLocal()?'切到本地':'检出'}
                     hint={hasLocal()?'切换到同名本地分支 '+rb().shortName:'创建并跟踪本地分支 '+rb().shortName}
                     disabled={writeBlocked()} busy={rowBusy()} busyLabel={hasLocal()?'切换中':'检出中'}

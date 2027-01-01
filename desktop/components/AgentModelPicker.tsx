@@ -3,7 +3,7 @@ import {Button,Toggle,ToggleGroup,type CommandItem} from 'nsh/base';
 import {
   Action,AppScroll,Command,EmptyState,Glyph,IconButton,ProviderGlyph,Spinner,type CommandRef,
   captionClass,chatType,color,createDelayedReveal,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,
-  mobileTouchSize,motion,pressScale,pressTransition,softShadow,springCurve,tooltip,typeClass,typeScale
+  mobileTouchSize,motion,pressScale,pressTransition,softShadow,space,springCurve,textScale,tooltip,typeClass,typeScale
 } from '../../shared/ui';
 import {
   modelOptions,unavailableOption,
@@ -477,10 +477,10 @@ export function SessionModelList(p:{
             const active=()=>p.provider===item();
             return <If when={active() || !p.providerDisabled}>
               <Toggle pressed={active()} accessibilityLabel={providerLabels[item()]}
-                class={'flex-row items-center gap-1.5 rounded-lg '+focusRingClass}
+                class={'flex-row items-center gap-2 rounded-lg '+focusRingClass}
                 classList={{'bg-muted':active(),'hover:bg-muted/65 active:bg-accent':!active()}}
-                style={{minHeight:mobileTouchSize()??32,minWidth:0,flexShrink:1,paddingHorizontal:narrow()?6:10}}
-                onChange={e=>{if(e.pressed)p.onProvider(item());}}>
+                style={{minHeight:mobileTouchSize()??32,minWidth:0,flexShrink:1,paddingHorizontal:narrow()?space.sm:space.md}}
+                onChange={e=>{if(e.pressed){hapticSelection();p.onProvider(item());}}}>
                 <ProviderGlyph provider={item()} size={16} tone={active()?'default':'muted'}/>
                 <Text class={active()?'text-foreground':'text-muted-foreground'}
                   style={{...typeScale.label,fontWeight:active()?600:500,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -501,7 +501,7 @@ export function SessionModelList(p:{
       searchAccessibilityLabel="搜索模型" placeholder="搜索模型"
       onSelect={e=>choose(e.id)} onCancel={()=>searching()?p.onQuery(null):p.onBack()}
       loading={p.catalog.modelsLoading()} style={{minHeight:0,flexShrink:1}}
-      searchBarClass="flex-row items-center gap-1.5 rounded-lg bg-background pl-2.5 pr-1 mb-2"
+      searchBarClass="flex-row items-center gap-2 rounded-lg bg-background pl-3 pr-1 mb-2"
       searchPrefix={<Glyph name="search" size={16} tone="muted"/>}
       searchSuffix={<IconButton icon="close" size="md" touch={touch} label="收起搜索" onPress={()=>p.onQuery(null)}/>}
       searchClass="flex-1 bg-transparent text-foreground placeholder:text-muted-foreground"
@@ -526,7 +526,7 @@ export function SessionModelList(p:{
         };
         return <View class="flex-row items-center gap-2 px-3" style={{minHeight:mobileTouchSize()??36}}
           accessibilityHint={hint()} tooltip={tooltip(hint()?entry.label+'，'+hint():entry.label)}>
-          <Text class="text-foreground" style={{...(touch?typeScale.heading:typeScale.label),fontWeight:500,
+          <Text class="text-foreground" style={{...(touch?typeScale.heading:typeScale.label),fontWeight:entry.checked?600:500,
             flexShrink:isDefault?0:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
             {entry.label}
           </Text>
@@ -536,7 +536,7 @@ export function SessionModelList(p:{
             </Text>
           </If>
           <View class="flex-1"/>
-          <If when={entry.checked}><Glyph name="check" size={16} tone="primary"/></If>
+          <If when={entry.checked}><Glyph name="check" size={16} tone="action-soft"/></If>
         </View>;
       }}/>
     <If when={showModelsLoading()}>
@@ -546,7 +546,7 @@ export function SessionModelList(p:{
       </View>
     </If>
     <If when={alert()}>
-      {msg=><Text class={`px-3 py-2 ${typeClass.caption} text-destructive`}>{msg()}</Text>}
+      {msg=><Text accessibilityLiveRegion="polite" class={`px-3 py-2 ${typeClass.caption} text-destructive`}>{msg()}</Text>}
     </If>
     <If when={!p.catalog.modelsLoading() && !alert() && !hasQuery() && !p.catalog.models().length}>
       <EmptyState compact title="暂无可选模型"
@@ -567,6 +567,8 @@ export function AgentModelPicker(p:AgentModelPickerProps){
   const isOffline=()=>p.catalog.offline();
   const showModelsLoading=createDelayedReveal(()=>p.catalog.modelsLoading());
   const showEffortsLoading=createDelayedReveal(()=>p.catalog.effortsLoading());
+  const refreshLoading=()=>Boolean(p.refreshBusy??p.catalog.loading());
+  const showRefreshBusy=createDelayedReveal(()=>refreshLoading() && !p.catalog.modelsLoading() && !p.catalog.effortsLoading());
   const rowHeight=()=>p.touch?(mobileTouchSize()??44):28;
   const modelListMinHeight=()=>rowHeight()*2.5;
   const rowTextStyle=()=>p.touch
@@ -633,9 +635,9 @@ export function AgentModelPicker(p:AgentModelPickerProps){
   }
 
   function defaultAlert(message:()=>string){
-    return <If when={p.cardSections} else={<Text class={`${typeClass.caption} text-destructive`}>{message()}</Text>}>
+    return <If when={p.cardSections} else={<Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>{message()}</Text>}>
       <View class={layoutSpace.cardPadMobile} style={mobileMinimalCardSurface({tone:'danger'})}>
-        <Text class={`${typeClass.label} text-destructive`}>{message()}</Text>
+        <Text accessibilityLiveRegion="polite" class={`${typeClass.label} text-destructive`}>{message()}</Text>
       </View>
     </If>;
   }
@@ -649,8 +651,8 @@ export function AgentModelPicker(p:AgentModelPickerProps){
         leadingIcon={p.refreshIcon?'refresh':undefined}
         label="刷新"
         busyLabel="正在刷新"
-        busy={p.refreshBusy??p.catalog.loading()}
-        disabled={p.refreshDisabled??(p.onRefresh?(p.disabled || isOffline()):p.disabled)}
+        busy={showRefreshBusy()}
+        disabled={(p.refreshDisabled??(p.onRefresh?(p.disabled || isOffline()):p.disabled)) || refreshLoading()}
         hint={p.refreshHint}
         onPress={()=>{
           if(p.onRefresh)p.onRefresh();
@@ -827,8 +829,8 @@ export function AgentModelPicker(p:AgentModelPickerProps){
         <If when={p.showInputModalities?p.catalog.inputs():undefined}>
           {value=><Text class={captionClass}>{`支持输入 ${value()}`}</Text>}
         </If>
-        <View testID={p.testIDs?.mobileModels} class="rounded-xl bg-background/55 border border-border/60 overflow-hidden"
-          style={{minHeight:modelListMinHeight()}}>
+        <View testID={p.testIDs?.mobileModels} class="overflow-hidden"
+          style={{...mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}),minHeight:modelListMinHeight()}}>
           <AppScroll style={{maxHeight:sheetListMaxHeight()}}>
             <View class="p-1 gap-1">
               {drillModelRow(()=>null,()=>'默认模型',p.catalog.defaultModelName)}
@@ -848,7 +850,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
         <>
           <View class="flex-row items-center justify-between gap-2">
             <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
-              <IconButton icon="back" label="返回模型列表" size="sm" compact touch
+              <IconButton icon="back" label="返回模型列表" size="sm" touch
                 onPress={()=>{hapticSelection();drillLevel.set('models');}}/>
               <View class="flex-1" style={{minWidth:0}}>
                 <Text class="text-foreground" style={{...chatType.role,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -864,8 +866,8 @@ export function AgentModelPicker(p:AgentModelPickerProps){
             </View>
             {refreshAction()}
           </View>
-          <View testID={p.testIDs?.mobileEfforts} class="rounded-xl bg-background/55 border border-border/60 overflow-hidden"
-            style={{minHeight:modelListMinHeight()}}>
+          <View testID={p.testIDs?.mobileEfforts} class="overflow-hidden"
+            style={{...mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}),minHeight:modelListMinHeight()}}>
             <AppScroll style={{maxHeight:sheetListMaxHeight()}}>
               <View class="p-1 gap-1">
                 {effortListContent()}
@@ -887,7 +889,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
       accessibilityLabel={text()}
       onPress={()=>selectEffort(effort())}
       activeStyle={p.disabled?undefined:pressScale()}
-      class={'flex-row items-center gap-1.5 px-3 py-1 rounded-lg border disabled:opacity-50 '+focusRingClass}
+      class={'flex-row items-center gap-2 px-3 py-1 rounded-lg border disabled:opacity-50 '+focusRingClass}
       classList={p.softSurface
         ? {
             'bg-action-soft border-action-soft-foreground/50':active(),
@@ -977,9 +979,12 @@ export function AgentModelPicker(p:AgentModelPickerProps){
         }
       }
       return <View class="p-[3px] rounded-[11px] bg-control-track/75"
-        style={{width:count()===1?80:'100%',opacity:p.disabled?0.5:1}}>
+        style={{width:count()===1?Math.round(80*textScale()):'100%',maxWidth:'100%',opacity:p.disabled?0.5:1}}>
         <View class="flex-row" role="radiogroup" accessibilityLabel={role()+'推理强度'}
-          onLayout={e=>width.set(e.bounds.size.width)}>
+          onLayout={e=>{
+            const w=e.bounds.size.width;
+            if(w>0 && Math.abs(w-untracked(width))>0.5)width.set(w);
+          }}>
           <View class="absolute top-0 bottom-0 left-0 rounded-lg bg-control-thumb" accessible={false}
             style={{
               pointerEvents:'none',width:slot(),opacity:position()<0?0:1,
@@ -1022,9 +1027,10 @@ export function AgentModelPicker(p:AgentModelPickerProps){
                 </If>
                 <Button ref={view=>{buttons[index()]=view;}} disabled={p.disabled} role="radio"
                   accessibilityLabel={label()} accessibilityState={{checked:selected()===index()}}
+                  hitSlop={p.touch?{top:3,bottom:3,left:0,right:0}:undefined}
                   onPress={()=>chooseIndex(index())}
                   class={'items-center justify-center rounded-lg '+focusRingClass}
-                  style={{minHeight:p.touch?40:28}}>
+                  style={{minHeight:p.touch?(mobileTouchSize()??44)-6:28}}>
                   <Text class={active()?'text-foreground':'text-muted-foreground'}
                     style={{...typeScale.label,fontWeight:active()?600:500,maxWidth:'100%',numberOfLines:1,textOverflow:'ellipsis'}}>
                     {label()}
@@ -1047,16 +1053,16 @@ export function AgentModelPicker(p:AgentModelPickerProps){
           style={{marginLeft:-8,minWidth:0,flexShrink:1,minHeight:p.touch?rowHeight():32,...pressTransition()}}>
           <ProviderGlyph provider={p.config.provider} size={18} tone="default"/>
           <Text class="text-foreground"
-            style={{...(p.touch?{...typeScale.body,fontWeight:600}:typeScale.title),
+            style={{...typeScale.title,
               minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
             {title()}
           </Text>
           <Glyph name="chevronDown" size={14} tone="muted"/>
         </Button>
         <If when={p.sessionContext?.busy} else={
-          <Text class={captionClass}>{role()==='主代理'?'主代理':'独立配置'}</Text>
+          <Text class={`${captionClass} shrink-0`}>{role()==='主代理'?'主代理':'独立配置'}</Text>
         }>
-          <View class="flex-row items-center gap-1" accessibilityLiveRegion="polite">
+          <View class="flex-row items-center gap-1 shrink-0" accessibilityLiveRegion="polite">
             <Spinner size={12} tone="muted"/>
             <Text class={captionClass}>正在保存</Text>
           </View>
@@ -1074,8 +1080,9 @@ export function AgentModelPicker(p:AgentModelPickerProps){
             <Text class={`${typeClass.label} text-muted-foreground`}>推理强度</Text>
             <If when={p.config.effort!==null} else={<Text class={captionClass}>默认</Text>}>
               <Button disabled={p.disabled} accessibilityLabel="恢复默认推理强度" onPress={()=>selectEffort(null)}
-                class={'flex-row items-center gap-1 px-2 rounded-lg hover:bg-muted disabled:opacity-50 '+focusRingClass}
-                style={{marginRight:-8,minHeight:rowHeight()}}>
+                activeStyle={p.disabled?undefined:pressScale()}
+                class={'flex-row items-center gap-1 px-2 rounded-lg hover:bg-muted active:bg-accent disabled:opacity-50 '+focusRingClass}
+                style={{marginRight:-8,minHeight:rowHeight(),...pressTransition()}}>
                 <Glyph name="reuse" size={14} tone="muted"/>
                 <Text class="text-muted-foreground" style={{...(p.touch?typeScale.label:typeScale.caption),fontWeight:500}}>恢复默认</Text>
               </Button>
@@ -1104,7 +1111,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
         <Text class={sectionLabelClass()} style={sectionLabelStyle()}>代理引擎</Text>
       </If>
       <ToggleGroup axis="horizontal" disabled={providerToggleDisabled()} accessibilityLabel={p.providerAccessibilityLabel??'代理引擎'}
-        class={p.softSurface?'flex-row gap-2':'flex-row gap-1 p-1 rounded-lg bg-muted/75'}>
+        class={p.softSurface?'flex-row gap-2':'flex-row gap-1 p-[3px] rounded-[11px] bg-muted/75'}>
         <Each of={AGENT_PROVIDERS} key={item=>item}>
           {item=>{
             const active=()=>p.config.provider===item();
@@ -1114,7 +1121,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
               accessibilityLabel={providerLabels[item()]}
               tooltip={!showProviderText()?tooltip(providerLabels[item()]):undefined}
               onChange={e=>{if(e.pressed)selectProvider(item());}}
-              class={'flex-1 flex-row gap-2 items-center justify-center px-2 py-1 '+(p.softSurface?'rounded-[10px] border ':'rounded-[7px] ')+(p.dimWhenDisabled?'disabled:opacity-50 ':'')+focusRingClass}
+              class={'flex-1 flex-row gap-2 items-center justify-center px-2 py-1 '+(p.softSurface?'rounded-[10px] border ':'rounded-lg ')+(p.dimWhenDisabled?'disabled:opacity-50 ':'')+focusRingClass}
               classList={p.softSurface
                 ? {
                     'bg-action-soft border-action-soft-foreground/50':active(),
@@ -1204,7 +1211,8 @@ export function AgentModelPicker(p:AgentModelPickerProps){
             {refreshAction()}
           </View>
           <View testID={p.testIDs?.mobileModels}
-            class="rounded-xl bg-background/55 border border-border/60 overflow-hidden">
+            class={p.softSurface?'overflow-hidden':'rounded-xl bg-background/55 border border-border/60 overflow-hidden'}
+            style={p.softSurface?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
             <AppScroll style={{maxHeight:p.stackedModelMaxHeight??204}}>
               <View class="p-1 gap-1">
                 {modelListContent(true)}

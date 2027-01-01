@@ -1,13 +1,13 @@
 import {
-  cleanup,computed,effect,Image,linkedSignal,List,localeSettings,platform,reduceMotion,
+  batch,cleanup,computed,effect,Image,linkedSignal,List,localeSettings,platform,reduceMotion,
   signal,Text,untracked,View,type ListRef
 } from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  Action,EmptyState,Glyph,Spinner,StatusDot,
-  captionClass,codeFont,color,focusRingClass,formatMessageTime,hapticSelection,
+  Action,Collapsible,EmptyState,Glyph,Spinner,StatusDot,
+  captionClass,codeFont,color,createDelayedReveal,focusRingClass,formatMessageTime,hapticSelection,headingClass,
   layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,
-  softShadow,space,tabular,textScale,typeClass,typeScale
+  softShadow,space,spring,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
 import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
@@ -87,6 +87,7 @@ function BoardMediaTile(p:{
   });
   const usableSrc=()=>failed()?undefined:src();
   const loading=()=>p.repo.boardAttachments.previewLoading(canonical());
+  const showLoading=createDelayedReveal(()=>loading() && !usableSrc());
   const compactTile=()=>p.tile().width<110 || p.tile().height<96;
   const showOverflow=()=>p.tile().overflow>0;
   const fallbackLabel=()=>{
@@ -98,6 +99,7 @@ function BoardMediaTile(p:{
     testID={`board-media-tile-${p.postId()}-${p.tile().index}`}
     accessibilityLabel={'预览公告板图片 '+p.tile().item.name}
     accessibilityHint={showOverflow()?`另有 ${p.tile().overflow} 张，点击查看全部`:undefined}
+    busy={loading() && !usableSrc()}
     onPress={()=>p.onPress(p.tile().index)}
     class={'relative items-center justify-center overflow-hidden '+focusRingClass}
     activeStyle={pressScale()}
@@ -118,7 +120,7 @@ function BoardMediaTile(p:{
           paddingVertical:compactTile()?space.xs:space.sm,
           gap:space.xs
         }}>
-        <If when={loading()} else={<Glyph name="image" size={compactTile()?16:18} tone="muted"/>}>
+        <If when={showLoading()} else={<Glyph name="image" size={compactTile()?16:18} tone="muted"/>}>
           <Spinner size={compactTile()?14:18} intensity={compactTile()?'subtle':'strong'} tone="muted"/>
         </If>
         <Text class="text-muted-foreground text-center"
@@ -150,7 +152,6 @@ function BoardMediaTile(p:{
         <Text style={{
           color:color.mediaOverlayInk,
           ...(compactTile()?typeScale.title:typeScale.display),
-          fontWeight:700,
           ...tabular
         }}>
           {'+'+p.tile().overflow}
@@ -255,7 +256,7 @@ function BoardPostAttachmentsView(p:{
           <Each of={files()} key={(item,idx)=>item.path+':'+idx}>{(item,idx)=>{
             const sizeText=()=>formatAttachmentSize(item().bytes);
             return <View testID={`board-post-file-${postId()}-${idx()}`}
-              class="flex-row items-center gap-1 px-2 py-1 rounded-[9px] bg-secondary border border-border/70"
+              class="flex-row items-center gap-1 px-2 py-1 rounded-lg bg-secondary border border-border/70"
               style={{maxWidth:'100%',minWidth:0,minHeight:26}}>
               <View class="shrink-0"><Glyph name="file" size={12} tone="muted"/></View>
               <Text class={`${typeClass.caption} font-medium text-foreground/90`}
@@ -488,14 +489,16 @@ export function RepoInspectorBoard(p:{
   });
   const pendingMem=()=>Math.max(0,Math.trunc(p.pendingMemoryCount?.()??0));
   const expanded=linkedSignal(()=>{void r.draftKey();return true;});
+  const overviewToggled=linkedSignal(()=>{void r.draftKey();return false;});
   const mobileSurface=()=>!!p.mobileGlass || !platform.desktop;
 
   function PostLink(p:{id:number;label:string;excerpt?:string|null}){
     return <Button accessibilityLabel={'定位原帖 '+p.label} onPress={()=>locatePost(p.id)}
-      class={'items-start justify-center rounded-md px-1 py-1 hover:bg-muted '+focusRingClass}
-      style={{minWidth:0,maxWidth:'100%',minHeight:mobileTouchSize()}}>
+      class={'items-start justify-center rounded-md px-1 py-1 hover:bg-muted active:bg-accent '+focusRingClass}
+      activeStyle={pressScale()}
+      style={{minWidth:0,maxWidth:'100%',minHeight:mobileTouchSize(),...pressTransition()}}>
       <Text class={`${typeClass.caption} font-medium text-link`}
-        style={{maxWidth:'100%',numberOfLines:1,textOverflow:'ellipsis'}}>
+        style={{...tabular,maxWidth:'100%',numberOfLines:1,textOverflow:'ellipsis'}}>
         {p.label}
       </Text>
       <If when={p.excerpt}>
@@ -511,62 +514,64 @@ export function RepoInspectorBoard(p:{
       style={{minWidth:0,...(mobileSurface()?mobileMinimalCardSurface({radius:16}):{})}}
       class={`${layoutSpace.rowPad} gap-1 `+(mobileSurface()?'':'rounded-[10px] bg-sidebar/45 border border-border/70')}>
       <View class="flex-row flex-wrap items-center justify-between gap-1">
-        <Text class={`${typeClass.heading} text-foreground`}>协作概览</Text>
-        <Action variant="ghost" compact size="sm" touch={compact()} expanded={expanded()}
-          label={expanded()?'收起':'展开'} onPress={()=>expanded.set(!expanded())}/>
+        <Text role="header" accessibilityLevel={2} class={headingClass}>协作概览</Text>
+        <Action variant="ghost" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} expanded={expanded()}
+          label={expanded()?'收起':'展开'} onPress={()=>batch(()=>{overviewToggled.set(true);expanded.set(!expanded());})}/>
       </View>
       <View class="flex-row flex-wrap items-center gap-2">
-        <Text class={`${typeClass.caption} `+(data().blockers.length?'font-semibold text-destructive':'text-muted-foreground')}>
+        <Text class={`${typeClass.caption} `+(data().blockers.length?'font-semibold text-destructive':'text-muted-foreground')} style={tabular}>
           {data().blockers.length?'未解决阻塞 '+data().blockers.length:'无未解决阻塞'}
         </Text>
-        <Text class={captionClass}>{'等待 '+data().waiting.length}</Text>
-        <Text class={captionClass}>{'明确返工 '+data().reworks.reduce((sum,item)=>sum+item.count,0)+' 次'}</Text>
+        <Text class={captionClass} style={tabular}>{'等待 '+data().waiting.length}</Text>
+        <Text class={captionClass} style={tabular}>{'明确返工 '+data().reworks.reduce((sum,item)=>sum+item.count,0)+' 次'}</Text>
       </View>
-      <If when={expanded()}>
-        <Each of={data().blockers} key={item=>item.id}>{item=>
-          <PostLink id={item().id} label={'#'+item().id+'  '+formatBoardMentionKey(item().authorKey)}
-            excerpt={item().excerpt}/>
-        }</Each>
-        <Each of={data().waiting} key={item=>item.taskId}>{item=>{
-          const sleep=()=>item().sleep;
-          const targets=()=>sleep()?.waitFor.map(formatBoardMentionKey).join('、') || '协作消息';
-          return <View class="gap-1 pt-2 border-t border-border/70" style={{minWidth:0}}>
-            <Text class={`${typeClass.caption} font-medium text-primary`}>
-              {formatBoardMentionKey(item().taskKey)+' 等待 '+targets()}
-            </Text>
-            <If when={sleep()?.reason}>
-              <Text class={captionClass} style={{numberOfLines:2,textOverflow:'ellipsis'}}>{sleep()?.reason}</Text>
-            </If>
-            <View class="flex-row flex-wrap items-center gap-1">
-              <If when={(sleep()?.sincePostId??0)>0}>
-                <PostLink id={sleep()!.sincePostId} label={'水位线 #'+sleep()!.sincePostId}/>
+      <Collapsible open={expanded()} reveal={!reduceMotion() && overviewToggled()} revealSpring={spring.fluid} content={
+        <View class="gap-1" style={{minWidth:0}}>
+          <Each of={data().blockers} key={item=>item.id}>{item=>
+            <PostLink id={item().id} label={'#'+item().id+'  '+formatBoardMentionKey(item().authorKey)}
+              excerpt={item().excerpt}/>
+          }</Each>
+          <Each of={data().waiting} key={item=>item.taskId}>{item=>{
+            const sleep=()=>item().sleep;
+            const targets=()=>sleep()?.waitFor.map(formatBoardMentionKey).join('、') || '协作消息';
+            return <View class="gap-1 pt-2 border-t border-border/70" style={{minWidth:0}}>
+              <Text class={`${typeClass.caption} font-medium text-primary`}>
+                {formatBoardMentionKey(item().taskKey)+' 等待 '+targets()}
+              </Text>
+              <If when={sleep()?.reason}>
+                <Text class={captionClass} style={{numberOfLines:2,textOverflow:'ellipsis'}}>{sleep()?.reason}</Text>
               </If>
-              <If when={canWake() && canWakeSleepingTask(r.sessionTasksById().get(item().taskId),req())}>
-                <Action variant="tonal" size="sm" compact touch={compact()} label="唤醒"
-                  busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),item().taskId)}
-                  busyLabel="唤醒中" onPress={()=>void r.wakeTask(item().taskId)}/>
-              </If>
+              <View class="flex-row flex-wrap items-center gap-1">
+                <If when={(sleep()?.sincePostId??0)>0}>
+                  <PostLink id={sleep()!.sincePostId} label={'水位线 #'+sleep()!.sincePostId}/>
+                </If>
+                <If when={canWake() && canWakeSleepingTask(r.sessionTasksById().get(item().taskId),req())}>
+                  <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="唤醒"
+                    busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),item().taskId)}
+                    busyLabel="唤醒中" onPress={()=>void r.wakeTask(item().taskId)}/>
+                </If>
+              </View>
+            </View>;
+          }}</Each>
+          <If when={data().contracts.length>0}>
+            <View class="pt-2 border-t border-border/70" style={{minWidth:0}}>
+              <Text class={`${typeClass.caption} font-semibold text-foreground`}>近期契约与裁决</Text>
+              <Each of={data().contracts} key={item=>item.id}>{item=>
+                <PostLink id={item().id} excerpt={item().excerpt}
+                  label={'#'+item().id+'  '+boardPostKindLabel(item().kind)+(item().supersedes?'  替代 #'+item().supersedes:'')}/>
+              }</Each>
             </View>
-          </View>;
-        }}</Each>
-        <If when={data().contracts.length>0}>
-          <View class="pt-2 border-t border-border/70" style={{minWidth:0}}>
-            <Text class={`${typeClass.caption} font-semibold text-foreground`}>近期契约与裁决</Text>
-            <Each of={data().contracts} key={item=>item.id}>{item=>
-              <PostLink id={item().id} excerpt={item().excerpt}
-                label={'#'+item().id+'  '+boardPostKindLabel(item().kind)+(item().supersedes?'  替代 #'+item().supersedes:'')}/>
-            }</Each>
-          </View>
-        </If>
-        <If when={data().reworks.length>0}>
-          <View class="gap-1 pt-2 border-t border-border/70">
-            <Text class={`${typeClass.caption} font-semibold text-foreground`}>明确返工</Text>
-            <Each of={data().reworks} key={item=>item.taskId}>{item=>
-              <Text class={captionClass}>{formatBoardMentionKey(item().taskKey)+'  '+item().count+' 次'}</Text>
-            }</Each>
-          </View>
-        </If>
-      </If>
+          </If>
+          <If when={data().reworks.length>0}>
+            <View class="gap-1 pt-2 border-t border-border/70">
+              <Text class={`${typeClass.caption} font-semibold text-foreground`}>明确返工</Text>
+              <Each of={data().reworks} key={item=>item.taskId}>{item=>
+                <Text class={captionClass} style={tabular}>{formatBoardMentionKey(item().taskKey)+'  '+item().count+' 次'}</Text>
+              }</Each>
+            </View>
+          </If>
+        </View>
+      }/>
     </View>
   }</If>;
 
@@ -639,11 +644,11 @@ export function RepoInspectorBoard(p:{
 
     const cardClass=()=>{
       const pad=pinnedBanner || quiet()?layoutSpace.rowPad:layoutSpace.cardPad;
-      if(mobileSurface())return `${pad} gap-2`+(isSuperseded()?' opacity-70':'');
+      if(mobileSurface())return `${pad} gap-2`;
       if(pinnedBanner)return `${pad} gap-2 rounded-[10px] bg-action-soft/45`;
       if(isBlocker())return `${pad} gap-2 rounded-[10px] bg-destructive/[0.06]`;
       if(isWatchdog())return `${pad} gap-2 rounded-[10px] bg-warning/10`;
-      if(isSuperseded())return `${pad} gap-2 rounded-[10px] bg-sidebar/45 border border-border/60 opacity-75`;
+      if(isSuperseded())return `${pad} gap-2 rounded-[10px] bg-sidebar/45 border border-border/60`;
       if(quiet())return `${pad} gap-1 rounded-[10px] bg-sidebar/45`;
       return `${pad} gap-2 rounded-[10px] bg-card border border-border`;
     };
@@ -730,7 +735,7 @@ export function RepoInspectorBoard(p:{
           <View class="flex-row flex-wrap items-center gap-1">
             <If when={canQuote()}>
               <View testID={'board-quote-post-'+post().id}>
-                <Action variant="ghost" size="sm" compact touch={compact()}
+                <Action variant="ghost" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
                   leadingIcon="quote" label="引用到对话"
                   hint={postImages().length>0?'将帖子内容与截图附带到对话输入栏以便返修':'将帖子内容引用到对话输入栏'}
                   busy={quoteBusy()} busyLabel="准备中"
@@ -740,7 +745,7 @@ export function RepoInspectorBoard(p:{
             </If>
             <If when={canPromote()}>
               <View testID={'board-promote-memory-'+post().id}>
-                <Action variant="ghost" size="sm" compact touch={compact()}
+                <Action variant="ghost" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
                   leadingIcon="skill" label="沉淀为记忆"
                   hint="将该帖子沉淀为仓库长期记忆"
                   onPress={()=>{
@@ -751,7 +756,7 @@ export function RepoInspectorBoard(p:{
             </If>
           </View>
           <If when={canWakeAuthor()?authorTask():undefined}>
-            {task=><Action variant="tonal" size="sm" compact touch={compact()}
+            {task=><Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
               label="唤醒"
               busy={wakeBusy()} busyLabel="唤醒中"
               onPress={()=>void r.wakeTask(task().id)}/>}
@@ -765,10 +770,16 @@ export function RepoInspectorBoard(p:{
     <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass} inBoard onQuotePost={quotePost}/>
     {renderOverview()}
     <If when={truncated() || historyBusy() || !!historyError()}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2">
-        <Text class={captionClass}>{historyError() || (truncated()?'快照仅含部分帖子':'正在读取原帖')}</Text>
-        <Action variant="subtle" size="sm" compact touch={compact()} label="查看全部历史"
-          busy={historyBusy()} busyLabel="读取中" disabled={r.disconnected()} onPress={()=>void loadHistory()}/>
+      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+        <If when={!!historyError() || truncated()}>
+          <Text accessibilityLiveRegion={historyError()?'polite':undefined}
+            class={`flex-1 ${historyError()?`${typeClass.caption} text-destructive`:captionClass}`}
+            style={{minWidth:0}}>
+            {historyError() || '快照仅含部分帖子'}
+          </Text>
+        </If>
+        <Action variant="subtle" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="查看全部历史"
+          busy={historyBusy()} busyLabel={truncated()?'读取中':'正在读取原帖'} disabled={r.disconnected()} onPress={()=>void loadHistory()}/>
       </View>
     </If>
 
@@ -777,7 +788,7 @@ export function RepoInspectorBoard(p:{
         <View class="flex-row items-center justify-between gap-2 px-1">
           <View class="flex-row items-center gap-2">
             <StatusDot tone="primary"/>
-            <Text class={`${typeClass.micro} font-semibold text-foreground`}>置顶活跃契约</Text>
+            <Text role="header" accessibilityLevel={2} class={headingClass}>置顶活跃契约</Text>
           </View>
           <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
             {pinnedActive().length+missingPins().length+' 项'}
@@ -799,8 +810,9 @@ export function RepoInspectorBoard(p:{
           const count=()=>filterCounts()[opt().value];
           const isAlertWithItems=()=>opt().value==='alert' && (blockerIds().size>0 || r.sessionAttention().watchdogPaused) && !active();
           const touch=mobileTouchSize();
-          const pillMinH=touch?30:26;
-          const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
+          const pillMinH=touch?36:26;
+          const hitSlopY=touch?Math.max(4,Math.ceil((touch-pillMinH)/2)):0;
+          const hitSlop=touch?{top:hitSlopY,bottom:hitSlopY,left:2,right:2}:undefined;
           return <Button testID={'board-filter-'+opt().value}
             accessibilityLabel={`筛选 ${opt().label} (${count()})`}
             selected={active()}
@@ -831,8 +843,9 @@ export function RepoInspectorBoard(p:{
       <If when={!!p.onOpenRepoMemory}>
         {(()=>{
           const touch=mobileTouchSize();
-          const pillMinH=touch?30:26;
-          const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
+          const pillMinH=touch?36:26;
+          const hitSlopY=touch?Math.max(4,Math.ceil((touch-pillMinH)/2)):0;
+          const hitSlop=touch?{top:hitSlopY,bottom:hitSlopY,left:2,right:2}:undefined;
           return <Button testID="board-open-repo-memory"
             accessibilityLabel={pendingMem()>0?`仓库记忆（${pendingMem()} 条待审核）`:'仓库记忆'}
             hitSlop={hitSlop}

@@ -216,6 +216,7 @@ export const color={
   get surfaceHairlineStrong(){return token('surface-hairline-strong');},
   get surfaceSubtle(){return token('surface-subtle');},
   get surfaceElevated(){return token('surface-elevated');},
+  get qrSurface(){return token('qr-surface');},
   get glassTint(){return token('glass-tint');},
   get glassTintSelected(){return token('glass-tint-selected');},
   get glassSurface(){return token('glass-surface');},
@@ -270,6 +271,9 @@ export const color={
   get mediaScrim(){return token('media-scrim');},
   get mediaOverlaySurface(){return token('media-overlay-surface');},
   get mediaOverlayControl(){return token('media-overlay-control');},
+  get mediaOverlayAction(){return token('media-overlay-action');},
+  get mediaOverlayActionHover(){return token('media-overlay-action-hover');},
+  get mediaOverlayActionActive(){return token('media-overlay-action-active');},
   get mediaOverlayBorder(){return token('media-overlay-border');},
   get mediaOverlayInk(){return token('media-overlay-foreground');},
   get mediaOverlayMuted(){return token('media-overlay-muted');},
@@ -571,7 +575,7 @@ export function menuSurface(minWidth:number):ViewStyle{
     paddingTop:8,
     paddingLeft:'calc(env(safe-area-inset-left) + 12px)',
     paddingRight:'calc(env(safe-area-inset-right) + 12px)',
-    paddingBottom:'calc(env(safe-area-inset-bottom) + 14px)'
+    paddingBottom:`calc(env(safe-area-inset-bottom) + ${space.lg}px)`
   })});
 }
 

@@ -1,11 +1,11 @@
-import {batch,cleanup,computed,effect,linkedSignal,platform,resource,signal,Text,untracked,View} from 'nsh';
+import {batch,cleanup,computed,linkedSignal,platform,resource,signal,Text,untracked,View} from 'nsh';
 import {Button} from 'nsh/base';
 import type {GitHubBranchStatusResponse,GitHubCheckOverall,GitInspectorSection,GitStatusResponse} from '../../shared/git';
 import {formatAccessError} from '../../shared/request';
 import {
   Action,AppTab,AppTabs,Glyph,IconButton,SkeletonBlock,StatusDot,TopProgressBar,
   captionClass,codeFont,confirmAlert,createDelayedReveal,focusRingClass,hapticImpact,hapticNotify,hapticSelection,
-  layoutSpace,pressScale,pressTransition,pushToast,radius,space,tabular,typeClass,type SemanticTone
+  headingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,pushToast,radius,space,tabular,textScale,typeClass,type SemanticTone
 } from '../../shared/ui';
 import type {RepoStore} from '../store/repoStore';
 import {GitBranchesView} from './git/GitBranchesView';
@@ -91,57 +91,22 @@ export function RepoInspectorGit(p:{
     }
   }
 
-  const wideSplit=computed(()=>!p.compact && !r.mobile && platform.desktop && containerWidth()>=700);
+  const isTouch=()=>r.mobile || !platform.desktop;
+  const pillHitY=()=>Math.max(6,Math.ceil(((mobileTouchSize()??44)-32)/2));
+  const wideSplit=computed(()=>!p.compact && !r.mobile && platform.desktop && containerWidth()>=Math.round(700*textScale()));
   const initialFile=()=>r.activeInspector()?.kind==='git'?r.activeInspector()?.file:undefined;
 
-  // Primary repository Git status.
-  const statusReqKey=computed(()=>{
-    if(!p.root || r.disconnected())return false as const;
-    return {
-      key:`${p.root}\0${statusSeq()}`,
-      root:p.root
-    };
-  });
-
   const statusRes=resource(
-    statusReqKey,
-    async(req,{signal:abort}):Promise<{key:string;root:string;data:GitStatusResponse}>=>{
-      const data=await r.git.status({root:req.root},{signal:abort});
-      return {key:req.key,root:req.root,data};
-    }
+    ()=>p.root && !r.disconnected()?{root:p.root,refresh:statusSeq()}:false,
+    (req,{signal})=>r.git.status({root:req.root},{signal})
   );
-
-  // Retain previous status during same-repo refresh so GitChangesView stays mounted.
-  const currentStatus=linkedSignal<GitStatusResponse|null>(()=>{
-    void p.root;
-    return null;
+  const currentStatus=computed(()=>{
+    const status=statusRes();
+    return status?.root===p.root?status:null;
   });
-  const statusError=linkedSignal(()=>{
-    void p.root;
-    return '';
-  });
-
-  let lastAppliedStatusRes:{key:string;root:string;data:GitStatusResponse}|undefined;
-  effect(()=>{
-    const req=statusReqKey();
-    const res=statusRes();
-    if(!req || !res || res===lastAppliedStatusRes || res.key!==req.key || res.root!==p.root)return;
-    lastAppliedStatusRes=res;
-    batch(()=>{
-      currentStatus.set(res.data);
-      statusError.set('');
-    });
-  });
-
-  effect(()=>{
-    const req=statusReqKey();
-    const loading=statusRes.loading();
+  const statusError=computed(()=>{
     const err=statusRes.error();
-    if(!req || loading){
-      if(untracked(statusError))statusError.set('');
-      return;
-    }
-    if(err)statusError.set(formatAccessError(err,'读取 Git 状态失败'));
+    return p.root && !r.disconnected() && !statusRes.loading() && err?formatAccessError(err,'读取 Git 状态失败'):'';
   });
 
   function applyStatus(
@@ -149,8 +114,7 @@ export function RepoInspectorGit(p:{
     opts?:{refreshBranches?:boolean;refreshHistory?:boolean;refreshGithub?:boolean}
   ){
     batch(()=>{
-      currentStatus.set(next);
-      statusError.set('');
+      statusRes.mutate(next);
       syncError.set('');
       if(opts?.refreshBranches)branchesSeq.update(n=>n+1);
       if(opts?.refreshHistory)historySeq.update(n=>n+1);
@@ -178,8 +142,8 @@ export function RepoInspectorGit(p:{
     const remote=githubRemoteName();
     if(!st || !remote || !p.root || r.disconnected())return false as const;
     return {
-      key:`${p.root}\0${remote}\0${st.detached?'':st.branch}\0${st.head}\0${githubSeq()}`,
-      scope:`${p.root}\0${remote}\0${st.detached?'':st.branch}`,
+      refresh:githubSeq(),
+      scope:branchStatusScope(),
       root:p.root,
       remote,
       branch:st.detached?undefined:(st.branch || undefined),
@@ -190,7 +154,7 @@ export function RepoInspectorGit(p:{
 
   const branchStatusRes=resource(
     branchStatusKey,
-    async(req,{signal:abort}):Promise<{key:string;scope:string;data:GitHubBranchStatusResponse}>=>{
+    async(req,{signal:abort}):Promise<{scope:string;data:GitHubBranchStatusResponse}>=>{
       try{
         const data=await r.git.github.branchStatus({
           root:req.root,
@@ -199,28 +163,17 @@ export function RepoInspectorGit(p:{
           ...(req.sha?{sha:req.sha}:{}),
           forceRefresh:req.forceRefresh
         },{signal:abort});
-        return {key:req.key,scope:req.scope,data};
+        return {scope:req.scope,data};
       }finally{
         if(!abort.aborted && untracked(branchStatusForce))branchStatusForce.set(false);
       }
     }
   );
 
-  const retainedBranchStatus=linkedSignal<GitHubBranchStatusResponse|null>(()=>{
-    void branchStatusScope();
-    return null;
+  const branchStatus=computed(()=>{
+    const result=branchStatusRes();
+    return result && result.scope===branchStatusScope()?result.data:null;
   });
-
-  let lastAppliedBranchStatusRes:{key:string;scope:string;data:GitHubBranchStatusResponse}|undefined;
-  effect(()=>{
-    const req=branchStatusKey();
-    const res=branchStatusRes();
-    if(!req || !res || res===lastAppliedBranchStatusRes || res.key!==req.key || res.scope!==branchStatusScope())return;
-    lastAppliedBranchStatusRes=res;
-    retainedBranchStatus.set(res.data);
-  });
-
-  const branchStatus=computed<GitHubBranchStatusResponse|null>(()=>retainedBranchStatus());
 
   const ciBadge=computed(()=>{
     const bs=branchStatus();
@@ -425,8 +378,8 @@ export function RepoInspectorGit(p:{
       <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
         <View class={`flex-1 flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <View class={`flex-row items-center ${layoutSpace.tightGap}`} style={{minWidth:0,flexShrink:1}}>
-            <Glyph name="branch" size={14} tone={currentStatus()?.detached?'warning':'muted'}/>
-            <Text class={`${typeClass.heading} text-foreground`}
+            <View class="shrink-0"><Glyph name="branch" size={14} tone={currentStatus()?.detached?'warning':'muted'}/></View>
+            <Text role="header" accessibilityLevel={2} class={headingClass}
               style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
               {currentStatus()
                 ? (currentStatus()!.detached?'游离 HEAD':(currentStatus()!.branch || '未提交分支'))
@@ -439,18 +392,18 @@ export function RepoInspectorGit(p:{
             </Text>
           </If>
           <If when={!!currentStatus()?.merging}>
-            <View class="px-1.5 py-0.5 rounded bg-warning/15">
+            <View class="px-2 py-1 rounded-md bg-warning/15">
               <Text class={`${typeClass.micro} font-medium text-warning`}>合并中</Text>
             </View>
           </If>
           <If when={!!currentStatus()?.rebasing}>
-            <View class="px-1.5 py-0.5 rounded bg-warning/15">
+            <View class="px-2 py-1 rounded-md bg-warning/15">
               <Text class={`${typeClass.micro} font-medium text-warning`}>变基中</Text>
             </View>
           </If>
         </View>
-        <IconButton size="sm" compact touch={p.compact} icon="refresh" iconSize={14}
-          label="刷新 Git 与 GitHub 状态" busy={statusRes.loading()}
+        <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="refresh" iconSize={14}
+          label="刷新 Git 与 GitHub 状态" disabled={statusRes.loading()}
           onPress={refreshAll}/>
       </View>
 
@@ -481,14 +434,14 @@ export function RepoInspectorGit(p:{
               </Text>
             </If>
             <If when={st().ahead>0}>
-              <View class="px-1.5 py-0.5 rounded bg-action-soft">
+              <View class="px-2 py-1 rounded-md bg-action-soft">
                 <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={tabular}>
                   {'领先 ↑'+st().ahead}
                 </Text>
               </View>
             </If>
             <If when={st().behind>0}>
-              <View class="px-1.5 py-0.5 rounded bg-warning/15">
+              <View class="px-2 py-1 rounded-md bg-warning/15">
                 <Text class={`${typeClass.micro} font-medium text-warning`} style={tabular}>
                   {'落后 ↓'+st().behind}
                 </Text>
@@ -497,11 +450,11 @@ export function RepoInspectorGit(p:{
             <If when={ciBadge()}>
               {ci=><Button testID="git-topbar-ci-badge"
                 accessibilityLabel={'查看当前分支 GitHub 检查状态：'+ci().label}
-                hitSlop={p.compact?{top:8,bottom:8,left:4,right:4}:undefined}
+                hitSlop={isTouch()?{top:pillHitY(),bottom:pillHitY(),left:2,right:2}:undefined}
                 onPress={()=>openGitHubPull(branchStatus()?.openPull?.number)}
-                class={`flex-row items-center ${layoutSpace.tightGap} px-2 py-0.5 rounded ${ci().bg} `+focusRingClass}
+                class={`flex-row items-center ${layoutSpace.tightGap} px-2 py-1 rounded-md ${ci().bg} `+focusRingClass}
                 activeStyle={pressScale()}
-                style={pressTransition()}>
+                style={{...(isTouch()?{minHeight:32}:{}),...pressTransition()}}>
                 <StatusDot tone={ci().tone} activity={ci().tone==='primary'?'running':'static'}/>
                 <Text class={`${typeClass.micro} font-medium ${ci().text}`} style={tabular}>
                   {ci().label}
@@ -511,11 +464,11 @@ export function RepoInspectorGit(p:{
             <If when={branchStatus()?.openPull}>
               {pr=><Button testID="git-topbar-open-pr"
                 accessibilityLabel={`查看当前分支关联 PR #${pr().number}`}
-                hitSlop={p.compact?{top:8,bottom:8,left:4,right:4}:undefined}
+                hitSlop={isTouch()?{top:pillHitY(),bottom:pillHitY(),left:2,right:2}:undefined}
                 onPress={()=>openGitHubPull(pr().number)}
-                class={`flex-row items-center ${layoutSpace.tightGap} px-2 py-0.5 rounded bg-muted/80 hover:bg-muted `+focusRingClass}
+                class={`flex-row items-center ${layoutSpace.tightGap} px-2 py-1 rounded-md bg-muted/80 hover:bg-muted `+focusRingClass}
                 activeStyle={pressScale()}
-                style={pressTransition()}>
+                style={{...(isTouch()?{minHeight:32}:{}),...pressTransition()}}>
                 <Text class={`${typeClass.micro} font-medium text-link`} style={tabular}>
                   {'PR #'+pr().number}
                 </Text>
@@ -524,21 +477,23 @@ export function RepoInspectorGit(p:{
           </View>
 
           <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
-            <Action size="sm" compact variant="secondary" touch={p.compact}
+            <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="secondary" touch={isTouch()}
               leadingIcon="refresh" label="Fetch"
               hint={st().defaultRemote?'从 '+st().defaultRemote+' 获取远端更新':'未配置远程仓库'}
               disabled={fetchDisabled()}
               busy={syncBusy()==='fetch'} busyLabel="Fetch 中"
               onPress={handleFetch}/>
-            <Action size="sm" compact variant="secondary" touch={p.compact}
+            <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="secondary" touch={isTouch()}
+              tabular
               leadingIcon="down" label={st().behind>0?'Pull ↓'+st().behind:'Pull'}
               hint={st().canPull?'拉取并合并上游更新':'当前不可拉取'}
               disabled={pullDisabled()}
               busy={syncBusy()==='pull'} busyLabel="Pull 中"
               onPress={()=>void handlePull()}/>
-            <Action size="sm" compact
+            <Action size={isTouch()?'md':'sm'} compact={!isTouch()}
               variant={st().needsUpstream?'tonal':'secondary'}
-              touch={p.compact}
+              touch={isTouch()}
+              tabular
               leadingIcon="send"
               label={st().needsUpstream?'发布 (-u)':(st().ahead>0?'Push ↑'+st().ahead:'Push')}
               hint={st().needsUpstream
@@ -553,22 +508,22 @@ export function RepoInspectorGit(p:{
     </View>
 
     <If when={r.disconnected() && !currentStatus()}>
-      <GitNoticeBanner tone="muted" compact={p.compact}
+      <GitNoticeBanner tone="muted" compact={p.compact} mobileGlass={p.mobileGlass}
         text="当前离线，重连后可查看和管理 Git 仓库。"/>
     </If>
 
     <If when={!!currentStatus()?.writeBlockedReason}>
-      <GitNoticeBanner testID="git-write-blocked-banner" tone="warning" compact={p.compact}
+      <GitNoticeBanner testID="git-write-blocked-banner" tone="warning" compact={p.compact} mobileGlass={p.mobileGlass}
         text={currentStatus()!.writeBlockedReason!}/>
     </If>
 
     <If when={!!syncError()}>
-      <GitNoticeBanner tone="danger" compact={p.compact} text={syncError()}
+      <GitNoticeBanner tone="danger" compact={p.compact} mobileGlass={p.mobileGlass} text={syncError()}
         actionLabel="关闭" onAction={()=>syncError.set('')}/>
     </If>
 
     <If when={!!statusError() && !statusRes.loading()}>
-      <GitNoticeBanner tone="danger" compact={p.compact}
+      <GitNoticeBanner tone="danger" compact={p.compact} mobileGlass={p.mobileGlass}
         text={statusError()}
         actionLabel="重试" onAction={refreshAll}/>
     </If>
@@ -577,6 +532,7 @@ export function RepoInspectorGit(p:{
       <AppTabs testID="git-section-tabs" variant="segmented" compact equal align="stretch"
         orientation="horizontal" accessibilityLabel="Git 功能分区">
         <AppTab label={changeCount()>0?`变更 (${changeCount()})`:'变更'}
+          tabular
           selected={section()==='changes'}
           onPress={()=>selectSection('changes')}/>
         <AppTab label="分支"
@@ -586,6 +542,7 @@ export function RepoInspectorGit(p:{
           selected={section()==='history'}
           onPress={()=>selectSection('history')}/>
         <AppTab label="GitHub"
+          accessibilityLabel={branchStatus()?.checks.overall==='failure'?'GitHub，CI 检查失败':'GitHub'}
           dot={branchStatus()?.checks.overall==='failure'?'danger':undefined}
           selected={section()==='github'}
           onPress={()=>selectSection('github')}/>

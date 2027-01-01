@@ -1,6 +1,6 @@
 import {computed,effect,Image,inputModality,linkedSignal,signal,Text,untracked,View,type ViewRef,type ViewStyle} from 'nsh';
 import {Button,Slider} from 'nsh/base';
-import {Action,Glyph,Spinner,color,focusRingClass,mobileTouchSize,pressScale,pressTransition,softShadow,space,tabular,typeClass,typeScale} from '../../shared/ui';
+import {Action,Glyph,Spinner,color,createDelayedReveal,focusRingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,radius,softShadow,space,tabular,typeClass,typeScale} from '../../shared/ui';
 import type {MessagePreviewScope,RepoMessage,RepoMessageAttachment,RepoStore} from '../store/repoStore';
 import {
   buildMessageImagePreviewRequest,buildMessageMediaModels,buildMessageMediaPreviewRequest,
@@ -69,7 +69,7 @@ function fileCapsuleStyle(outgoing:boolean,_scheme?:'light'|'dark'):ViewStyle{
     minHeight:26,
     paddingHorizontal:space.sm,
     paddingVertical:space.xs,
-    borderRadius:9,
+    borderRadius:radius.md,
     borderWidth:1,
     borderColor:outgoing?color.codeBlockBorder:color.mediaTileBorder,
     backgroundColor:outgoing?color.codeBlockSurface:color.source
@@ -322,6 +322,7 @@ function MediaTile(p:{
   });
   const usableSrc=()=>failed()?undefined:src();
   const loading=()=>p.repo.messagePreviewLoading(p.tile().item.path);
+  const showSpinner=createDelayedReveal(loading);
   const compactTile=()=>p.tile().width<110 || p.tile().height<96;
   const fallbackLabel=()=>{
     const name=p.tile().item.name;
@@ -379,7 +380,9 @@ function MediaTile(p:{
           gap:space.xs
         }}>
         <If when={loading()} else={<Glyph name="image" size={compactTile()?16:18} tone="muted"/>}>
-          <Spinner size={compactTile()?14:20} intensity={compactTile()?'subtle':'strong'} tone="muted"/>
+          <If when={showSpinner()}>
+            <Spinner size={compactTile()?14:20} intensity={compactTile()?'subtle':'strong'} tone="muted"/>
+          </If>
         </If>
         <Text class="text-muted-foreground"
           style={{
@@ -415,7 +418,7 @@ function MediaTile(p:{
         <Text style={{
           color:color.mediaOverlayInk,
           ...(compactTile()?typeScale.title:typeScale.display),
-          fontWeight:700,
+          fontWeight:600,
           ...tabular
         }}>
           {'+'+p.tile().overflow}
@@ -463,7 +466,7 @@ function MessageVideoCard(p:{
     }}>
     <View class="w-full items-center justify-center relative"
       style={{height:posterHeight(),backgroundColor:color.mediaBackdrop}}>
-      <View class="flex-row items-center gap-1 px-2 py-0.5 rounded-full"
+      <View class="flex-row items-center gap-1 px-2 py-1 rounded-full"
         style={{
           position:'absolute',
           top:space.sm,
@@ -488,7 +491,7 @@ function MessageVideoCard(p:{
         <Glyph name="play" size={18} tone="overlay" animate={false}/>
       </View>
     </View>
-    <View class="flex-row items-center gap-2 px-3 py-2" style={{minWidth:0}}>
+    <View class={`flex-row items-center gap-2 ${layoutSpace.rowPad}`} style={{minWidth:0}}>
       <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
         style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
         {p.model().name}
@@ -601,6 +604,7 @@ function MessageAudioCard(p:{
       onChangeEnd={e=>ctrl.onSeekEnd(e.value)}
       class="w-full"
       trackClass={p.compact()?'h-7 justify-center':'h-5 justify-center'}
+      trackStyle={mobileTouchSize()?{minHeight:mobileTouchSize()}:undefined}
       indicatorClass="h-1 rounded-full bg-muted-foreground/20"
       rangeClass="rounded-full bg-primary"
       thumbClass={'rounded-full bg-primary '+(p.compact()?'w-3.5 h-3.5 ':'w-3 h-3 ')+'disabled:opacity-0 '+focusRingClass}
@@ -609,12 +613,12 @@ function MessageAudioCard(p:{
       <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
         <Text
           accessibilityLiveRegion="polite"
-          class={`flex-1 ${typeClass.micro} ${ctrl.isError()?'text-destructive':'text-muted-foreground'}`}
+          class={`flex-1 ${typeClass.caption} ${ctrl.isError()?'text-destructive':'text-muted-foreground'}`}
           style={{minWidth:0}}>
           {ctrl.errorMessage()}
         </Text>
         <If when={ctrl.isError()}>
-          <Action variant="ghost" size="sm" compact centered touch={p.compact()} label="重试" onPress={ctrl.retry}/>
+          <Action variant="ghost" size={p.repo.mobile?'md':'sm'} compact={!p.repo.mobile} centered touch={p.repo.mobile} label="重试" onPress={ctrl.retry}/>
         </If>
       </View>
     </If>

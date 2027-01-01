@@ -16,9 +16,9 @@ import {
 } from '../../shared/auth';
 import {formatAccessError} from '../../shared/request';
 import {
-  APP_SHEET_DETENTS,Action,AppDialog,AppInput,AppScroll,AppSheet,AppSheetHeader,Glyph,IconButton,MotionScope,ProviderGlyph,Spinner,StatusDot,
-  captionClass,codeFont,color,createRetainedValue,dialogStyles,hapticImpact,hapticNotify,hapticSelection,headingClass,layoutSpace,
-  mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,spring,tabular,typeClass
+  APP_SHEET_DETENTS,Action,AppDialog,AppInput,AppScroll,AppSheet,AppSheetHeader,Glyph,IconButton,MotionScope,ProviderGlyph,SkeletonBlock,StatusDot,
+  captionClass,codeFont,color,createDelayedReveal,createRetainedValue,dialogStyles,hapticImpact,hapticNotify,hapticSelection,headingClass,layoutSpace,
+  mobileMinimalCardSurface,mobileTouchSize,motion,pushToast,radius,space,spring,tabular,typeClass
 } from '../../shared/ui';
 import type {AuthStore} from '../store/authStore';
 import {openExternalLink} from '../WorkbenchUI';
@@ -126,7 +126,8 @@ function modalHeading(target:LoginModalTarget):string{
 
 export function AuthLoginModal(p:AuthLoginModalProps){
   const sheetMode=computed(()=>!platform.desktop || !!p.compact);
-  const touch=sheetMode;
+  const isMobile=()=>!platform.desktop;
+  const touch=isMobile;
 
   const activeTarget=computed<LoginModalTarget|null>(()=>{
     if(!p.open || !p.targetProvider)return null;
@@ -226,6 +227,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
     return t?p.store.busyAction(t.provider):null;
   });
   const starting=computed(()=>busyAction()==='login');
+  const showStartingReveal=createDelayedReveal(()=>starting());
   const submitting=computed(()=>busyAction()==='submit_code');
   const cancelling=computed(()=>busyAction()==='cancel');
 
@@ -696,7 +698,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
     queueMicrotask(()=>{
       if(closed || run!==shakeAnimSeq)return;
       errorMotionActive=true;
-      void errorMotion.play(motions.headShake,{duration:280});
+      void errorMotion.play(motions.headShake,{duration:motion.base});
     });
     return ()=>{
       if(run===shakeAnimSeq)shakeAnimSeq++;
@@ -838,23 +840,23 @@ export function AuthLoginModal(p:AuthLoginModalProps){
   });
 
   function stepCardClass(){
-    return sheetMode()
+    return isMobile()
       ? `${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`
       : `rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`;
   }
 
   function stepCardStyle(){
-    return sheetMode()?mobileMinimalCardSurface():undefined;
+    return isMobile()?mobileMinimalCardSurface():undefined;
   }
 
   function mutedSubCardClass(){
-    return sheetMode()
-      ? 'px-3 py-2'
-      : 'rounded-lg bg-sidebar/55 border border-border/70 px-3 py-2';
+    return isMobile()
+      ? layoutSpace.rowPad
+      : `rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`;
   }
 
   function mutedSubCardStyle(){
-    return sheetMode()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined;
+    return isMobile()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined;
   }
 
   function renderErrorCard(){
@@ -865,20 +867,20 @@ export function AuthLoginModal(p:AuthLoginModalProps){
         return <View testID={isReduced()?'auth-login-error-static':'auth-login-error-shake'}
           style={isReduced()?undefined:errorMotion.style}>
           <View testID="auth-login-error"
-            class={sheetMode()
+            class={isMobile()
               ? `${layoutSpace.rowPad} ${layoutSpace.inlineGap}`
               : `rounded-[10px] bg-destructive/10 ${layoutSpace.cardPadDesktop} ${layoutSpace.inlineGap}`}
-            style={sheetMode()
+            style={isMobile()
               ? mobileMinimalCardSurface({tone:'danger',radius:14})
               : {borderRadius:radius.sheet,borderWidth:1,borderColor:color.tintDangerBorder}}>
             <View class={`flex-row items-start ${layoutSpace.inlineGap}`}>
-              <View style={{paddingTop:6,flexShrink:0}}><StatusDot tone="danger"/></View>
+              <View class="mt-1 shrink-0"><StatusDot tone="danger"/></View>
               <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
                 {msg()}
               </Text>
               <If when={showRetry()}>
                 <View style={{flexShrink:0}}>
-                  <Action size="sm" touch={touch()} variant="ghost" label="重试" onPress={()=>void handleRetryStart()}/>
+                  <Action size={isMobile()?'md':'sm'} touch={touch()} centered variant="ghost" label="重试" onPress={()=>void handleRetryStart()}/>
                 </View>
               </If>
             </View>
@@ -901,7 +903,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
     const isCopied=()=>copiedKind()==='url';
     const isCopying=()=>copyingKind()==='url';
     return <View style={reduceMotion()?undefined:{transform:[{scale:copyUrlPop}]}}>
-      <Action size={sheetMode()?'md':'sm'} touch={touch()} variant="secondary" shape={sheetMode()?'card':'default'}
+      <Action size={isMobile()?'md':'sm'} touch={touch()} variant="secondary" shape={isMobile()?'card':'default'}
         leadingIcon={isCopied()?'check':'copy'}
         label={isCopied()?'已复制链接':label}
         busy={isCopying()} busyLabel="复制中"
@@ -915,9 +917,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
       <View class={stepCardClass()} style={stepCardStyle()}>
         <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
           <View style={{flexShrink:0}}>
-            <If when={starting() && !activeSession()} else={<StatusDot tone="warning" activity="waiting" intensity="strong"/>}>
-              <Spinner size={14} tone="warning"/>
-            </If>
+            <StatusDot tone="warning" activity="waiting" intensity="strong"/>
           </View>
           <Text accessibilityLiveRegion="polite" class={`flex-1 ${headingClass}`} style={{minWidth:0}}>
             {starting() && !activeSession()?'正在准备授权链接...':'等待浏览器完成授权'}
@@ -940,7 +940,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
       </View>
       <If when={fallbackMethod()}>
         {next=><View class="items-center">
-          <Action size={sheetMode()?'md':'sm'} touch={touch()} centered variant="text"
+          <Action size={isMobile()?'md':'sm'} touch={touch()} centered variant="text"
             label={next()==='device_code'?'无法打开浏览器？改用设备码登录':'无法打开浏览器？改用无浏览器授权码'}
             disabled={starting() || cancelling() || isOffline()}
             onPress={()=>void handleSwitchMethod(next())}/>
@@ -956,9 +956,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
       <View class={stepCardClass()} style={stepCardStyle()}>
         <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
           <View style={{flexShrink:0}}>
-            <If when={starting() && !userCode()} else={<StatusDot tone="warning" activity="waiting" intensity="strong"/>}>
-              <Spinner size={14} tone="warning"/>
-            </If>
+            <StatusDot tone="warning" activity="waiting" intensity="strong"/>
           </View>
           <Text accessibilityLiveRegion="polite" class={`flex-1 ${headingClass}`} style={{minWidth:0}}>
             {starting() && !userCode()?'正在获取设备码...':'在浏览器中输入以下设备码'}
@@ -969,21 +967,19 @@ export function AuthLoginModal(p:AuthLoginModalProps){
         </Text>
         <View class={`${mutedSubCardClass()} items-center justify-center py-4`} style={mutedSubCardStyle()}>
           <If when={userCode()} else={
-            <View class={`flex-row items-center ${layoutSpace.inlineGap} py-1`}>
-              <Spinner size={16} tone="muted"/>
+            <If when={showStartingReveal()} else={
               <Text class={captionClass}>等待生成一次性设备码</Text>
-            </View>
+            }>
+              <SkeletonBlock width={160} height={28}/>
+            </If>
           }>
             {code=><View testID="auth-device-code" style={reduceMotion()?undefined:{opacity:codeOpacity,transform:[{scale:codeScale}]}}>
               <Text
-                accessibilityLabel={'设备码 '+code()}
-                class="text-foreground text-center"
+                accessibilityLabel={'设备码 '+code().split('').join(' ')}
+                class={`${typeClass.display} text-foreground text-center`}
                 style={{
                   ...codeFont,
                   ...tabular,
-                  fontSize:sheetMode()?28:26,
-                  lineHeight:sheetMode()?36:34,
-                  fontWeight:600,
                   letterSpacing:3
                 }}>
                 {code()}
@@ -999,14 +995,14 @@ export function AuthLoginModal(p:AuthLoginModalProps){
         </If>
         <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
           <View style={reduceMotion()?undefined:{transform:[{scale:copyCodePop}]}}>
-            <Action size={sheetMode()?'md':'sm'} touch={touch()} variant="secondary" shape={sheetMode()?'card':'default'}
+            <Action size={isMobile()?'md':'sm'} touch={touch()} variant="secondary" shape={isMobile()?'card':'default'}
               leadingIcon={isCodeCopied()?'check':'copy'}
               label={isCodeCopied()?'已复制设备码':'复制设备码'}
               busy={isCodeCopying()} busyLabel="复制中"
               disabled={!userCode() || starting()}
               onPress={()=>void copyValue('code',userCode(),'已复制设备码')}/>
           </View>
-          <Action size={sheetMode()?'md':'sm'} touch={touch()} variant="secondary" shape={sheetMode()?'card':'default'}
+          <Action size={isMobile()?'md':'sm'} touch={touch()} variant="secondary" shape={isMobile()?'card':'default'}
             label="打开授权页"
             disabled={!linkUrl() || starting()}
             onPress={()=>void openLink(linkUrl())}/>
@@ -1014,7 +1010,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
       </View>
       <If when={canUseBrowser()}>
         <View class="items-center">
-          <Action size={sheetMode()?'md':'sm'} touch={touch()} centered variant="text"
+          <Action size={isMobile()?'md':'sm'} touch={touch()} centered variant="text"
             label="改用本机浏览器自动授权"
             disabled={starting() || cancelling() || isOffline()}
             onPress={()=>void handleSwitchMethod('browser')}/>
@@ -1034,10 +1030,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
       <View testID="auth-code-step-1" class={stepCardClass()} style={stepCardStyle()}>
         <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
           {renderStepBadge('1')}
-          <Text class={`flex-1 ${headingClass}`} style={{minWidth:0}}>打开 Google 授权页</Text>
-          <If when={starting() && !linkUrl()}>
-            <Spinner size={14} tone="muted"/>
-          </If>
+          <Text role="header" accessibilityLevel={3} class={`flex-1 ${headingClass}`} style={{minWidth:0}}>打开 Google 授权页</Text>
         </View>
         <Text class={captionClass}>
           在浏览器中完成 Google 登录授权后，复制页面给出的授权码。
@@ -1046,7 +1039,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
           {url=>renderUrlPreview(url)}
         </If>
         <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
-          <Action size={sheetMode()?'md':'sm'} touch={touch()} variant="tonal"
+          <Action size={isMobile()?'md':'sm'} touch={touch()} variant="tonal"
             label="打开授权页"
             busy={starting() && !linkUrl()} busyLabel="正在生成链接"
             disabled={!linkUrl() || starting()}
@@ -1059,9 +1052,9 @@ export function AuthLoginModal(p:AuthLoginModalProps){
         <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
           <View class={`flex-row items-center ${layoutSpace.inlineGap} flex-1`} style={{minWidth:0}}>
             {renderStepBadge('2')}
-            <Text class={`flex-1 ${headingClass}`} style={{minWidth:0}}>输入授权码</Text>
+            <Text role="header" accessibilityLevel={3} class={`flex-1 ${headingClass}`} style={{minWidth:0}}>输入授权码</Text>
           </View>
-          <Action size="sm" touch={touch()} variant="tonal" leadingIcon="copy"
+          <Action size={isMobile()?'md':'sm'} touch={touch()} variant="tonal" leadingIcon="copy"
             label="粘贴"
             hint="从剪贴板粘贴授权码并自动去除空白"
             busy={pasting()} busyLabel="粘贴中"
@@ -1090,7 +1083,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
             onSubmit={()=>void handleSubmitCode()}
             style={{
               fontFamily:codeFont.fontFamily,
-              ...(sheetMode()?{minHeight:mobileTouchSize()??44}:{})
+              ...(isMobile()?{minHeight:mobileTouchSize()??44}:{})
             }}/>
           <Text class={captionClass}>支持一键粘贴自动去除空格与换行，按回车可直接提交。</Text>
         </View>
@@ -1098,7 +1091,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
 
       <If when={canUseBrowser()}>
         <View class="items-center">
-          <Action size={sheetMode()?'md':'sm'} touch={touch()} centered variant="text"
+          <Action size={isMobile()?'md':'sm'} touch={touch()} centered variant="text"
             label="改用本机浏览器自动授权"
             disabled={starting() || submitting() || cancelling() || isOffline()}
             onPress={()=>void handleSwitchMethod('browser')}/>
@@ -1154,7 +1147,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
       ? `请先在${target().machineName || '本机'}安装 ${authProviderFullLabel(target().provider)} 后再进行登录。`
       : '当前目标端版本暂不支持在线账号管理，请升级后重试。';
     return <View testID="auth-login-blocked" class={stepCardClass()} style={stepCardStyle()}>
-      <Text class={headingClass}>{title()}</Text>
+      <Text role="header" accessibilityLevel={3} class={headingClass}>{title()}</Text>
       <Text class={captionClass}>{description()}</Text>
     </View>;
   }
@@ -1173,7 +1166,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
         <View testID="auth-login-offline" class={stepCardClass()} style={stepCardStyle()}>
           <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
             <StatusDot tone="warning"/>
-            <Text class={`flex-1 ${typeClass.label} text-warning`} style={{minWidth:0}}>
+            <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-warning`} style={{minWidth:0}}>
               当前处于离线状态，联网后可继续登录。
             </Text>
           </View>
@@ -1194,7 +1187,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
                 </Text>
                 <If when={sheetMode()}>
                   <View class="pt-1">
-                    <Action size="md" touch centered variant="danger-text"
+                    <Action size={isMobile()?'md':'sm'} touch={touch()} centered variant="danger-text"
                       label="取消登录"
                       busy={cancelling()} busyLabel="正在取消"
                       disabled={isOffline()}
@@ -1216,7 +1209,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
   function renderSheetFooter():JSX.Element{
     return <If when={primaryAction()}>
       {action=><View testID="auth-login-footer" class="border-t border-border/60 bg-background px-4 py-3">
-        <Action size="lg" touch fullWidth centered variant="primary"
+        <Action size={isMobile()?'lg':'md'} touch={touch()} fullWidth centered variant="primary"
           label={action().label}
           busy={action().busy}
           busyLabel={action().busyLabel}

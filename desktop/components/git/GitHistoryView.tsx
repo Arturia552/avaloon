@@ -1,11 +1,11 @@
-import {batch,cleanup,Clipboard,computed,effect,linkedSignal,localeSettings,platform,resource,signal,Text,untracked,View} from 'nsh';
+import {Clipboard,computed,linkedSignal,localeSettings,platform,reduceMotion,resource,signal,Text,View} from 'nsh';
 import {Button} from 'nsh/base';
 import type {GitCommitDiffResponse,GitCommitItem,GitDiffFileStat} from '../../../shared/git';
 import {formatAccessError} from '../../../shared/request';
 import {
-  Action,AppScroll,EmptyState,Glyph,IconButton,SkeletonBlock,Spinner,
+  Action,AppScroll,Collapsible,EmptyState,IconButton,ResizablePanel,SkeletonBlock,Spinner,SplitGroup,
   captionClass,codeFont,createDelayedReveal,focusRingClass,hapticImpact,hapticSelection,
-  layoutSpace,mobileTouchSize,pressScale,pressTransition,pushToast,space,tabular,typeClass
+  headingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,pushToast,space,spring,tabular,textScale,typeClass
 } from '../../../shared/ui';
 import type {RepoStore} from '../../store/repoStore';
 import {splitPathParts} from '../inspectorShared';
@@ -26,103 +26,44 @@ export function GitHistoryView(p:{
   bottomInset?:()=>number;
 }){
   const r=p.repo;
+  const isTouch=()=>r.mobile || !platform.desktop;
+  const listWidth=signal(288);
   const timeZone=computed(()=>localeSettings().timeZone);
   const localSeq=signal(0);
-  const commits=signal<GitCommitItem[]>([]);
-  const loadedRoot=signal('');
-  const hasMore=signal(false);
-  const loadingInitial=signal(false);
-  const loadingMore=signal(false);
-  const logError=signal('');
+  const logRequest=linkedSignal(()=>{
+    void p.refreshSeq();
+    void localSeq();
+    if(!p.root || r.disconnected())return null;
+    return {root:p.root,previous:[] as GitCommitItem[]};
+  });
+  const logRes=resource(logRequest,async({root,previous},{signal})=>{
+    const page=await r.git.log({root,limit:LOG_PAGE_SIZE,skip:previous.length},{signal});
+    const commits=[...previous];
+    const seen=new Set(previous.map(c=>c.sha));
+    for(const item of page.commits){
+      if(seen.has(item.sha))continue;
+      seen.add(item.sha);
+      commits.push(item);
+    }
+    return {root,commits,hasMore:page.hasMore};
+  });
+  const log=computed(()=>{
+    const result=logRes();
+    return result?.root===p.root?result:undefined;
+  });
+  const commits=()=>log()?.commits??[];
+  const hasMore=()=>!!log()?.hasMore;
+  const loadingMore=()=>logRes.loading() && !!logRequest()?.previous.length;
+  const loadingInitial=()=>logRes.loading() && !loadingMore();
+  const logError=computed(()=>{
+    const err=logRes.error();
+    return logRequest() && !logRes.loading() && err?formatAccessError(err,'读取提交历史失败'):'';
+  });
 
   const selectedSha=linkedSignal(()=>{void p.root;return '';});
   const selectedFile=linkedSignal(()=>{void p.root;void selectedSha();return '';});
   const filesExpanded=linkedSignal(()=>{void p.root;void selectedSha();return true;});
   const diffTick=signal(0);
-
-  let loadGen=0;
-  let activeAbort:AbortController|null=null;
-  let disposed=false;
-  cleanup(()=>{
-    disposed=true;
-    activeAbort?.abort();
-  });
-
-  async function fetchLogPage(root:string,skip:number,append:boolean){
-    if(!root || r.disconnected())return;
-    activeAbort?.abort();
-    const abort=new AbortController();
-    activeAbort=abort;
-    const gen=++loadGen;
-    const sameRepo=untracked(loadedRoot)===root;
-    batch(()=>{
-      if(append)loadingMore.set(true);
-      else{
-        loadingInitial.set(true);
-        // Only clear existing list when switching repositories; same-repo refresh preserves scroll and rows.
-        if(!sameRepo){
-          commits.set([]);
-          hasMore.set(false);
-        }
-      }
-      logError.set('');
-    });
-    try{
-      const res=await r.git.log({root,limit:LOG_PAGE_SIZE,skip},{signal:abort.signal});
-      if(disposed || gen!==loadGen || abort.signal.aborted)return;
-      batch(()=>{
-        loadedRoot.set(root);
-        if(append){
-          const prev=untracked(commits);
-          const seen=new Set(prev.map(c=>c.sha));
-          const merged=[...prev];
-          for(const item of res.commits){
-            if(!seen.has(item.sha)){
-              seen.add(item.sha);
-              merged.push(item);
-            }
-          }
-          commits.set(merged);
-        }else{
-          commits.set(res.commits);
-        }
-        hasMore.set(!!res.hasMore);
-      });
-    }catch(e){
-      if(disposed || gen!==loadGen || abort.signal.aborted)return;
-      logError.set(formatAccessError(e,'读取提交历史失败'));
-    }finally{
-      if(!disposed && gen===loadGen){
-        batch(()=>{
-          loadingInitial.set(false);
-          loadingMore.set(false);
-        });
-      }
-    }
-  }
-
-  effect(()=>{
-    const root=p.root;
-    void p.refreshSeq();
-    void localSeq();
-    const offline=r.disconnected();
-    if(!root || offline){
-      activeAbort?.abort();
-      activeAbort=null;
-      loadGen++;
-      batch(()=>{
-        if(untracked(loadedRoot)!==root){
-          commits.set([]);
-          hasMore.set(false);
-          loadedRoot.set('');
-        }
-        loadingInitial.set(false);
-        loadingMore.set(false);
-      });
-      return;
-    }
-    void fetchLogPage(root,0,false);
-  });
 
   const commitTargetKey=computed(()=>{
     const sha=selectedSha();
@@ -133,8 +74,8 @@ export function GitHistoryView(p:{
     const sha=selectedSha();
     if(!sha || !p.root || r.disconnected())return false as const;
     return {
-      key:`${p.root}\0${sha}\0${diffTick()}`,
-      targetKey:`${p.root}\0${sha}`,
+      refresh:diffTick(),
+      targetKey:commitTargetKey(),
       root:p.root,
       sha
     };
@@ -142,27 +83,16 @@ export function GitHistoryView(p:{
 
   const commitDiffRes=resource(
     commitDiffKey,
-    async(req,{signal:abort}):Promise<{key:string;targetKey:string;data:GitCommitDiffResponse}>=>{
+    async(req,{signal:abort}):Promise<{targetKey:string;data:GitCommitDiffResponse}>=>{
       const data=await r.git.commitDiff({root:req.root,sha:req.sha},{signal:abort});
-      return {key:req.key,targetKey:req.targetKey,data};
+      return {targetKey:req.targetKey,data};
     }
   );
 
-  const retainedCommitDetail=linkedSignal<GitCommitDiffResponse|undefined>(()=>{
-    void commitTargetKey();
-    return undefined;
+  const commitDetail=computed(()=>{
+    const result=commitDiffRes();
+    return result && result.targetKey===commitTargetKey()?result.data:undefined;
   });
-
-  let lastAppliedCommitDiffRes:{key:string;targetKey:string;data:GitCommitDiffResponse}|undefined;
-  effect(()=>{
-    const req=commitDiffKey();
-    const res=commitDiffRes();
-    if(!req || !res || res===lastAppliedCommitDiffRes || res.key!==req.key || res.targetKey!==commitTargetKey())return;
-    lastAppliedCommitDiffRes=res;
-    retainedCommitDetail.set(res.data);
-  });
-
-  const commitDetail=computed<GitCommitDiffResponse|undefined>(()=>retainedCommitDetail());
 
   const fileTargetKey=computed(()=>{
     const sha=selectedSha();
@@ -175,8 +105,8 @@ export function GitHistoryView(p:{
     const file=selectedFile();
     if(!sha || !file || !p.root || r.disconnected())return false as const;
     return {
-      key:`${p.root}\0${sha}\0${file}\0${diffTick()}`,
-      targetKey:`${p.root}\0${sha}\0${file}`,
+      refresh:diffTick(),
+      targetKey:fileTargetKey(),
       root:p.root,
       sha,
       file
@@ -185,29 +115,18 @@ export function GitHistoryView(p:{
 
   const fileDiffRes=resource(
     fileDiffKey,
-    async(req,{signal:abort}):Promise<{key:string;targetKey:string;data:GitCommitDiffResponse}>=>{
+    async(req,{signal:abort}):Promise<{targetKey:string;data:GitCommitDiffResponse}>=>{
       const data=await r.git.commitDiff({root:req.root,sha:req.sha,file:req.file},{signal:abort});
-      return {key:req.key,targetKey:req.targetKey,data};
+      return {targetKey:req.targetKey,data};
     }
   );
 
-  const retainedFileDiff=linkedSignal<GitCommitDiffResponse|undefined>(()=>{
-    void fileTargetKey();
-    return undefined;
+  const activeFileDiff=computed(()=>{
+    const result=fileDiffRes();
+    return result && result.targetKey===fileTargetKey()?result.data:undefined;
   });
 
-  let lastAppliedFileDiffRes:{key:string;targetKey:string;data:GitCommitDiffResponse}|undefined;
-  effect(()=>{
-    const req=fileDiffKey();
-    const res=fileDiffRes();
-    if(!req || !res || res===lastAppliedFileDiffRes || res.key!==req.key || res.targetKey!==fileTargetKey())return;
-    lastAppliedFileDiffRes=res;
-    retainedFileDiff.set(res.data);
-  });
-
-  const activeFileDiff=computed<GitCommitDiffResponse|undefined>(()=>retainedFileDiff());
-
-  const hasLoadedCommits=computed(()=>!!p.root && loadedRoot()===p.root);
+  const hasLoadedCommits=computed(()=>!!log());
   const showInitialSkeleton=createDelayedReveal(()=>
     !r.disconnected() && !!p.root && (loadingInitial() || !hasLoadedCommits()) && !logError() && commits().length===0
   );
@@ -241,7 +160,7 @@ export function GitHistoryView(p:{
     const item=itemAcc;
     const active=computed(()=>selectedSha()===item().sha);
     const timeText=computed(()=>formatIsoTime(item().authoredAt,timeZone()));
-    const touchMinH=()=>p.compact || !platform.desktop?(mobileTouchSize()??44):undefined;
+    const touchMinH=()=>isTouch()?(mobileTouchSize()??44):undefined;
 
     return <Button testID={'git-commit-row-'+item().shortSha}
       accessibilityLabel={`查看提交 ${item().shortSha} ${item().subject}`}
@@ -259,7 +178,7 @@ export function GitHistoryView(p:{
         <View class={`flex-row flex-wrap items-center ${layoutSpace.tightGap}`} style={{minWidth:0}}>
           <Each of={item().refs} key={ref=>ref}>{ref=>{
             const isHead=()=>ref().includes('HEAD');
-            return <View class={'px-1.5 py-0.5 rounded '+(isHead()?'bg-action-soft':'bg-muted/80')}>
+            return <View class={'px-2 py-1 rounded-md '+(isHead()?'bg-action-soft':'bg-muted/80')}>
               <Text class={`${typeClass.micro} font-medium `+(isHead()?'text-action-soft-foreground':'text-muted-foreground')}
                 style={{...codeFont,numberOfLines:1}}>
                 {ref()}
@@ -309,12 +228,12 @@ export function GitHistoryView(p:{
       </If>
 
       <If when={!!logError() && !loadingInitial()}>
-        <GitNoticeBanner tone="danger" compact={p.compact} text={logError()}
+        <GitNoticeBanner tone="danger" compact={p.compact} mobileGlass={p.mobileGlass} text={logError()}
           actionLabel="重试" onAction={()=>localSeq.update(n=>n+1)}/>
       </If>
 
       <If when={r.disconnected() && commits().length===0}>
-        <GitNoticeBanner tone="muted" compact={p.compact}
+        <GitNoticeBanner tone="muted" compact={p.compact} mobileGlass={p.mobileGlass}
           text="当前离线，重连后可查看提交历史。"/>
       </If>
 
@@ -341,11 +260,11 @@ export function GitHistoryView(p:{
 
       <If when={hasMore()}>
         <View class="pt-2 items-center">
-          <Action size="sm" variant="secondary" touch={p.compact}
+          <Action size={isTouch()?'md':'sm'} variant="secondary" touch={isTouch()}
             label="加载更多提交"
             busy={loadingMore()} busyLabel="加载中"
             disabled={loadingMore() || loadingInitial()}
-            onPress={()=>void fetchLogPage(p.root,commits().length,true)}/>
+            onPress={()=>logRequest.set({root:p.root,previous:commits()})}/>
         </View>
       </If>
     </AppScroll>;
@@ -355,7 +274,7 @@ export function GitHistoryView(p:{
     const f=fileAcc;
     const parts=computed(()=>splitPathParts(f().path));
     const active=computed(()=>selectedFile()===f().path);
-    const touchMinH=()=>p.compact || !platform.desktop?(mobileTouchSize()??44):30;
+    const touchMinH=()=>isTouch()?(mobileTouchSize()??44):30;
     return <View class={`flex-row items-center ${layoutSpace.tightGap} rounded-lg px-2 py-1`}
       classList={{'bg-accent':active(),'hover:bg-muted/70':!active()}}
       style={{minWidth:0,minHeight:touchMinH()}}>
@@ -364,8 +283,8 @@ export function GitHistoryView(p:{
         onPress={()=>{hapticSelection();selectedFile.set(active()?'':f().path);}}
         class={`flex-1 flex-row items-center justify-between ${layoutSpace.inlineGap} `+focusRingClass}
         activeStyle={pressScale()}
-        style={{minWidth:0,minHeight:touchMinH()-4,...pressTransition()}}>
-        <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+        style={{minWidth:0,minHeight:isTouch()?touchMinH():touchMinH()-4,...pressTransition()}}>
+        <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
           <Text class={`${typeClass.caption} text-foreground`}
             style={{...codeFont,fontWeight:active()?600:400,minWidth:0,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
             {parts().name}
@@ -379,7 +298,7 @@ export function GitHistoryView(p:{
         </View>
         <GitStatPair added={f().added} removed={f().removed} binary={f().binary} compact={p.compact}/>
       </Button>
-      <IconButton size="sm" compact touch={p.compact} icon="fileCode" iconSize={13}
+      <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="fileCode" iconSize={13}
         label={'查看全文 '+f().path} hint="查看当前文件全文"
         onPress={()=>r.openFilePreview(f().path,undefined,{workspaceOnly:true})}/>
     </View>;
@@ -408,21 +327,25 @@ export function GitHistoryView(p:{
           <View class={`flex-row items-start justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
             <View class={`flex-1 flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
               <If when={showBack}>
-                <IconButton size="sm" compact touch={p.compact} icon="back" label="返回提交历史"
+                <IconButton size="sm" compact={!isTouch()} touch={isTouch()} icon="back" label="返回提交历史"
                   onPress={()=>{hapticSelection();selectedSha.set('');}}/>
               </If>
-              <Text class={`flex-1 ${typeClass.heading} text-foreground`} style={{minWidth:0,userSelect:'text'}}>
+              <Text role="header" accessibilityLevel={3} class={`flex-1 ${headingClass}`} style={{minWidth:0,userSelect:'text'}}>
                 {displaySubject() || '(无提交说明)'}
               </Text>
             </View>
-            <Action size="sm" compact variant="ghost" touch={p.compact}
+            <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
+              mono tabular
               leadingIcon="copy" label={displayShortSha()}
+              accessibilityLabel={`复制提交哈希 ${displayShortSha()}`}
               hint="复制完整提交哈希"
               onPress={()=>void copySha(selectedSha())}/>
           </View>
 
           <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
-            <Text class={captionClass}>{displayAuthor()}</Text>
+            <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {displayAuthor()}
+            </Text>
             <If when={!!displayTime()}>
               <Text class={captionClass} style={tabular}>{displayTime()}</Text>
             </If>
@@ -436,47 +359,53 @@ export function GitHistoryView(p:{
 
           <If when={!!displayBody()}>
             <View class={gitSubCardClass(p.mobileGlass)} style={gitSubCardStyle(p.mobileGlass)}>
-              <Text class={`${typeClass.caption} text-foreground/90`} style={{userSelect:'text'}}>
-                {displayBody()}
-              </Text>
+              <AppScroll style={{maxHeight:Math.round((isTouch()?96:120)*textScale())}}>
+                <Text class={`${typeClass.caption} text-foreground/90`} style={{userSelect:'text'}}>
+                  {displayBody()}
+                </Text>
+              </AppScroll>
             </View>
           </If>
 
           <If when={files().length>0}>
-            <View class={`${layoutSpace.tightGap} pt-1 border-t border-border/60`} style={{minWidth:0}}>
-              <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
-                <Button accessibilityLabel={(filesExpanded()?'收起':'展开')+'变更文件列表'}
-                  expanded={filesExpanded()}
-                  onPress={()=>{hapticSelection();filesExpanded.set(!filesExpanded());}}
-                  class={`flex-row items-center ${layoutSpace.tightGap} rounded px-1 py-0.5 hover:bg-muted/60 `+focusRingClass}>
-                  <Glyph name={filesExpanded()?'chevronDown':'chevronRight'} size={12} tone="muted"/>
-                  <Text class={`${typeClass.caption} font-medium text-foreground`} style={tabular}>
-                    {'变更文件 ('+files().length+')'}
-                  </Text>
-                </Button>
-                <If when={!!selectedFile()}>
-                  <Action size="sm" compact variant="ghost" touch={p.compact}
-                    leadingIcon="files" label="查看全部文件"
-                    onPress={()=>selectedFile.set('')}/>
-                </If>
-              </View>
-              <If when={filesExpanded()}>
-                <AppScroll style={{maxHeight:p.compact?150:180}}>
-                  <View class={layoutSpace.tightGap} style={{minWidth:0}}>
-                    <Each of={files()} key={f=>f.path}>
-                      {f=>renderFileChip(f)}
-                    </Each>
-                  </View>
-                </AppScroll>
-              </If>
+            <View class="pt-1 border-t border-border/60" style={{minWidth:0}}>
+              <Collapsible open={filesExpanded()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
+                <View class="pt-1" style={{minWidth:0}}>
+                  <AppScroll style={{maxHeight:Math.round((p.compact?152:180)*textScale())}}>
+                    <View class={layoutSpace.tightGap} style={{minWidth:0}}>
+                      <Each of={files()} key={f=>f.path}>
+                        {f=>renderFileChip(f)}
+                      </Each>
+                    </View>
+                  </AppScroll>
+                </View>
+              }>
+                <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+                  <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
+                    tabular
+                    leadingIcon={filesExpanded()?'chevronDown':'chevronRight'}
+                    label={'变更文件 ('+files().length+')'}
+                    accessibilityLabel={(filesExpanded()?'收起':'展开')+'变更文件列表'}
+                    expanded={filesExpanded()}
+                    onPress={()=>{hapticSelection();filesExpanded.set(!filesExpanded());}}/>
+                  <If when={!!selectedFile()}>
+                    <Action size={isTouch()?'md':'sm'} compact={!isTouch()} variant="ghost" touch={isTouch()}
+                      leadingIcon="files" label="查看全部文件"
+                      onPress={()=>selectedFile.set('')}/>
+                  </If>
+                </View>
+              </Collapsible>
             </View>
           </If>
         </View>
 
         <If when={showFileRefreshHint()}>
-          <View class={`flex-row items-center ${layoutSpace.inlineGap} px-1`} style={{flexShrink:0}}>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap} px-1`} style={{flexShrink:0,minWidth:0}}>
             <Spinner size={12} tone="muted"/>
-            <Text class={captionClass}>{'正在刷新 '+selectedFile()}</Text>
+            <Text accessibilityLiveRegion="polite" class={`flex-1 ${captionClass}`}
+              style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {'正在刷新 '+selectedFile()}
+            </Text>
           </View>
         </If>
 
@@ -503,14 +432,17 @@ export function GitHistoryView(p:{
         {renderDetailPane(true)}
       </If>
     }>
-      <View class={`flex-1 flex-row ${layoutSpace.cardGap}`} style={{minWidth:0,minHeight:0}}>
-        <View style={{width:290,flexShrink:0,minHeight:0}}>
+      <SplitGroup axis="horizontal" class="flex-1" subtleHandle
+        handleAccessibilityLabel="调整提交列表宽度" onReset={()=>listWidth.set(288)}
+        style={{minWidth:0,minHeight:0}}>
+        <ResizablePanel size={listWidth()} minSize={224} maxSize={460}
+          onResize={e=>listWidth.set(e.size)} class="pr-2" style={{minWidth:0,minHeight:0}}>
           {renderListPane()}
-        </View>
-        <View class="flex-1" style={{minWidth:0,minHeight:0}}>
+        </ResizablePanel>
+        <ResizablePanel class="flex-1 pl-2" style={{minWidth:0,minHeight:0}}>
           {renderDetailPane(false)}
-        </View>
-      </View>
+        </ResizablePanel>
+      </SplitGroup>
     </If>
   </View>;
 }

@@ -1,5 +1,5 @@
 import {computed,platform,Text,View} from 'nsh';
-import {Action,color,hapticImpact,IconButton,layoutSpace,mobileMinimalCardSurface,StatusDot,typeClass,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
+import {Action,color,hapticImpact,IconButton,layoutSpace,mobileMinimalCardSurface,StatusDot,tabular,typeClass,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
 import {
   canResumeCandidate,canResumeRequirement,canReviewCandidate,canSimplifyCandidate,canWakeSleepingTask,
   isControlAction,isRequirementHandedOff,isTaskActive,isTaskSleeping,shouldDemoteCandidateDelivery,skipFullVerificationOf,visibleCandidateReview,
@@ -25,7 +25,7 @@ export function CoordinatorAction(p:{repo:RepoStore;action:keyof typeof waits;ta
     void p.repo.sendCoordinator(p.action,'',p.task);
   };
   return <If when={p.iconOnly?p.icon:undefined} else={
-    <Action size={p.size??(chip()?'sm':'md')} shape={chip()?'default':'card'} label={p.label} variant={p.variant} icon={p.icon} leadingIcon={p.leadingIcon}
+    <Action size={p.size??(chip()?'sm':'md')} shape={chip()?'default':'card'} label={p.label} hint={p.hint} variant={p.variant} icon={p.icon} leadingIcon={p.leadingIcon}
       centered={p.centered} touch={p.touch??p.repo.mobile} compact={p.compact} fullWidth={p.fullWidth}
       disabled={isDisabled()} busy={isBusy()} busyLabel={waits[p.action]}
       onPress={run}/>
@@ -52,14 +52,14 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
       <If when={inlineRecover()} else={
         <View class={p.detail?cardActionRow:`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,maxWidth:'100%',width:p.inlineCompact?'100%':undefined}}>
           <If when={wake()}>
-            <Action variant="tonal" size="sm" centered={p.touch || !p.detail} touch={p.touch}
+            <Action variant="tonal" size={p.touch?'md':'sm'} centered={p.touch || !p.detail} touch={p.touch}
               label="唤醒" busy={wakeBusy()} busyLabel="唤醒中"
               onPress={()=>{hapticImpact('light');void p.repo.wakeTask(p.task.id);}}/>
           </If>
           <If when={stop()}>
             <If when={p.detail} else={
               <CoordinatorAction repo={p.repo} action="stop-task" task={p.task.id} variant="danger"
-                iconOnly icon="stop" size="sm" compact touch={p.touch}
+                iconOnly icon="stop" size="sm" compact={!p.touch} touch={p.touch}
                 label="停止此任务"/>
             }>
               <CoordinatorAction repo={p.repo} action="stop-task" task={p.task.id} variant="danger"
@@ -69,12 +69,12 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
           </If>
           <If when={retry() || recover()}>
             <CoordinatorAction repo={p.repo} action="retry" task={p.task.id} variant={recover() && !p.detail?'tonal':'primary'}
-              size={p.detail?(p.touch?'lg':'md'):'sm'} centered={p.touch || !p.detail} touch={p.touch} fullWidth={p.detail && p.touch}
+              size={p.detail?(p.touch?'lg':'md'):(p.touch?'md':'sm')} centered={p.touch || !p.detail} touch={p.touch} fullWidth={p.detail && p.touch}
               label={recover()?'恢复任务':p.detail?'重试此任务':'重试'}/>
           </If>
           <If when={recover()}>
             <CoordinatorAction repo={p.repo} action="new-task-session" task={p.task.id} variant="secondary"
-              size={p.detail?'md':'sm'} centered={p.touch || !p.detail} touch={p.touch} fullWidth={p.detail && p.touch}
+              size={p.detail?(p.touch?'lg':'md'):(p.touch?'md':'sm')} centered={p.touch || !p.detail} touch={p.touch} fullWidth={p.detail && p.touch}
               label="新建工作区重做"/>
           </If>
         </View>
@@ -91,17 +91,17 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
     }>
       <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
         <If when={wake()}>
-          <Action variant="tonal" size="sm" compact centered touch={p.touch}
+          <Action variant="tonal" size={p.touch?'md':'sm'} compact={!p.touch} centered touch={p.touch}
             label="唤醒" busy={wakeBusy()} busyLabel="唤醒中"
             onPress={()=>{hapticImpact('light');void p.repo.wakeTask(p.task.id);}}/>
         </If>
         <If when={stop()}>
           <CoordinatorAction repo={p.repo} action="stop-task" task={p.task.id} variant="danger"
-            iconOnly icon="stop" size="sm" compact touch={p.touch}
+            iconOnly icon="stop" size="sm" compact={!p.touch} touch={p.touch}
             label="停止此任务"/>
         </If>
         <If when={retry()}>
-          <CoordinatorAction repo={p.repo} action="retry" task={p.task.id} variant="chip" centered touch={p.touch} compact label="重试"/>
+          <CoordinatorAction repo={p.repo} action="retry" task={p.task.id} variant={p.touch?'tonal':'chip'} size={p.touch?'md':'sm'} centered touch={p.touch} compact={!p.touch} label="重试"/>
         </If>
       </View>
     </If>
@@ -215,15 +215,15 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'merge'|null;touch:b
         <Each of={leadItems()} key={item=>item.action}>{item=>
           <CoordinatorAction repo={p.repo} action={item().action} label={item().label}
             disabled={!!running() || item().disabled} running={item().action===running()}
-            variant={demoteLead()?'secondary':'primary'} size={demoteLead()?'md':'lg'} centered touch fullWidth/>
+            variant={demoteLead()?'secondary':'primary'} size={demoteLead() || !p.repo.mobile?'md':'lg'} centered touch={p.repo.mobile} fullWidth/>
         }</Each>
         <Each of={secondaryRows()} key={row=>row.map(item=>item.action).join(',')}>{row=>
-          <View class="flex-row items-center gap-2" style={{minWidth:0,width:'100%'}}>
+          <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,width:'100%'}}>
             <Each of={row()} key={item=>item.action}>{item=>
-              <View class="flex-1" style={{minWidth:0}}>
+              <View class="flex-1" style={{minWidth:120}}>
                 <CoordinatorAction repo={p.repo} action={item().action} label={item().label}
                   disabled={!!running() || item().disabled} running={item().action===running()}
-                  variant="secondary" size="md" centered touch fullWidth/>
+                  variant="secondary" size="md" centered touch={p.repo.mobile} fullWidth/>
               </View>
             }</Each>
           </View>
@@ -323,29 +323,29 @@ export function RestartSleepingRecoveryBanner(p:{repo:RepoStore;compact?:boolean
   const resumeDisabled=()=>!!r.selectedRequirement()?.stopping || r.disconnected() || r.discussing();
 
   return <If when={recovery().visible}>
-    <View testID="restart-sleeping-recovery-banner" class={cardClass()} style={restartSleepingCardSurface(p.mobileGlass)}>
+    <View testID="restart-sleeping-recovery-banner" accessibilityLiveRegion="polite" class={cardClass()} style={restartSleepingCardSurface(p.mobileGlass)}>
       <View class="flex-row items-center gap-2" style={{minWidth:0}}>
         <View style={{flexShrink:0}}><StatusDot tone="warning" activity="waiting"/></View>
-        <Text class={`flex-1 ${typeClass.caption} font-semibold text-warning`} style={{minWidth:0}}>
+        <Text class={`flex-1 ${typeClass.caption} font-semibold text-warning`} style={{minWidth:0,...tabular}}>
           {recovery().title}
         </Text>
       </View>
-      <Text testID="restart-sleeping-recovery-desc" class={`${typeClass.caption} text-foreground/90`} style={{userSelect:'text'}}>
+      <Text testID="restart-sleeping-recovery-desc" class={`${typeClass.caption} text-foreground/90`} style={{userSelect:'text',...tabular}}>
         {recovery().description}
       </Text>
       <If when={!recovery().canResume && !r.readOnly()}>
-        <Text class={`${typeClass.micro} text-muted-foreground`}>
+        <Text class={`${typeClass.caption} text-foreground`}>
           请先处理下方需要恢复的任务，再继续执行。
         </Text>
       </If>
       <View class="flex-row flex-wrap items-center gap-2">
         <If when={recovery().canResume}>
           <View testID="restart-sleeping-recovery-resume">
-            <CoordinatorAction repo={r} action="resume" variant="primary" size="sm" compact touch={p.compact}
+            <CoordinatorAction repo={r} action="resume" variant="primary" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
               disabled={resumeDisabled()} label={recovery().actionLabel}/>
           </View>
         </If>
-        <Action variant="secondary" size="sm" compact touch={p.compact} label="查看公告板"
+        <Action variant="secondary" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="查看公告板"
           onPress={()=>r.openBoardInspector()}/>
       </View>
     </View>

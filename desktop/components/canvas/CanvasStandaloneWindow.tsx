@@ -9,7 +9,7 @@ import {
   type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
 } from '../../../shared/canvas';
 import {
-  Action,AppScroll,AppTab,AppTabs,TitleBar,Toolbar,
+  Action,AppScroll,AppTab,AppTabs,IconButton,TitleBar,Toolbar,
   captionClass,hapticSelection,headingClass,tabular,typeClass
 } from '../../../shared/ui';
 import {SandboxWebCanvasView} from './SandboxWebCanvasView';
@@ -74,7 +74,7 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
       open={p.open}
       id={p.windowId??'canvas-standalone-preview'}
       title={windowTitle()}
-      titleBar={{style:'hidden',height:40}}
+      titleBar={{style:'hidden',height:36}}
       minSize={{width:420,height:360}}
       defaultSize={{width:960,height:720}}
       defaultPosition="parentCenter"
@@ -88,18 +88,18 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
       smoothWheel={true}
       onOpenChange={e=>{if(!e.open)p.onClose();}}>
       <View testID="canvas-standalone-window" class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0}}>
-        <TitleBar testID="canvas-standalone-titlebar" class="items-center bg-sidebar border-b border-border/70" style={{minHeight:40}}>
+        <TitleBar testID="canvas-standalone-titlebar" class="items-center bg-sidebar border-b border-border/70" style={{minHeight:36}}>
           <View class="flex-1 flex-row items-center justify-between gap-3 px-3" style={{minWidth:0}}>
             <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
-              <View class="px-1.5 py-0.5 rounded-md bg-accent">
+              <View class="shrink-0 px-2 rounded-md bg-accent">
                 <Text class={`${typeClass.micro} font-medium text-foreground`}>{canvasKindLabel(p.kind)}</Text>
               </View>
-              <Text class={`${typeClass.label} text-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis',flexShrink:1}}>
+              <Text role="header" accessibilityLevel={1} class={`${typeClass.label} text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis',flexShrink:1}}>
                 {p.title}
               </Text>
-              <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>v{p.version}</Text>
+              <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={tabular}>v{p.version}</Text>
             </View>
-            <Toolbar axis="horizontal" accessibilityLabel="独立预览窗口操作" class="flex-row items-center gap-1.5" style={{flexShrink:0}}>
+            <Toolbar axis="horizontal" accessibilityLabel="独立预览窗口操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
               <If when={hasViewportSwitch()}>
                 <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="独立窗口视口切换">
                   <AppTab label="桌面" icon="expand" selected={viewport()==='desktop'} onPress={()=>{hapticSelection();viewport.set('desktop');}}/>
@@ -107,23 +107,23 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
                 </AppTabs>
               </If>
               <If when={isSandboxKind()}>
-                <Action size="sm" variant="ghost" icon="refresh" label={p.kind==='mermaid'?'重新渲染':'重载'}
+                <IconButton size="sm" compact icon="refresh" label={p.kind==='mermaid'?'重新渲染':'重载'}
                   onPress={()=>{hapticSelection();reloadKey.update(n=>n+1);}}/>
               </If>
               <If when={!!p.onQuoteToChat}>
-                <Action size="sm" variant="ghost" icon="quote" label="引用到对话" onPress={()=>p.onQuoteToChat?.()}/>
+                <IconButton size="sm" compact icon="quote" label="引用到对话" onPress={()=>p.onQuoteToChat?.()}/>
               </If>
-              <Action size="sm" variant="ghost" icon="close" label="关闭预览" onPress={p.onClose}/>
+              <IconButton size="sm" compact icon="close" label="关闭预览" onPress={p.onClose}/>
             </Toolbar>
           </View>
         </TitleBar>
         <View class="flex-1" style={{minHeight:0,minWidth:0}}>
           <ErrorBoundary fallback={(err,reset)=><View class="flex-1 items-center justify-center p-6 gap-3 bg-background">
-            <Text class={headingClass}>独立画布窗口渲染异常</Text>
+            <Text role="header" accessibilityLevel={2} class={headingClass}>独立画布窗口渲染异常</Text>
             <Text class={captionClass} style={{maxWidth:480,textAlign:'center'}}>
               {err instanceof Error && err.message?err.message:String(err)}
             </Text>
-            <View class="flex-row items-center gap-2">
+            <View class="flex-row flex-wrap items-center justify-center gap-2">
               <Action size="sm" variant="primary" label="重试" onPress={reset}/>
               <Action size="sm" variant="secondary" label="关闭窗口" onPress={p.onClose}/>
             </View>

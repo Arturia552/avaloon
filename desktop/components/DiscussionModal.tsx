@@ -4,7 +4,7 @@ import {formatAccessError} from '../../shared/request';
 import type {DiscussionRound,RepoStore} from '../store/repoStore';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {
-  APP_SHEET_DETENTS,AppDialog,AppScroll,AppSheet,AppSheetHeader,AppTab,AppTabs,Glyph,IconButton,Spinner,StatusDot,
+  Action,APP_SHEET_DETENTS,AppDialog,AppScroll,AppSheet,AppSheetHeader,AppTab,AppTabs,Glyph,IconButton,Spinner,StatusDot,
   chatType,createRetainedValue,dialogStyles,discussionBadgeSurface,discussionInsetSurface,focusRingClass,hapticNotify,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,pushToast,spring,tabular,typeClass,
   scaledLineHeight,type SemanticTone
 } from '../../shared/ui';
@@ -37,7 +37,7 @@ function formatDiscussionCopyText(detail:DiscussionDetail,tab:'summary'|'confirm
 }
 
 function StatusMedallion(p:{tone:SemanticTone}){
-  return <View class="w-7 h-7 rounded-full items-center justify-center"
+  return <View accessible={false} class="w-7 h-7 rounded-full items-center justify-center"
     classList={{
       'bg-success/15':p.tone==='success',
       'bg-warning/15':p.tone==='warning',
@@ -135,19 +135,22 @@ export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>
     }finally{
       copying.set(false);
     }
-    if(closed)return;
+    if(closed || untracked(p.detail)!==current)return;
     copied.set(true);
     hapticNotify('success');
     if(copyTimer)clearTimeout(copyTimer);
     copyTimer=setTimeout(()=>{copyTimer=undefined;copied.set(false);},1600);
   }
 
+  const mobileSurface=()=>p.compact() && !platform.desktop;
+  const compactDesktopCardClass=`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop}`;
+
   function renderConfirmedList(items:()=>string[],showHeading:boolean){
-    return <View class={p.compact()?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:layoutSpace.cardGap}
-      style={p.compact()?mobileMinimalCardSurface():undefined}>
+    return <View class={mobileSurface()?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:p.compact()?`${compactDesktopCardClass} ${layoutSpace.cardGap}`:layoutSpace.cardGap}
+      style={mobileSurface()?mobileMinimalCardSurface():undefined}>
       <If when={showHeading && items().length>0}>
         <View class="flex-row items-center justify-between gap-2">
-          <Text class="text-foreground" style={chatType.role}>已确认事项</Text>
+          <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>已确认事项</Text>
           <View class="px-2 rounded-full" style={discussionBadgeSurface('success')}>
             <Text class={`${typeClass.micro} font-semibold text-success`} style={tabular}>{items().length+' 项'}</Text>
           </View>
@@ -199,18 +202,9 @@ export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>
             </View>
             <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
               <View style={reduceMotion()?undefined:{transform:[{scale:copyPop}]}}>
-                <Button disabled={copying() || !canCopy()} busy={copying()}
-                  accessibilityLabel={copyAriaLabel()}
-                  onPress={()=>void handleCopy()}
-                  class={'flex-row items-center gap-2 px-3 py-1 rounded-lg hover:bg-muted/80 active:bg-accent disabled:opacity-40 '+focusRingClass}
-                  activeStyle={copying() || !canCopy()?undefined:pressScale(true)}
-                  style={{minHeight:30,...pressTransition(true)}}>
-                  <Glyph name={copied()?'check':'copy'} size={14} tone={copied()?'success':'muted'}/>
-                  <Text class={`${typeClass.caption} font-medium`}
-                    classList={{'text-success':copied(),'text-muted-foreground':!copied()}}>
-                    {copying()?'正在复制':copied()?'已复制':'复制'}
-                  </Text>
-                </Button>
+                <Action variant="ghost" size="sm" leadingIcon={copied()?'check':'copy'}
+                  selected={copied()} disabled={!canCopy()} busy={copying()} busyLabel="正在复制"
+                  label={copied()?'已复制':'复制'} onPress={()=>void handleCopy()}/>
               </View>
               <IconButton size="sm" touch={false} icon="close" label={closeLabel(d().mode)} onPress={p.onClose}/>
             </View>
@@ -223,20 +217,9 @@ export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>
             onClose={p.onClose}
             trailing={platform.desktop?(
               <View style={reduceMotion()?undefined:{transform:[{scale:copyPop}]}}>
-                <Button disabled={copying() || !canCopy()} busy={copying()}
-                  accessibilityLabel={copyAriaLabel()}
-                  onPress={()=>void handleCopy()}
-                  class={'flex-row items-center gap-1 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent disabled:opacity-40 '+focusRingClass}
-                  activeStyle={copying() || !canCopy()?undefined:pressScale(true)}
-                  style={{minHeight:28,...pressTransition(true)}}>
-                  <If when={copying()} else={<Glyph name={copied()?'check':'copy'} size={14} tone={copied()?'success':'muted'}/>}>
-                    <Spinner size={13} tone="muted"/>
-                  </If>
-                  <Text class={`${typeClass.caption} font-medium`}
-                    classList={{'text-success':copied(),'text-muted-foreground':!copied()}}>
-                    {copying()?'正在复制':copied()?'已复制':'复制'}
-                  </Text>
-                </Button>
+                <Action variant="ghost" size="sm" compact leadingIcon={copied()?'check':'copy'}
+                  selected={copied()} disabled={!canCopy()} busy={copying()} busyLabel="正在复制"
+                  label={copied()?'已复制':'复制'} onPress={()=>void handleCopy()}/>
               </View>
             ):(
               <View style={reduceMotion()?undefined:{transform:[{scale:copyPop}]}}>
@@ -277,10 +260,10 @@ export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>
           <If when={d().mode==='summary'} else={
             <View testID="discussion-question-body" class={p.compact()?`${layoutSpace.sheetPad} pt-1 ${layoutSpace.cardGap}`:'pt-3 pb-5'} style={p.compact()?undefined:dialogStyles.body}>
               <If when={hasQuestion()}>
-                <View testID="discussion-question-quote" class={p.compact()?layoutSpace.cardPadMobile:`rounded-xl ${layoutSpace.cardPad}`}
-                  style={p.compact()?mobileMinimalCardSurface():discussionInsetSurface(d().tone==='warning'?'warning':'lead')}>
+                <View testID="discussion-question-quote" class={mobileSurface()?layoutSpace.cardPadMobile:p.compact()?compactDesktopCardClass:`rounded-xl ${layoutSpace.cardPad}`}
+                  style={mobileSurface()?mobileMinimalCardSurface():discussionInsetSurface(d().tone==='warning'?'warning':'lead')}>
                   <Text class="text-foreground"
-                    style={{...chatType.body,fontWeight:500,userSelect:'text'}}>
+                    style={{...chatType.body,userSelect:'text'}}>
                     {d().round.question?.trim()??''}
                   </Text>
                 </View>
@@ -295,7 +278,7 @@ export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>
             }>
               <View testID="discussion-summary-body" class={p.compact()?`${layoutSpace.sheetPad} pt-1`:'pt-3 pb-5'} style={p.compact()?undefined:dialogStyles.body}>
                 <If when={p.compact()} else={<ReportBody body={d().round.summary} repo={p.repo} onPreview={p.onPreview} onAfterNavigate={p.onClose}/>}>
-                  <View class={layoutSpace.cardPadMobile} style={mobileMinimalCardSurface()}>
+                  <View class={mobileSurface()?layoutSpace.cardPadMobile:compactDesktopCardClass} style={mobileSurface()?mobileMinimalCardSurface():undefined}>
                     <ReportBody body={d().round.summary} repo={p.repo} onPreview={p.onPreview} onAfterNavigate={p.onClose}/>
                   </View>
                 </If>

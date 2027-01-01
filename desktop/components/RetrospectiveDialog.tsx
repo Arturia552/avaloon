@@ -1,4 +1,4 @@
-import {batch,cleanup,Clipboard,computed,effect,linkedSignal,reduceMotion,resource,signal,Storage,Text,untracked,View,type Signal,type ViewStyle} from 'nsh';
+import {batch,cleanup,Clipboard,computed,effect,linkedSignal,platform,reduceMotion,resource,signal,Storage,Text,untracked,View,type Signal,type ViewStyle} from 'nsh';
 import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from 'nsh/base';
 import {Bar,Grid,Plot,PlotAxis,type ColorScale,type PlotMotion} from 'nsh/base/plot';
 import {formatAccessError,type RequestFn} from '../../shared/request';
@@ -12,7 +12,7 @@ import {TokenAnalysis,compactCompatDetail,coverageDetail,fmtTokens,hasPairedFall
 import {estimateTokenCost,formatTokenCost,type TokenCostModel,type TokenPrices} from './TokenCost';
 import {
   Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,IconButton,SkeletonBlock,StatusDot,Toolbar,
-  captionClass,chatType,codeFont,color,createDelayedReveal,createRetainedValue,dialogStyles,elevatedShadow,focusRingClass,formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,typeClass,typeScale,withAlpha,type SemanticTone
+  captionClass,chatType,codeFont,color,createDelayedReveal,createRetainedValue,dialogStyles,elevatedShadow,focusRingClass,formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,textScale,typeClass,withAlpha,type SemanticTone
 } from '../../shared/ui';
 
 export type RetroTarget={kind:'repo';id:string;root:string};
@@ -445,17 +445,17 @@ const nestedItemStyle=(compact:boolean)=>compact?mobileMinimalCardSurface({tone:
 function MetricCard(p:{label:string;value:string;sub:string;compact?:boolean}){
   return <View class={`flex-1 ${cardClass(!!p.compact,'gap-1')}`}
     style={cardStyle(!!p.compact,{minWidth:p.compact?144:180})}>
-    <Text class={captionClass}>{p.label}</Text>
+    <Text class={captionClass} style={tabular}>{p.label}</Text>
     <Text class={`${typeClass.display} text-foreground`} style={tabular}>{p.value}</Text>
     <If when={!!p.sub}><Text class={captionClass} style={tabular}>{p.sub}</Text></If>
   </View>;
 }
 
 function PhaseBar(p:{label:string;ms:number;percent:number;accessibilityLabel:string;compact?:boolean}){
-  return <View class="flex-row items-center gap-3">
-    <Text class={captionClass} style={{width:p.compact?84:96}}>{p.label}</Text>
-    <View class="flex-1"><AppProgress value={p.percent} accessibilityLabel={p.accessibilityLabel} class="w-full"/></View>
-    <Text class={captionClass} style={{...tabular,textAlign:'right'}}>{formatDuration(p.ms)+' ('+(p.ms>0 && p.percent===0?'<0.1':p.percent)+'%)'}</Text>
+  return <View class="flex-row items-center gap-3" style={{minWidth:0}}>
+    <Text class={captionClass} style={{width:Math.round((p.compact?84:96)*textScale()),flexShrink:0}}>{p.label}</Text>
+    <View class="flex-1" style={{minWidth:0}}><AppProgress value={p.percent} accessibilityLabel={p.accessibilityLabel} class="w-full"/></View>
+    <Text class={`shrink-0 ${captionClass}`} style={{...tabular,textAlign:'right'}}>{formatDuration(p.ms)+' ('+(p.ms>0 && p.percent===0?'<0.1':p.percent)+'%)'}</Text>
   </View>;
 }
 
@@ -491,10 +491,10 @@ function SpanLabels(p:{span:()=>RetroSpan;compact?:boolean;showCommandCount?:boo
         <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>{p.span().commandCount+' 条命令'}</Text>
       </If>
       <If when={p.span().failedCommands>0}>
-        <Text class={`${typeClass.micro} text-destructive`}>{p.span().failedCommands+' 条失败'}</Text>
+        <Text class={`${typeClass.micro} text-destructive`} style={tabular}>{p.span().failedCommands+' 条失败'}</Text>
       </If>
       <If when={(p.span().declinedCommands??0)>0}>
-        <Text class={`${typeClass.micro} text-warning`}>{p.span().declinedCommands+' 条被拒绝'}</Text>
+        <Text class={`${typeClass.micro} text-warning`} style={tabular}>{p.span().declinedCommands+' 条被拒绝'}</Text>
       </If>
     </View>
   </If>;
@@ -557,7 +557,7 @@ function WorkspaceBreakdownCard(p:{items:()=>RetroWorkspaceBreakdown[];prices:()
   return <If when={p.items().length>0}>
     <View testID="retro-workspace-breakdown" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
       <View class="flex-row flex-wrap items-center justify-between gap-2">
-        <Text class="text-foreground" style={chatType.role}>工作区模式分布</Text>
+        <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>工作区模式分布</Text>
         <Text class={captionClass}>按 readonly / direct / worktree 汇总</Text>
       </View>
       <View class="gap-2">
@@ -612,7 +612,7 @@ function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>TokenPrices
           const breakerEntries=computed(()=>sortedCountEntries(bm().circuitBreakersByReason));
           return <View testID="retro-board-metrics" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
             <View class="flex-row flex-wrap items-center justify-between gap-2">
-              <Text class="text-foreground" style={chatType.role}>公告板协作与休眠</Text>
+              <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>公告板协作与休眠</Text>
               <Text class={bm().circuitBreakerCount>0?`${typeClass.caption} text-destructive`:captionClass} style={tabular}>
                 {'发帖 '+bm().postCount+' · 唤醒 '+bm().wakeCount+(bm().circuitBreakerCount>0?' · 熔断 '+bm().circuitBreakerCount:'')}
               </Text>
@@ -643,7 +643,7 @@ function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>TokenPrices
           const levelSummary=computed(()=>sortedCountEntries(wm().byLevel).map(([k,v])=>`${k} ${v}`).join(' / '));
           return <View testID="retro-watchdog-metrics" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
             <View class="flex-row flex-wrap items-center justify-between gap-2">
-              <Text class="text-foreground" style={chatType.role}>Watchdog 守护检测</Text>
+              <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>Watchdog 守护检测</Text>
               <Text class={(wm().l3PauseCount??0)>0?`${typeClass.caption} text-destructive`:captionClass} style={tabular}>
                 {'触发 '+wm().totalEvents+' 次'
                   +((wm().activeStallEvents??0)>0?' · 活跃空转 '+wm().activeStallEvents+' 次':'')
@@ -700,7 +700,7 @@ function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>TokenPrices
           );
           return <View testID="retro-rollover-metrics" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
             <View class="flex-row flex-wrap items-center justify-between gap-2">
-              <Text class="text-foreground" style={chatType.role}>上下文滚动重开与派生</Text>
+              <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>上下文滚动重开与派生</Text>
               <Text class={rm().compactRecoveryCount>0?`${typeClass.caption} text-warning`:captionClass} style={tabular}>
                 {'75% 主动重开 '+rm().proactiveCount+' · 超限恢复 '+rm().compactRecoveryCount
                   +((rm().forkCount??0)>0?' · 派生 '+rm().forkCount:'')}
@@ -826,7 +826,7 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
     <ArchitectureMetricsSection data={p.data} prices={savedPrices} compact={p.compact}/>
 
     <View class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
-      <Text class="text-foreground" style={chatType.role}>{m().activeWallMs!=null?'活跃耗时占比':'总耗时占比'}</Text>
+      <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>{m().activeWallMs!=null?'活跃耗时占比':'总耗时占比'}</Text>
       <View class="gap-2">
         <PhaseBar compact={p.compact()} label="协调员" ms={m().leadWallMs??m().leadMs} percent={sharePercent(m().leadWallMs??m().leadMs,activeMs())} accessibilityLabel="协调员耗时占比"/>
         <If when={!(m().taskCount===0 && m().workerWallMs===0)}>
@@ -854,7 +854,7 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
     <View class={containerCardClass(p.compact())} style={cardStyle(p.compact())}>
       <View class={`flex-row flex-wrap items-center justify-between gap-2 ${p.compact()?'px-4 pt-4 pb-2':layoutSpace.rowPad}`}>
         <View class="flex-row items-center gap-2">
-          <Text class="text-foreground" style={chatType.role}>执行时间轴</Text>
+          <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>执行时间轴</Text>
           <If when={!p.compact() && p.data().spans.length>0}>
             <Text class={captionClass} style={tabular}>{'0 - '+formatDuration(totalSpanMs())}</Text>
           </If>
@@ -898,7 +898,7 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
                     {row=><View class="rounded-lg bg-popover border border-border px-3 py-2 gap-1"
                       style={{boxShadow:elevatedShadow(),maxWidth:300}}>
                       <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-                        <View class="px-1 rounded bg-secondary" style={{flexShrink:0}}>
+                        <View class="px-1 rounded-md bg-secondary" style={{flexShrink:0}}>
                           <Text class={`${typeClass.micro} text-muted-foreground`}>{roleLabel(row().span.role)}</Text>
                         </View>
                         <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
@@ -945,7 +945,7 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
                   {span=><View class={nestedItemClass(false,'gap-1')}>
                     <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
                       <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
-                        <View class="px-1 rounded bg-secondary" style={{flexShrink:0}}>
+                        <View class="px-1 rounded-md bg-secondary" style={{flexShrink:0}}>
                           <Text class={`${typeClass.micro} text-muted-foreground`}>{roleLabel(span().role)}</Text>
                         </View>
                         <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
@@ -980,7 +980,7 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
                 return <View class={nestedItemClass(true,'gap-2')} style={nestedItemStyle(true)}>
                   <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
                     <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
-                      <View class="px-2 rounded bg-secondary" style={{flexShrink:0}}>
+                      <View class="px-2 rounded-md bg-secondary" style={{flexShrink:0}}>
                         <Text class={`${typeClass.micro} text-muted-foreground`}>{roleLabel(span().role)}</Text>
                       </View>
                       <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -1020,7 +1020,7 @@ function CommandsTab(p:{data:()=>RetroData;compact:()=>boolean}){
     <Text class={p.compact()?`px-1 ${captionClass}`:captionClass} style={tabular}>{commandSummary(p.data().metrics)}</Text>
     <View class={containerCardClass(p.compact())} style={cardStyle(p.compact())}>
       <View class={p.compact()?'px-4 pt-4 pb-2':layoutSpace.rowPad}>
-        <Text class="text-foreground" style={chatType.role}>最慢命令（前 12 条）</Text>
+        <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>最慢命令（前 12 条）</Text>
       </View>
       <If when={p.data().slowCommands.length>0} else={
         <View class={p.compact()?'px-4 pb-4':'px-3 pb-3'}><Text class={captionClass}>暂无命令耗时记录</Text></View>
@@ -1030,9 +1030,9 @@ function CommandsTab(p:{data:()=>RetroData;compact:()=>boolean}){
             <TableHeader>
               <TableRow class={`flex-row items-center ${layoutSpace.rowPad} bg-sidebar/55 border-y border-border/70 gap-3`}>
                 <TableHead class="flex-1"><Text class={captionClass}>命令</Text></TableHead>
-                <TableHead style={{width:150}}><Text class={captionClass}>执行者</Text></TableHead>
-                <TableHead style={{width:90}}><Text class={captionClass}>状态</Text></TableHead>
-                <TableHead style={{width:78}}><Text class={captionClass} style={{textAlign:'right'}}>耗时</Text></TableHead>
+                <TableHead style={{width:Math.round(150*textScale())}}><Text class={captionClass}>执行者</Text></TableHead>
+                <TableHead style={{width:Math.round(90*textScale())}}><Text class={captionClass}>状态</Text></TableHead>
+                <TableHead style={{width:Math.round(78*textScale())}}><Text class={captionClass} style={{textAlign:'right'}}>耗时</Text></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -1044,16 +1044,16 @@ function CommandsTab(p:{data:()=>RetroData;compact:()=>boolean}){
                       {cmd().command}
                     </Text>
                   </TableCell>
-                  <TableCell style={{width:150,minWidth:0}}>
+                  <TableCell style={{width:Math.round(150*textScale()),minWidth:0}}>
                     <Text class={captionClass} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{cmd().owner}</Text>
                   </TableCell>
-                  <TableCell style={{width:90}}>
+                  <TableCell style={{width:Math.round(90*textScale()),minWidth:0}}>
                     <View class="flex-row items-center gap-2">
                       <StatusDot tone={commandStatus(cmd()).tone}/>
-                      <Text class={captionClass} style={tabular}>{commandStatus(cmd()).label}</Text>
+                      <Text class={captionClass} style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{commandStatus(cmd()).label}</Text>
                     </View>
                   </TableCell>
-                  <TableCell style={{width:78}}>
+                  <TableCell style={{width:Math.round(78*textScale())}}>
                     <Text class={`${typeClass.caption} font-medium text-foreground`} style={{...tabular,textAlign:'right'}}>{formatDuration(cmd().durationMs)}</Text>
                   </TableCell>
                 </TableRow>}
@@ -1086,14 +1086,14 @@ function CommandsTab(p:{data:()=>RetroData;compact:()=>boolean}){
       <View class={p.compact()?'overflow-hidden':'rounded-[10px] bg-destructive/[0.06] overflow-hidden'}
         style={p.compact()?mobileMinimalCardSurface({tone:'danger'}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
         <View class={p.compact()?'px-4 py-3 border-b border-destructive/15':`${layoutSpace.rowPad} bg-destructive/10`}>
-          <Text class="text-destructive" style={chatType.role}>{failedTitle()}</Text>
+          <Text role="header" accessibilityLevel={3} class="text-destructive" style={{...chatType.role,...tabular}}>{failedTitle()}</Text>
         </View>
         <View testID="retro-failed-commands-list" role="list" accessibilityLabel={failedTitle()} class="w-full">
           <Each of={p.data().failedCommands} key="index">
             {(cmd,idx)=><View class={`${p.compact()?'px-4 py-3':layoutSpace.rowPad} gap-1`+(idx()>0?' border-t border-destructive/15':'')+(idx()%2===1?' bg-destructive/[0.05]':'')}>
-              <View class="flex-row items-center justify-between gap-2">
+              <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
                 <Text class={`flex-1 ${typeClass.caption} text-foreground`}
-                  style={{...codeFont,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                   {cmd().command}
                 </Text>
                 <Text class={`${typeClass.caption} text-destructive`} style={{...tabular,flexShrink:0}}>
@@ -1101,7 +1101,7 @@ function CommandsTab(p:{data:()=>RetroData;compact:()=>boolean}){
                 </Text>
               </View>
               <If when={!!cmd().error}>
-                <Text class={`${typeClass.micro} text-muted-foreground`} style={{...codeFont,numberOfLines:3}}>{cmd().error!}</Text>
+                <Text class={`${typeClass.micro} text-muted-foreground`} style={{...codeFont,numberOfLines:3,textOverflow:'ellipsis'}}>{cmd().error!}</Text>
               </If>
             </View>}
           </Each>
@@ -1121,25 +1121,25 @@ function RetrospectiveLoadingSkeleton(p:{tab:()=>'overview'|'commands';compact:(
       <View class="flex-row flex-wrap gap-3">
         <Each of={[0,1,2,3]} key="index">{()=><View class={`flex-1 ${cardClass(p.compact(),'gap-2')}`}
           style={cardStyle(p.compact(),{minWidth:p.compact()?144:180})}>
-          <SkeletonBlock width={64} height={14} radius={4}/>
+          <SkeletonBlock width={64} height={14}/>
           <SkeletonBlock width={88} height={24}/>
-          <SkeletonBlock width="82%" height={14} radius={4}/>
+          <SkeletonBlock width="82%" height={14}/>
         </View>}</Each>
       </View>
 
       <View class={cardClass(p.compact(),'flex-row items-center justify-between gap-2')}
         style={cardStyle(p.compact(),{minHeight:p.compact()?48:40})}>
         <SkeletonBlock width={84} height={16}/>
-        <SkeletonBlock width={96} height={14} radius={4}/>
+        <SkeletonBlock width={96} height={14}/>
       </View>
 
       <View class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
         <SkeletonBlock width={92} height={16}/>
         <View class="gap-2">
           <Each of={[0,1,2]} key="index">{item=><View class="flex-row items-center gap-3">
-            <SkeletonBlock width={p.compact()?84:96} height={14} radius={4}/>
+            <SkeletonBlock width={Math.round((p.compact()?84:96)*textScale())} height={14}/>
             <SkeletonBlock class="flex-1" height={6} radius={3}/>
-            <SkeletonBlock width={item()===1?64:76} height={14} radius={4}/>
+            <SkeletonBlock width={item()===1?64:76} height={14}/>
           </View>}</Each>
         </View>
       </View>
@@ -1147,20 +1147,20 @@ function RetrospectiveLoadingSkeleton(p:{tab:()=>'overview'|'commands';compact:(
       <View class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
         <View class="flex-row items-center justify-between gap-2">
           <SkeletonBlock width={84} height={16}/>
-          <SkeletonBlock width={144} height={14} radius={4}/>
+          <SkeletonBlock width={144} height={14}/>
         </View>
         <View class="gap-2">
           <Each of={[0,1,2]} key="index">{item=><View class={nestedItemClass(p.compact(),'gap-2')} style={nestedItemStyle(p.compact())}>
             <View class="flex-row items-center justify-between gap-2">
               <SkeletonBlock width={item()===1?'48%':'60%'} height={14}/>
-              <SkeletonBlock width={52} height={14} radius={4}/>
+              <SkeletonBlock width={52} height={14}/>
             </View>
-            <SkeletonBlock width={item()===0?'88%':item()===1?'64%':'76%'} height={10} radius={4}/>
+            <SkeletonBlock width={item()===0?'88%':item()===1?'64%':'76%'} height={10}/>
           </View>}</Each>
         </View>
       </View>
     </>}>
-      <SkeletonBlock width={168} height={14} radius={4}/>
+      <SkeletonBlock width={168} height={14}/>
       <View class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
         <SkeletonBlock width={128} height={16}/>
         <View class="gap-2">
@@ -1168,8 +1168,8 @@ function RetrospectiveLoadingSkeleton(p:{tab:()=>'overview'|'commands';compact:(
             style={nestedItemStyle(p.compact())}>
             <SkeletonBlock width={item()%2===0?'58%':'46%'} height={14}/>
             <View class="flex-row items-center gap-3 shrink-0">
-              <SkeletonBlock width={56} height={14} radius={4}/>
-              <SkeletonBlock width={48} height={14} radius={4}/>
+              <SkeletonBlock width={56} height={14}/>
+              <SkeletonBlock width={48} height={14}/>
             </View>
           </View>}</Each>
         </View>
@@ -1188,6 +1188,7 @@ function RetrospectiveContent(p:{
   saving:Signal<boolean>;
   onClose:()=>void;
 }){
+  const isTouch=()=>!platform.desktop;
   const targetKey=()=>`${p.target().kind}\0${p.target().id}\0${p.target().root}`;
   const tab=linkedSignal<'overview'|'commands'>(()=>{void targetKey();return 'overview';});
   const ruleOpen=linkedSignal(()=>{void targetKey();return false;});
@@ -1359,14 +1360,9 @@ function RetrospectiveContent(p:{
             </If>
           </View>
           <Toolbar axis="horizontal" accessibilityLabel="复盘操作" class="flex-row items-center gap-1 shrink-0">
-            <If when={canSaveRule()}>
-              <IconButton size="md" touch icon="skill" tone="primary" selected={ruleOpen()} disabled={ruleSaving()}
-                label="保存为复盘规则" hint="将复盘结论保存为仓库记忆规则"
-                onPress={()=>ruleOpen()?ruleOpen.set(false):openRuleEditor()}/>
-            </If>
-            <IconButton size="md" touch icon="copy" disabled={!data()} busy={copying()}
+            <IconButton size={isTouch()?'md':'sm'} touch={isTouch()} icon="copy" disabled={!data()} busy={copying()}
               label="复制 Markdown" hint="复制 Markdown 报告" onPress={copyMarkdown}/>
-            <IconButton size="md" touch icon="close" disabled={ruleSaving()} label="关闭复盘" onPress={handleClose}/>
+            <IconButton size={isTouch()?'md':'sm'} touch={isTouch()} icon="close" disabled={ruleSaving()} label="关闭复盘" onPress={handleClose}/>
           </Toolbar>
         </View>
       </View>
@@ -1375,16 +1371,16 @@ function RetrospectiveContent(p:{
     <View class={p.compact()?'px-4 pb-2':'pb-2'} style={p.compact()?undefined:dialogStyles.body}>
       <AppTabs variant="segmented" equal={p.compact()} align={p.compact()?'stretch':undefined}
         orientation="horizontal" accessibilityLabel="复盘视图切换">
-        <AppTab label="概览" selected={tab()==='overview'} onPress={()=>tab.set('overview')}/>
-        <AppTab label="命令热点" selected={tab()==='commands'} onPress={()=>tab.set('commands')}/>
+        <AppTab label="概览" selected={tab()==='overview'} onPress={()=>{hapticSelection();tab.set('overview');}}/>
+        <AppTab label="命令热点" selected={tab()==='commands'} onPress={()=>{hapticSelection();tab.set('commands');}}/>
       </AppTabs>
     </View>
 
-    <AppScroll class="flex-1">
+    <AppScroll class="flex-1" style={{minHeight:0}} keyboardShouldPersistTaps={p.compact()?'handled':undefined}>
       <View class={p.compact()?`px-4 pt-2 pb-5 ${layoutSpace.sectionGapMobile}`:'pt-2 pb-5'} style={p.compact()?undefined:dialogStyles.body}>
         <If when={p.compact() && canSaveRule() && !ruleOpen()}>
           <View class="flex-row items-center justify-between gap-2">
-            <Action variant="tonal" size="sm" touch leadingIcon="skill" label="保存为复盘规则"
+            <Action variant="tonal" size={isTouch()?'md':'sm'} touch={isTouch()} leadingIcon="skill" label="保存为复盘规则"
               onPress={openRuleEditor}/>
           </View>
         </If>
@@ -1400,7 +1396,7 @@ function RetrospectiveContent(p:{
               </Text>
             </View>
             <If when={!!p.onOpenRepoMemory && !!memoryRoot()}>
-              <Action variant="subtle" size="sm" compact touch={p.compact()} label="查看仓库记忆"
+              <Action variant="subtle" size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} label="查看仓库记忆"
                 onPress={()=>p.onOpenRepoMemory?.(memoryRoot(),'active')}/>
             </If>
           </View>}
@@ -1412,7 +1408,7 @@ function RetrospectiveContent(p:{
               <Text role="header" accessibilityLevel={3} class={`${typeClass.heading} text-foreground`}>
                 保存为复盘规则
               </Text>
-              <IconButton size="sm" compact icon="close" label="收起保存表单" disabled={ruleSaving()} onPress={()=>ruleOpen.set(false)}/>
+              <IconButton size={isTouch()?'md':'sm'} compact={!isTouch()} touch={isTouch()} icon="close" label="收起保存表单" disabled={ruleSaving()} onPress={()=>ruleOpen.set(false)}/>
             </View>
             <Text class={captionClass}>
               规则将写入当前仓库记忆并关联本会话，后续协调员分析会自动引用。
@@ -1421,6 +1417,7 @@ function RetrospectiveContent(p:{
               <View class="gap-1">
                 <Text class="text-foreground" style={dialogStyles.label}>记忆分类</Text>
                 <AppSelect compact accessibilityLabel="复盘规则分类"
+                  disabled={ruleSaving()}
                   items={[...RETRO_RULE_KIND_ITEMS]}
                   value={ruleKind()}
                   minWidth={136}
@@ -1449,7 +1446,7 @@ function RetrospectiveContent(p:{
                 value={ruleBody()} onChange={e=>ruleBody.set(e.value)}
                 style={{minHeight:120,maxHeight:240}}/>
             </View>
-            <View class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}>
+            <View class={nestedItemClass(p.compact())} style={nestedItemStyle(p.compact())}>
               <AppSwitch accessibilityLabel="置顶复盘规则" checked={rulePinned()} disabled={ruleSaving()} onChange={e=>rulePinned.set(e.checked)}>
                 <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0}}>
                   置顶规则（自动注入子任务上下文）
@@ -1462,8 +1459,8 @@ function RetrospectiveContent(p:{
               </Text>
             </If>
             <View style={dialogStyles.actions}>
-              <Action variant="ghost" size="sm" touch={p.compact()} label="取消" disabled={ruleSaving()} onPress={()=>ruleOpen.set(false)}/>
-              <Action variant="primary" size="sm" touch={p.compact()} label="保存规则"
+              <Action variant="ghost" size={isTouch()?'md':'sm'} touch={isTouch()} label="取消" disabled={ruleSaving()} onPress={()=>ruleOpen.set(false)}/>
+              <Action variant="primary" size={isTouch()?'md':'sm'} touch={isTouch()} label="保存规则"
                 busy={ruleSaving()} busyLabel="保存中" disabled={ruleSaving()}
                 onPress={()=>void saveRetroRule()}/>
             </View>
@@ -1476,8 +1473,8 @@ function RetrospectiveContent(p:{
         <If when={fetched.error() && !data()}>
           {err=><View class={p.compact()?`${layoutSpace.cardPadMobile} gap-2`:`${layoutSpace.cardPadDesktop} rounded-[10px] bg-destructive/10 gap-2`}
             style={p.compact()?mobileMinimalCardSurface({tone:'danger'}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
-            <Text class="text-destructive" style={{...typeScale.label,fontWeight:400}}>{formatAccessError(err())}</Text>
-            <View class="flex-row"><Action size="sm" centered touch={p.compact()} label="重试" busy={fetched.loading()} busyLabel="正在读取复盘" onPress={()=>fetched.refetch()}/></View>
+            <Text accessibilityLiveRegion="polite" class={`${typeClass.label} text-destructive`}>{formatAccessError(err())}</Text>
+            <View class="flex-row"><Action size={isTouch()?'md':'sm'} centered touch={isTouch()} label="重试" busy={fetched.loading()} busyLabel="正在读取复盘" onPress={()=>fetched.refetch()}/></View>
           </View>}
         </If>
         <If when={data()}>

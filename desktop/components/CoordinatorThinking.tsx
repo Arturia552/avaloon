@@ -1,7 +1,7 @@
 import {Animated,cleanup,computed,createAnimatedValue,effect,linkedSignal,List,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type Signal} from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  AgentStatus,captionClass,chatType,codeFont,focusRingClass,Glyph,hapticImpact,isMotionActive,isMotionLifecycleActive,mobileTouchSize,
+  AgentStatus,captionClass,chatType,codeFont,focusRingClass,Glyph,hapticImpact,isMotionActive,isMotionLifecycleActive,mobileTouchSize,motion,
   pressScale,pressTransition,scaledLineHeight,space,springLayout,tabular,typeScale
 } from '../../shared/ui';
 import type {AnalysisStep} from '../store/repoTypes';
@@ -66,7 +66,7 @@ function LiveSummary(p:{id:string;text:string}){
       started=true;
       fadeDirty=true;
       fade.set(0);
-      animation=Animated.timing(fade,{toValue:1,duration:160,easing:'easeOut'});
+      animation=Animated.timing(fade,{toValue:1,duration:motion.fast,easing:'easeOut'});
       void animation.start(({finished})=>{
         if(finished && !cancelled && !disposed && untracked(transition).seq===seq){
           fadeDirty=false;
@@ -203,7 +203,7 @@ export function CoordinatorThinking(p:{
         <View testID={id()+'-detail'} class={mobile?'ml-5 rounded-lg bg-muted/60 p-2 gap-1':'ml-5 pl-2 pb-2 gap-1 border-l border-border'}
           style={{minWidth:0}}>
           <Text class="text-foreground" style={{
-            minWidth:0,...stepType,lineHeight:mobile?stepType.lineHeight:chatType.body.lineHeight,userSelect:'text',
+            minWidth:0,...stepType,userSelect:'text',
             ...(step().kind==='command'?codeFont:{})
           }}>{step().command || step().label}</Text>
           <If when={step().error}>{error=>
@@ -254,13 +254,13 @@ export function CoordinatorThinking(p:{
         style={{...chatType.role,...singleLine,flexShrink:1,flexGrow:mobile && !summary()?1:0}}>{title()}</Text>
       <If when={!!summary()}><LiveSummary id={p.id} text={summary()}/></If>
       <If when={p.duration}>{duration=>
-        <Text testID={p.id+'-duration'} class={captionClass} style={{...chatType.meta,...tabular,...singleLine}}>{duration()}</Text>
+        <Text testID={p.id+'-duration'} class={`shrink-0 ${captionClass}`} style={{...tabular,numberOfLines:1}}>{duration()}</Text>
       }</If>
       <If when={!p.live && stepCount()>0}>
-        <Text class={captionClass} style={{...chatType.meta,...tabular,...singleLine,flexShrink:1}}>{count()}</Text>
+        <Text class={`shrink-0 ${captionClass}`} style={{...tabular,numberOfLines:1}}>{count()}</Text>
       </If>
       <If when={stepCount()>0}>
-        <Glyph name={open()?'chevronDown':'chevronRight'} size={14} tone="muted"/>
+        <View class="shrink-0"><Glyph name={open()?'chevronDown':'chevronRight'} size={14} tone="muted"/></View>
       </If>
     </Button>
     <Each of={open()?[scope()]:[]} key={id=>id}>{()=>renderTimeline()}</Each>

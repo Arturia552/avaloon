@@ -1,5 +1,5 @@
 import {Animated,cleanup,colorScheme,createAnimatedValue,effect,keyboardFrame,linkedSignal,reduceMotion,View,type CompositeAnimation,type JSX,type ViewStyle} from 'nsh';
-import {color,easeOutCurve,isMobilePlatform,radius,softShadow,withAlpha} from './tokens';
+import {color,easeOutCurve,isMobilePlatform,motion,radius,softShadow,withAlpha} from './tokens';
 
 /** Props for PrismComposerShell. */
 export interface PrismComposerShellProps{
@@ -35,7 +35,7 @@ export function PrismComposerShell(p:PrismComposerShellProps){
     borderColor:borderColor(),
     backgroundColor:'transparent',
     boxShadow:shadow(),
-    ...(!reduceMotion()?{transitionProperty:'box-shadow, border-color',transitionDuration:180,transitionTimingFunction:easeOutCurve}:{}),
+    ...(!reduceMotion()?{transitionProperty:'box-shadow, border-color',transitionDuration:motion.fast,transitionTimingFunction:easeOutCurve}:{}),
     ...p.style
   }}>
     {p.children}
@@ -87,7 +87,7 @@ export function EvidenceScanBeam(p:EvidenceScanBeamProps){
       const timer=setTimeout(()=>staticHit.set(false),800);
       return ()=>{clearTimeout(timer);};
     }
-    const dur=isSuccess()?420:600;
+    const dur=isSuccess()?420:motion.locate;
     const hold=isSuccess()?140:220;
     const seq=++beamSeq;
     let anim:CompositeAnimation|null=null;

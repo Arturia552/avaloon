@@ -2,7 +2,7 @@ import {cleanup,computed,linkedSignal,reduceMotion,signal,Text,untracked,View} f
 import {Action} from './Button';
 import {AppDialog,useConfirmQueue} from './Dialog';
 import {AppInput,AppScroll} from './Primitives';
-import {captionClass,dialogStyles,layoutSpace} from './tokens';
+import {captionClass,dialogStyles,layoutSpace,motion} from './tokens';
 
 type ConfirmRequest=ReturnType<ReturnType<typeof useConfirmQueue>['current']>[number];
 
@@ -83,7 +83,7 @@ export function ConfirmDialogHost(){
         handlingOpenChange=false;
       }
       if(untracked(head)){
-        reopenTimer=setTimeout(releaseReopen,closedDuringOpenChange || reduceMotion()?0:260);
+        reopenTimer=setTimeout(releaseReopen,closedDuringOpenChange || reduceMotion()?0:motion.base);
       }else{
         waitingReopen.set(false);
         if(closedDuringOpenChange)clearClosingRequest();
@@ -113,7 +113,7 @@ export function ConfirmDialogHost(){
       cleanup(()=>{if(readDismissValue===dismissValue)readDismissValue=null;});
       return <>
         <If when={title || description}>
-          <AppScroll style={{flexShrink:1}}>
+          <AppScroll style={{flexShrink:1,minHeight:0}}>
             <View class={layoutSpace.tightGap}>
               <If when={title}><Text role="header" accessibilityLevel={2} class="text-foreground" style={{...dialogStyles.title,textAlign:'left'}}>{title}</Text></If>
               <If when={description}><Text class={captionClass} style={{...dialogStyles.description,textAlign:'left'}}>{description}</Text></If>
@@ -128,7 +128,7 @@ export function ConfirmDialogHost(){
         <View style={dialogStyles.actions}>
           <Each of={actions} key={a=>a.id}>{action=>
             <Action label={action().label} disabled={action().role!=='cancel' && missing()}
-              variant={action().role==='cancel'?'ghost':action().role==='destructive'?'danger':'primary'}
+              variant={action().role==='cancel'?'ghost':action().role==='destructive'?'danger':action().id===submit?.id?'primary':'secondary'}
               onPress={()=>finish(action().id)}/>
           }</Each>
         </View>

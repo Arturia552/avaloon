@@ -6,7 +6,7 @@ import {
 import {prepareChartSpec,type NormalizedChartSpec} from '../../../shared/canvas';
 import {
   Action,AppScroll,Glyph,
-  captionClass,codeFont,color,elevatedShadow,focusRingClass,mobileMinimalCardSurface,motion,space,spring,tabular,typeClass,withAlpha
+  captionClass,codeFont,color,focusRingClass,layoutSpace,mobileMinimalCardSurface,motion,popupSurface,space,spring,tabular,textScale,typeClass,withAlpha
 } from '../../../shared/ui';
 
 export type ChartCanvasViewProps={
@@ -18,7 +18,7 @@ export type ChartCanvasViewProps={
 };
 
 const chartPlotMotion:PlotMotion={
-  pointer:spring.snappy,
+  pointer:spring.gentle,
   enter:{duration:motion.instant,easing:'easeOut'},
   exit:{duration:motion.instant,easing:'easeIn'},
   appear:{duration:motion.base,easing:'easeOut'},
@@ -199,13 +199,22 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
     };
   }
 
+  const hoveredAccessibilityValue=computed(()=>{
+    const row=hoveredRow();
+    if(!row)return null;
+    const info=formatRowTooltip(row);
+    const text=[info.title,...info.lines].filter(Boolean).join('，');
+    return text?{text}:null;
+  });
+
   return <View class="gap-3">
-    <View class="rounded-lg bg-card border border-border/70"
+    <View class={platform.desktop?'rounded-[10px] bg-card border border-border':undefined}
       style={{
+        ...(platform.desktop?{}:mobileMinimalCardSurface({radius:14})),
         paddingTop:space.md,
         paddingRight:space.md,
-        paddingBottom:showCartesian()?space.xxl:space.md,
-        paddingLeft:showCartesian()?52:space.md
+        paddingBottom:showCartesian()?Math.round(space.xxl*textScale()):space.md,
+        paddingLeft:showCartesian()?Math.round(52*textScale()):space.md
       }}>
       <Plot
         testID={`canvas-chart-plot-${spec().chartType}`}
@@ -219,6 +228,7 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
         motion={plotMotion()}
         appearGeneration={`${spec().chartType}:${spec().renderedPointCount}`}
         accessibilityLabel={spec().title || `${spec().chartType} 图表`}
+        accessibilityValue={hoveredAccessibilityValue()}
         crossLineClass={showCartesian()?'w-px bg-primary/45':undefined}
         dotClass="w-2 h-2 rounded-full bg-primary border border-card"
         tooltipPlacement={showCartesian()?'top':'pointer'}
@@ -230,9 +240,9 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
           <If when={hoveredRow()}>
             {row=>{
               const info=computed(()=>formatRowTooltip(row()));
-              return <View class="rounded-lg bg-popover border border-border px-3 py-2 gap-1"
-                style={{boxShadow:elevatedShadow(),maxWidth:240}}>
-                <Text class={`${typeClass.caption} font-semibold text-foreground`} style={{numberOfLines:1}}>
+              return <View class="gap-1"
+                style={popupSurface({paddingHorizontal:space.md,paddingVertical:space.sm,maxWidth:240})}>
+                <Text class={`${typeClass.caption} font-semibold text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                   {info().title}
                 </Text>
                 <Each of={info().lines} key="index">
@@ -246,6 +256,7 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
           <Grid ticks={4} class="stroke-border/60" style={{strokeWidth:1}}/>
           <PlotAxis placement="left" ticks={4} format={v=>formatNum(v)}
             labelClass={`${typeClass.micro} text-muted-foreground pr-2`}
+            labelStyle={tabular}
             lineClass="w-px bg-border/80"/>
           <PlotAxis placement="bottom"
             ticks={Math.min(6,Math.max(2,spec().xCategories.length || 5))}
@@ -256,6 +267,7 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
               return s.xCategories[idx]??String(idx);
             }}
             labelClass={`${typeClass.micro} text-muted-foreground pt-2`}
+            labelStyle={tabular}
             lineClass="h-px bg-border/80"/>
         </If>
 
@@ -277,7 +289,8 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
               y={seriesKey()}
               curve={curve()}
               dot={cartesianPivot().rows.length<=24}
-              dotClass="w-1.5 h-1.5 rounded-full bg-card border-2 border-primary"
+              dotClass="w-1.5 h-1.5 rounded-full bg-card border-2"
+              dotStyle={{borderColor:palette()[idx()%palette().length]}}
               style={{stroke:palette()[idx()%palette().length],strokeWidth:2}}/>}
           </Each>
         </If>
@@ -321,7 +334,8 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
             nodeClass={(_d,idx)=>idx%2===0?'fill-primary':'fill-success'}
             linkClass="fill-foreground/15"
             nodeLabelClass={`${typeClass.micro} text-muted-foreground px-1`}
-            valueLabelClass={`${typeClass.micro} font-medium text-foreground`}/>
+            valueLabelClass={`${typeClass.micro} font-medium text-foreground`}
+            valueLabelStyle={tabular}/>
         </If>
 
         <If when={spec().chartType==='treemap'}>
@@ -338,8 +352,9 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
             paddingTop={18}
             inactiveOpacity={0.45}
             valueLabel={(_d,v)=>formatNum(v)}
-            labelClass={`p-1 ${typeClass.micro} text-foreground data-dark:text-white`}
-            valueLabelClass={`${typeClass.micro} text-muted-foreground data-dark:text-white/80`}
+            labelClass={`p-1 ${typeClass.micro} text-foreground data-dark:text-action-foreground`}
+            valueLabelClass={`${typeClass.micro} text-muted-foreground data-dark:text-action-foreground/80`}
+            valueLabelStyle={tabular}
             groupLabelClass={`px-1 ${typeClass.micro} font-medium text-muted-foreground`}
             groupClass="fill-secondary/65 stroke-border"/>
         </If>
@@ -362,30 +377,32 @@ export function ChartCanvasView(p:ChartCanvasViewProps){
       <AppScroll class="flex-1" style={{minWidth:0,minHeight:0}}
         contentStyle={{padding:space.lg,gap:space.md,paddingBottom:space.lg+(p.bottomInset??0)}}>
         <View testID="canvas-chart-error"
+          accessibilityLiveRegion="polite"
           class={platform.desktop?'rounded-[10px] bg-destructive/10 p-4 gap-2':'p-4 gap-2'}
           style={platform.desktop
             ? {borderWidth:1,borderColor:color.tintDangerBorder}
             : mobileMinimalCardSurface({tone:'danger',radius:16})}>
           <View class="flex-row items-center gap-2">
-            <Glyph name="retro" size={16} tone="danger"/>
-            <Text class={`${typeClass.heading} text-destructive`}>无法渲染图表</Text>
+            <Glyph name="retro" size={16} tone="danger" animate={false}/>
+            <Text role="header" accessibilityLevel={2} class={`${typeClass.heading} text-destructive`}>无法渲染图表</Text>
           </View>
           <Text class={`${typeClass.caption} text-foreground`}>
             {prepared().error || '图表 JSON 格式不受支持'}
           </Text>
           <View class="flex-row flex-wrap items-center gap-2 pt-1">
             <If when={!!p.onReportError}>
-              <Action size="sm" variant="tonal" leadingIcon="quote" label="带错返修"
+              <Action size={platform.desktop?'sm':'md'} touch={!platform.desktop} variant="tonal" leadingIcon="quote" label="带错返修"
                 onPress={()=>p.onReportError!(prepared().error || '图表 JSON 格式不受支持')}/>
             </If>
             <If when={!!p.onSwitchToSource}>
-              <Action size="sm" variant="secondary" leadingIcon="fileCode" label="查看源码"
+              <Action size={platform.desktop?'sm':'md'} touch={!platform.desktop} variant="secondary" leadingIcon="fileCode" label="查看源码"
                 onPress={p.onSwitchToSource!}/>
             </If>
           </View>
         </View>
 
-        <View class="rounded-lg border border-border bg-secondary/50 p-3">
+        <View class={platform.desktop?`rounded-lg border border-border/70 bg-sidebar/55 ${layoutSpace.cardPadDesktop}`:`${layoutSpace.cardPadMobile}`}
+          style={platform.desktop?undefined:mobileMinimalCardSurface({tone:'muted',radius:14})}>
           <Text class={`${typeClass.caption} text-foreground`} style={codeFont}>
             {p.content.length>2000?p.content.slice(0,2000)+'\n...':p.content}
           </Text>
@@ -396,11 +413,11 @@ export function ChartCanvasView(p:ChartCanvasViewProps){
         contentStyle={{padding:p.compact?space.md:space.lg,gap:space.md,paddingBottom:space.lg+(p.bottomInset??0)}}>
         <If when={!!spec().title || !!spec().subtitle || spec().downsampled}>
           <View class="gap-1">
-            <View class="flex-row items-center justify-between gap-2">
+            <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
               <If when={!!spec().title}>
-                <Text class={`${typeClass.title} text-foreground`} style={{flexShrink:1}}>{spec().title}</Text>
+                <Text role="header" accessibilityLevel={2} class={`${typeClass.title} text-foreground`} style={{minWidth:0,flexShrink:1}}>{spec().title}</Text>
               </If>
-              <Text class={captionClass} style={tabular}>
+              <Text class={`shrink-0 ${captionClass}`} style={tabular}>
                 {spec().downsampled
                   ? `${spec().renderedPointCount} / ${spec().originalPointCount} 点（已降采样）`
                   : `${spec().renderedPointCount} 项`}
@@ -413,8 +430,8 @@ export function ChartCanvasView(p:ChartCanvasViewProps){
         </If>
 
         <If when={spec().warnings.length>0}>
-          <View class="rounded-md bg-warning/10 border border-warning/25 px-3 py-1">
-            <Text class={`${typeClass.micro} text-warning`}>{spec().warnings.join('；')}</Text>
+          <View class="rounded-md bg-warning/10 px-3 py-1" style={{borderWidth:1,borderColor:color.tintWarningBorder}}>
+            <Text class={`${typeClass.caption} text-warning`}>{spec().warnings.join('；')}</Text>
           </View>
         </If>
 

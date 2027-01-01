@@ -220,9 +220,10 @@ export function createApkUpdate(options?:ApkUpdateOptions){
 
   async function dismiss(){
     const next=release();
-    if(!prompt() || !next)return;
+    if(!prompt() || !next || phase()==='installing')return;
     hapticSelection();
     prompt.set(false);
+    if(phase()==='downloading')return;
     try{
       await storage.setItem(dismissedKey,next.version);
     }catch(e){
@@ -330,12 +331,12 @@ export function createApkUpdate(options?:ApkUpdateOptions){
     return release()?{tone:'success',activity:'static'}:undefined;
   };
 
-  const renderFeedback=()=><>
-    <If when={showCheckingProgress()}>
+  const renderFeedback=(showChecking=true)=><>
+    <If when={showChecking && showCheckingProgress()}>
       <View class={layoutSpace.inlineGap}>
         <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
-          <StatusDot tone="primary" activity="running"/>
-          <Text accessibilityLiveRegion="polite" class={captionClass}>正在检查更新</Text>
+          <View class="shrink-0"><StatusDot tone="primary" activity="running"/></View>
+          <Text accessibilityLiveRegion="polite" class={captionClass} style={{minWidth:0,flexShrink:1}}>正在检查更新</Text>
         </View>
         <AppProgress indeterminate tone="primary" accessibilityLabel="检查更新进度" class="w-full"/>
       </View>
@@ -344,8 +345,8 @@ export function createApkUpdate(options?:ApkUpdateOptions){
       <View class={layoutSpace.inlineGap}>
         <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
           <View class={`flex-row items-center ${layoutSpace.inlineGap} flex-1`} style={{minWidth:0}}>
-            <StatusDot tone="primary" activity="running"/>
-            <Text accessibilityLiveRegion="polite" class={captionClass}
+            <View class="shrink-0"><StatusDot tone="primary" activity="running"/></View>
+            <Text class={captionClass}
               style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
               {formatApkDownloadProgress(received(),total())}
             </Text>
@@ -358,17 +359,6 @@ export function createApkUpdate(options?:ApkUpdateOptions){
         </View>
         <AppProgress value={percent()} indeterminate={percent()===undefined} tone="primary"
           accessibilityLabel="APK 下载进度" class="w-full"/>
-      </View>
-    </If>
-    <If when={phase()==='installing'}>
-      <View class={layoutSpace.inlineGap}>
-        <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
-          <StatusDot tone="warning" activity="waiting" intensity="strong"/>
-          <Text accessibilityLiveRegion="polite" class={captionClass} style={{flexShrink:1}}>
-            正在打开系统安装界面
-          </Text>
-        </View>
-        <AppProgress indeterminate tone="warning" accessibilityLabel="系统安装确认" class="w-full"/>
       </View>
     </If>
     <If when={error()}>{reason=>
@@ -388,8 +378,8 @@ export function createApkUpdate(options?:ApkUpdateOptions){
     }>
       <StatusHint label={confirmInstall} description="若已关闭安装界面，可再次打开确认。"
         trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileTouchSize()??44}}>
-          <StatusDot tone="warning" activity="waiting" intensity="strong"/>
-          <Text accessibilityLiveRegion="polite" class={captionClass} style={{flexShrink:1}}>{confirmInstall}</Text>
+          <View class="shrink-0"><StatusDot tone="warning" activity="waiting" intensity="strong"/></View>
+          <Text accessibilityLiveRegion="polite" class={captionClass} style={{minWidth:0,flexShrink:1}}>{confirmInstall}</Text>
         </View>}/>
     </If>
   </>;
@@ -397,7 +387,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
   const render=()=><View testID="apk-update-card"
     class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}
     style={mobileMinimalCardSurface()}>
-    <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+    <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
       <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
         <Text role="header" accessibilityLevel={3} class={headingClass}>Android 更新包</Text>
         <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
@@ -407,7 +397,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
       </View>
       <View style={{flexShrink:0}}>
         <Action
-          size={release()?'sm':'md'}
+          size="md"
           touch
           centered
           variant={release()?'ghost':'secondary'}
@@ -421,7 +411,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
       </View>
     </View>
     <ReleaseNotes notes={release()?.notes}/>
-    {renderFeedback()}
+    {renderFeedback(false)}
     <If when={release()}>{next=>
       <If when={phase()==='downloading'} else={
         <Action size="md" touch fullWidth centered variant="primary"
@@ -443,13 +433,16 @@ export function createApkUpdate(options?:ApkUpdateOptions){
     surface="canvas"
     open={Boolean(promptRelease())}
     detents={APP_SHEET_DETENTS.compact}
+    closeOnEscape={phase()!=='installing'}
+    closeOnBackdropPress={phase()!=='installing'}
+    closeOnSwipe={phase()!=='installing'}
     accessibilityLabel={retainedPrompt.value()?'发现新版 Avaloon '+retainedPrompt.value()!.version:'发现新版'}
     onOpenChange={e=>{if(!e.open)void dismiss();}}
     onClose={retainedPrompt.clear}
     footerClass="w-full"
     footerStyle={{flexShrink:0}}
     footer={<If when={retainedPrompt.value()}>{rel=>
-      <View testID="apk-prompt-footer" class="border-t border-border/60 bg-background px-4 py-3 gap-2">
+      <View testID="apk-prompt-footer" class={`border-t border-border/60 bg-background px-4 py-3 ${layoutSpace.inlineGap}`}>
         <If when={phase()==='downloading'} else={
           <>
             <Action size="lg" touch fullWidth centered variant="primary"
@@ -463,17 +456,8 @@ export function createApkUpdate(options?:ApkUpdateOptions){
               onPress={()=>void dismiss()}/>
           </>
         }>
-          <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
-            <View class={`flex-row items-center ${layoutSpace.inlineGap} flex-1`} style={{minWidth:0}}>
-              <StatusDot tone="primary" activity="running"/>
-              <Text class={captionClass}
-                style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                {percent()===undefined?'正在下载':'正在下载 '+percent()+'%'}
-              </Text>
-            </View>
-            <Action size="md" touch centered variant="secondary" shape="card"
-              label="取消下载" onPress={()=>cancelDownload()}/>
-          </View>
+          <Action size="lg" touch fullWidth centered variant="secondary" shape="card"
+            label="取消下载" onPress={()=>cancelDownload()}/>
         </If>
       </View>
     }</If>}>

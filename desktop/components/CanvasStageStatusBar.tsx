@@ -2,7 +2,7 @@ import {computed,keyboardFrame,linkedSignal,Text,untracked,View} from 'nsh';
 import {
   Action,AppScroll,Glyph,IconButton,StatusDot,
   color,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,
-  radius,softShadow,space,typeClass,type SemanticTone
+  radius,softShadow,space,tabular,typeClass,type SemanticTone
 } from '../../shared/ui';
 import {
   shouldShowCandidate,
@@ -172,7 +172,7 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
     if(r.mobile){
       return mobileMinimalCardSurface({
         tone:kind==='error'?'danger':'default',
-        radius:kind==='question'?16:14,
+        radius:kind==='question' || kind==='error'?16:14,
         shadow:false
       });
     }
@@ -192,7 +192,7 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
 
   return <If when={model().kind!=='hidden' && (!mobileRunning() || showStop() || keyboardFrame().height<=0)}>
     <View testID="canvas-stage-status-bar"
-      accessibilityLiveRegion="polite"
+      accessibilityLiveRegion={model().kind==='running' || model().kind==='question'?undefined:'polite'}
       style={{
         paddingHorizontal:isCompact()?space.md:p.gutter(),
         paddingTop:mobileRunning()?space.xs:space.sm,
@@ -201,10 +201,10 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
       <If when={model().kind==='question' && !!activeChoiceQuestion() && !!p.selected && !!p.onToggleOption} else={
         <View testID={'canvas-stage-status-'+model().kind}
           class={mobileRunning()?'flex-row items-center gap-2 px-1'
-            :'flex-row items-center gap-2 '+(isCompact()?'px-3 py-2':'px-3 py-1.5')+(r.mobile || model().kind==='error'?'':' bg-card border border-border')}
+            :'flex-row items-center gap-2 '+(model().kind==='error'?'flex-wrap ':'')+(isCompact()?'px-3 py-2':'px-3 py-1')+(r.mobile || model().kind==='error'?'':' bg-card border border-border')}
           style={mobileRunning()?{minWidth:0,minHeight:showStop()?36:24}
             :{minWidth:0,minHeight:isCompact()?40:36,...surfaceStyle(model().kind)}}>
-          <View class="shrink-0 flex-row items-center gap-1.5">
+          <View class="shrink-0 flex-row items-center gap-2">
             <If when={model().kind==='reply'} else={
               <StatusDot
                 tone={resolveStatusTone(model().tone)}
@@ -218,7 +218,7 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
                 'text-destructive':model().kind==='error',
                 'text-foreground':model().kind!=='error'
               }}
-              style={{flexShrink:0,numberOfLines:1}}>
+              style={{...tabular,flexShrink:0,numberOfLines:1}}>
               {model().label}
             </Text>
           </View>
@@ -230,27 +230,29 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
                 'text-destructive/90':model().kind==='error',
                 'text-muted-foreground':model().kind!=='error'
               }}
-              style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+              style={model().kind==='error'
+                ? {...tabular,minWidth:0}
+                : {...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
               {model().excerpt!}
             </Text>
           </If>
 
           <View class="shrink-0 flex-row items-center gap-1">
             <If when={showStop()}>
-              <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={isCompact()}
+              <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
                 variant={r.mobile?'danger-text':'danger-chip'} leadingIcon="stop"
                 label="停止" busy={stopping()} busyLabel="停止中"
                 disabled={!stopAction() || stopping()}
                 onPress={handleStop}/>
             </If>
             <If when={!mobileRunning() && !!model().actionLabel}>
-              <Action size="sm" compact touch={isCompact()}
+              <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
                 variant={model().kind==='discussion' || model().kind==='candidate'?'tonal':model().kind==='running'?'ghost':'secondary'}
                 label={model().actionLabel!}
                 onPress={handleBackToChat}/>
             </If>
             <If when={model().dismissible}>
-              <IconButton size="sm" compact touch={isCompact()} icon="close"
+              <IconButton size="sm" compact={!r.mobile} touch={r.mobile} icon="close"
                 label={model().kind==='error'?'关闭错误提示':'关闭回复提示'}
                 onPress={handleDismiss}/>
             </If>
@@ -266,7 +268,7 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
                 <View class="shrink-0">
                   <StatusDot tone="warning" activity="waiting"/>
                 </View>
-                <Text class={`flex-1 ${typeClass.label} font-semibold text-foreground`}
+                <Text role="header" accessibilityLevel={3} class={`flex-1 ${typeClass.label} font-semibold text-foreground`}
                   style={{minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
                   {q().prompt || model().label}
                 </Text>
@@ -274,7 +276,7 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
                   {q().mode==='multiple'?'多选':'单选'}
                 </Text>
               </View>
-              <Action size="sm" compact touch={isCompact()} variant="ghost"
+              <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} variant="ghost"
                 label={model().actionLabel || '回到对话'}
                 onPress={handleBackToChat}/>
             </View>

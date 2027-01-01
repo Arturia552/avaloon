@@ -1,7 +1,7 @@
 import {cleanup,computed,linkedSignal,signal,Text,untracked,View} from 'nsh';
 import {
   Action,AppCheckbox,AppDialog,AppInput,AppProgress,AppScroll,AppSwitch,EmptyState,Glyph,IconButton,RadioGroup,RadioOption,StatusDot,
-  captionClass,chatType,codeFont,createRetainedValue,dialogStyles,hapticImpact,layoutSpace,space,tabular,typeClass,typeScale
+  captionClass,chatType,codeFont,createDelayedReveal,createRetainedOpen,createRetainedValue,dialogStyles,hapticImpact,layoutSpace,space,tabular,typeClass
 } from '../../shared/ui';
 import {
   defaultWorkspaceCommitMessage,matchWorkspacePaths,parseWorkspaceChanges,repoBasename,reviewBlocksMerge,
@@ -165,7 +165,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
             <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
               {repoBasename(current().root)}
             </Text>
-            <View class={`flex-row items-center gap-1 px-2 py-0.5 rounded-[7px] ${detached()?'bg-warning/12':'bg-muted/75'}`}
+            <View class={`flex-row items-center gap-1 px-2 py-1 rounded-[7px] ${detached()?'bg-warning/12':'bg-muted/75'}`}
               style={{maxWidth:'100%',minWidth:0,flexShrink:1}}>
               <View style={{flexShrink:0}}><Glyph name="branch" size={11} tone={detached()?'warning':'muted'}/></View>
               <Text class={`${typeClass.micro} ${detached()?'font-medium text-warning':'text-muted-foreground'}`}
@@ -178,16 +178,16 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
         </View>
         <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
           <If when={canRefreshTarget()}>
-            <IconButton size="md" touch={p.compact()} icon="refresh" label="刷新工作区"
+            <IconButton size="md" touch={r.mobile} icon="refresh" label="刷新工作区"
               disabled={busy() || targetRepoBusy() || readOnlyTarget()} busy={r.actionBusy('refresh-workspace')}
               onPress={()=>void r.refreshWorkspace()}/>
           </If>
-          <IconButton size="md" touch={p.compact()} icon="close" label="关闭提交改动"
+          <IconButton size="md" touch={r.mobile} icon="close" label="关闭提交改动"
             disabled={busy()} onPress={r.closeCommitWorkspaceDialog}/>
         </View>
       </View>
 
-      <AppScroll style={{flexShrink:1}}>
+      <AppScroll style={{flexShrink:1,minHeight:0}} keyboardShouldPersistTaps={r.mobile?'handled':undefined}>
         <View class="py-4" style={dialogStyles.body}>
           <If when={detached()}>
             <View testID="commit-workspace-detached-warning"
@@ -220,7 +220,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
                   {'改动文件 ('+visibleSelected().size+'/'+entries().length+')'}
                 </Text>
                 <View testID="commit-workspace-toggle-all">
-                  <Action variant="ghost" size="sm" compact touch={p.compact()}
+                  <Action variant="ghost" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
                     label={allSelected()?'取消全选':'全选'} disabled={busy()} onPress={toggleAll}/>
                 </View>
               </View>
@@ -229,13 +229,13 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
                   const parts=()=>splitWorkspaceEntryPath(item().path);
                   const badge=()=>workspaceStatusBadge(item().status);
                   const checked=()=>visibleSelected().has(item().path);
-                  return <AppCheckbox align="start" compact={p.compact()} touch={p.compact()}
+                  return <AppCheckbox align="start" compact={r.mobile} touch={r.mobile}
                     checked={checked()} disabled={busy()}
                     accessibilityLabel={badge().label+' '+item().path}
                     onChange={e=>togglePath(item().path,e.checked)}
-                    class="py-1.5" style={{minWidth:0}}>
+                    class="py-2" style={{minWidth:0}}>
                     <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
-                      <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+                      <View class="flex-1 gap-1" style={{minWidth:0}}>
                         <Text class={`${typeClass.caption} text-foreground`}
                           style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                           {parts().name}
@@ -247,7 +247,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
                           </Text>
                         </If>
                       </View>
-                      <View class={`shrink-0 px-1.5 py-0.5 rounded ${badge().bg}`}>
+                      <View class={`shrink-0 px-2 py-1 rounded-md ${badge().bg}`}>
                         <Text class={`${typeClass.micro} font-medium ${badge().text}`}>{badge().label}</Text>
                       </View>
                     </View>
@@ -279,22 +279,22 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
       </AppScroll>
 
       <View class="border-t border-border/60" style={{...dialogStyles.actions,paddingTop:space.md,paddingBottom:space.md,paddingHorizontal:space.xl}}>
-        <Action variant="ghost" size={p.compact()?'md':'sm'} touch={p.compact()} label="取消"
+        <Action variant="ghost" touch={r.mobile} label="取消"
           disabled={busy()} onPress={r.closeCommitWorkspaceDialog}/>
         <If when={canMergeAfterCommit()} else={
           <View testID="commit-workspace-submit">
-            <Action variant="primary" size={p.compact()?'md':'sm'} touch={p.compact()}
+            <Action variant="primary" touch={r.mobile}
               label="提交改动" disabled={!canSubmit()} busy={commitBusy()} busyLabel="正在提交"
               onPress={()=>submit(false)}/>
           </View>
         }>
           <View testID="commit-workspace-submit">
-            <Action variant="secondary" size={p.compact()?'md':'sm'} touch={p.compact()}
+            <Action variant="secondary" touch={r.mobile}
               label="提交改动" disabled={!canSubmit()} busy={commitBusy()} busyLabel="正在提交"
               onPress={()=>submit(false)}/>
           </View>
           <View testID="commit-workspace-submit-and-merge">
-            <Action variant="primary" size={p.compact()?'md':'sm'} touch={p.compact()}
+            <Action variant="primary" touch={r.mobile}
               label="提交并合并候选" disabled={!canSubmit()} busy={mergeBusy()} busyLabel="正在提交并合并"
               onPress={()=>submit(true)}/>
           </View>
@@ -315,6 +315,7 @@ export function RepoDialogs(p:{
   const r=p.repo;
   const local=!r.mobile && !r.isRemotePeer;
   const ps=p.peerStore;
+  const addRepoRetained=createRetainedOpen(()=>r.addRepoOpen());
   const liveWorkspacesRepo=()=>r.workspacesRepo() || null;
   const retainedWorkspacesRepo=createRetainedValue(liveWorkspacesRepo);
   const activeWorkspacesRepo=()=>retainedWorkspacesRepo.value()??'';
@@ -361,6 +362,7 @@ export function RepoDialogs(p:{
   }
 
   const workspacesSnap=()=>activeWorkspacesRepo()?r.snapshots()[activeWorkspacesRepo()]??null:null;
+  const showWorkspacesProgress=createDelayedReveal(()=>!!activeWorkspacesRepo() && r.repoLoading(activeWorkspacesRepo()) && !workspacesSnap());
   const workspacesMeta=()=>activeWorkspacesRepo()?r.repoFor(activeWorkspacesRepo()):null;
   const workspacesChangeCount=()=>parseWorkspaceChanges(workspacesMeta()).length;
   const idleSpacesCount=()=>(workspacesSnap()?.spaces??[]).filter(s=>!!s.idle && !s.active).length;
@@ -371,27 +373,28 @@ export function RepoDialogs(p:{
     <AppDialog open={r.addRepoOpen()} testID="add-repo-dialog" accessibilityLabel="添加本地仓库" padding={p.compact()?space.lg:space.xxl}
       closeOnEscape={!r.addRepoLoading()} closeOnBackdropPress={!r.addRepoLoading()}
       onOpenChange={e=>{if(!e.open && !r.addRepoLoading())r.setAddRepoOpen(false);}}
+      onClose={addRepoRetained.onClose}
       cardStyle={{width:dialogWidth(480),...dialogStyles.form}}>
-      <If when={r.addRepoOpen()}>
+      <If when={addRepoRetained.visible()}>
         <>
           <View class="flex-row items-center justify-between gap-2">
             <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>添加本地仓库</Text>
-            <IconButton size="md" touch={p.compact()} icon="close" label="关闭添加仓库" disabled={r.addRepoLoading()} onPress={()=>r.setAddRepoOpen(false)}/>
+            <IconButton size="md" touch={r.mobile} icon="close" label="关闭添加仓库" disabled={r.addRepoLoading()} onPress={()=>r.setAddRepoOpen(false)}/>
           </View>
           <View class="gap-2">
             <Text class="text-foreground" style={dialogStyles.label}>Git 仓库路径</Text>
             <View class="flex-row items-center gap-2">
-              <AppInput autoFocus autoCorrect={false} spellCheck={false} class="flex-1" style={{minWidth:0}} accessibilityLabel="Git 仓库路径" placeholder="例如 D:\projects\my-app"
+              <AppInput autoFocus autoCorrect={false} spellCheck={false} readonly={r.addRepoLoading()} class="flex-1" style={{minWidth:0}} accessibilityLabel="Git 仓库路径" placeholder="例如 D:\projects\my-app"
                 submitBehavior="submit" onSubmit={()=>void r.submitAddRepo()}
                 value={r.addRepoPath()} onChange={e=>r.setAddRepoPath(e.value)}/>
               <If when={local}>
-                <IconButton size="md" touch={p.compact()} icon="folder" label={r.adding()==='pick'?'正在选择目录':'选择目录并添加仓库'}
+                <IconButton size="md" touch={r.mobile} icon="folder" label={r.adding()==='pick'?'正在选择目录':'选择目录并添加仓库'}
                   busy={r.adding()==='pick'} disabled={r.addRepoLoading()} onPress={()=>void r.pickAndOpenRepo()}/>
               </If>
             </View>
           </View>
           <If when={r.addRepoError()}>
-            {err=><Text class="text-destructive" style={{...typeScale.label,fontWeight:400}}>{err()}</Text>}
+            {err=><Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>{err()}</Text>}
           </If>
           <View style={dialogStyles.actions}>
             <Action variant="ghost" label="取消" disabled={r.addRepoLoading()} onPress={()=>r.setAddRepoOpen(false)}/>
@@ -413,32 +416,38 @@ export function RepoDialogs(p:{
               <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>
                 {repoBasename(repoRoot())+' · 工作区管理'}
               </Text>
-              <Text class={captionClass} style={{...dialogStyles.description,numberOfLines:1,textOverflow:'ellipsis'}}>
+              <Text class={captionClass} style={{...dialogStyles.description,...codeFont,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {repoRoot()}
               </Text>
             </View>
             <If when={local}>
-              <IconButton size="md" touch={p.compact()} icon="folder" disabled={r.readOnly()} busy={r.actionBusy('reveal',repoRoot(),'')}
+              <IconButton size="md" touch={r.mobile} icon="folder" disabled={r.readOnly()} busy={r.actionBusy('reveal',repoRoot(),'')}
                 label="打开仓库目录" onPress={()=>{if(r.workspacesRepo())void r.reveal();}}/>
             </If>
-            <IconButton size="md" touch={p.compact()} icon="close" label="关闭工作区管理" onPress={r.closeWorkspaces}/>
+            <IconButton size="md" touch={r.mobile} icon="close" label="关闭工作区管理" onPress={r.closeWorkspaces}/>
           </View>
-          <AppScroll style={{flexShrink:1}}>
+          <AppScroll style={{flexShrink:1,minHeight:0}}>
             <View class="pb-5" style={dialogStyles.body}>
               <If when={workspacesSnap()}><View class={workspaceCardClass}>
                 <View class="flex-row flex-wrap items-center justify-between gap-2">
-                  <View class="gap-1">
-                    <Text class="text-foreground" style={chatType.role}>
-                      {(workspacesMeta()?.branch || '游离 HEAD')+' · '+(workspacesMeta()?.head?.slice(0,12) || '尚无提交')}
-                    </Text>
-                    <Text class={captionClass}>
+                  <View class="gap-1" style={{minWidth:0}}>
+                    <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
+                      <Text class="text-foreground" style={chatType.role}>
+                        {workspacesMeta()?.branch || '游离 HEAD'}
+                      </Text>
+                      <Text class={captionClass}>·</Text>
+                      <Text class="text-foreground" style={{...chatType.role,...(workspacesMeta()?.head?codeFont:{})}}>
+                        {workspacesMeta()?.head?.slice(0,12) || '尚无提交'}
+                      </Text>
+                    </View>
+                    <Text class={captionClass} style={tabular}>
                       {workspacesChangeCount()>0?workspacesChangeCount()+' 项本地改动':'工作区干净'}
                     </Text>
                   </View>
                   <View class="flex-row flex-wrap items-center gap-2">
                     <If when={workspacesChangeCount()>0 && !r.disconnected() && !r.repoReadOnly(repoRoot())}>
                       <View testID="workspaces-commit-button">
-                        <Action size="sm" variant="tonal" compact touch={p.compact()}
+                        <Action size={r.mobile?'md':'sm'} variant="tonal" compact={!r.mobile} touch={r.mobile}
                           label="提交改动"
                           disabled={r.repoBusy(repoRoot())}
                           onPress={()=>{
@@ -450,15 +459,15 @@ export function RepoDialogs(p:{
                       </View>
                     </If>
                     <If when={idleSpacesCount()>0}>
-                      <Action size="sm" variant="ghost" busy={r.actionBusy('prune-worktrees',repoRoot(),'')} busyLabel="清理中" label={'清理闲置 ('+idleSpacesCount()+')'} disabled={r.readOnly()}
+                      <Action size={r.mobile?'md':'sm'} variant="ghost" touch={r.mobile} busy={r.actionBusy('prune-worktrees',repoRoot(),'')} busyLabel="清理中" label={'清理闲置 ('+idleSpacesCount()+')'} disabled={r.readOnly()}
                         onPress={()=>{if(r.workspacesRepo())void r.pruneWorktrees(repoRoot());}}/>
                     </If>
                   </View>
                 </View>
               </View></If>
-              <If when={r.repoLoading(repoRoot())}><AppProgress class="w-full" indeterminate accessibilityLabel="正在读取工作区"/></If>
+              <If when={showWorkspacesProgress()}><AppProgress class="w-full" indeterminate accessibilityLabel="正在读取工作区"/></If>
               <If when={!!r.workspacesError()}>
-                <Text class="text-destructive" style={{...typeScale.label,fontWeight:400}}>{r.workspacesError()}</Text>
+                <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>{r.workspacesError()}</Text>
               </If>
               <If when={!!workspacesSnap() && !workspacesSnap()?.spaces.length}>
                 <View class="rounded-[10px] border border-border bg-card">
@@ -480,16 +489,16 @@ export function RepoDialogs(p:{
               </If>
               <Each of={workspacesSnap()?.spaces??[]} key={ws=>ws.id}>{ws=>
                 <View class={workspaceCardClass}>
-                  <View class="flex-row items-center justify-between gap-2">
-                    <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
+                  <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+                    <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                       {(ws().goal?ws().goal+' · ':'')+ws().status}
                     </Text>
-                    <Text class={captionClass}>{ws().active?'运行中':ws().idle?'闲置':'待审查合并'}</Text>
+                    <Text class={`${captionClass} shrink-0`}>{ws().active?'运行中':ws().idle?'闲置':'待审查合并'}</Text>
                   </View>
-                  <Text class={captionClass}>{ws().dir}</Text>
+                  <Text class={captionClass} style={{...codeFont,minWidth:0}}>{ws().dir}</Text>
                   <View class="flex-row flex-wrap items-center gap-2">
                     <If when={local}>
-                      <IconButton size="sm" touch={p.compact()} icon="folder" disabled={r.readOnly()} busy={r.actionBusy('reveal',repoRoot(),ws().id)}
+                      <IconButton size="sm" touch={r.mobile} icon="folder" disabled={r.readOnly()} busy={r.actionBusy('reveal',repoRoot(),ws().id)}
                         label={r.actionBusy('reveal',repoRoot(),ws().id)?'正在打开目录':'打开工作区目录'} onPress={()=>{if(r.workspacesRepo())void r.reveal(ws().id);}}/>
                     </If>
                     <Action size="sm" variant="danger-text" busy={r.actionBusy('remove-worktree',repoRoot(),ws().id)} busyLabel="删除中" label="删除工作区" hint={ws().active?'运行中，无法删除':undefined} disabled={!!ws().active || r.readOnly()}
@@ -509,78 +518,83 @@ export function RepoDialogs(p:{
       closeOnEscape={!ps?.handoffBusy()} closeOnBackdropPress={!ps?.handoffBusy()}
       onOpenChange={e=>{if(!e.open && !ps?.handoffBusy())ps?.closeHandoffDialog();}}
       onClose={retainedHandoff.clear}
-      cardStyle={{width:dialogWidth(480),...dialogStyles.form}}>
+      cardStyle={{width:dialogWidth(480),maxHeight:'85%',overflow:'hidden',flexDirection:'column'}}>
       <If when={activeHandoff()}>
         {dlg=><>
-          <View class="flex-row items-center justify-between gap-2">
+          <View class="py-3 border-b border-border/60" style={dialogStyles.header}>
             <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>
               {dlg().mode==='patch'?'仅投递补丁':'迁移会话'}
             </Text>
-            <IconButton size="md" touch={p.compact()} icon="close" label={dlg().mode==='patch'?'关闭投递补丁':'关闭迁移会话'} disabled={ps?.handoffBusy()} onPress={()=>ps?.closeHandoffDialog()}/>
+            <IconButton size="md" touch={r.mobile} icon="close" label={dlg().mode==='patch'?'关闭投递补丁':'关闭迁移会话'} disabled={ps?.handoffBusy()} onPress={()=>ps?.closeHandoffDialog()}/>
           </View>
-          <Text class={captionClass} style={dialogStyles.description}>
-            {dlg().mode==='patch'
-              ? '候选补丁将应用到目标 PC 的工作区，当前 PC 会话仍可继续编辑。'
-              : '会话、历史记录与代码改动将迁至目标 PC，当前 PC 会话转为只读。'}
-          </Text>
-          <View class="gap-2">
-            <View class="flex-row items-center justify-between gap-2">
-              <Text class="text-foreground" style={dialogStyles.label}>目标 PC</Text>
-              <If when={!!ps}>
-                <Action variant="ghost" size="sm" compact touch={p.compact()}
-                  leadingIcon="refresh" label="刷新"
-                  busy={refreshingPeers()} busyLabel="刷新中"
-                  disabled={ps?.handoffBusy() || refreshingPeers()}
-                  onPress={()=>void refreshHandoffPeers()}/>
+          <AppScroll style={{flexShrink:1,minHeight:0}} keyboardShouldPersistTaps={r.mobile?'handled':undefined}>
+            <View class="py-4" style={{...dialogStyles.body,gap:space.lg}}>
+              <Text class={captionClass} style={dialogStyles.description}>
+                {dlg().mode==='patch'
+                  ? '候选补丁将应用到目标 PC 的工作区，当前 PC 会话仍可继续编辑。'
+                  : '会话、历史记录与代码改动将迁至目标 PC，当前 PC 会话转为只读。'}
+              </Text>
+              <View class="gap-2">
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-foreground" style={dialogStyles.label}>目标 PC</Text>
+                  <If when={!!ps}>
+                    <Action variant="ghost" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
+                      leadingIcon="refresh" label="刷新"
+                      busy={refreshingPeers()} busyLabel="刷新中"
+                      disabled={ps?.handoffBusy() || refreshingPeers()}
+                      onPress={()=>void refreshHandoffPeers()}/>
+                  </If>
+                </View>
+                <If when={handoffTargets().length>0} else={
+                  <View class="rounded-[10px] border border-border bg-card">
+                    <EmptyState
+                      testID="handoff-targets-empty"
+                      compact
+                      icon="remote"
+                      title="暂无在线的自有 PC"
+                      description="配对目标 PC 并保持在线后，可在此选择跨机目标。"
+                      actionLabel={p.onOpenRemoteSettings?'前往远程设置':'刷新列表'}
+                      actionVariant="secondary"
+                      actionBusy={!p.onOpenRemoteSettings && refreshingPeers()}
+                      actionDisabled={ps?.handoffBusy() || (!p.onOpenRemoteSettings && refreshingPeers())}
+                      onAction={p.onOpenRemoteSettings
+                        ? ()=>{
+                          if(ps?.handoffBusy())return;
+                          ps?.closeHandoffDialog();
+                          p.onOpenRemoteSettings?.();
+                        }
+                        : ()=>void refreshHandoffPeers()}/>
+                  </View>
+                }>
+                  <RadioGroup accessibilityLabel="目标 PC" class="gap-2">
+                    <Each of={handoffTargets()} key={item=>item.pcId}>
+                      {item=><RadioOption
+                        checked={selectedTargetPc()===item().pcId}
+                        disabled={ps?.handoffBusy()}
+                        label={item().name+' ('+(item().linkMode==='direct'?'直连':'隧道')+')'}
+                        onSelect={()=>{if(!ps?.handoffBusy())targetPc.set(item().pcId);}}/>}
+                    </Each>
+                  </RadioGroup>
+                </If>
+              </View>
+              <View class="gap-2">
+                <Text class="text-foreground" style={dialogStyles.label}>目标仓库路径（可选）</Text>
+                <AppInput autoCorrect={false} spellCheck={false} readonly={ps?.handoffBusy()} accessibilityLabel="目标仓库路径" placeholder="留空自动匹配同一仓库"
+                  value={remoteRoot()} onChange={e=>remoteRoot.set(e.value)}/>
+              </View>
+              <If when={canVerify()}>
+                <View class={`rounded-[10px] border border-border bg-card ${layoutSpace.rowPad}`}>
+                  <AppSwitch disabled={ps?.handoffBusy()} accessibilityLabel="迁移后立即在目标 PC 验证候选" checked={runVerify()} onChange={e=>runVerify.set(e.checked)}>
+                    <Text class="flex-1 text-foreground" style={{...dialogStyles.label,minWidth:0}}>迁移后立即在目标 PC 验证候选</Text>
+                  </AppSwitch>
+                </View>
+              </If>
+              <If when={ps?.handoffError()}>
+                {err=><Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>{err()}</Text>}
               </If>
             </View>
-            <If when={handoffTargets().length>0} else={
-              <View class="rounded-[10px] border border-border bg-card">
-                <EmptyState
-                  testID="handoff-targets-empty"
-                  compact
-                  icon="remote"
-                  title="暂无在线的自有 PC"
-                  description="配对目标 PC 并保持在线后，可在此选择跨机目标。"
-                  actionLabel={p.onOpenRemoteSettings?'前往远程设置':'刷新列表'}
-                  actionVariant="secondary"
-                  actionBusy={!p.onOpenRemoteSettings && refreshingPeers()}
-                  actionDisabled={ps?.handoffBusy() || (!p.onOpenRemoteSettings && refreshingPeers())}
-                  onAction={p.onOpenRemoteSettings
-                    ? ()=>{
-                      if(ps?.handoffBusy())return;
-                      ps?.closeHandoffDialog();
-                      p.onOpenRemoteSettings?.();
-                    }
-                    : ()=>void refreshHandoffPeers()}/>
-              </View>
-            }>
-              <RadioGroup accessibilityLabel="目标 PC" class="gap-2">
-                <Each of={handoffTargets()} key={item=>item.pcId}>
-                  {item=><RadioOption
-                    checked={selectedTargetPc()===item().pcId}
-                    label={item().name+' ('+(item().linkMode==='direct'?'直连':'隧道')+')'}
-                    onSelect={()=>targetPc.set(item().pcId)}/>}
-                </Each>
-              </RadioGroup>
-            </If>
-          </View>
-          <View class="gap-2">
-            <Text class="text-foreground" style={dialogStyles.label}>目标仓库路径（可选）</Text>
-            <AppInput autoCorrect={false} spellCheck={false} accessibilityLabel="目标仓库路径" placeholder="留空自动匹配同一仓库"
-              value={remoteRoot()} onChange={e=>remoteRoot.set(e.value)}/>
-          </View>
-          <If when={canVerify()}>
-            <View class={`rounded-[10px] border border-border bg-card ${layoutSpace.rowPad}`}>
-              <AppSwitch accessibilityLabel="迁移后立即在目标 PC 验证候选" checked={runVerify()} onChange={e=>runVerify.set(e.checked)}>
-                <Text class="flex-1 text-foreground" style={{...dialogStyles.label,minWidth:0}}>迁移后立即在目标 PC 验证候选</Text>
-              </AppSwitch>
-            </View>
-          </If>
-          <If when={ps?.handoffError()}>
-            {err=><Text class="text-destructive" style={{...typeScale.label,fontWeight:400}}>{err()}</Text>}
-          </If>
-          <View style={dialogStyles.actions}>
+          </AppScroll>
+          <View class="border-t border-border/60" style={{...dialogStyles.actions,paddingTop:space.md,paddingBottom:space.md,paddingHorizontal:space.xl}}>
             <Action variant="ghost" label="取消" disabled={ps?.handoffBusy()} onPress={()=>ps?.closeHandoffDialog()}/>
             <Action variant="primary"
               label={dlg().mode==='patch'?'投递补丁':'迁移会话'}

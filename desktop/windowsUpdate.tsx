@@ -4,8 +4,8 @@ import {getNativeTextEngine} from '../shared/nativeEngines';
 import {formatAccessError,type RequestFn} from '../shared/request';
 import {
   Action,AppPopover,AppProgress,AppScroll,Glyph,Spinner,StatusDot,TextView,
-  captionClass,color,confirmAlert,dialogStyles,easeOutCurve,focusRingClass,headingClass,
-  layoutSpace,mono,motion,pressScale,pressTransition,pushToast,radius,space,tabular,typeClass,typeScale,
+  captionClass,chatType,color,confirmAlert,easeOutCurve,focusRingClass,headingClass,
+  layoutSpace,mono,motion,pressScale,pressTransition,pushToast,radius,scaledLineHeight,space,tabular,typeClass,typeScale,
   type SemanticTone,type TextViewStyles
 } from '../shared/ui';
 import {openExternalLink} from './WorkbenchUI';
@@ -44,23 +44,25 @@ const releaseNotesStyleCache=new Map<string,TextViewStyles>();
 
 function releaseNotesStyles():TextViewStyles{
   const ink=color.ink;
-  const codeBg=color.source;
-  const key=ink+'\0'+codeBg;
+  const codeBlockBg=color.codeBlockSurface;
+  const codeBlockBorder=color.codeBlockBorder;
+  const codeInlineBg=color.codeInlineSurface;
+  const key=ink+'\0'+codeBlockBg+'\0'+codeBlockBorder+'\0'+codeInlineBg;
   const cached=releaseNotesStyleCache.get(key);
   if(cached)return cached;
   if(releaseNotesStyleCache.size>=16)releaseNotesStyleCache.clear();
-  const base={fontSize:typeScale.label.fontSize,lineHeight:20} as const;
+  const base=typeScale.body;
   const monoStyle={...mono,color:ink};
   const built:TextViewStyles={
     root:{...base,color:ink},
     paragraph:{...base,color:ink,marginTop:0,marginBottom:space.xs},
-    heading:{...base,fontWeight:600,color:ink,marginTop:space.sm,marginBottom:space.xs},
-    heading1:{...typeScale.heading,fontWeight:600,color:ink},
-    heading2:{...typeScale.label,fontWeight:600,color:ink},
-    heading3:{...typeScale.label,fontWeight:600,color:ink},
-    codeBlock:{backgroundColor:codeBg,borderRadius:radius.control,borderWidth:0,padding:space.sm},
+    heading:{...typeScale.heading,color:ink,marginTop:space.sm,marginBottom:space.xs},
+    heading1:{...typeScale.heading,color:ink},
+    heading2:{...chatType.role,color:ink},
+    heading3:{...chatType.role,color:ink},
+    codeBlock:{backgroundColor:codeBlockBg,borderRadius:radius.md,borderWidth:1,borderColor:codeBlockBorder,padding:space.sm},
     codeBlockCode:{...monoStyle,lineHeight:typeScale.heading.lineHeight},
-    code:{...monoStyle,backgroundColor:codeBg,borderRadius:space.xs,paddingHorizontal:space.xs}
+    code:{...monoStyle,backgroundColor:codeInlineBg,borderRadius:radius.sm,paddingHorizontal:space.xs}
   };
   releaseNotesStyleCache.set(key,built);
   return built;
@@ -593,7 +595,7 @@ export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetail
             {busy()?'Avaloon 将退出，静默安装后自动重启。':'安装包已就绪，确认后将静默安装并自动重启。'}
           </Text>
         </View>
-        <View class="rounded-[10px] bg-sidebar/55 border border-border/70 overflow-hidden">
+        <View class="rounded-lg bg-sidebar/55 border border-border/70 overflow-hidden">
           <AppScroll style={{maxHeight:notesMaxHeight()}} contentClass={layoutSpace.rowPad}>
             <UpdateNotesMarkdown markdown={rel().notes}/>
           </AppScroll>
@@ -606,7 +608,7 @@ export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetail
               disabled={disabled()}
               onPress={()=>{open.set(false);void u.dismiss(rel());}}/>
           </View>
-          <Action variant="primary" label="更新并重启"
+          <Action size="sm" variant="primary" label="更新并重启"
             busy={busy()} busyLabel="更新中"
             disabled={disabled()}
             onPress={()=>{open.set(false);void u.requestInstall(rel());}}/>
@@ -627,164 +629,148 @@ export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean})
   const isBusy=()=>isChecking() || isPreparing() || isInstalling();
   const actionDisabled=()=>isBusy() || u.saving() || u.confirming();
   const errorMessage=()=>u.messageTone()==='danger'?u.message():'';
-  const showOverviewProgress=()=>isChecking() || ((isPreparing() || isInstalling()) && !u.release());
+  const showOverviewProgress=()=>(isPreparing() || isInstalling()) && !u.release();
 
   const overviewDot=computed(():UpdateStatusDot|undefined=>{
-    if(isBusy())return {tone:'primary',activity:'running'};
+    if(isPreparing() || isInstalling())return {tone:'primary',activity:'running'};
     if(errorMessage())return {tone:'danger',activity:'static'};
     const rel=u.release();
     if(!rel)return undefined;
-    return u.isDismissed(rel)
-      ? {tone:'muted',activity:'static'}
-      : {tone:'success',activity:'static'};
+    if(u.isDismissed(rel))return {tone:'muted',activity:'static'};
+    return u.isReady(rel)?{tone:'success',activity:'static'}:{tone:'muted',activity:'static'};
   });
 
   const overviewSummary=computed(()=>{
     const rel=u.release();
-    if(isChecking())return '正在检查更新...';
-    if(isInstalling())return u.message() || (rel?'正在更新到 v'+rel.version:'正在启动更新');
-    if(isPreparing())return rel?'发现 v'+rel.version+'，正在准备安装包':'正在准备更新安装包';
-    if(errorMessage())return rel?'v'+rel.version+' 更新未完成':'上次检查更新失败';
+    if(isInstalling())return u.message() || 'Avaloon 将退出，静默安装后自动重启。';
+    if(isPreparing())return '正在后台下载并校验安装包，完成后即可安装。';
     if(rel){
-      if(u.isDismissed(rel)){
-        return u.isReady(rel)?'v'+rel.version+' 已就绪（已忽略标题栏提醒）':'已忽略 v'+rel.version+' 的标题栏提醒';
+      if(u.isReady(rel)){
+        return u.isDismissed(rel)
+          ? '安装包已就绪，已隐藏标题栏提醒，仍可在此安装。'
+          : '安装包已就绪，确认后将静默安装并自动重启。';
       }
-      return u.isReady(rel)?'新版本 v'+rel.version+' 已就绪':'发现新版本 v'+rel.version;
+      return '预下载未完成，可点击「下载并安装」重试。';
     }
     return u.message() || '后台会自动检查更新，也可随时手动检查。';
   });
 
-  return <View testID="windows-update-settings" class={layoutSpace.sectionGapDesktop}>
+  return <View testID="windows-update-settings">
     <View testID="windows-update-overview-card" class={cardClass}>
-      <View class={compact()?'gap-3':'flex-row items-center justify-between gap-3'}>
+      <View class={compact()?layoutSpace.cardGap:'flex-row items-start justify-between gap-3'}>
         <View class="gap-1 flex-1" style={{minWidth:0}}>
           <View class="flex-row flex-wrap items-center gap-2">
             <Text role="header" accessibilityLevel={3} class={headingClass}>Avaloon Windows 版</Text>
-            <View class="px-2 py-1 rounded-md bg-muted/75" style={{flexShrink:0}}>
-              <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={tabular}>
-                {u.current?'当前 v'+u.current:'当前版本未知'}
+            <If when={u.release()} else={
+              <View class="px-2 py-1 rounded-md bg-muted/75" style={{flexShrink:0}}>
+                <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={tabular}>
+                  {u.current?'当前 v'+u.current:'当前版本未知'}
+                </Text>
+              </View>
+            }>
+              {rel=><>
+                <VersionCompare current={u.current??''} next={rel().version}/>
+                <If when={u.isDismissed(rel())}>
+                  <View class="px-2 py-1 rounded-full bg-muted/80" style={{flexShrink:0}}>
+                    <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>已忽略提醒</Text>
+                  </View>
+                </If>
+              </>}
+            </If>
+          </View>
+          <If when={!errorMessage() || !!u.release()}>
+            <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+              <If when={overviewDot()}>
+                {dot=><View style={{flexShrink:0}}><StatusDot tone={dot().tone} activity={dot().activity}/></View>}
+              </If>
+              <Text accessibilityLiveRegion="polite" class={`flex-1 ${captionClass}`} style={{minWidth:0}}>
+                {overviewSummary()}
               </Text>
             </View>
-          </View>
-          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-            <If when={overviewDot()}>
-              {dot=><View style={{flexShrink:0}}><StatusDot tone={dot().tone} activity={dot().activity}/></View>}
-            </If>
-            <Text accessibilityLiveRegion="polite"
-              class={`flex-1 ${errorMessage()?`${typeClass.caption} text-destructive`:captionClass}`}
-              style={{minWidth:0}}>
-              {overviewSummary()}
-            </Text>
-          </View>
+          </If>
         </View>
-        <Action centered fullWidth={compact()} label="检查更新"
-          busy={isChecking()} busyLabel="检查中"
+        <Action
+          size={u.release()?'sm':'md'}
+          variant={u.release()?'ghost':'secondary'}
+          leadingIcon="refresh"
+          centered
+          fullWidth={compact() && !u.release()}
+          label="检查更新"
+          busy={isChecking()}
+          busyLabel="检查中"
           disabled={actionDisabled()}
           onPress={()=>void u.check(true)}/>
       </View>
+
       <If when={showOverviewProgress()}>
         <AppProgress indeterminate tone="primary" class="w-full"
-          accessibilityLabel={isChecking()?'正在检查更新':isInstalling()?'正在启动更新':'正在准备更新安装包'}/>
+          accessibilityLabel={isInstalling()?'正在启动更新':'正在准备更新安装包'}/>
       </If>
+
+      <If when={errorMessage()}>{err=>
+        <View testID="windows-update-error-card"
+          class={`rounded-lg bg-destructive/10 ${layoutSpace.rowPad} flex-row items-center justify-between ${layoutSpace.inlineGap}`}
+          style={{borderWidth:1,borderColor:color.tintDangerBorder}}>
+          <View class={`flex-1 flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+            <View style={{flexShrink:0,marginTop:Math.max(space.xs,Math.round((scaledLineHeight(typeScale.caption)-7)/2))}}><StatusDot tone="danger" activity="static"/></View>
+            <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:0}}>
+              {err()}
+            </Text>
+          </View>
+          <If when={!u.release()}>
+            <View style={{flexShrink:0}}>
+              <Action size="sm" variant="ghost" centered label="重试"
+                disabled={actionDisabled()}
+                onPress={()=>void u.check(true)}/>
+            </View>
+          </If>
+        </View>
+      }</If>
+
+      <If when={u.release()}>{rel=>{
+        const readyForRelease=()=>u.isReady(rel());
+        const dismissed=()=>u.isDismissed(rel());
+
+        return <View testID="windows-update-release-card" class={`pt-3 border-t border-border/60 ${layoutSpace.cardGap}`}>
+          <If when={isPreparing() || isInstalling()}>
+            <AppProgress indeterminate tone="primary" class="w-full"
+              accessibilityLabel={isInstalling()?'正在启动更新':'后台下载并校验安装包'}/>
+          </If>
+
+          <View testID="windows-update-notes" class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad} ${layoutSpace.tightGap}`}>
+            <Text class={captionClass} style={tabular}>{'v'+rel().version+' 更新说明'}</Text>
+            <UpdateNotesMarkdown markdown={rel().notes}/>
+          </View>
+
+          <If when={compact()} else={
+            <View class="flex-row flex-wrap items-center justify-between gap-2 pt-1">
+              <Action variant="ghost" size="sm"
+                label={dismissed()?'恢复标题栏提醒':'忽略此版本'}
+                busy={u.saving()}
+                busyLabel={dismissed()?'恢复中':'保存中'}
+                disabled={isInstalling() || u.saving() || u.confirming()}
+                onPress={()=>void (dismissed()?u.restoreReminder():u.dismiss(rel()))}/>
+              <Action variant="primary" size="sm"
+                label={isInstalling()?'更新中':isPreparing()?'准备中':readyForRelease()?'更新并重启':'下载并安装'}
+                disabled={isPreparing() || isInstalling() || u.saving() || u.confirming()}
+                onPress={()=>void u.requestInstall(rel())}/>
+            </View>
+          }>
+            <View class="gap-2 pt-1">
+              <Action variant="primary" centered fullWidth
+                label={isInstalling()?'更新中':isPreparing()?'准备中':readyForRelease()?'更新并重启':'下载并安装'}
+                disabled={isPreparing() || isInstalling() || u.saving() || u.confirming()}
+                onPress={()=>void u.requestInstall(rel())}/>
+              <Action variant="ghost" centered fullWidth
+                label={dismissed()?'恢复标题栏提醒':'忽略此版本'}
+                busy={u.saving()}
+                busyLabel={dismissed()?'恢复中':'保存中'}
+                disabled={isInstalling() || u.saving() || u.confirming()}
+                onPress={()=>void (dismissed()?u.restoreReminder():u.dismiss(rel()))}/>
+            </View>
+          </If>
+        </View>;
+      }}</If>
     </View>
-
-    <If when={errorMessage()}>{err=>
-      <View testID="windows-update-error-card"
-        class={`rounded-[10px] bg-destructive/10 ${layoutSpace.cardPadDesktop} ${layoutSpace.inlineGap}`}
-        style={{borderWidth:1,borderColor:color.tintDangerBorder}}>
-        <View class="flex-row items-start gap-2" style={{minWidth:0}}>
-          <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone="danger" activity="static"/></View>
-          <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
-            {err()}
-          </Text>
-        </View>
-        <View style={compact()?undefined:dialogStyles.actions}>
-          <Action size="sm" centered fullWidth={compact()} label="重新检查"
-            disabled={actionDisabled()}
-            onPress={()=>void u.check(true)}/>
-        </View>
-      </View>
-    }</If>
-
-    <If when={u.release()}>{rel=>{
-      const readyForRelease=()=>u.isReady(rel());
-      const dismissed=()=>u.isDismissed(rel());
-      const releaseDot=():UpdateStatusDot=>{
-        if(isPreparing() || isInstalling())return {tone:'primary',activity:'running'};
-        if(errorMessage() && !readyForRelease())return {tone:'danger',activity:'static'};
-        if(readyForRelease())return {tone:'success',activity:'static'};
-        return {tone:'muted',activity:'static'};
-      };
-      const statusText=()=>isInstalling()
-        ? (u.message() || 'Avaloon 将退出，静默安装后自动重启。')
-        : isPreparing()
-          ? '正在后台下载并校验安装包，完成后即可安装。'
-          : readyForRelease()
-            ? (dismissed()?'安装包已就绪，已隐藏标题栏提醒，仍可在此随时安装。':'安装包已就绪，确认后将静默安装并自动重启。')
-            : '预下载未完成，可点击「下载并安装」重试。';
-
-      return <View testID="windows-update-release-card" class={cardClass}>
-        <View class="gap-1">
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
-            <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-              <View style={{flexShrink:0}}>
-                <StatusDot tone={releaseDot().tone} activity={releaseDot().activity}/>
-              </View>
-              <Text role="header" accessibilityLevel={3} class={headingClass}>{'v'+rel().version+' 更新说明'}</Text>
-            </View>
-            <View class="flex-row flex-wrap items-center gap-2" style={{flexShrink:0}}>
-              <VersionCompare current={u.current??''} next={rel().version}/>
-              <If when={dismissed()}>
-                <View class="px-2 py-1 rounded-full bg-muted/80" style={{flexShrink:0}}>
-                  <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>已忽略标题栏提醒</Text>
-                </View>
-              </If>
-            </View>
-          </View>
-          <Text class={captionClass}>{statusText()}</Text>
-        </View>
-
-        <If when={isPreparing() || isInstalling()}>
-          <AppProgress indeterminate tone="primary" class="w-full"
-            accessibilityLabel={isInstalling()?'正在启动更新':'后台下载并校验安装包'}/>
-        </If>
-
-        <View testID="windows-update-notes" class={`rounded-[10px] bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}>
-          <UpdateNotesMarkdown markdown={rel().notes}/>
-        </View>
-
-        <If when={compact()} else={
-          <View class="flex-row flex-wrap items-center justify-between gap-2 pt-1">
-            <Action variant="ghost"
-              label={dismissed()?'恢复标题栏提醒':'忽略此版本'}
-              busy={u.saving()}
-              busyLabel={dismissed()?'恢复中':'保存中'}
-              disabled={isInstalling() || u.saving() || u.confirming()}
-              onPress={()=>void (dismissed()?u.restoreReminder():u.dismiss(rel()))}/>
-            <Action variant="primary"
-              label={readyForRelease()?'更新并重启':'下载并安装'}
-              busy={isPreparing() || isInstalling()}
-              busyLabel={isInstalling()?'更新中':'准备中'}
-              disabled={isPreparing() || isInstalling() || u.saving() || u.confirming()}
-              onPress={()=>void u.requestInstall(rel())}/>
-          </View>
-        }>
-          <View class="gap-2 pt-1">
-            <Action variant="primary" centered fullWidth
-              label={readyForRelease()?'更新并重启':'下载并安装'}
-              busy={isPreparing() || isInstalling()}
-              busyLabel={isInstalling()?'更新中':'准备中'}
-              disabled={isPreparing() || isInstalling() || u.saving() || u.confirming()}
-              onPress={()=>void u.requestInstall(rel())}/>
-            <Action variant="ghost" centered fullWidth
-              label={dismissed()?'恢复标题栏提醒':'忽略此版本'}
-              busy={u.saving()}
-              busyLabel={dismissed()?'恢复中':'保存中'}
-              disabled={isInstalling() || u.saving() || u.confirming()}
-              onPress={()=>void (dismissed()?u.restoreReminder():u.dismiss(rel()))}/>
-          </View>
-        </If>
-      </View>;
-    }}</If>
   </View>;
 }

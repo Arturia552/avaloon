@@ -91,13 +91,15 @@ export function AppToaster(){
 
   return <If when={isOwner() && entries().length>0}>
     <Overlay style={hostStyle()}>
-      <ToastStack placement="topRight" class="w-full"
+      <ToastStack placement={mobile?'topRight':'topCenter'} class="w-full"
         onExpandedChange={e=>expanded.set(e.expanded)}
         onCancel={()=>{const newest=entries().at(-1);if(newest)dismissToast(newest.id);}}>
         <Each of={entries()} key={item=>item.id}>
           {item=>{
             const payload=()=>item().value as ToastPayload;
-            return <Toast transitionStatus={item().status} accessibilityLabel={payload().text}
+            return <Toast transitionStatus={item().status}
+              role={payload().tone==='danger' || payload().tone==='warning'?'alert':'status'}
+              accessibilityLabel={payload().text}
               onDismissRequest={()=>dismissToast(item().id)}
               class={`w-full flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} bg-popover`+(reduceMotion()?'':' transition')}
               startingClass={reduceMotion()?'opacity-0':'opacity-0 -translate-y-2'}
@@ -110,10 +112,10 @@ export function AppToaster(){
                 ...(!reduceMotion()?{transitionTimingFunction:springCurve}:{})
               }}>
               <StatusDot tone={payload().tone}/>
-              <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0,numberOfLines:3}}>
+              <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0,numberOfLines:3,textOverflow:'ellipsis'}}>
                 {payload().text}
               </Text>
-              <IconButton size="sm" compact touch={mobile} icon="close" label="关闭提示" onPress={()=>dismissToast(item().id)}/>
+              <IconButton size="sm" compact={!mobile} touch={mobile} icon="close" label="关闭提示" onPress={()=>dismissToast(item().id)}/>
             </Toast>;
           }}
         </Each>

@@ -1,9 +1,9 @@
-import {batch,cleanup,Clipboard,computed,keyboardFrame,safeArea,Scroll,signal,Text,untracked,View,windowSize} from 'nsh';
+import {batch,cleanup,Clipboard,computed,keyboardFrame,safeArea,signal,Text,untracked,View,windowSize} from 'nsh';
 import {Button} from 'nsh/base';
 import {formatAccessError} from '../../shared/request';
 import {encodeBracketedPaste,encodeTerminalKey,TERMINAL_KEYS} from '../../shared/terminal';
 import {
-  codeFontFamily,confirmAlert,focusRingClass,hapticImpact,hapticSelection,mobileTouchSize,pressScale,radius
+  AppScroll,codeFontFamily,confirmAlert,focusRingClass,hapticImpact,hapticSelection,mobileControlMetrics,mobileTouchSize,pressScale,pressTransition,radius,space,typeScale
 } from '../../shared/ui';
 
 export type StickyModifiers={
@@ -255,8 +255,8 @@ export interface TerminalKeyBarProps{
   onToggleKeyboard:()=>void;
 }
 
-const KEY_GAP=4;
-const KEY_PADDING=6;
+const KEY_GAP=space.xs;
+const KEY_PADDING=space.sm;
 
 function terminalKeyBarTwoRows(width:number,height:number,target:number):boolean{
   const available=width-2*KEY_PADDING+KEY_GAP;
@@ -269,6 +269,7 @@ interface KeyCapProps{
   accessibilityLabel?:string;
   selected?:boolean;
   disabled?:boolean;
+  busy?:boolean;
   onPress:()=>void;
 }
 
@@ -280,25 +281,27 @@ function KeyCap(p:KeyCapProps){
     focusable={false}
     accessibilityLabel={p.accessibilityLabel??p.label}
     selected={p.selected}
-    disabled={p.disabled}
-    hitSlop={{top:3,bottom:3,left:Math.max(0,KEY_GAP/2-1),right:Math.max(0,KEY_GAP/2-1)}}
+    disabled={p.disabled || p.busy}
+    busy={p.busy}
+    hitSlop={{top:4,bottom:4,left:KEY_GAP/2,right:KEY_GAP/2}}
     onPressDown={()=>p.selected!==undefined?hapticSelection():hapticImpact('light')}
     onPress={p.onPress}
-    activeStyle={p.disabled?undefined:pressScale(true)}
-    class={'items-center justify-center disabled:opacity-40 '+focusRingClass}
+    activeStyle={p.disabled || p.busy?undefined:pressScale(true)}
+    class={'items-center justify-center '+(p.busy?'':'disabled:opacity-40 ')+focusRingClass}
     classList={{
       'bg-action border-action active:bg-action-active':!!p.selected,
-      'bg-card border-border active:bg-action-soft':!p.selected
+      'bg-card border-border active:bg-accent':!p.selected
     }}
     style={{
       flexGrow:1,flexShrink:0,flexBasis:target-KEY_GAP,minHeight:target-8,
-      borderRadius:radius.control,borderWidth:1
+      borderRadius:radius.control,borderWidth:1,
+      ...pressTransition(true)
     }}>
     <Text
       class={p.selected?'text-action-foreground':'text-foreground'}
       style={{
-        fontSize:p.label.length===1?18:p.label.length>4?12:13,
-        fontWeight:600,fontFamily:codeFontFamily,numberOfLines:1
+        fontSize:p.label.length===1?typeScale.title.fontSize:p.label.length>4?mobileControlMetrics.sm.fontSize:mobileControlMetrics.md.fontSize,
+        fontWeight:600,fontFamily:codeFontFamily,minWidth:0,maxWidth:'100%',numberOfLines:1,textOverflow:'ellipsis'
       }}>
       {p.label}
     </Text>
@@ -314,7 +317,7 @@ export function TerminalKeyBar(p:TerminalKeyBarProps){
     const {width,height}=windowSize();
     const insets=safeArea();
     return terminalKeyBarTwoRows(
-      barWidth() || width-insets.left-insets.right,
+      (barWidth() || width)-insets.left-insets.right,
       height-insets.top-Math.max(insets.bottom,keyboardFrame().height),
       target
     );
@@ -325,7 +328,7 @@ export function TerminalKeyBar(p:TerminalKeyBarProps){
     <KeyCap testID="terminal-key-ctrl" label="Ctrl" selected={ctrl.ctrl()} disabled={p.disabled()} onPress={ctrl.toggleCtrl}/>
     <KeyCap testID="terminal-key-alt" label="Alt" selected={ctrl.alt()} disabled={p.disabled()} onPress={ctrl.toggleAlt}/>
     <KeyCap testID="terminal-key-ctrl-c" label="Ctrl+C" disabled={p.disabled()} onPress={()=>ctrl.pressShortcut('ctrlC')}/>
-    <KeyCap testID="terminal-key-paste" label="粘贴" disabled={p.disabled() || ctrl.pasting()} onPress={()=>void ctrl.paste()}/>
+    <KeyCap testID="terminal-key-paste" label="粘贴" disabled={p.disabled()} busy={ctrl.pasting()} onPress={()=>void ctrl.paste()}/>
   </>;
   const navigationKeys=()=><>
     <KeyCap testID="terminal-key-left" label="←" accessibilityLabel="左方向键" disabled={p.disabled()} onPress={()=>ctrl.pressShortcut('left')}/>
@@ -344,22 +347,31 @@ export function TerminalKeyBar(p:TerminalKeyBarProps){
 
   return <View
     testID="terminal-key-bar"
+    role="toolbar"
     accessibilityLabel="终端快捷按键栏"
     class="bg-sidebar border-t border-border"
-    onLayout={e=>barWidth.set(e.bounds.size.width)}
-    style={{flexShrink:0,paddingBottom:p.bottomInset()}}>
+    onLayout={e=>{
+      const w=e.bounds.size.width;
+      if(w>0 && Math.abs(w-untracked(barWidth))>0.5)barWidth.set(w);
+    }}
+    style={{
+      flexShrink:0,
+      paddingLeft:safeArea().left,
+      paddingRight:safeArea().right,
+      paddingBottom:p.bottomInset()
+    }}>
     <If when={twoRows()} else={
       <View class="flex-row items-center" style={{gap:KEY_GAP}}>
-        <Scroll horizontal scrollbar={false} keyboardShouldPersistTaps="always" keyboardDismissMode="none"
+        <AppScroll horizontal scrollbar={false} keyboardShouldPersistTaps="always" keyboardDismissMode="none"
           style={{flex:1,minWidth:0,minHeight:target}}
-          contentStyle={{flexGrow:1,flexDirection:'row',gap:KEY_GAP,paddingLeft:KEY_PADDING,paddingVertical:4}}>
+          contentStyle={{flexGrow:1,flexDirection:'row',gap:KEY_GAP,paddingLeft:KEY_PADDING,paddingVertical:space.xs}}>
           {primaryKeys()}
           {navigationKeys()}
-        </Scroll>
+        </AppScroll>
         <View class="flex-row" style={{width:target-KEY_GAP+KEY_PADDING,paddingRight:KEY_PADDING}}>{keyboardKey()}</View>
       </View>
     }>
-      <View style={{gap:8,paddingHorizontal:KEY_PADDING,paddingVertical:4}}>
+      <View style={{gap:space.sm,paddingHorizontal:KEY_PADDING,paddingVertical:space.xs}}>
         <View class="flex-row" style={{gap:KEY_GAP}}>{primaryKeys()}{keyboardKey()}</View>
         <View class="flex-row" style={{gap:KEY_GAP}}>{navigationKeys()}</View>
       </View>

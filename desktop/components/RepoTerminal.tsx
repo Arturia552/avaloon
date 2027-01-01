@@ -36,7 +36,7 @@ import {
 import {isDisconnectError,repoBasename,type RepoStore} from '../store/repoStore';
 import {
   Action,Glyph,IconButton,Spinner,StatusDot,
-  captionClass,chatType,codeFontFamily,focusRingClass,hapticSelection,layoutSpace,mobileTouchSize,pressScale,pushToast,
+  captionClass,chatType,codeFontFamily,focusRingClass,hapticSelection,layoutSpace,mobileTouchSize,pressScale,pressTransition,pushToast,
   space,tabular,typeClass,type SemanticTone,type SymbolName
 } from '../../shared/ui';
 import {
@@ -53,7 +53,7 @@ const INPUT_CHUNK_BYTES=64*1024;
 const INPUT_WINDOW=4;
 const MAX_PENDING_INPUT_BYTES=4*1024*1024;
 const DEFAULT_RESIZE_DEBOUNCE_MS=80;
-const MOBILE_TERMINAL_PADDING_Y=6;
+const MOBILE_TERMINAL_PADDING_Y=space.xs;
 
 export const MOBILE_TERMINAL_FONT_SIZE_MIN=10;
 export const MOBILE_TERMINAL_FONT_SIZE_MAX=18;
@@ -1855,12 +1855,12 @@ function MobileTerminalButton(p:{
     busy={p.busy}
     onPressDown={hapticSelection}
     onPress={p.onPress}
-    class={'items-center justify-center rounded-md active:bg-accent disabled:opacity-40 '+focusRingClass}
+    class={'items-center justify-center rounded-lg active:bg-accent '+(p.busy?'':'disabled:opacity-40 ')+focusRingClass}
     classList={{'bg-action-soft':!!p.selected}}
     activeStyle={pressScale(true)}
     hitSlop={{top:4,bottom:4}}
-    style={{width:target,height:target-8,flexShrink:0}}>
-    <If when={p.busy} else={<Glyph name={p.icon} size={18} tone={p.selected?'default':'muted'}/>}>
+    style={{width:target,height:target-8,flexShrink:0,...pressTransition(true)}}>
+    <If when={p.busy} else={<Glyph name={p.icon} size={18} tone={p.selected?'action-soft':'muted'}/>}>
       <Spinner size={16}/>
     </If>
   </Button>;
@@ -1982,6 +1982,7 @@ export function RepoTerminal(p:RepoTerminalProps){
     <If when={r.mobile} else={
       <View
         testID="terminal-status-bar"
+        accessibilityLabel="终端状态栏"
         onAuxClick={e=>{if(e.button==='middle')handleCollapse();}}
         class="flex-row items-center justify-between gap-2 bg-sidebar border-b border-border px-3 py-1"
         style={{minHeight:isDrawer()?36:40}}>
@@ -1993,21 +1994,21 @@ export function RepoTerminal(p:RepoTerminalProps){
           <Text
             testID="terminal-repo-name"
             class={`${typeClass.caption} font-semibold text-foreground`}
-            style={{flexShrink:0,maxWidth:140,numberOfLines:1,textOverflow:'ellipsis'}}>
+            style={{minWidth:0,flexShrink:1,maxWidth:140,numberOfLines:1,textOverflow:'ellipsis'}}>
             {repoBasename(p.root)}
           </Text>
           <Text class={captionClass} style={{flexShrink:0}}>/</Text>
           <Text
             testID="terminal-shell-name"
             class={`${typeClass.caption} font-medium text-foreground/85`}
-            style={{fontFamily:codeFontFamily,flexShrink:0,maxWidth:120,numberOfLines:1,textOverflow:'ellipsis'}}>
+            style={{fontFamily:codeFontFamily,minWidth:0,flexShrink:1,maxWidth:120,numberOfLines:1,textOverflow:'ellipsis'}}>
             {shellLabel()}
           </Text>
           <If when={!!ctrl.title()}>
             <Text
               testID="terminal-osc-title"
               class={`${typeClass.caption} text-foreground/80`}
-              style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+              style={{minWidth:0,flexShrink:2,numberOfLines:1,textOverflow:'ellipsis'}}>
               {'· '+ctrl.title()}
             </Text>
           </If>
@@ -2062,7 +2063,13 @@ export function RepoTerminal(p:RepoTerminalProps){
       <View
         testID="terminal-status-bar"
         class="flex-row items-center bg-sidebar border-b border-border"
-        style={{paddingTop:safeArea().top+space.xs,paddingBottom:space.xs,flexShrink:0}}>
+        style={{
+          paddingTop:safeArea().top+space.xs,
+          paddingBottom:space.xs,
+          paddingLeft:safeArea().left,
+          paddingRight:safeArea().right,
+          flexShrink:0
+        }}>
         <MobileTerminalButton
           icon="back"
           label="返回对话"
@@ -2071,6 +2078,8 @@ export function RepoTerminal(p:RepoTerminalProps){
         <View class="flex-1" style={{minWidth:0,paddingRight:space.xs}}>
           <Text
             testID="terminal-shell-name"
+            role="header"
+            accessibilityLevel={2}
             class="text-foreground"
             style={{
               ...chatType.role,
@@ -2092,7 +2101,7 @@ export function RepoTerminal(p:RepoTerminalProps){
             </Text>
           </View>
         </View>
-        <View class="flex-row items-center rounded-md bg-muted/65" style={{flexShrink:0}}>
+        <View class="flex-row items-center rounded-lg bg-muted/65" style={{flexShrink:0}}>
           <MobileTerminalButton
             icon="minus"
             label="减小终端字号"
@@ -2101,8 +2110,9 @@ export function RepoTerminal(p:RepoTerminalProps){
             onPress={()=>ctrl.stepFontSize(-1)}/>
           <Text
             testID="terminal-font-size"
+            accessibilityLabel={`终端字号 ${ctrl.fontSize()}pt`}
             class="text-foreground"
-            style={{...chatType.role,...tabular,minWidth:18,textAlign:'center'}}>
+            style={{...chatType.role,...tabular,minWidth:space.xl,textAlign:'center',numberOfLines:1}}>
             {String(ctrl.fontSize())}
           </Text>
           <MobileTerminalButton
@@ -2133,12 +2143,13 @@ export function RepoTerminal(p:RepoTerminalProps){
       <View
         testID="terminal-disconnect-banner"
         accessibilityLiveRegion="polite"
-        class={`flex-row items-center justify-between gap-2 border-b border-border ${layoutSpace.rowPad}`}
+        class={`flex-row flex-wrap items-center justify-between gap-2 border-b border-border ${layoutSpace.rowPad}`}
         classList={{
           'bg-warning/10':ctrl.disconnected(),
           'bg-destructive/10':!ctrl.disconnected() && !!ctrl.attachError()
-        }}>
-        <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+        }}
+        style={r.mobile?{paddingLeft:safeArea().left+space.md,paddingRight:safeArea().right+space.md}:undefined}>
+        <View class="flex-1 flex-row items-center gap-2" style={{minWidth:160,maxWidth:'100%'}}>
           <View style={{flexShrink:0}}>
             <StatusDot tone={ctrl.disconnected()?'warning':'danger'} activity={ctrl.disconnected()?'waiting':'static'}/>
           </View>
@@ -2148,22 +2159,24 @@ export function RepoTerminal(p:RepoTerminalProps){
               'text-foreground':ctrl.disconnected(),
               'text-destructive':!ctrl.disconnected()
             }}
-            style={{minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
+            style={{minWidth:0}}>
             {ctrl.disconnected()
               ? '网络已断开。恢复后自动重连并续传。'
               : ctrl.attachError()}
           </Text>
         </View>
         <If when={!ctrl.disconnected() && !!ctrl.attachError()}>
-          <Action
-            size="sm"
-            compact
-            touch={r.mobile}
-            variant="secondary"
-            label="重试连接"
-            busy={ctrl.attaching()}
-            busyLabel="连接中"
-            onPress={()=>ctrl.reconnect()}/>
+          <View class="shrink-0">
+            <Action
+              size={r.mobile?'md':'sm'}
+              compact={!r.mobile}
+              touch={r.mobile}
+              variant="secondary"
+              label="重试连接"
+              busy={ctrl.attaching()}
+              busyLabel="连接中"
+              onPress={()=>ctrl.reconnect()}/>
+          </View>
         </If>
       </View>
     </If>
@@ -2172,32 +2185,35 @@ export function RepoTerminal(p:RepoTerminalProps){
       <View
         testID="terminal-exited-banner"
         accessibilityLiveRegion="polite"
-        class={`flex-row items-center justify-between gap-2 border-b border-border ${layoutSpace.rowPad}`}
+        class={`flex-row flex-wrap items-center justify-between gap-2 border-b border-border ${layoutSpace.rowPad}`}
         classList={{
           'bg-muted/80':ctrl.exitCode()===0 && !ctrl.closedByRemote(),
           'bg-destructive/10':ctrl.exitCode()!==0 || ctrl.closedByRemote()
-        }}>
-        <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+        }}
+        style={r.mobile?{paddingLeft:safeArea().left+space.md,paddingRight:safeArea().right+space.md}:undefined}>
+        <View class="flex-1 flex-row items-center gap-2" style={{minWidth:160,maxWidth:'100%'}}>
           <View style={{flexShrink:0}}>
             <StatusDot tone={ctrl.exitCode()===0 && !ctrl.closedByRemote()?'muted':'danger'}/>
           </View>
           <Text
             class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
-            style={{minWidth:0,...tabular,numberOfLines:2,textOverflow:'ellipsis'}}>
+            style={{minWidth:0,...tabular}}>
             {exitBannerMessage()}
           </Text>
         </View>
-        <Action
-          size="sm"
-          compact
-          touch={r.mobile}
-          variant="tonal"
-          leadingIcon="refresh"
-          label="重启"
-          busy={ctrl.restarting()}
-          busyLabel="正在重启"
-          disabled={ctrl.disconnected() || ctrl.closing()}
-          onPress={()=>void ctrl.restart()}/>
+        <View class="shrink-0">
+          <Action
+            size={r.mobile?'md':'sm'}
+            compact={!r.mobile}
+            touch={r.mobile}
+            variant="tonal"
+            leadingIcon="refresh"
+            label="重启"
+            busy={ctrl.restarting()}
+            busyLabel="正在重启"
+            disabled={ctrl.disconnected() || ctrl.closing()}
+            onPress={()=>void ctrl.restart()}/>
+        </View>
       </View>
     </If>
 
@@ -2219,13 +2235,14 @@ export function RepoTerminal(p:RepoTerminalProps){
           filter:terminalOutputFilter(r.mobile),
           minWidth:0,
           minHeight:0,
-          paddingHorizontal:r.mobile?space.sm:space.md,
+          paddingLeft:r.mobile?safeArea().left+space.sm:space.md,
+          paddingRight:r.mobile?safeArea().right+space.sm:space.md,
           paddingTop:metrics().paddingTop,
           paddingBottom:metrics().paddingBottom
         }}
         onLayout={r.mobile?e=>{
           const {width,height}=e.bounds.size;
-          if(width>0 && height>0)viewportHeight.set(height);
+          if(width>0 && height>0 && Math.abs(height-untracked(viewportHeight))>0.5)viewportHeight.set(height);
         }:undefined}
         onData={e=>ctrl.handleData(e.data)}
         onResize={e=>{

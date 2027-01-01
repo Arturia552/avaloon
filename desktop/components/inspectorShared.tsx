@@ -180,7 +180,7 @@ export function taskTone(state:string):SemanticTone{
   if(isTaskComplete(state))return 'success';
   if(['failed','inspect','resume_failed'].includes(state))return 'danger';
   if(isTaskSleeping(state))return 'lead';
-  if(['running','waiting'].includes(state))return 'warning';
+  if(['running','waiting'].includes(state))return 'primary';
   return 'muted';
 }
 
@@ -347,7 +347,7 @@ function TaskStatusMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
       phaseAnimating=true;
       animation=finish?Animated.timing(phase,{toValue:1,duration:420,easing:'easeOut'}):
         Animated.loop(Animated.sequence([
-          Animated.timing(phase,{toValue:1,duration:current==='waiting'?4400:auroraMotion.running,easing:'linear',frameRate:30}),
+          Animated.timing(phase,{toValue:1,duration:current==='waiting'?auroraMotion.waiting:auroraMotion.running,easing:'linear',frameRate:30}),
           Animated.timing(phase,{toValue:0,duration:0})
         ]));
       void animation.start(res=>{
@@ -407,7 +407,7 @@ function TaskStatusMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
       }
       const waiting=state()==='waiting';
       const slate=withAlpha(color.muted,dark?0.78:0.72);
-      const frontTone=waiting?withAlpha(color.waiting,dark?0.72:0.64):color.waiting;
+      const frontTone=waiting?withAlpha(color.accent,dark?0.72:0.64):color.accent;
       const softRibbon=(tint:string)=>{
         const grad=cx.createLinearGradient(0,0,24,0);
         grad.addColorStop(0,withAlpha(tint,0));
@@ -438,14 +438,16 @@ export function requirementTone(state:string|undefined):SemanticTone{
   if(!state)return 'muted';
   if(['artifact_ready','merged','applied','completed'].includes(state))return 'success';
   if(['failed','inspect','integration_conflict','delivery_interrupted'].includes(state))return 'danger';
-  if(requirementActivity(state)!=='static' || state==='paused')return 'warning';
+  if(['ready','paused'].includes(state))return 'warning';
+  if(requirementActivity(state)!=='static')return 'primary';
+  if(state==='draft')return 'lead';
   return 'muted';
 }
 
 export function stageToneClass(state:string):string{
   if(['failed','inspect','resume_failed'].includes(state))return 'text-destructive font-medium';
   if(isTaskSleeping(state))return 'text-lead-ink font-medium';
-  if(['running','waiting'].includes(state))return 'text-warning font-medium';
+  if(['running','waiting'].includes(state))return 'text-primary font-medium';
   return 'text-muted-foreground font-normal';
 }
 
@@ -473,7 +475,7 @@ export function taskStage(task:TaskRow){
 }
 
 export function TaskStatusHint(p:{task:TaskRow;title:string;current?:boolean;detail?:boolean;muted?:boolean;execution?:boolean}){
-  const size=p.execution?22:mobileTouchSize()??24;
+  const size=mobileTouchSize()??(p.execution?22:24);
   const muted=computed(()=>!!p.muted || !p.task.enabled);
   const stage=()=>taskStage(p.task);
   const description=()=>{
@@ -634,7 +636,7 @@ export function InspectorEmptyCard(p:{
       <View class={mobileCard()?`${layoutSpace.rowPad} gap-2`:`rounded-lg bg-card ${layoutSpace.rowPad} gap-2`}
         style={mobileCard()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
         <View class="flex-row items-center justify-between gap-2">
-          <Text class={`${typeClass.caption} font-medium text-foreground`}>计划任务</Text>
+          <Text role="header" accessibilityLevel={3} class={`${typeClass.caption} font-medium text-foreground`}>计划任务</Text>
           <Text class={captionClass} style={tabular}>{planned().length+' 项'}</Text>
         </View>
         <View class="gap-1">
@@ -693,7 +695,7 @@ export function InspectorAttentionBanner(p:{
   return <If when={attention().hasAttention}>
     <View testID="inspector-attention-banner" class="gap-2" style={{minWidth:0}}>
       <If when={attention().watchdogPaused}>
-        <View testID="attention-watchdog-banner" class={cardClass('danger')} style={cardSurface('danger')}>
+        <View testID="attention-watchdog-banner" accessibilityLiveRegion="polite" class={cardClass('danger')} style={cardSurface('danger')}>
           <View class="flex-row items-center gap-2" style={{minWidth:0}}>
             <View style={{flexShrink:0}}><StatusDot tone="danger"/></View>
             <Text class={`flex-1 ${typeClass.caption} font-semibold text-destructive`} style={{minWidth:0}}>
@@ -705,18 +707,18 @@ export function InspectorAttentionBanner(p:{
           </Text>
           <View class="flex-row flex-wrap items-center gap-2">
             <If when={!p.inBoard}>
-              <Action variant="secondary" size="sm" compact touch={p.compact} label="查看公告板"
+              <Action variant="secondary" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="查看公告板"
                 onPress={()=>r.openBoardInspector(attention().watchdogPost?.id)}/>
             </If>
             <If when={canResume()}>
-              <CoordinatorAction repo={r} action="resume" variant="primary" size="sm" compact touch={p.compact} label="继续执行"/>
+              <CoordinatorAction repo={r} action="resume" variant="primary" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="继续执行"/>
             </If>
           </View>
         </View>
       </If>
 
       <If when={attention().latestUserMention}>
-        {latest=><View testID="attention-user-mention-banner" class={cardClass('warning')} style={cardSurface('warning')}>
+        {latest=><View testID="attention-user-mention-banner" accessibilityLiveRegion="polite" class={cardClass('warning')} style={cardSurface('warning')}>
           <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
             <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
               <View style={{flexShrink:0}}><StatusDot tone="warning" activity="waiting"/></View>
@@ -736,14 +738,14 @@ export function InspectorAttentionBanner(p:{
           <If when={!p.inBoard || (!!p.onQuotePost && !r.readOnly() && !r.disconnected())}>
             <View class="flex-row flex-wrap items-center gap-2">
               <If when={!p.inBoard} else={
-                <Action variant="tonal" size="sm" compact touch={p.compact}
+                <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
                   leadingIcon="quote" label="引用到对话"
                   busy={r.boardAttachments.quotingPostId()===latest().id}
                   busyLabel="准备中"
                   disabled={r.boardAttachments.quotingPostId()!==null && r.boardAttachments.quotingPostId()!==latest().id}
                   onPress={()=>p.onQuotePost!(latest())}/>
               }>
-                <Action variant="tonal" size="sm" compact touch={p.compact} label="前往公告板"
+                <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="前往公告板"
                   onPress={()=>r.openBoardInspector(latest().id)}/>
               </If>
             </View>
@@ -752,7 +754,7 @@ export function InspectorAttentionBanner(p:{
       </If>
 
       <If when={!attention().watchdogPaused && attention().sleepingForUser.length>0}>
-        <View testID="attention-sleeping-user-banner" class={cardClass('warning')} style={cardSurface('warning')}>
+        <View testID="attention-sleeping-user-banner" accessibilityLiveRegion="polite" class={cardClass('warning')} style={cardSurface('warning')}>
           <View class="flex-row items-center gap-2" style={{minWidth:0}}>
             <View style={{flexShrink:0}}><StatusDot tone="warning" activity="waiting"/></View>
             <Text class={`flex-1 ${typeClass.caption} font-semibold text-warning`} style={{minWidth:0}}>
@@ -770,11 +772,11 @@ export function InspectorAttentionBanner(p:{
           </View>
           <View class="flex-row flex-wrap items-center gap-2">
             <If when={!p.inBoard}>
-              <Action variant="tonal" size="sm" compact touch={p.compact} label="前往公告板"
+              <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="前往公告板"
                 onPress={()=>r.openBoardInspector()}/>
             </If>
             <If when={singleSleepingForUser()}>
-              {target=><Action variant="secondary" size="sm" compact touch={p.compact} label="唤醒"
+              {target=><Action variant="secondary" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="唤醒"
                 busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),target().id)}
                 busyLabel="唤醒中"
                 onPress={()=>void r.wakeTask(target().id)}/>}
