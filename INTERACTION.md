@@ -132,7 +132,9 @@
 
 ### 反馈放在哪里
 
-按用户是否还需要行动决定消息的去留。多阶段任务的错误文案可补充参考 [Atlassian Designing messages](https://atlassian.design/foundations/content/designing-messages)。写出发生了什么、影响哪个对象，以及用户现在能做什么。能确定的原因直接说明，未知原因不要猜测。
+按用户是否还需要行动决定消息的去留。状态变化时就地更新提示，解除阻塞后移除过期说明，避免在按钮、卡片和 Toast 中重复报告同一结果。
+
+写出发生了什么、影响哪个对象，以及用户现在能做什么。能确定的原因直接说明，未知原因不要猜测。措辞和排版见[界面文案与信息精简](DESIGN.md#界面文案与信息精简-ux-writing--content-design)。多阶段任务的错误文案可补充参考 [Atlassian Designing messages](https://atlassian.design/foundations/content/designing-messages)。
 
 - **需要处理**。把错误、限制和恢复入口留在相关字段、卡片或面板内。动态错误可用 `accessibilityLiveRegion="polite"`。例如投递缺少候选时直接说明条件，避免只弹一条会消失的提示。
 - **需要持续查看**。保留可读状态。已知进度用 `AppProgress` 的 `value`，未知用 `indeterminate`。[StatusHint](shared/ui/StatusHint.tsx) 用 `HoverCard` 补充说明，支持悬停与键盘聚焦，键盘焦点仍在时移出鼠标不会收起。仅有限且在 0 到 100 之间的 `progress` 才显示百分比。关键限制应直接可见，例如 `HandoffStatus` 保留 "当前 PC 只读"。
@@ -140,7 +142,9 @@
 
 ## 渐进披露
 
-按 [Apple 披露控件](https://developer.apple.com/design/human-interface-guidelines/disclosure-controls) 让展开入口紧邻所控内容，标签交代展开后能看到什么。开发者工具中的长记录可补充参考 [Primer Progressive disclosure](https://primer.style/product/ui-patterns/progressive-disclosure/)。折叠时仍应能判断当前状态和下一步，展开后保持原卡片可定位。不要把阻塞原因、风险或唯一恢复入口藏在详情里。
+按 [Apple 披露控件](https://developer.apple.com/design/human-interface-guidelines/disclosure-controls) 让展开入口紧邻所控内容，标签交代展开后能看到什么。开发者工具中的长记录可补充参考 [Primer Progressive disclosure](https://primer.style/product/ui-patterns/progressive-disclosure/)。
+
+摘要按[界面文案与信息精简](DESIGN.md#界面文案与信息精简-ux-writing--content-design) 组织。详情收起时，摘要仍随状态变化更新，让用户看清下一步操作。关键风险、阻塞原因和恢复入口始终可见。展开后只补充明细，保持原卡片可定位。
 
 `Collapsible` 由页面控制 `open`，没有 `onOpenChange`。例如 [RemotePanel](desktop/RemotePanel.tsx) 的 `showAdvanced()` 同时考虑手动展开和待处理连接。启用 `reveal` 后，框架保留内容直到收起动画结束，减少动态效果时直接切换。避免再用相同条件提前移除 `content`。
 
