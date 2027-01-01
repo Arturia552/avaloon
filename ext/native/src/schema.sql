@@ -100,6 +100,13 @@ CREATE TABLE composer_predict_config(
 ) STRICT;
 INSERT INTO composer_predict_config(id,enabled,model_config) VALUES(1,1,NULL);
 
+CREATE TABLE github_config(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    pat TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT INTO github_config(id,pat,updated_at) VALUES(1,'',0);
+
 CREATE TABLE board_posts(
     id INTEGER PRIMARY KEY,
     requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

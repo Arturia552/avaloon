@@ -11,6 +11,7 @@ import type {
   CanvasSummary,CanvasTheme,CanvasVersionMeta,CanvasViewSurface,MergedCanvasUiState
 } from '../../shared/canvas';
 import type {ChoiceQuestion} from '../../shared/chat';
+import type {GitInspectorSection} from '../../shared/git';
 import type {ChatStreamEvent,RequirementLiveStream} from '../../shared/stream';
 import type {TaskActivity,TaskSpec} from '../../shared/tasks';
 import type {
@@ -30,7 +31,7 @@ export type {
   CanvasStageEngineHandle,CanvasStageStatusInput,CanvasStageStatusKind,CanvasStageStatusModel,
   CanvasStageStatusTone,CanvasStageViewState,CanvasStateRequest,CanvasStateResponse,
   CanvasSummary,CanvasTheme,CanvasVersionMeta,CanvasViewSurface,MergedCanvasUiState,
-  ChatStreamEvent,CodeReference,DiffSide,PeerRole,RemotePeerSummary,RequirementLiveStream
+  ChatStreamEvent,CodeReference,DiffSide,GitInspectorSection,PeerRole,RemotePeerSummary,RequirementLiveStream
 };
 export type FederationBindings={
   isActiveMachine?:()=>boolean;
@@ -243,11 +244,9 @@ export type SessionSearchHit={
   matchSource?:SessionSearchMatchSource;
 };
 
-export type SourceTarget='candidate'|'workspace';
-export type SourceReadResponse={content:string;target:SourceTarget;writable:boolean};
-export type SourceWriteResponse={ok:boolean;target:SourceTarget;candidate:string|null};
-export type RepoInspectorTab='tasks'|'board'|'diff'|'source'|'canvas';
-export type RepoInspectorItem={kind:RepoInspectorTab;task?:string;file?:string;line?:number;side?:DiffSide;postId?:number;canvasId?:string};
+export type RepoInspectorTab='tasks'|'board'|'diff'|'git'|'canvas';
+export type RepoInspectorItem={kind:RepoInspectorTab;task?:string;file?:string;line?:number;side?:DiffSide;postId?:number;canvasId?:string;gitSection?:GitInspectorSection};
+export type FilePreviewTarget={root:string;path:string;line?:number;workspaceOnly?:boolean};
 export type DiffFileStat={path:string;added:number;removed:number;binary?:boolean};
 export type DiffOptions={file?:string;indexOnly?:boolean};
 export type DiffResponse={

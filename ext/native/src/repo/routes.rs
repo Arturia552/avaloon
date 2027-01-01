@@ -122,12 +122,6 @@ pub(crate) fn request_for(
     b: &Value,
     device: Option<&str>,
 ) -> Result<Value> {
-    if route == "/source/read" {
-        return super::source::source_read(st, b, device);
-    }
-    if route == "/source/write" {
-        return super::source::source_write(st, b, device);
-    }
     if route == "/coordinator" && b["action"] == "stop-candidate" {
         return stop_candidate(st, b);
     }

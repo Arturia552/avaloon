@@ -6,6 +6,7 @@ mod bridge;
 mod canvas_engine;
 mod files;
 mod gateway;
+pub(crate) mod github;
 pub mod handoff;
 mod process;
 mod project;
@@ -35,7 +36,6 @@ use nsh_core::prelude::*;
 #[native_module("avaloon-native")]
 fn native(registry: &mut Registry) {
     registry.module::<bridge::Workbench>();
-    registry.module::<files::SourceFiles>();
     registry.module::<canvas_engine::CanvasEngine>();
     registry.module::<text_engine::TextEngine>();
     registry.module::<snapshot_engine::SnapshotEngine>();

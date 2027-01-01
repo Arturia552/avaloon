@@ -941,14 +941,10 @@ pub(crate) fn cache_key_for_read(route: &str, body: &Value) -> Option<String> {
             body["task"].as_str().unwrap_or(""),
             body["file"].as_str().unwrap_or("")
         )),
-        "/files/list" => Some(format!(
-            "files_list:{}:{}",
+        "/git/file" => Some(format!(
+            "git_file:{}:{}:{}",
             body["root"].as_str().unwrap_or(""),
-            body["path"].as_str().unwrap_or("")
-        )),
-        "/files/read" => Some(format!(
-            "files_read:{}:{}",
-            body["root"].as_str().unwrap_or(""),
+            body["requirement"].as_str().unwrap_or(""),
             body["path"].as_str().unwrap_or("")
         )),
         _ => None,

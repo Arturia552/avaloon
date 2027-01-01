@@ -11,8 +11,8 @@ import {isTaskDiffable} from './inspectorShared';
 import {RepoInspectorBoard} from './RepoInspectorBoard';
 import {RepoInspectorCanvas} from './RepoInspectorCanvas';
 import {RepoInspectorDiff} from './RepoInspectorDiff';
+import {RepoInspectorGit} from './RepoInspectorGit';
 import {RepoInspectorTasks,selectedInspectorTask} from './RepoInspectorTasks';
-import {SourceReader} from './SourceReader';
 
 const cachedInspectorHeaderHeights=new Map<string,number>();
 function rememberInspectorHeaderHeight(key:string,height:number){
@@ -34,6 +34,7 @@ export function RepoInspector(p:{
   pendingMemoryCount?:()=>number;
   onOpenRepoMemory?:()=>void;
   onPromoteToMemory?:(post:BoardPost)=>void;
+  onOpenSettings?:()=>void;
 }){
   const r=p.repo;
   const pendingMemoryCount=()=>p.pendingMemoryCount
@@ -41,14 +42,14 @@ export function RepoInspector(p:{
     : Math.max(0,Math.trunc(r.snapshot()?.pendingMemoryCount??0));
   const showHistoryTabs=()=>!!r.requirement();
   const showCanvasTab=()=>!!r.requirement() && r.mainView()!=='canvas';
-  const showSourceTab=()=>!r.mobile;
+  const showGitTab=()=>!!r.activeRepo();
   const tab=():RepoInspectorTab|null=>{
     const cur=r.activeInspector()?.kind ?? p.defaultTab();
     if(!showHistoryTabs()){
-      return showSourceTab()?'source':null;
+      return showGitTab()?'git':null;
     }
     if(cur==='canvas')return showCanvasTab()?'canvas':'tasks';
-    if(cur==='source')return showSourceTab()?'source':'tasks';
+    if(cur==='git')return showGitTab()?'git':'tasks';
     if(cur==='diff')return 'diff';
     if(cur==='board')return 'board';
     return 'tasks';
@@ -70,6 +71,7 @@ export function RepoInspector(p:{
     if(prev.kind==='tasks')return prev.task?'返回任务详情':'返回任务列表';
     if(prev.kind==='board')return '返回公告板';
     if(prev.kind==='canvas')return '返回画布';
+    if(prev.kind==='git')return '返回 Git';
     return '返回上一步';
   };
   const showMobileTasksRetro=()=>r.mobile && tab()==='tasks' && !!p.canRetro?.() && !!p.onOpenRetro;
@@ -155,19 +157,31 @@ export function RepoInspector(p:{
 
   function InspectorTabs(opt:{align?:'center';glass?:boolean}){
     const iconOnly=!!opt.glass;
-    return <AppTabs variant="segmented" compact={!opt.glass} glass={opt.glass} align={opt.align} orientation="horizontal" accessibilityLabel="仓库检查器">
+    const visibleTabCount=()=>(showHistoryTabs()?3:0)+(showCanvasTab()?1:0)+(showGitTab()?1:0);
+    const denseGlass=()=>iconOnly && visibleTabCount()>=5;
+    const tabIconSize=()=>denseGlass()?16:undefined;
+    const tabClass=()=>denseGlass()?'px-1':undefined;
+    return <AppTabs
+      variant="segmented"
+      compact={!opt.glass}
+      glass={opt.glass}
+      align={denseGlass()?'stretch':opt.align}
+      equal={denseGlass()}
+      style={denseGlass()?{maxWidth:5*touchSlot()+18,alignSelf:'center',gap:2}:undefined}
+      orientation="horizontal"
+      accessibilityLabel="仓库检查器">
       <If when={showHistoryTabs()}>
-        <AppTab label="任务记录" icon={iconOnly?'tree':undefined} iconOnly={iconOnly}
+        <AppTab label="任务记录" icon={iconOnly?'tree':undefined} iconOnly={iconOnly} iconSize={tabIconSize()} class={tabClass()}
           accessibilityLabel="任务记录" selected={tab()==='tasks'} onPress={()=>{hapticSelection();r.openInspector({kind:'tasks'});}}/>
       </If>
       <If when={showHistoryTabs()}>
-        <AppTab label="公告板" icon={iconOnly?'chat':undefined} iconOnly={iconOnly}
+        <AppTab label="公告板" icon={iconOnly?'chat':undefined} iconOnly={iconOnly} iconSize={tabIconSize()} class={tabClass()}
           accessibilityLabel="公告板" selected={tab()==='board'}
           dot={boardAttentionDot()} dotActivity={boardAttentionDot()==='warning'?'waiting':'static'}
           onPress={()=>{hapticSelection();r.openInspector({kind:'board'});}}/>
       </If>
       <If when={showHistoryTabs()}>
-        <AppTab label="代码改动" icon={iconOnly?'fileDiff':undefined} iconOnly={iconOnly}
+        <AppTab label="代码改动" icon={iconOnly?'fileDiff':undefined} iconOnly={iconOnly} iconSize={tabIconSize()} class={tabClass()}
           accessibilityLabel="代码改动" selected={tab()==='diff'} onPress={()=>{
           hapticSelection();
           const task=diffTabTask();
@@ -175,15 +189,20 @@ export function RepoInspector(p:{
         }}/>
       </If>
       <If when={showCanvasTab()}>
-        <AppTab label="画布" icon={iconOnly?'files':undefined} iconOnly={iconOnly}
+        <AppTab label="画布" icon={iconOnly?'files':undefined} iconOnly={iconOnly} iconSize={tabIconSize()} class={tabClass()}
           accessibilityLabel="画布" selected={tab()==='canvas'} onPress={()=>{
           hapticSelection();
           const cur=r.activeInspector();
           r.openCanvasInspector(cur?.kind==='canvas'?cur.canvasId:undefined);
         }}/>
       </If>
-      <If when={showSourceTab()}>
-        <AppTab label="源码" accessibilityLabel="源码" selected={tab()==='source'} onPress={()=>{hapticSelection();r.openInspector({kind:'source',file:r.activeInspector()?.file});}}/>
+      <If when={showGitTab()}>
+        <AppTab label="Git" icon={iconOnly?'branch':undefined} iconOnly={iconOnly} iconSize={tabIconSize()} class={tabClass()}
+          accessibilityLabel="Git" selected={tab()==='git'} onPress={()=>{
+          hapticSelection();
+          const cur=r.activeInspector();
+          r.openGitInspector(cur?.kind==='git' && cur.gitSection?{section:cur.gitSection}:undefined);
+        }}/>
       </If>
     </AppTabs>;
   }
@@ -341,8 +360,11 @@ export function RepoInspector(p:{
         <RepoInspectorCanvas repo={r} compact={!p.docked}
           mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}/>
       </If>
-      <If when={tab()==='source' && !!r.activeRepo()}>
-        <SourceReader repo={r} root={r.activeRepo()} compact={!p.docked}/>
+      <If when={tab()==='git' && !!r.activeRepo()}>
+        <RepoInspectorGit repo={r} root={r.activeRepo()} compact={!p.docked}
+          mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}
+          initialSection={()=>r.activeInspector()?.kind==='git'?r.activeInspector()?.gitSection:undefined}
+          onOpenSettings={p.onOpenSettings}/>
       </If>
     </View>
     <If when={mobileGlass() && !keyboardOpen()}>

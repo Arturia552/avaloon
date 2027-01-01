@@ -825,6 +825,7 @@ pub fn visible_topic(st: &State, device: &Device<'_>, topic: &str) -> Result<boo
                 | "auth"
                 | "quota"
                 | crate::repo::predict::CONFIG_TOPIC
+                | crate::github::CONFIG_TOPIC
                 | "*"
         ) {
             return Ok(true);
@@ -1174,29 +1175,21 @@ pub fn request_response_with_conn(
                     }
                 }
             }
-            "/files/list" | "/files/read" => {
+            route if crate::repo::git::is_route(route) => {
                 let canonical = authorized_root(db, field(&body, "root")?)?;
                 body["root"] = json!(canonical);
-                if route == "/files/read" {
+                if route == "/git/file" {
                     let _ = field(&body, "path")?;
-                }
-            }
-            "/source/read" | "/source/write" => {
-                if route == "/source/write" {
-                    let _ = field(&body, "content")?;
-                }
-                let canonical = authorized_root(db, field(&body, "root")?)?;
-                body["root"] = json!(canonical);
-                let _ = field(&body, "path")?;
-                let rid = match body.get("requirement") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => {
-                        let s = v.as_str().context("字段 requirement 无效")?.trim();
-                        (!s.is_empty()).then_some(s)
+                    let rid = match body.get("requirement") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => {
+                            let s = v.as_str().context("字段 requirement 无效")?.trim();
+                            (!s.is_empty()).then_some(s)
+                        }
+                    };
+                    if let Some(rid) = rid {
+                        authorize_session(db, &canonical, rid)?;
                     }
-                };
-                if let Some(rid) = rid {
-                    authorize_session(db, &canonical, rid)?;
                 }
             }
             "/review/submit" => {
@@ -1267,6 +1260,12 @@ pub fn request_response_with_conn(
                 ensure!(!rid.is_empty(), "缺少字段 requirement");
                 authorize_session(db, &canonical, &rid)?;
                 body["requirement"] = json!(rid);
+            }
+            route if crate::github::is_route(route) => {
+                if !crate::github::is_auth_route(route) {
+                    let canonical = authorized_root(db, field(&body, "root")?)?;
+                    body["root"] = json!(canonical);
+                }
             }
             "/apk/start" | "/apk/status" | "/apk/chunk" | "/apk/received" => {}
             "/attachments/upload" | "/attachments/cancel" => {}

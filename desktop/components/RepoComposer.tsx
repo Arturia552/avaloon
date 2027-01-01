@@ -926,12 +926,12 @@ export function RepoComposer(p:{
                         maxWidth:'100%',minHeight:isCompactChip()?28:26,borderRadius:radius.composerInner,
                         ...(reduceMotion()?{}:{transitionProperty:'background-color, border-color',transitionDuration:motion.fast})
                       }}>
-                      <Button accessibilityLabel={(isSource()?'在源码中查看 ':'在代码改动中查看 ')+item().label}
+                      <Button accessibilityLabel={(isSource()?'预览文件 ':'在代码改动中查看 ')+item().label}
                         hitSlop={codeRefJumpHitSlop()}
                         onPress={()=>{
                           const loc=target();
                           if(loc.kind==='source'){
-                            r.openInspector({kind:'source',file:loc.path,...(loc.line!==undefined?{line:loc.line}:{})});
+                            r.openFilePreview(loc.path,loc.line);
                           }else if(p.compact()){
                             r.openInspector({
                               kind:'diff',

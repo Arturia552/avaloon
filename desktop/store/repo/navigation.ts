@@ -14,7 +14,7 @@ import {
   type CanvasSummary
 } from '../../../shared/canvas';
 import {formatAccessError,type RequestFn} from '../../../shared/request';
-import type {DeliveryError,DiffSide,MainViewMode,RepoInspectorItem,RepoSnapshot} from '../repoTypes';
+import type {DeliveryError,DiffSide,FilePreviewTarget,GitInspectorSection,MainViewMode,RepoInspectorItem,RepoSnapshot} from '../repoTypes';
 import {isDisconnectError} from './snapshotSync';
 
 export type NavigationDeps={
@@ -57,7 +57,8 @@ function sameInspectorItem(a:RepoInspectorItem,b:RepoInspectorItem):boolean{
     && a.line===b.line
     && (a.side??'new')===(b.side??'new')
     && a.postId===b.postId
-    && a.canvasId===b.canvasId;
+    && a.canvasId===b.canvasId
+    && a.gitSection===b.gitSection;
 }
 
 function toActiveCanvasIds(canvases:readonly (CanvasSummary|string)[]):string[]{
@@ -90,6 +91,7 @@ export function createNavigationController(deps:NavigationDeps){
   let canDockInspector=()=>!mobile;
   const diffExpanded=signal(false);
   const diffFilePickerOpen=signal(false);
+  const filePreview=signal<FilePreviewTarget|null>(null);
 
   let stageEngine:CanvasStageEngineHandle|null=createCanvasStageEngine();
   let syncedStageSessionKey='';
@@ -352,6 +354,7 @@ export function createNavigationController(deps:NavigationDeps){
     diffExpanded.set(false);
     diffFilePickerOpen.set(false);
     inspectorStack.set([]);
+    filePreview.set(null);
     const root=untracked(activeRepo),rid=untracked(requirement);
     syncStageSession(root,rid,activeCanvasIdsFor(root,rid));
   }
@@ -378,6 +381,7 @@ export function createNavigationController(deps:NavigationDeps){
       diffExpanded.set(false);
       diffFilePickerOpen.set(false);
       inspectorStack.set([]);
+      filePreview.set(null);
       syncStageSession(root,rid,activeCanvasIdsFor(root,rid));
       setStatus('');
       deliveryError.set(null);
@@ -446,7 +450,7 @@ export function createNavigationController(deps:NavigationDeps){
   }
 
   function openInspector(item:RepoInspectorItem,options?:{push?:boolean;replace?:boolean}){
-    if(!requirement() && item.kind!=='source')return;
+    if(!requirement() && item.kind!=='git')return;
     batch(()=>{
       if(item.kind==='canvas'){
         const engine=ensureStageEngine();
@@ -573,13 +577,35 @@ export function createNavigationController(deps:NavigationDeps){
     openInspector(canvasId?{kind:'canvas',canvasId}:{kind:'canvas'});
   }
 
-  function toggleSourceInspector(file?:string){
-    if(file){
-      openInspector({kind:'source',file});
-      return;
-    }
-    if(activeInspector()?.kind==='source')closeInspector();
-    else openInspector({kind:'source'});
+  function openGitInspector(opts?:{section?:GitInspectorSection;file?:string}){
+    if(!activeRepo())return;
+    openInspector({
+      kind:'git',
+      ...(opts?.section?{gitSection:opts.section}:{}),
+      ...(opts?.file?{file:opts.file}:{})
+    });
+  }
+
+  function toggleGitInspector(){
+    if(activeInspector()?.kind==='git')closeInspector();
+    else openGitInspector();
+  }
+
+  function openFilePreview(path:string,line?:number,opts?:{workspaceOnly?:boolean}){
+    const root=untracked(activeRepo);
+    const trimmed=path.trim();
+    if(!root || !trimmed)return;
+    const validLine=typeof line==='number' && Number.isFinite(line) && line>=1?Math.trunc(line):undefined;
+    filePreview.set({
+      root,
+      path:trimmed,
+      ...(validLine!==undefined?{line:validLine}:{}),
+      ...(opts?.workspaceOnly?{workspaceOnly:true}:{})
+    });
+  }
+
+  function closeFilePreview(){
+    if(untracked(filePreview)!==null)filePreview.set(null);
   }
 
   return {
@@ -610,7 +636,11 @@ export function createNavigationController(deps:NavigationDeps){
     toggleTasksInspector,
     openBoardInspector,
     openCanvasInspector,
-    toggleSourceInspector,
+    openGitInspector,
+    toggleGitInspector,
+    filePreview,
+    openFilePreview,
+    closeFilePreview,
     mainView,
     stageCanvasId,
     canvasStageEngine:ensureStageEngine,

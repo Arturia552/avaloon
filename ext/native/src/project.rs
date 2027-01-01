@@ -193,6 +193,39 @@ pub(crate) fn git_bytes(root: &Path, args: &[&str], input: Option<&[u8]>) -> Res
     git_bytes_with_index(root, args, input, None)
 }
 
+/// Runs a Git command under `C` locale so machine-parsed outputs (such as `for-each-ref` tracking
+/// info) stay deterministic regardless of host OS locale.
+pub(crate) fn git_bytes_c_locale(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut cmd = git_process(root, args);
+    cmd.env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("LANGUAGE", "C");
+    run_git_command(cmd, None)
+}
+
+/// Runs a non-interactive Git remote command (`fetch`/`pull`/`push`) with `GIT_TERMINAL_PROMPT=0`,
+/// hidden Windows console window, and system SSH/GCM credentials preserved (never injecting a PAT).
+pub(crate) fn git_remote_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut cmd = base_git_command(root);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args(["-c", "core.quotepath=false"]);
+    if !git_config_nonempty(root, "user.name") {
+        cmd.args(["-c", "user.name=Avaloon"]);
+    }
+    if !git_config_nonempty(root, "user.email") {
+        cmd.args(["-c", "user.email=workbench@localhost"]);
+    }
+    cmd.args(args);
+    run_git_command(cmd, None)
+}
+
+pub(crate) fn git_remote(root: &Path, args: &[&str]) -> Result<String> {
+    let out = git_remote_bytes(root, args)?;
+    Ok(String::from_utf8_lossy(&out)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+
 /// Runs a Git command preserving configured `user.name`/`user.email`, falling back to Avaloon
 /// defaults only when unset, with optional UTF-8 stdin payload and `GIT_INDEX_FILE` override.
 pub(crate) fn git_user_bytes_with_index(

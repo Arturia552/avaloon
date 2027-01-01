@@ -6,6 +6,7 @@ import {createAgentOptionsCache} from './agentOptions';
 import {createCanvasStore,type CanvasStore} from './canvasStore';
 import {createComposerPredictConfigStore} from './composerPredictStore';
 import {askSourceQuestion,type CodeReference,type SourceSelection} from './diffReference';
+import {createGitStore,type GitStore} from './gitStore';
 import {
   getSessionBoardAttention,isControlAction,isRequirementHandedOff
 } from './repoSelectors';
@@ -36,6 +37,7 @@ export * from './repoTypes';
 export * from './repoSelectors';
 export * from './boardAttachments';
 export type {CanvasSaveInput,CanvasStore,CanvasUiStateSetOptions} from './canvasStore';
+export type {GitStore} from './gitStore';
 export {applyRepoSnapshotResponse} from './repoSnapshot';
 export {MAX_CODE_REFS,type AddCodeRefResult};
 export {resolveMessagePreviewScope,messagePreviewCacheKey,type MessagePreviewScope,type MediaPlaybackOptions,type MediaPlaybackResult};
@@ -60,8 +62,6 @@ function sameTaskArray(a:readonly TaskRow[]|undefined,b:readonly TaskRow[]):bool
   }
   return true;
 }
-
-type SourceEntry={name:string;path:string;kind:'directory'|'file'};
 
 export function createRepoStore(options:{
   request:RequestFn;
@@ -836,6 +836,14 @@ export function createRepoStore(options:{
     refresh:snapshotSync.refresh,
     notify
   });
+  const git:GitStore=createGitStore({
+    request,
+    activeRepo,
+    requirement,
+    onMutated:root=>{
+      if(!closed && root)void snapshotSync.refresh(root);
+    }
+  });
   const sessionCanvases=canvas.snapshotCanvases;
   const hasSessionCanvases=computed(()=>sessionCanvases().length>0);
   const hasLoadedSnapshot=computed(()=>{
@@ -888,15 +896,7 @@ export function createRepoStore(options:{
       snapshotSync.getFederation()?.onRequestHandoff?.(mode,root,rid,candidate),
     jumpToPeer:(targetPcId:string,root=activeRepo(),rid=requirement())=>
       snapshotSync.getFederation()?.onJumpToPeer?.(targetPcId,root,rid),
-    repos,expandedRepos,activeRepo,snapshots,repoFor,searchSessions,messageSearch:nav.messageSearch,agentCatalog,predictConfig,
-    listSourceDirectory:async(root:string,path:string,signal:AbortSignal)=>{
-      const res=await request<SourceEntry[]|{entries:SourceEntry[]}>('/files/list',{root,path},{signal});
-      return Array.isArray(res)?res:(res?.entries??[]);
-    },
-    readSourceFile:async(root:string,path:string,signal:AbortSignal)=>{
-      const res=await request<string|{content:string}>('/files/read',{root,path},{signal});
-      return typeof res==='string'?res:(res?.content??'');
-    },
+    repos,expandedRepos,activeRepo,snapshots,repoFor,searchSessions,messageSearch:nav.messageSearch,agentCatalog,predictConfig,git,
     askSourceQuestion:(input:SourceSelection & {question:string})=>askSourceQuestion(request,input),
     snapshot,repo,requirement,selectedRequirement,messages,liveStream:stream.activeLiveStream,liveStreamFor:stream.liveStreamFor,wasStreamedMessage:stream.wasStreamedMessage,queuedMessages,interrupting,activeQuestion,questionKey,
     sessionTasks,enabledSessionTasks,sessionTasksById,
@@ -914,7 +914,8 @@ export function createRepoStore(options:{
     diffFilePickerOpen:nav.diffFilePickerOpen,setDiffFilePickerOpen:nav.setDiffFilePickerOpen,
     openWideDiff:nav.openWideDiff,closeWideDiff:nav.closeWideDiff,
     setCanDock:nav.setCanDock,
-    openInspector:nav.openInspector,closeInspector:nav.closeInspector,stepBackInspector:nav.stepBackInspector,toggleTasksInspector:nav.toggleTasksInspector,openBoardInspector:nav.openBoardInspector,openCanvasInspector:nav.openCanvasInspector,toggleSourceInspector:nav.toggleSourceInspector,
+    openInspector:nav.openInspector,closeInspector:nav.closeInspector,stepBackInspector:nav.stepBackInspector,toggleTasksInspector:nav.toggleTasksInspector,openBoardInspector:nav.openBoardInspector,openCanvasInspector:nav.openCanvasInspector,openGitInspector:nav.openGitInspector,toggleGitInspector:nav.toggleGitInspector,
+    filePreview:nav.filePreview,openFilePreview:nav.openFilePreview,closeFilePreview:nav.closeFilePreview,
     mainView:nav.mainView,stageCanvasId:nav.stageCanvasId,canvasStageEngine:nav.canvasStageEngine,isCanvasStageDismissed:nav.isCanvasStageDismissed,
     enterCanvasStage:nav.enterCanvasStage,exitCanvasStage:nav.exitCanvasStage,toggleCanvasStage:nav.toggleCanvasStage,setStageCanvasId:nav.setStageCanvasId,
     syncStageCanvases:nav.syncStageCanvases,evaluateCanvasAutoPresent:nav.evaluateCanvasAutoPresent,evaluateCanvasBridgeMessage:nav.evaluateCanvasBridgeMessage,deriveCanvasStageStatus:nav.deriveCanvasStageStatus,

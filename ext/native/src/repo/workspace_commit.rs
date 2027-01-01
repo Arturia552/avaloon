@@ -18,7 +18,7 @@ pub(super) struct WorkspaceCommitOutcome {
     pub(super) remaining_changes: usize,
 }
 
-fn validate_commit_message(b: &Value) -> Result<String> {
+pub(super) fn validate_commit_message(b: &Value) -> Result<String> {
     let raw = b
         .get("message")
         .and_then(Value::as_str)
@@ -39,7 +39,7 @@ fn validate_commit_message(b: &Value) -> Result<String> {
     Ok(trimmed_end.to_owned())
 }
 
-fn validate_commit_path(raw: &str) -> Result<String> {
+pub(super) fn validate_commit_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "提交文件路径不能为空");
     ensure!(
@@ -229,7 +229,7 @@ fn commit_staged_paths_with_temp_index(
     Ok(())
 }
 
-fn ensure_clean_git_operation_state(repo_root: &Path) -> Result<()> {
+pub(super) fn ensure_clean_git_operation_state(repo_root: &Path) -> Result<()> {
     let unmerged = project::git_bytes(repo_root, &["ls-files", "--unmerged", "-z"], None)?;
     ensure!(
         unmerged.is_empty(),
@@ -289,7 +289,7 @@ fn committed_paths_for(repo_root: &Path, sha: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-fn check_repo_commit_guards(db: &Connection, root: &str, scope_paths: &[String]) -> Result<()> {
+pub(super) fn check_repo_commit_guards(db: &Connection, root: &str, scope_paths: &[String]) -> Result<()> {
     let delivering: bool = db
         .prepare_cached("SELECT 1 FROM sessions WHERE root=?1 AND state='delivering'")?
         .exists([root])?;

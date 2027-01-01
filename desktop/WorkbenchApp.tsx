@@ -14,6 +14,7 @@ import {RepositoryWorkbench,TERMINAL_HEIGHT_STORAGE_KEY,parseStoredTerminalHeigh
 import {AuthLoginModal} from './components/AuthLoginModal';
 import {ComposerPredictSettings} from './components/ComposerPredictSettings';
 import {MOBILE_SIDEBAR_VIEW_STORAGE_KEY,parseStoredMobileSidebarView,RepoSidebar,type MobileSidebarView} from './components/RepoSidebar';
+import {FilePreviewDialog} from './components/FilePreviewDialog';
 import {RepoDialogs} from './components/RepoDialogs';
 import {RepoMemoryDialog,type RepoMemoryDialogRequest,type RepoMemorySourceTarget} from './components/RepoMemoryDialog';
 import {CommandPaletteDialog,type PaletteAction} from './components/CommandPaletteDialog';
@@ -428,7 +429,7 @@ export function WorkbenchApp(p:{
     const item=cur.activeInspector();
     if(!item)return null;
     if(!cur.requirement()){
-      return !mobile && item.kind==='source'?item:null;
+      return item.kind==='git'?item:null;
     }
     return item;
   });
@@ -795,7 +796,7 @@ export function WorkbenchApp(p:{
   const mobileAgentSheetOpen=mobileComposerSheets.agentSheetOpen;
   const mobileOptionsSheetOpen=mobileComposerSheets.optionsSheetOpen;
   const mobileStageDepth=mobile?createMobileStageDepth():undefined;
-  const otherModalOpen=()=>confirmAlertOpen() || !!authModal() || searchOpen() || !!settingsTab() || !!retroTarget() || !!memoryDialog() || mobileComposerSheets.anyOpen() || activeStore().addRepoOpen() || !!activeStore().workspacesRepo() || !!activeStore().commitWorkspaceDialog() || !!peerStore?.handoffDialog();
+  const otherModalOpen=()=>confirmAlertOpen() || !!authModal() || searchOpen() || !!settingsTab() || !!retroTarget() || !!memoryDialog() || mobileComposerSheets.anyOpen() || activeStore().addRepoOpen() || !!activeStore().workspacesRepo() || !!activeStore().commitWorkspaceDialog() || !!activeStore().filePreview() || !!peerStore?.handoffDialog();
   // The handoff item uses session visibility even while its menu is open.
   const sessionVisible=computed(()=>!otherModalOpen() && !(drawer() && compact()) && !terminalOpen());
   const mobileMoreOpen=linkedSignal(()=>{
@@ -944,6 +945,7 @@ export function WorkbenchApp(p:{
       else if(cur.addRepoOpen())cur.setAddRepoOpen(false);
       else if(cur.workspacesRepo())cur.closeWorkspaces();
       else if(cur.commitWorkspaceDialog())cur.closeCommitWorkspaceDialog();
+      else if(cur.filePreview())cur.closeFilePreview();
       else if(settingsTab())closeSettings();
       else if(drawer())drawer.set(false);
       else if(terminalOpen())terminalOpen.set(false);
@@ -979,6 +981,7 @@ export function WorkbenchApp(p:{
         cur.setAddRepoOpen(false);
         cur.closeWorkspaces();
         cur.closeCommitWorkspaceDialog();
+        cur.closeFilePreview();
         cur.closeInspector();
       });
     },
@@ -1236,15 +1239,15 @@ export function WorkbenchApp(p:{
         run:commands.toggleTerminal.run
       });
     }
-    if(!mobile && !!cur.repo()){
-      const inSource=cur.activeInspector()?.kind==='source';
+    if(cur.repo()){
+      const inGit=cur.activeInspector()?.kind==='git';
       list.push({
-        id:'browse-source',
-        label:inSource?'收起源码':'浏览源码',
-        description:'在右侧检查器查看、引用或编辑仓库源码',
-        icon:'fileCode',
-        keywords:['source','code','reader','file','tree','源码','浏览源码','文件树','编辑'],
-        run:()=>{cur.toggleSourceInspector();}
+        id:'git-inspector',
+        label:inGit?'收起 Git 管理':'Git 管理',
+        description:'管理分支、暂存提交、历史记录与 GitHub PR/Issue',
+        icon:'branch',
+        keywords:['git','branch','commit','status','log','github','pr','issue','分支','提交','改动','历史','拉取','推送'],
+        run:()=>{cur.toggleGitInspector();}
       });
     }
     if(rid && (cur.hasSessionCanvases() || cur.mainView()==='canvas' || cur.activeInspector()?.kind==='canvas')){
@@ -1277,9 +1280,9 @@ export function WorkbenchApp(p:{
       list.push({
         id:'toggle-inspector',
         label:hasInspector?'收起检查器':'打开检查器',
-        description:'任务记录、公告板、代码改动、画布与源码',
+        description:'任务记录、公告板、代码改动、画布与 Git',
         icon:'panelRight',
-        keywords:['inspector','tasks','board','diff','canvas','右侧检查器','任务','公告板','改动','画布'],
+        keywords:['inspector','tasks','board','diff','canvas','git','右侧检查器','任务','公告板','改动','画布'],
         run:()=>{cur.toggleTasksInspector();}
       });
       list.push({
@@ -1400,6 +1403,7 @@ export function WorkbenchApp(p:{
     onOpenRetro={()=>{if(store.requirement())retroTarget.set({kind:'repo',id:store.requirement(),root:store.activeRepo()});}}
     onOpenRepoMemory={opts=>openRepoMemory(store,opts)}
     onPromoteToMemory={post=>openRepoMemory(store,{tab:'active',promotePost:post})}
+    onOpenSettings={()=>openSettings('runtime')}
     repoMemoryOpen={()=>!!memoryDialog() && memoryDialog()!.root===store.activeRepo()}
     remoteStatus={p.remoteStatus} onRemoteSettings={openRemote}
     sessionToolbarAction={p.sessionToolbarAction}
@@ -1479,7 +1483,10 @@ export function WorkbenchApp(p:{
     </If>
 
     <Each of={[activeStore()]} key={s=>s.peerId||'local'}>
-      {store=><RepoDialogs repo={store()} peerStore={peerStore} width={width} compact={compact}/>}
+      {store=><>
+        <RepoDialogs repo={store()} peerStore={peerStore} width={width} compact={compact}/>
+        <FilePreviewDialog repo={store()} width={width} compact={compact}/>
+      </>}
     </Each>
     <RetrospectiveDialog target={retroTarget} request={activeStore().request} compact={compact} viewportWidth={width}
       readOnly={()=>activeStore().readOnly() || activeStore().disconnected()}

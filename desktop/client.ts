@@ -1,4 +1,4 @@
-import {SourceFiles,Workbench,type Operation} from 'avaloon-native';
+import {Workbench,type Operation} from 'avaloon-native';
 import {bytesToBase64,canonicalRepoFilePath} from '../shared/chat';
 import {errorCode,RequestRejected,type ImageThumbnailResult,type PastedImageResponse,type RequestFn,type RequestOptions} from '../shared/request';
 import {isChatStreamEvent} from '../shared/stream';
@@ -66,9 +66,6 @@ export async function callWorkbenchOperation<T>(op:Operation,body:object={}):Pro
   return (out.raw!==undefined?JSON.parse(out.raw):out.value) as T;
 }
 
-export const listSourceDirectory=(root:string,path='')=>SourceFiles.list(root,path);
-export const readSourceFile=(root:string,path:string)=>SourceFiles.read(root,path);
-
 const operations:Record<string,Operation>={
   '/skills':'skills',
   '/open':'repoOpen',
@@ -95,14 +92,6 @@ const operations:Record<string,Operation>={
 
 export const desktopRequest:RequestFn=async <T>(route:string,body:object,options?:RequestOptions)=>{
   options?.signal?.throwIfAborted();
-  if(route==='/files/list' || route==='/files/read'){
-    const {root,path}=body as {root:string;path:string};
-    let result;
-    try{result=route==='/files/list'?await listSourceDirectory(root,path):await readSourceFile(root,path);}
-    catch(e){throw new RequestRejected(e instanceof Error?e.message:String(e),errorCode(e));}
-    options?.signal?.throwIfAborted();
-    return result as T;
-  }
   const op=route==='/coordinator' && (body as {action?:string}).action==='stop-candidate'
     ? 'repoStopCandidate'
     : operations[route];

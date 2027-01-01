@@ -17,7 +17,7 @@ import {InlineSkillBadge,SkillBadgeStrip,SkillDetailCard} from './components/Ski
 import type {OpenPreviewFn,PreviewImage} from './components/AttachmentPreviewDialog';
 import {
   canonicalAttachmentPath,messagePreviewCacheKey,resolveMessagePreviewScope,
-  type MessagePreviewScope,type RepoInspectorItem,type RepoStore
+  type MessagePreviewScope,type RepoStore
 } from './store/repoStore';
 import {
   collectDocumentImages,isInlineImageDataUrl,isRelativePathLike,resolveMarkdownImage,resolveMarkdownTarget,sameNormalizedRepoRoot,
@@ -490,20 +490,11 @@ export async function dispatchMarkdownLink(
         await copyPathWithToast(target.displayPath,'已复制文件路径：','文件路径：','default');
         return;
       }
-      if(repo.mobile){
-        await copyPathWithToast(target.displayPath,'移动端暂不支持源码阅读器，已复制路径：','移动端暂不支持源码阅读器：','default');
-        return;
-      }
       if(options.repoRoot && !sameNormalizedRepoRoot(options.repoRoot,repo.activeRepo())){
         await copyPathWithToast(target.displayPath,'该文件不属于当前激活仓库，已复制路径：','该文件不属于当前激活仓库：','default');
         return;
       }
-      const item:RepoInspectorItem={
-        kind:'source',
-        file:target.file,
-        ...(target.line!==undefined?{line:target.line}:{})
-      };
-      repo.openInspector(item);
+      repo.openFilePreview(target.file,target.line);
       options.onAfterNavigate?.();
       return;
     }

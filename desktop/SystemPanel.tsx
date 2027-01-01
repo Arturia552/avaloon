@@ -18,6 +18,7 @@ import {
   StatusDot,StatusHint,captionClass,codeFont,color,confirmAlert,dialogStyles,focusRingClass,hapticNotify,hapticSelection,
   layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,pushToast,radius,tabular,typeClass,typeScale
 } from '../shared/ui';
+import {GitHubAuthCard} from './components/GitHubAuthCard';
 import {QuotaDetailBody,QuotaProviderDetail} from './components/QuotaPanel';
 import type {AuthActionKind,AuthStore} from './store/authStore';
 import type {QuotaStore} from './store/quotaStore';
@@ -502,6 +503,7 @@ const titleClass=`${typeClass.label} font-semibold text-muted-foreground`;
 
 type SystemProps={
   request:RequestFn;
+  targetKey?:()=>string;
   remote?:boolean;
   remoteMachineName?:string;
   hideAppVersion?:boolean;
@@ -517,7 +519,7 @@ type SystemProps={
   onAuthMutated?:(id:AuthProviderId)=>void;
 };
 
-export function SystemPanel(p:SystemProps & {root:()=>string;targetKey?:()=>string}){
+export function SystemPanel(p:SystemProps & {root:()=>string}){
   const panelKey=()=>`${p.targetKey?.()??p.selectedMachine??'local'}\0${p.root()}`;
   return <Each of={[panelKey()]} key={key=>key}>
     {()=><Loading fallback={<SystemLoadingPlaceholder remote={p.remote} remoteMachineName={p.remoteMachineName}
@@ -526,6 +528,7 @@ export function SystemPanel(p:SystemProps & {root:()=>string;targetKey?:()=>stri
       machines={p.machines} selectedMachine={p.selectedMachine} onSelectMachine={p.onSelectMachine}/>}>
       <SystemDetails
         request={p.request}
+        targetKey={p.targetKey}
         remote={p.remote}
         remoteMachineName={p.remoteMachineName}
         hideAppVersion={p.hideAppVersion}
@@ -549,6 +552,9 @@ function SystemDetails(p:SystemProps){
   const appVersion=()=>showAppVersion()?appInfo().version:undefined;
   const info=computed(async({signal})=>untracked(()=>p.request<System>('/system',{},{signal})));
   const copying=signal('');
+  const githubRefreshSeq=signal(0);
+  const effectiveTargetKey=()=>p.targetKey?.()??p.selectedMachine??'local';
+  const combinedGithubRefreshSeq=()=>(p.refreshSeq?.()??0)+githubRefreshSeq();
   let closed=false;
   cleanup(()=>{closed=true;});
 
@@ -759,11 +765,14 @@ function SystemDetails(p:SystemProps){
         </View>
         <View style={p.remote?undefined:dialogStyles.actions}>
           <Action size={p.remote?'sm':'md'} touch={p.remote} label="重试" hint="重新检测环境"
-            busy={info.loading()} busyLabel="检测中" onPress={()=>info.refetch()}/>
+            busy={info.loading()} busyLabel="检测中" onPress={()=>{
+              info.refetch();
+              githubRefreshSeq.update(n=>n+1);
+            }}/>
         </View>
       </View>}
     </If>
-    <If when={info()}>{data=><>
+    <If when={info()}>{data=>
       <View class="gap-2">
         <View class={sectionHeaderClass}>
           <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
@@ -832,7 +841,17 @@ function SystemDetails(p:SystemProps){
           }</If>
         </View>
       </View>
+    }</If>
 
+    <GitHubAuthCard
+      request={p.request}
+      targetKey={effectiveTargetKey}
+      remote={p.remote}
+      remoteMachineName={p.remoteMachineName}
+      offline={authOffline}
+      refreshSeq={combinedGithubRefreshSeq}/>
+
+    <If when={info()}>{data=>
       <View class="gap-2">
         <View class={sectionHeaderClass}>
           <Text class={titleClass}>{envTitle()}</Text>
@@ -841,6 +860,7 @@ function SystemDetails(p:SystemProps){
             hint="检测环境和代理引擎"
             onPress={()=>{
               info.refetch();
+              githubRefreshSeq.update(n=>n+1);
               if(quotaEnabled())void p.quota!.refresh(true);
               if(p.auth && !p.auth.offline())void p.auth.refresh(true);
             }}/>
@@ -892,6 +912,6 @@ function SystemDetails(p:SystemProps){
           </View>
         </View>
       </View>
-    </>}</If>
+    }</If>
   </View>;
 }

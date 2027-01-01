@@ -16,7 +16,7 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const SCHEMA: i64 = 136;
+pub const SCHEMA: i64 = 137;
 
 /// Default process-wide worker concurrency limit.
 /// Stays at least single-session `MAX_CONCURRENCY` (6) so a single session is not
@@ -480,6 +480,7 @@ pub struct State {
     pub(crate) stream_events: broadcast::Sender<crate::repo::stream::StreamEvent>,
     pub(crate) live_streams: crate::repo::stream::LiveStreams,
     pub(crate) auth_cache: crate::remote_storage::RemoteAuthCache,
+    pub(crate) github: crate::github::GitHubCache,
     jobs: Mutex<Vec<Job>>,
     predict_slots: Mutex<HashMap<String, PredictSlot>>,
     canvas_inline_edit_slots: Mutex<HashMap<(String, String), CanvasInlineEditSlot>>,
@@ -504,6 +505,15 @@ const REMOTE_TABLES_136: &[&str] = &[
     "pending_peer_intros",
     "handoff_transfers",
 ];
+
+const GITHUB_TABLES_137: &[&str] = &["github_config"];
+
+const GITHUB_SCHEMA_137_SQL: &str = r#"CREATE TABLE IF NOT EXISTS github_config(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    pat TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT OR IGNORE INTO github_config(id,pat,updated_at) VALUES(1,'',0);"#;
 
 const REMOTE_SCHEMA_136_SQL: &str = r#"CREATE TABLE IF NOT EXISTS pending_outbound_intros(
     target_pc_id TEXT NOT NULL,
@@ -733,7 +743,7 @@ impl State {
                 tx.execute_batch(include_str!("coordinator_schema.sql"))?;
             } else {
                 ensure!(
-                    matches!(version, 120..=135)
+                    matches!(version, 120..=136)
                         && tx.column_exists(None, "sessions", "analysis_started_at")?
                         && tx.column_exists(None, "messages", "analysis_duration_ms")?,
                     "数据库版本不兼容，当前版本 {version}，需要版本 {SCHEMA}，请使用匹配的应用或空数据目录"
@@ -1278,6 +1288,9 @@ impl State {
                     }
                     tx.execute_batch(REMOTE_SCHEMA_136_SQL)?;
                 }
+                if version < 137 {
+                    tx.execute_batch(GITHUB_SCHEMA_137_SQL)?;
+                }
                 ensure!(
                     !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
                     "数据库迁移外键完整性校验失败"
@@ -1290,6 +1303,9 @@ impl State {
             }
             if missing_any_table(&tx, REMOTE_TABLES_136)? {
                 tx.execute_batch(REMOTE_SCHEMA_136_SQL)?;
+            }
+            if missing_any_table(&tx, GITHUB_TABLES_137)? {
+                tx.execute_batch(GITHUB_SCHEMA_137_SQL)?;
             }
         }
         if !tx.column_exists(None, "board_cursors", "last_delivered_post_id")? {
@@ -1430,6 +1446,7 @@ impl State {
             stream_events,
             live_streams,
             auth_cache: crate::remote_storage::RemoteAuthCache::new(),
+            github: crate::github::GitHubCache::new(),
             jobs: Mutex::default(),
             predict_slots: Mutex::default(),
             canvas_inline_edit_slots: Mutex::default(),
@@ -2593,7 +2610,7 @@ mod tests {
             st.read(|db| {
                 let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 assert_eq!(ver, SCHEMA);
-                assert_eq!(SCHEMA, 136);
+                assert_eq!(SCHEMA, 137);
 
                 let pr_exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reviews')",
@@ -2664,6 +2681,7 @@ mod tests {
                         "session_capsules",
                         "session_observations",
                         "timeline_outputs",
+                        "github_config",
                     ] {
                         assert_eq!(
                             table_columns(db, table)?,

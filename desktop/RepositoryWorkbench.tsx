@@ -113,9 +113,9 @@ export type MobileSessionActions={
 };
 
 export type DesktopTopbarItem='repoMemory'|'terminal'|'sessionAction'|'remoteStatus'|'more'|'inspector';
-export type DesktopMoreMenuItem='source'|'terminal'|'retro';
+export type DesktopMoreMenuItem='git'|'terminal'|'retro';
 export type MobileActionsIslandItem='inspector'|'more';
-export type MobileMoreMenuItem='repoMemory'|'terminal'|'handoff';
+export type MobileMoreMenuItem='git'|'repoMemory'|'terminal'|'handoff';
 
 export type WorkbenchTopbarRepo={
   mobile:boolean;
@@ -157,7 +157,7 @@ export function createWorkbenchTopbarState(options:{
     const item=r.activeInspector();
     if(!item)return null;
     if(!rid()){
-      return !r.mobile && item.kind==='source'?item:null;
+      return item.kind==='git'?item:null;
     }
     return item;
   });
@@ -169,12 +169,12 @@ export function createWorkbenchTopbarState(options:{
   });
 
   const showDesktopRepoMemory=computed(()=>!r.mobile && !!repo() && !!options.hasOpenRepoMemory?.());
-  const showDesktopSource=computed(()=>!r.mobile && !!repo());
+  const showDesktopGit=computed(()=>!r.mobile && !!repo());
   const showDesktopMoreTerminal=computed(()=>!r.mobile && options.compact() && canTerminal());
   const showDesktopRetro=computed(()=>!r.mobile && canRetro() && !!options.hasOpenRetro?.());
-  const showDesktopMore=computed(()=>showDesktopSource() || showDesktopMoreTerminal() || showDesktopRetro());
+  const showDesktopMore=computed(()=>showDesktopGit() || showDesktopMoreTerminal() || showDesktopRetro());
   const showDesktopInspector=computed(()=>!r.mobile && !!repo() && !!rid());
-  const desktopMoreSelected=computed(()=>(showDesktopMoreTerminal() && options.terminalOpen()) || r.activeInspector()?.kind==='source');
+  const desktopMoreSelected=computed(()=>(showDesktopMoreTerminal() && options.terminalOpen()) || r.activeInspector()?.kind==='git');
   const inCanvasMainView=computed(()=>r.mainView?.()==='canvas');
   const showMainViewSwitch=computed(()=>
     !!repo()
@@ -184,11 +184,12 @@ export function createWorkbenchTopbarState(options:{
   );
 
   const showMobileInspector=computed(()=>!!repo() && !!rid() && !options.terminalOpen());
+  const showMobileGit=computed(()=>!options.terminalOpen() && !!repo());
   const showMobileRepoMemory=computed(()=>!options.terminalOpen() && !!repo() && !!options.hasOpenRepoMemory?.());
   const showMobileTerminal=computed(()=>!options.terminalOpen() && canTerminal());
   const showHandoff=computed(()=>!options.terminalOpen() && !!options.mobileSessionActions?.canHandoff());
   const hasHeavyMobileMenuItems=computed(()=>showMobileTerminal() || showHandoff());
-  const showMobileMore=computed(()=>showMobileRepoMemory() || hasHeavyMobileMenuItems());
+  const showMobileMore=computed(()=>showMobileGit() || showMobileRepoMemory() || hasHeavyMobileMenuItems());
   const showMobileActionsIsland=computed(()=>showMobileInspector() || showMobileMore());
   const handoffWarning=computed(()=>showHandoff() && !!options.mobileSessionActions?.isHandedOff());
 
@@ -226,7 +227,7 @@ export function createWorkbenchTopbarState(options:{
   const desktopMoreItems=computed<DesktopMoreMenuItem[]>(()=>{
     if(r.mobile)return [];
     const items:DesktopMoreMenuItem[]=[];
-    if(showDesktopSource())items.push('source');
+    if(showDesktopGit())items.push('git');
     if(showDesktopMoreTerminal())items.push('terminal');
     if(showDesktopRetro())items.push('retro');
     return items;
@@ -243,6 +244,7 @@ export function createWorkbenchTopbarState(options:{
   const mobileMoreItems=computed<MobileMoreMenuItem[]>(()=>{
     if(!r.mobile)return [];
     const items:MobileMoreMenuItem[]=[];
+    if(showMobileGit())items.push('git');
     if(showMobileRepoMemory())items.push('repoMemory');
     if(showMobileTerminal())items.push('terminal');
     if(showHandoff())items.push('handoff');
@@ -251,9 +253,9 @@ export function createWorkbenchTopbarState(options:{
 
   return {
     canTerminal,canRetro,visibleInspector,pendingMemoryCount,pendingMemoryBadge,
-    showDesktopRepoMemory,showDesktopSource,showDesktopMoreTerminal,showDesktopRetro,showDesktopMore,showDesktopInspector,desktopMoreSelected,
+    showDesktopRepoMemory,showDesktopGit,showDesktopMoreTerminal,showDesktopRetro,showDesktopMore,showDesktopInspector,desktopMoreSelected,
     inCanvasMainView,showMainViewSwitch,
-    showMobileInspector,showMobileRepoMemory,showMobileTerminal,showHandoff,hasHeavyMobileMenuItems,showMobileMore,showMobileActionsIsland,handoffWarning,
+    showMobileInspector,showMobileGit,showMobileRepoMemory,showMobileTerminal,showHandoff,hasHeavyMobileMenuItems,showMobileMore,showMobileActionsIsland,handoffWarning,
     inspectorAttentionDot,mobileMoreDot,
     desktopTopbarItems,desktopMoreItems,mobileActionsIslandItems,mobileMoreItems
   };
@@ -286,6 +288,7 @@ export function RepositoryWorkbench(p:{
   onOpenRetro?:()=>void;
   onOpenRepoMemory?:(opts?:{tab?:RepoMemoryTab})=>void;
   onPromoteToMemory?:(post:BoardPost)=>void;
+  onOpenSettings?:()=>void;
   repoMemoryOpen?:()=>boolean;
   remoteStatus?:()=>{name:string;status:string;tone:SemanticTone};
   onRemoteSettings?:()=>void;
@@ -496,7 +499,8 @@ export function RepositoryWorkbench(p:{
       r.closeInspector();
       return;
     }
-    r.toggleTasksInspector();
+    if(rid())r.toggleTasksInspector();
+    else if(repo())r.openGitInspector();
   }
 
   const rightEdgePan=r.mobile && stageDepth?createMobileEdgeOpenResponder({
@@ -508,7 +512,6 @@ export function RepositoryWorkbench(p:{
       && !previewRequest()
       && !visibleInspector()
       && !!repo()
-      && !!rid()
       && !terminalOpen()
   }):undefined;
   const statusDetailOpen=linkedSignal(()=>{void r.status();return false;});
@@ -647,6 +650,12 @@ export function RepositoryWorkbench(p:{
               <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
             </View>
           </If>
+          <If when={topbar.showMobileGit()}>
+            <MobileMenuItem icon="branch" label="Git 管理"
+              detail={localChangeCount()>0?`${localChangeCount()} 项改动`:(repo()?.branch || undefined)}
+              hint="管理分支、提交、改动与 GitHub"
+              onPress={()=>r.openGitInspector()}/>
+          </If>
           <If when={topbar.showMobileRepoMemory()}>
             <MobileMenuItem icon="skill" label="仓库记忆"
               detail={pendingMemoryCount()>0?`${pendingMemoryCount()} 条待审`:undefined}
@@ -654,7 +663,7 @@ export function RepositoryWorkbench(p:{
               hint="查看和管理当前仓库的长期记忆与待审提议"
               onPress={openRepoMemoryAuto}/>
           </If>
-          <If when={topbar.showMobileRepoMemory() && topbar.hasHeavyMobileMenuItems()}>
+          <If when={(topbar.showMobileGit() || topbar.showMobileRepoMemory()) && topbar.hasHeavyMobileMenuItems()}>
             <View accessible={false} class="my-1 mx-3 border-t border-border"/>
           </If>
           <If when={topbar.showMobileTerminal()}>
@@ -675,10 +684,10 @@ export function RepositoryWorkbench(p:{
       trigger={<IconButton size="md" touch={opt.touch} icon="more" label="更多操作"
         expanded={desktopMoreOpen()} selected={topbar.desktopMoreSelected()}/>}>
       <>
-        <If when={topbar.showDesktopSource()}>
-          <AppMenuItem size="sm" icon="fileCode"
-            label={r.activeInspector()?.kind==='source'?'收起源码':'浏览源码'}
-            onSelect={()=>{desktopMoreOpen.set(false);r.toggleSourceInspector();}}/>
+        <If when={topbar.showDesktopGit()}>
+          <AppMenuItem size="sm" icon="branch"
+            label={r.activeInspector()?.kind==='git'?'收起 Git 管理':'Git 管理'}
+            onSelect={()=>{desktopMoreOpen.set(false);r.toggleGitInspector();}}/>
         </If>
         <If when={topbar.showDesktopMoreTerminal()}>
           <AppMenuItem size="sm" icon="terminal" label={desktopTerminalOpen()?'收起终端':'终端'}
@@ -989,7 +998,7 @@ export function RepositoryWorkbench(p:{
                         selected={!!visibleInspector()}
                         dot={inspectorAttentionDot()}
                         dotTestID="mobile-header-inspector-dot"
-                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'打开检查器（任务、公告板、改动与画布）'}
+                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'打开检查器（任务、公告板、改动、画布与 Git）'}
                         onPress={()=>{
                           if(!visibleInspector() && keyboardFrame().height>0)r.blurComposer();
                           batch(()=>{moreOpen.set(false);toggleInspector();});
@@ -1047,12 +1056,20 @@ export function RepositoryWorkbench(p:{
                     </Text>
                   </View>
                 </If>
-                <View class="flex-row items-center gap-1" style={{flexShrink:1,minWidth:0}}>
+                <Button testID="header-git-branch"
+                  accessibilityLabel={'Git 分支 '+(repo()!.branch || '游离 HEAD')}
+                  accessibilityHint="打开 Git 管理（分支）"
+                  tooltip={tooltip('打开 Git 分支管理')}
+                  hitSlop={p.compact()?{top:8,bottom:8,left:4,right:4}:undefined}
+                  onPress={()=>{hapticSelection();r.openGitInspector({section:'branches'});}}
+                  class={'flex-row items-center gap-1 px-1 rounded hover:bg-muted/70 active:bg-muted '+focusRingClass}
+                  activeStyle={pressScale()}
+                  style={{flexShrink:1,minWidth:0,minHeight:20,...pressTransition()}}>
                   <Glyph name="branch" size={12} tone="muted"/>
                   <Text class={captionClass} style={{...chatType.meta,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                     {repoBasename(repo()!.root)+' / '+(repo()!.branch || '游离 HEAD')}
                   </Text>
-                </View>
+                </Button>
                 <If when={req()?.handoffFromPc}>
                   {fromPc=><View class="px-2 rounded bg-muted/80 border border-border/60" style={{flexShrink:1,minWidth:0,maxWidth:160}}>
                     <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -1061,26 +1078,20 @@ export function RepositoryWorkbench(p:{
                   </View>}
                 </If>
                 <If when={localChangeCount()>0}>
-                  <If when={!r.readOnly() && !r.disconnected()} else={
-                    <Text class={captionClass} style={{...chatType.meta,...tabular,flexShrink:0}}>
-                      {'· '+localChangeCount()+(p.compact()?' 项改动':' 项本地改动')}
+                  <Button testID="header-git-changes"
+                    accessibilityLabel={'查看 Git 本地改动（'+localChangeCount()+' 项）'}
+                    accessibilityHint="打开 Git 管理（改动）"
+                    tooltip={tooltip('打开 Git 改动管理')}
+                    hitSlop={p.compact()?{top:8,bottom:8,left:4,right:4}:undefined}
+                    onPress={()=>{hapticSelection();r.openGitInspector({section:'changes'});}}
+                    class={'flex-row items-center gap-1 px-1.5 rounded bg-warning/12 hover:bg-warning/20 active:bg-warning/25 '+focusRingClass}
+                    activeStyle={pressScale()}
+                    style={{flexShrink:0,minHeight:20,...pressTransition()}}>
+                    <StatusDot tone="warning"/>
+                    <Text class={`${typeClass.micro} font-medium text-warning`} style={{...tabular,numberOfLines:1}}>
+                      {localChangeCount()+(p.compact()?' 项改动':' 项本地改动')}
                     </Text>
-                  }>
-                    <Button testID="header-commit-workspace"
-                      accessibilityLabel={'提交主工作区 '+localChangeCount()+' 项本地改动'}
-                      accessibilityHint="打开主工作区提交弹窗"
-                      tooltip={tooltip('提交主工作区本地改动')}
-                      hitSlop={p.compact()?{top:8,bottom:8,left:4,right:4}:undefined}
-                      onPress={()=>r.openCommitWorkspaceDialog()}
-                      class={'flex-row items-center gap-1 px-1.5 rounded bg-warning/12 hover:bg-warning/20 active:bg-warning/25 '+focusRingClass}
-                      activeStyle={pressScale()}
-                      style={{flexShrink:0,minHeight:20,...pressTransition()}}>
-                      <StatusDot tone="warning"/>
-                      <Text class={`${typeClass.micro} font-medium text-warning`} style={{...tabular,numberOfLines:1}}>
-                        {localChangeCount()+(p.compact()?' 项改动':' 项本地改动 · 提交')}
-                      </Text>
-                    </Button>
-                  </If>
+                  </Button>
                 </If>
                 <If when={!p.compact()}>
                   <If when={sessionActivity()!=='static' || req()?.state==='paused'}>
@@ -1131,7 +1142,7 @@ export function RepositoryWorkbench(p:{
                   <If when={topbar.showDesktopInspector()}>
                     <IconButton size="md" icon="panelRight" label="检查器"
                       dot={inspectorAttentionDot()}
-                      hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板、改动与画布'}
+                      hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板、改动、画布与 Git'}
                       selected={!!visibleInspector()} onPress={toggleInspector}/>
                   </If>
                 </>}>
@@ -1155,7 +1166,7 @@ export function RepositoryWorkbench(p:{
                     <If when={topbar.showDesktopInspector()}>
                       <IconButton size="md" touch icon="panelRight" label="检查器"
                         dot={inspectorAttentionDot()}
-                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板、改动与画布'}
+                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板、改动、画布与 Git'}
                         selected={!!visibleInspector()} onPress={toggleInspector}/>
                     </If>
                   </>
@@ -1236,7 +1247,8 @@ export function RepositoryWorkbench(p:{
               <View class="flex-1" style={{minHeight:0,flexDirection:'column',paddingTop:headerHeight()}}>
                 <View class="flex-1" style={{minHeight:0,paddingHorizontal:gutter(),paddingTop:space.sm,paddingBottom:space.xs}}>
                   <RepoInspector repo={r} docked expanded defaultTab={lastInspectorTab} onOpenPreview={openPreview}
-                    pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
+                    pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}
+                    onOpenSettings={p.onOpenSettings}/>
                 </View>
                 <WideDiffComposer/>
               </View>
@@ -1286,7 +1298,8 @@ export function RepositoryWorkbench(p:{
         <View class="flex-1" style={{minHeight:0,overflow:'hidden',...(reduceMotion()?{}:{opacity:dockOpacity,transform:[{translateX:dockShift}]})}}>
           <View class="flex-1" style={{minHeight:0,minWidth:dockExpanded()?undefined:inspectorWidth()}}>
             <RepoInspector repo={r} docked defaultTab={lastInspectorTab} onOpenPreview={openPreview}
-              pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
+              pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}
+              onOpenSettings={p.onOpenSettings}/>
           </View>
         </View>
       </If>
@@ -1364,7 +1377,8 @@ export function RepositoryWorkbench(p:{
             r.closeInspector();
           }} accessibilityLabel="检查器">
           <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}
-            pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
+            pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}
+            onOpenSettings={p.onOpenSettings}/>
         </AppSheet>
       }>
         <MobileEdgeDrawer side="right"
@@ -1372,9 +1386,13 @@ export function RepositoryWorkbench(p:{
           open={inspectorSheetOpen()}
           onOpenChange={e=>{
             if(e.open){
-              if(!!repo() && !!rid() && !terminalOpen()){
-                const tab=lastInspectorTab();
-                r.openInspector({kind:r.mainView()==='canvas' && tab==='canvas'?'tasks':tab});
+              if(!!repo() && !terminalOpen()){
+                if(!rid()){
+                  r.openGitInspector();
+                }else{
+                  const tab=lastInspectorTab();
+                  r.openInspector({kind:r.mainView()==='canvas' && tab==='canvas'?'tasks':tab});
+                }
               }
               return;
             }
@@ -1389,7 +1407,8 @@ export function RepositoryWorkbench(p:{
           onStepBack={()=>{r.stepBackInspector();}}
           escapeBlocked={()=>!!p.mobileModalOpen?.() || r.diffFilePickerOpen() || !!previewRequest()}>
           <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}
-            pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
+            pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}
+            onOpenSettings={p.onOpenSettings}/>
         </MobileEdgeDrawer>
       </If>
       <AttachmentPreviewDialog repo={r} request={previewRequest} onClose={closePreview}/>

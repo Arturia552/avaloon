@@ -303,13 +303,13 @@ pub(crate) fn dispatch_with_conn(
             repo::memory_routes::handle_route(st, route, body)
         }
         route if repo::canvas::is_route(route) => repo::canvas::handle_route(st, route, body),
+        route if crate::github::is_route(route) => crate::github::handle_route(st, route, body),
+        route if repo::git::is_route(route) => repo::git::handle_route(st, route, body, device),
         "/source/question" => {
             let question = field(body, "question")?;
             let reference = field(&body["reference"], "text")?;
             Ok(json!({"answer": st.agent.answer_source_question(question, reference)?}))
         }
-        "/source/read" => repo::source_read(st, body, device),
-        "/source/write" => repo::source_write(st, body, device),
         "/skills" => {
             let dir = body["root"]
                 .as_str()
@@ -328,16 +328,6 @@ pub(crate) fn dispatch_with_conn(
                     })
                     .collect::<Vec<_>>()
             ))
-        }
-        "/files/list" => {
-            let root = Path::new(field(body, "root")?);
-            let rel = Path::new(body["path"].as_str().unwrap_or(""));
-            files::list_directory_json(root, rel)
-        }
-        "/files/read" => {
-            let root = Path::new(field(body, "root")?);
-            let rel = Path::new(field(body, "path")?);
-            files::read_file_json(root, rel)
         }
         "/peers/overview" => Ok(json!({
             "peers": crate::gateway::peers_overview(st, body["root"].as_str()),
