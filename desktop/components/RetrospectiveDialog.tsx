@@ -11,8 +11,8 @@ import {
 import {TokenAnalysis,compactCompatDetail,coverageDetail,fmtTokens,hasPairedFallback,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenCounts,type TokenRole} from './TokenAnalysis';
 import {estimateTokenCost,formatTokenCost,type TokenCostModel,type TokenPrices} from './TokenCost';
 import {
-  Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,IconButton,StatusDot,StatusHint,Toolbar,
-  captionClass,chatType,codeFont,color,createRetainedValue,dialogStyles,elevatedShadow,focusRingClass,formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,typeClass,typeScale,withAlpha,type SemanticTone
+  Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,IconButton,SkeletonBlock,StatusDot,Toolbar,
+  captionClass,chatType,codeFont,color,createDelayedReveal,createRetainedValue,dialogStyles,elevatedShadow,focusRingClass,formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,typeClass,typeScale,withAlpha,type SemanticTone
 } from '../../shared/ui';
 
 export type RetroTarget={kind:'repo';id:string;root:string};
@@ -1114,6 +1114,70 @@ function CommandsTab(p:{data:()=>RetroData;compact:()=>boolean}){
 const RETRO_RULE_KIND_ITEMS:readonly {value:RepoMemoryKind;title:string}[]=
   REPO_MEMORY_KINDS.map(value=>({value,title:repoMemoryKindLabel(value)}));
 
+function RetrospectiveLoadingSkeleton(p:{tab:()=>'overview'|'commands';compact:()=>boolean}){
+  return <View testID="retro-loading-skeleton" accessibilityLabel="正在汇总会话指标" accessibilityLiveRegion="polite"
+    class={p.compact()?layoutSpace.sectionGapMobile:layoutSpace.sectionGapDesktop}>
+    <If when={p.tab()==='commands'} else={<>
+      <View class="flex-row flex-wrap gap-3">
+        <Each of={[0,1,2,3]} key="index">{()=><View class={`flex-1 ${cardClass(p.compact(),'gap-2')}`}
+          style={cardStyle(p.compact(),{minWidth:p.compact()?144:180})}>
+          <SkeletonBlock width={64} height={14} radius={4}/>
+          <SkeletonBlock width={88} height={24}/>
+          <SkeletonBlock width="82%" height={14} radius={4}/>
+        </View>}</Each>
+      </View>
+
+      <View class={cardClass(p.compact(),'flex-row items-center justify-between gap-2')}
+        style={cardStyle(p.compact(),{minHeight:p.compact()?48:40})}>
+        <SkeletonBlock width={84} height={16}/>
+        <SkeletonBlock width={96} height={14} radius={4}/>
+      </View>
+
+      <View class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
+        <SkeletonBlock width={92} height={16}/>
+        <View class="gap-2">
+          <Each of={[0,1,2]} key="index">{item=><View class="flex-row items-center gap-3">
+            <SkeletonBlock width={p.compact()?84:96} height={14} radius={4}/>
+            <SkeletonBlock class="flex-1" height={6} radius={3}/>
+            <SkeletonBlock width={item()===1?64:76} height={14} radius={4}/>
+          </View>}</Each>
+        </View>
+      </View>
+
+      <View class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
+        <View class="flex-row items-center justify-between gap-2">
+          <SkeletonBlock width={84} height={16}/>
+          <SkeletonBlock width={144} height={14} radius={4}/>
+        </View>
+        <View class="gap-2">
+          <Each of={[0,1,2]} key="index">{item=><View class={nestedItemClass(p.compact(),'gap-2')} style={nestedItemStyle(p.compact())}>
+            <View class="flex-row items-center justify-between gap-2">
+              <SkeletonBlock width={item()===1?'48%':'60%'} height={14}/>
+              <SkeletonBlock width={52} height={14} radius={4}/>
+            </View>
+            <SkeletonBlock width={item()===0?'88%':item()===1?'64%':'76%'} height={10} radius={4}/>
+          </View>}</Each>
+        </View>
+      </View>
+    </>}>
+      <SkeletonBlock width={168} height={14} radius={4}/>
+      <View class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
+        <SkeletonBlock width={128} height={16}/>
+        <View class="gap-2">
+          <Each of={[0,1,2,3]} key="index">{item=><View class={nestedItemClass(p.compact(),'flex-row items-center justify-between gap-3')}
+            style={nestedItemStyle(p.compact())}>
+            <SkeletonBlock width={item()%2===0?'58%':'46%'} height={14}/>
+            <View class="flex-row items-center gap-3 shrink-0">
+              <SkeletonBlock width={56} height={14} radius={4}/>
+              <SkeletonBlock width={48} height={14} radius={4}/>
+            </View>
+          </View>}</Each>
+        </View>
+      </View>
+    </If>
+  </View>;
+}
+
 function RetrospectiveContent(p:{
   target:()=>RetroTarget;
   request:RequestFn;
@@ -1136,7 +1200,10 @@ function RetrospectiveContent(p:{
   const ruleSaving=p.saving;
   const savedRule=linkedSignal<RepoMemory|null>(()=>{void targetKey();return null;});
   let disposed=false;
-  cleanup(()=>{disposed=true;});
+  cleanup(()=>{
+    disposed=true;
+    if(untracked(ruleSaving))ruleSaving.set(false);
+  });
 
   const fetched=resource(
     ()=>{
@@ -1150,6 +1217,7 @@ function RetrospectiveContent(p:{
   );
 
   const data=()=>fetched()??null;
+  const showInitialSkeleton=createDelayedReveal(()=>fetched.loading() && !data() && !fetched.error());
   const memoryRoot=()=>p.target().root || data()?.root || '';
   const canSaveRule=()=>Boolean(data() && memoryRoot() && !p.readOnly?.());
 
@@ -1402,12 +1470,8 @@ function RetrospectiveContent(p:{
           </View>
         </If>
 
-        <If when={fetched.loading() && !data()}>
-          <View class="py-10 items-center gap-2">
-            <StatusHint label="正在汇总会话指标" trigger={
-              <View class="py-2"><AppProgress class="w-48" indeterminate accessibilityLabel="正在汇总会话指标"/></View>
-            }/>
-          </View>
+        <If when={showInitialSkeleton()}>
+          <RetrospectiveLoadingSkeleton tab={tab} compact={p.compact}/>
         </If>
         <If when={fetched.error() && !data()}>
           {err=><View class={p.compact()?`${layoutSpace.cardPadMobile} gap-2`:`${layoutSpace.cardPadDesktop} rounded-[10px] bg-destructive/10 gap-2`}
@@ -1436,6 +1500,7 @@ export function RetrospectiveDialog(p:{
   readOnly?:()=>boolean;
   onMemorySaved?:(memory:RepoMemory)=>void;
   onOpenRepoMemory?:(root:string,tab?:RepoMemoryTab)=>void;
+  onSavingChange?:(saving:boolean)=>void;
   onClose:()=>void;
 }){
   const retained=createRetainedValue(p.target);
@@ -1445,6 +1510,19 @@ export function RetrospectiveDialog(p:{
     void mounted();
     void p.compact();
     return false;
+  });
+  const effectiveSaving=computed(()=>isOpen() && ruleSaving());
+  let lastReportedSaving=false;
+  function reportSaving(next:boolean){
+    if(next===lastReportedSaving)return;
+    lastReportedSaving=next;
+    untracked(()=>p.onSavingChange?.(next));
+  }
+  effect(()=>{
+    reportSaving(effectiveSaving());
+  });
+  cleanup(()=>{
+    reportSaving(false);
   });
   const cardWidth=()=>Math.min(960,Math.max(320,p.viewportWidth()-40));
   const content=()=><If when={retained.value()}>

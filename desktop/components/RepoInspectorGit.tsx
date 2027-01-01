@@ -3,16 +3,16 @@ import {Button} from 'nsh/base';
 import type {GitHubBranchStatusResponse,GitHubCheckOverall,GitInspectorSection,GitStatusResponse} from '../../shared/git';
 import {formatAccessError} from '../../shared/request';
 import {
-  Action,AppProgress,AppTab,AppTabs,Glyph,IconButton,StatusDot,TopProgressBar,
-  captionClass,codeFont,confirmAlert,focusRingClass,hapticImpact,hapticNotify,hapticSelection,
-  pressScale,pressTransition,pushToast,space,tabular,typeClass,type SemanticTone
+  Action,AppTab,AppTabs,Glyph,IconButton,SkeletonBlock,StatusDot,TopProgressBar,
+  captionClass,codeFont,confirmAlert,createDelayedReveal,focusRingClass,hapticImpact,hapticNotify,hapticSelection,
+  layoutSpace,pressScale,pressTransition,pushToast,radius,space,tabular,typeClass,type SemanticTone
 } from '../../shared/ui';
 import type {RepoStore} from '../store/repoStore';
 import {GitBranchesView} from './git/GitBranchesView';
 import {GitChangesView} from './git/GitChangesView';
 import {GitHistoryView} from './git/GitHistoryView';
 import {GitHubView} from './git/GitHubView';
-import {GitNoticeBanner,gitCardClass,gitCardStyle} from './git/gitShared';
+import {GitDiffSkeleton,GitNoticeBanner,gitCardClass,gitCardStyle} from './git/gitShared';
 
 function branchCiMeta(overall:GitHubCheckOverall,passed:number,failed:number,pending:number,total:number):{
   label:string;
@@ -116,6 +116,10 @@ export function RepoInspectorGit(p:{
     void p.root;
     return null;
   });
+  const statusError=linkedSignal(()=>{
+    void p.root;
+    return '';
+  });
 
   let lastAppliedStatusRes:{key:string;root:string;data:GitStatusResponse}|undefined;
   effect(()=>{
@@ -123,7 +127,21 @@ export function RepoInspectorGit(p:{
     const res=statusRes();
     if(!req || !res || res===lastAppliedStatusRes || res.key!==req.key || res.root!==p.root)return;
     lastAppliedStatusRes=res;
-    currentStatus.set(res.data);
+    batch(()=>{
+      currentStatus.set(res.data);
+      statusError.set('');
+    });
+  });
+
+  effect(()=>{
+    const req=statusReqKey();
+    const loading=statusRes.loading();
+    const err=statusRes.error();
+    if(!req || loading){
+      if(untracked(statusError))statusError.set('');
+      return;
+    }
+    if(err)statusError.set(formatAccessError(err,'读取 Git 状态失败'));
   });
 
   function applyStatus(
@@ -132,6 +150,7 @@ export function RepoInspectorGit(p:{
   ){
     batch(()=>{
       currentStatus.set(next);
+      statusError.set('');
       syncError.set('');
       if(opts?.refreshBranches)branchesSeq.update(n=>n+1);
       if(opts?.refreshHistory)historySeq.update(n=>n+1);
@@ -148,12 +167,19 @@ export function RepoInspectorGit(p:{
     if(st.defaultRemote && githubRemotes.some(rm=>rm.name===st.defaultRemote))return st.defaultRemote;
     return githubRemotes[0].name;
   });
+  const branchStatusScope=computed(()=>{
+    const st=currentStatus();
+    const remote=githubRemoteName();
+    if(!st || !remote || !p.root)return '';
+    return `${p.root}\0${remote}\0${st.detached?'':st.branch}`;
+  });
   const branchStatusKey=computed(()=>{
     const st=currentStatus();
     const remote=githubRemoteName();
     if(!st || !remote || !p.root || r.disconnected())return false as const;
     return {
       key:`${p.root}\0${remote}\0${st.detached?'':st.branch}\0${st.head}\0${githubSeq()}`,
+      scope:`${p.root}\0${remote}\0${st.detached?'':st.branch}`,
       root:p.root,
       remote,
       branch:st.detached?undefined:(st.branch || undefined),
@@ -164,7 +190,7 @@ export function RepoInspectorGit(p:{
 
   const branchStatusRes=resource(
     branchStatusKey,
-    async(req,{signal:abort}):Promise<{key:string;data:GitHubBranchStatusResponse}>=>{
+    async(req,{signal:abort}):Promise<{key:string;scope:string;data:GitHubBranchStatusResponse}>=>{
       try{
         const data=await r.git.github.branchStatus({
           root:req.root,
@@ -173,19 +199,28 @@ export function RepoInspectorGit(p:{
           ...(req.sha?{sha:req.sha}:{}),
           forceRefresh:req.forceRefresh
         },{signal:abort});
-        return {key:req.key,data};
+        return {key:req.key,scope:req.scope,data};
       }finally{
         if(!abort.aborted && untracked(branchStatusForce))branchStatusForce.set(false);
       }
     }
   );
 
-  const branchStatus=computed<GitHubBranchStatusResponse|null>(()=>{
+  const retainedBranchStatus=linkedSignal<GitHubBranchStatusResponse|null>(()=>{
+    void branchStatusScope();
+    return null;
+  });
+
+  let lastAppliedBranchStatusRes:{key:string;scope:string;data:GitHubBranchStatusResponse}|undefined;
+  effect(()=>{
     const req=branchStatusKey();
     const res=branchStatusRes();
-    if(!req || !res || res.key!==req.key)return null;
-    return res.data;
+    if(!req || !res || res===lastAppliedBranchStatusRes || res.key!==req.key || res.scope!==branchStatusScope())return;
+    lastAppliedBranchStatusRes=res;
+    retainedBranchStatus.set(res.data);
   });
+
+  const branchStatus=computed<GitHubBranchStatusResponse|null>(()=>retainedBranchStatus());
 
   const ciBadge=computed(()=>{
     const bs=branchStatus();
@@ -254,17 +289,17 @@ export function RepoInspectorGit(p:{
     const st=currentStatus();
     if(!st || !st.canPull || syncBusy() || r.readOnly() || r.disconnected())return;
     const remoteLabel=st.upstream || st.defaultRemote || '远端';
-    const parts:string[]=[`将从 ${remoteLabel} 拉取更新并合并到当前分支 ${st.branch}。`];
-    if(st.behind>0)parts.push(`当前落后上游 ${st.behind} 个提交。`);
-    if(st.hasChanges)parts.push('注意：工作区存在未提交改动，拉取可能会失败或产生冲突。');
+    const parts:string[]=[`将从 ${remoteLabel} 拉取更新并合并到 ${st.branch}。`];
+    if(st.behind>0)parts.push(`当前落后 ${st.behind} 个提交。`);
+    if(st.hasChanges)parts.push('工作区存在未提交改动，拉取可能产生冲突。');
     const answer=await confirmAlert({
-      title:'确认拉取远端更新 (Pull)？',
+      title:'拉取远端更新？',
       description:parts.join('\n'),
       closeOnEscape:true,
       closeOnBackdropPress:true,
       actions:[
         {id:'cancel',label:'取消',role:'cancel'},
-        {id:'pull',label:'确认 Pull',role:'default'}
+        {id:'pull',label:'拉取更新',role:'default'}
       ]
     });
     if(disposed || answer?.action!=='pull')return;
@@ -275,7 +310,7 @@ export function RepoInspectorGit(p:{
     await runSyncOp(
       'pull',
       ()=>r.git.pull(pullReq),
-      '已完成 Pull 同步',
+      '已完成拉取',
       true
     );
   }
@@ -286,13 +321,13 @@ export function RepoInspectorGit(p:{
     if(st.needsUpstream){
       const remoteName=st.defaultRemote || 'origin';
       const answer=await confirmAlert({
-        title:'发布分支并设置上游 (-u)？',
-        description:`当前分支「${st.branch}」尚未关联远程上游分支，将一键推送到 ${remoteName} 并建立上游跟踪（git push -u ${remoteName} ${st.branch}）。`,
+        title:'发布分支并设置上游？',
+        description:`将分支「${st.branch}」推送到 ${remoteName} 并建立上游跟踪（git push -u）。`,
         closeOnEscape:true,
         closeOnBackdropPress:true,
         actions:[
           {id:'cancel',label:'取消',role:'cancel'},
-          {id:'push',label:'一键 -u 发布',role:'default'}
+          {id:'push',label:'发布分支',role:'default'}
         ]
       });
       if(disposed || answer?.action!=='push')return;
@@ -327,30 +362,69 @@ export function RepoInspectorGit(p:{
   const fetchDisabled=computed(()=>!currentStatus()?.defaultRemote || !!syncBusy() || r.readOnly() || r.disconnected());
   const pullDisabled=computed(()=>!currentStatus()?.canPull || !!syncBusy() || r.readOnly() || r.disconnected());
   const pushDisabled=computed(()=>!currentStatus()?.canPush || !!syncBusy() || r.readOnly() || r.disconnected());
-  const syncLoading=computed(()=>statusRes.loading() || !!syncBusy());
+  const showInitialStatusSkeleton=createDelayedReveal(()=>statusRes.loading() && !currentStatus());
+  const showRefreshBar=createDelayedReveal(()=>statusRes.loading() && !!currentStatus());
+
+  function renderChangesListSkeleton(){
+    return <View testID="git-changes-loading" class={layoutSpace.cardGap} style={{minWidth:0}}>
+      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.cardGap}`}
+        style={gitCardStyle(p.mobileGlass)}>
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+          <SkeletonBlock width={72} height={18}/>
+          <SkeletonBlock width={144} height={14}/>
+        </View>
+        <SkeletonBlock height={68} radius={radius.md}/>
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+          <SkeletonBlock width={118} height={28} radius={radius.control}/>
+          <SkeletonBlock width={72} height={26} radius={radius.control}/>
+        </View>
+      </View>
+      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+        style={gitCardStyle(p.mobileGlass)}>
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+          <SkeletonBlock width={84} height={18}/>
+          <SkeletonBlock width={68} height={16}/>
+        </View>
+        <View class={layoutSpace.inlineGap}>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+            <SkeletonBlock width={22} height={18}/>
+            <SkeletonBlock width="68%" height={15}/>
+          </View>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+            <SkeletonBlock width={22} height={18}/>
+            <SkeletonBlock width="54%" height={15}/>
+          </View>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+            <SkeletonBlock width={22} height={18}/>
+            <SkeletonBlock width="76%" height={15}/>
+          </View>
+        </View>
+      </View>
+    </View>;
+  }
 
   return <View testID="repo-inspector-git"
     onLayout={e=>{
       const w=e.bounds.size.width;
       if(w>0 && Math.abs(w-untracked(containerWidth))>1)containerWidth.set(w);
     }}
-    class={'flex-1 relative gap-2 px-3'+(p.mobileGlass?'':' pt-2 pb-3')}
+    class={`flex-1 relative ${layoutSpace.inlineGap} px-3`+(p.mobileGlass?'':' pt-2 pb-3')}
     style={{
       minWidth:0,
       minHeight:0,
       ...(p.mobileGlass?{paddingTop:(p.topInset?.()??0)+space.sm}:{})
     }}>
-    <TopProgressBar active={syncLoading()}
+    <TopProgressBar active={showRefreshBar()}
       top={p.mobileGlass?(p.topInset?.()??0):0}
       zIndex={p.mobileGlass?22:20}
-      accessibilityLabel="正在同步 Git 状态"/>
+      accessibilityLabel="正在刷新 Git 状态"/>
 
     <View testID="git-top-sync-bar"
-      class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`}
+      class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
       style={{flexShrink:0,...gitCardStyle(p.mobileGlass)}}>
-      <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-        <View class="flex-1 flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
-          <View class="flex-row items-center gap-1.5" style={{minWidth:0,flexShrink:1}}>
+      <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+        <View class={`flex-1 flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+          <View class={`flex-row items-center ${layoutSpace.tightGap}`} style={{minWidth:0,flexShrink:1}}>
             <Glyph name="branch" size={14} tone={currentStatus()?.detached?'warning':'muted'}/>
             <Text class={`${typeClass.heading} text-foreground`}
               style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -380,9 +454,23 @@ export function RepoInspectorGit(p:{
           onPress={refreshAll}/>
       </View>
 
+      <If when={!currentStatus() && showInitialStatusSkeleton()}>
+        <View class={layoutSpace.inlineGap}>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+            <SkeletonBlock width={116} height={14}/>
+            <SkeletonBlock width={56} height={14}/>
+          </View>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
+            <SkeletonBlock width={64} height={26} radius={radius.control}/>
+            <SkeletonBlock width={64} height={26} radius={radius.control}/>
+            <SkeletonBlock width={72} height={26} radius={radius.control}/>
+          </View>
+        </View>
+      </If>
+
       <If when={currentStatus()}>
         {st=><>
-          <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+          <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
             <If when={!!st().upstream} else={
               <If when={st().needsUpstream}>
                 <Text class={captionClass}>未关联上游分支</Text>
@@ -411,7 +499,7 @@ export function RepoInspectorGit(p:{
                 accessibilityLabel={'查看当前分支 GitHub 检查状态：'+ci().label}
                 hitSlop={p.compact?{top:8,bottom:8,left:4,right:4}:undefined}
                 onPress={()=>openGitHubPull(branchStatus()?.openPull?.number)}
-                class={`flex-row items-center gap-1 px-2 py-0.5 rounded ${ci().bg} `+focusRingClass}
+                class={`flex-row items-center ${layoutSpace.tightGap} px-2 py-0.5 rounded ${ci().bg} `+focusRingClass}
                 activeStyle={pressScale()}
                 style={pressTransition()}>
                 <StatusDot tone={ci().tone} activity={ci().tone==='primary'?'running':'static'}/>
@@ -425,7 +513,7 @@ export function RepoInspectorGit(p:{
                 accessibilityLabel={`查看当前分支关联 PR #${pr().number}`}
                 hitSlop={p.compact?{top:8,bottom:8,left:4,right:4}:undefined}
                 onPress={()=>openGitHubPull(pr().number)}
-                class={'flex-row items-center gap-1 px-2 py-0.5 rounded bg-muted/80 hover:bg-muted '+focusRingClass}
+                class={`flex-row items-center ${layoutSpace.tightGap} px-2 py-0.5 rounded bg-muted/80 hover:bg-muted `+focusRingClass}
                 activeStyle={pressScale()}
                 style={pressTransition()}>
                 <Text class={`${typeClass.micro} font-medium text-link`} style={tabular}>
@@ -435,18 +523,18 @@ export function RepoInspectorGit(p:{
             </If>
           </View>
 
-          <View class="flex-row flex-wrap items-center gap-2 pt-1 border-t border-border/50">
+          <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
             <Action size="sm" compact variant="secondary" touch={p.compact}
               leadingIcon="refresh" label="Fetch"
-              hint={st().defaultRemote?'从 '+st().defaultRemote+' 获取远端引用':'未配置远程仓库'}
+              hint={st().defaultRemote?'从 '+st().defaultRemote+' 获取远端更新':'未配置远程仓库'}
               disabled={fetchDisabled()}
-              busy={syncBusy()==='fetch'} busyLabel="Fetch..."
+              busy={syncBusy()==='fetch'} busyLabel="Fetch 中"
               onPress={handleFetch}/>
             <Action size="sm" compact variant="secondary" touch={p.compact}
               leadingIcon="down" label={st().behind>0?'Pull ↓'+st().behind:'Pull'}
-              hint={st().canPull?'从上游拉取并合并更新':'当前不可拉取'}
+              hint={st().canPull?'拉取并合并上游更新':'当前不可拉取'}
               disabled={pullDisabled()}
-              busy={syncBusy()==='pull'} busyLabel="Pull..."
+              busy={syncBusy()==='pull'} busyLabel="Pull 中"
               onPress={()=>void handlePull()}/>
             <Action size="sm" compact
               variant={st().needsUpstream?'tonal':'secondary'}
@@ -454,10 +542,10 @@ export function RepoInspectorGit(p:{
               leadingIcon="send"
               label={st().needsUpstream?'发布 (-u)':(st().ahead>0?'Push ↑'+st().ahead:'Push')}
               hint={st().needsUpstream
-                ? '当前分支未设置上游，点击一键 -u 发布到 '+(st().defaultRemote||'origin')
+                ? '推送到 '+(st().defaultRemote||'origin')+' 并设置上游'
                 : (st().canPush?'推送提交到远端':'当前不可推送')}
               disabled={pushDisabled()}
-              busy={syncBusy()==='push'} busyLabel="Push..."
+              busy={syncBusy()==='push'} busyLabel={st().needsUpstream?'发布中':'Push 中'}
               onPress={()=>void handlePush()}/>
           </View>
         </>}
@@ -466,7 +554,7 @@ export function RepoInspectorGit(p:{
 
     <If when={r.disconnected() && !currentStatus()}>
       <GitNoticeBanner tone="muted" compact={p.compact}
-        text="当前处于离线状态，恢复连接后可查看和管理 Git 仓库。"/>
+        text="当前离线，重连后可查看和管理 Git 仓库。"/>
     </If>
 
     <If when={!!currentStatus()?.writeBlockedReason}>
@@ -479,9 +567,9 @@ export function RepoInspectorGit(p:{
         actionLabel="关闭" onAction={()=>syncError.set('')}/>
     </If>
 
-    <If when={!!statusRes.error() && !currentStatus() && !statusRes.loading()}>
+    <If when={!!statusError() && !statusRes.loading()}>
       <GitNoticeBanner tone="danger" compact={p.compact}
-        text={formatAccessError(statusRes.error(),'读取 Git 仓库状态失败')}
+        text={statusError()}
         actionLabel="重试" onAction={refreshAll}/>
     </If>
 
@@ -519,10 +607,16 @@ export function RepoInspectorGit(p:{
             onStatusChange={applyStatus}
             onOpenBranches={()=>selectSection('branches')}/>
         }>
-          <View class="p-4 gap-2">
-            <Text class={captionClass}>正在加载 Git 改动状态...</Text>
-            <AppProgress class="w-full" indeterminate accessibilityLabel="正在加载 Git 状态"/>
-          </View>
+          <If when={showInitialStatusSkeleton()}>
+            <If when={wideSplit()} else={renderChangesListSkeleton()}>
+              <View class={`flex-1 flex-row ${layoutSpace.cardGap}`} style={{minWidth:0,minHeight:0}}>
+                <View style={{width:300,flexShrink:0,minHeight:0}}>
+                  {renderChangesListSkeleton()}
+                </View>
+                <GitDiffSkeleton mobileGlass={p.mobileGlass}/>
+              </View>
+            </If>
+          </If>
         </If>
       </If>
 

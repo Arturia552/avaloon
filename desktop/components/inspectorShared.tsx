@@ -1,6 +1,6 @@
 import {Animated,batch,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,Image,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {hasNonWorktreeWorkspace,shouldShowWorkspaceBadge,taskWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
-import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,motion,spring,statusToneColor,tabular,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
+import {Action,EmptyState,Glyph,StatusDot,StatusHint,captionClass,codeFont,color,easeOutCurve,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,spring,statusToneColor,tabular,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
 import {auroraMotion} from '../../shared/ui/auroraMotion';
 import {CoordinatorAction} from './CoordinatorAction';
 import {
@@ -535,31 +535,32 @@ export function inspectorEmptyHint(options:{
     if(currentTask){
       if(currentTask.state==='running'){
         return taskWorkspace(getTaskSpec(currentTask).workspace)==='direct'
-          ? '任务正在主工作区运行。有改动后可逐文件审查，引用代码行或修改块。'
-          : '任务正在隔离工作区运行。有改动后可逐文件审查，引用代码行或修改块。';
+          ? '任务正在主工作区运行，产生改动后可逐文件审查并引用代码。'
+          : '任务正在隔离工作区运行，产生改动后可逐文件审查并引用代码。';
       }
-      if(isTaskSleeping(currentTask.state))return '任务正在休眠等待协作消息，唤醒继续执行后可查看代码改动。';
-      if(currentTask.state==='waiting')return '有改动后可逐文件审查，引用代码行或修改块。';
+      if(isTaskSleeping(currentTask.state))return '任务休眠中，唤醒并产生改动后可查看代码差异。';
+      if(currentTask.state==='waiting')return '产生改动后可逐文件审查并引用代码。';
       if(currentTask.state==='artifact_ready')return '可切换到其他任务或候选查看改动。';
-      if(currentTask.state==='stopped')return '可切换到其他任务或重新执行。';
+      if(currentTask.state==='stopped')return '可切换到其他任务，或在任务详情中重试。';
       if(['failed','inspect','resume_failed'].includes(currentTask.state))return '可在任务详情查看异常原因。';
     }
     if(!currentTask && options.running){
-      return '任务正在运行。有改动后可逐文件审查，引用代码行或修改块。';
+      return '任务运行中，产生改动后可逐文件审查并引用代码。';
     }
-    if((options.plannedCount??0)>0)return '启动计划后，可逐文件审查改动，引用代码行或修改块。';
-    return '可逐文件审查任务或候选的改动，并引用到对话。';
+    if((options.plannedCount??0)>0)return '启动计划后，可逐文件审查改动并引用到对话。';
+    return '产生代码改动后将在这里逐文件展示。';
   }
-  if(options.state==='ready' || (options.plannedCount??0)>0)return '在对话中确认执行计划，即可跟踪任务进度和结果。';
-  if(options.state==='planning')return '协调员正在分析仓库，整理任务清单。';
-  if(options.state==='draft')return '先在对话中与协调员沟通，启动计划后可查看任务记录。';
-  return '执行后可查看各阶段耗时、文件改动和操作记录。';
+  if(options.state==='ready' || (options.plannedCount??0)>0)return '在对话中确认执行计划后，将在这里跟踪任务进度。';
+  if(options.state==='planning')return '协调员正在分析仓库并整理任务清单。';
+  if(options.state==='draft')return '在对话中确认需求并启动计划后，任务记录将在这里展示。';
+  return '启动执行后，各阶段耗时、改动文件与操作记录将在这里展示。';
 }
 
 export function InspectorEmptyCard(p:{
   repo:RepoStore;
   kind:'tasks'|'diff';
   compact?:boolean;
+  mobileGlass?:boolean;
   running?:boolean;
   refreshing?:boolean;
   onRefresh?:()=>void;
@@ -584,10 +585,11 @@ export function InspectorEmptyCard(p:{
     plannedCount:planned().length,
     task:task()
   });
-  const mobileCard=!platform.desktop;
+  const showRefresh=()=>p.kind==='diff' && !!p.running && !!p.onRefresh;
+  const mobileCard=()=>!!p.mobileGlass || !platform.desktop;
   return <View testID={p.kind==='tasks'?'inspector-tasks-empty':'inspector-diff-empty'}
-    class={mobileCard?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:`rounded-[10px] bg-sidebar/45 border border-border/70 ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}
-    style={mobileCard?mobileMinimalCardSurface({radius:20}):undefined}>
+    class={mobileCard()?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:`rounded-[10px] bg-sidebar/45 border border-border/70 ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}
+    style={mobileCard()?mobileMinimalCardSurface({radius:20}):undefined}>
     <View class="flex-row flex-wrap items-center justify-between gap-2">
       <View class="flex-row items-center gap-2" style={{minWidth:0}}>
         <View style={{flexShrink:0}}>
@@ -606,24 +608,31 @@ export function InspectorEmptyCard(p:{
         </View>
       </If>
     </View>
-    <View class="gap-1">
-      <If when={task()} else={
-        <Text class="text-foreground" style={chatType.role}>{title()}</Text>
-      }>
-        {selected=><View testID="inspector-diff-task-status" class="flex-row items-center gap-2" style={{minWidth:0}}>
-          <View style={{flexShrink:0}}>
-            <StatusDot tone={taskTone(selected().state)} activity={taskActivity(selected())} intensity="strong"/>
-          </View>
-          <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0}}>
-            {diffSelectedTaskEmptyStatus(selected())}
-          </Text>
-        </View>}
-      </If>
-      <Text class={captionClass}>{hint()}</Text>
-    </View>
+    <If when={task()}>{selected=>
+      <View testID="inspector-diff-task-status" class="flex-row items-center gap-2" style={{minWidth:0}}>
+        <View style={{flexShrink:0}}>
+          <StatusDot tone={taskTone(selected().state)} activity={taskActivity(selected())} intensity="strong"/>
+        </View>
+        <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
+          style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+          {getTaskSpec(selected()).title || taskStage(selected())}
+        </Text>
+      </View>
+    }</If>
+    <EmptyState
+      align="start"
+      compact
+      class="px-0 py-0"
+      icon={task()?undefined:(p.kind==='tasks'?'tree':'fileDiff')}
+      title={task()?diffSelectedTaskEmptyStatus(task()!):title()}
+      description={hint()}
+      actionLabel={showRefresh()?'刷新改动':undefined}
+      onAction={showRefresh()?p.onRefresh:undefined}
+      actionVariant="secondary"
+      actionBusy={p.refreshing}/>
     <If when={planned().length>0}>
-      <View class={mobileCard?`${layoutSpace.rowPad} gap-2`:`rounded-lg bg-card ${layoutSpace.rowPad} gap-2`}
-        style={mobileCard?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
+      <View class={mobileCard()?`${layoutSpace.rowPad} gap-2`:`rounded-lg bg-card ${layoutSpace.rowPad} gap-2`}
+        style={mobileCard()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
         <View class="flex-row items-center justify-between gap-2">
           <Text class={`${typeClass.caption} font-medium text-foreground`}>计划任务</Text>
           <Text class={captionClass} style={tabular}>{planned().length+' 项'}</Text>
@@ -637,11 +646,6 @@ export function InspectorEmptyCard(p:{
             </View>
           </View>}</Each>
         </View>
-      </View>
-    </If>
-    <If when={p.kind==='diff' && !!p.running && !!p.onRefresh}>
-      <View class="flex-row items-center">
-        <Action variant="subtle" size="sm" centered touch={p.compact} label="刷新改动" busy={p.refreshing} busyLabel="正在读取改动" onPress={p.onRefresh}/>
       </View>
     </If>
   </View>;
@@ -664,28 +668,27 @@ export function InspectorAttentionBanner(p:{
       ? attention().sleepingForUser[0]
       : undefined
   );
+  const mobileSurface=()=>!!p.mobileGlass || !platform.desktop;
   const cardSurface=(tone:'danger'|'warning')=>{
-    if(p.mobileGlass){
-      return tone==='danger'
-        ? mobileGlassCardSurface({tone:'danger'})
-        : {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder};
-    }
-    if(!platform.desktop){
+    if(mobileSurface()){
       return tone==='danger'
         ? mobileMinimalCardSurface({tone:'danger',radius:16})
-        : {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder,borderRadius:16};
+        : {
+          ...mobileMinimalCardSurface({tone:'muted',radius:16}),
+          backgroundColor:color.tintWarning,
+          borderWidth:1,
+          borderColor:color.tintWarningBorder
+        };
     }
     return tone==='danger'
       ? {borderWidth:1,borderColor:color.tintDangerBorder}
       : {borderWidth:1,borderColor:color.tintWarningBorder};
   };
-  const cardClass=(tone:'danger'|'warning')=>`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass
-    ? 'rounded-xl'
-    : !platform.desktop
-      ? ''
-      : tone==='danger'
-        ? 'rounded-[10px] bg-destructive/10'
-        : 'rounded-[10px] bg-warning/10');
+  const cardClass=(tone:'danger'|'warning')=>`${layoutSpace.rowPad} gap-2 `+(mobileSurface()
+    ? ''
+    : tone==='danger'
+      ? 'rounded-[10px] bg-destructive/10'
+      : 'rounded-[10px] bg-warning/10');
 
   return <If when={attention().hasAttention}>
     <View testID="inspector-attention-banner" class="gap-2" style={{minWidth:0}}>

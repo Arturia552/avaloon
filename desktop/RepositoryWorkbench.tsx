@@ -653,14 +653,14 @@ export function RepositoryWorkbench(p:{
           <If when={topbar.showMobileGit()}>
             <MobileMenuItem icon="branch" label="Git 管理"
               detail={localChangeCount()>0?`${localChangeCount()} 项改动`:(repo()?.branch || undefined)}
-              hint="管理分支、提交、改动与 GitHub"
+              hint="查看分支、改动与 GitHub"
               onPress={()=>r.openGitInspector()}/>
           </If>
           <If when={topbar.showMobileRepoMemory()}>
             <MobileMenuItem icon="skill" label="仓库记忆"
               detail={pendingMemoryCount()>0?`${pendingMemoryCount()} 条待审`:undefined}
               warning={pendingMemoryCount()>0}
-              hint="查看和管理当前仓库的长期记忆与待审提议"
+              hint="管理仓库长期记忆与待审提议"
               onPress={openRepoMemoryAuto}/>
           </If>
           <If when={(topbar.showMobileGit() || topbar.showMobileRepoMemory()) && topbar.hasHeavyMobileMenuItems()}>
@@ -721,7 +721,7 @@ export function RepositoryWorkbench(p:{
             {r.mobile?'尚未添加仓库':'从 Git 仓库开始'}
           </Text>
           <Text class="text-center text-muted-foreground" style={chatType.body}>
-            {r.mobile?'在 PC 侧栏添加本地 Git 仓库。':'添加本地仓库，与协调员对话、协作与审查改动。'}
+            {r.mobile?'在 PC 侧栏添加本地 Git 仓库。':'添加本地仓库，开始协作与审查改动。'}
           </Text>
         </View>
         <If when={!r.mobile}>
@@ -998,7 +998,7 @@ export function RepositoryWorkbench(p:{
                         selected={!!visibleInspector()}
                         dot={inspectorAttentionDot()}
                         dotTestID="mobile-header-inspector-dot"
-                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'打开检查器（任务、公告板、改动、画布与 Git）'}
+                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 打开检查器':'打开检查器'}
                         onPress={()=>{
                           if(!visibleInspector() && keyboardFrame().height>0)r.blurComposer();
                           batch(()=>{moreOpen.set(false);toggleInspector();});
@@ -1013,7 +1013,7 @@ export function RepositoryWorkbench(p:{
             }>
               <View class="items-center justify-center rounded-full overflow-hidden"
                 style={{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
-                <Action variant="ghost" size="sm" centered touch icon="back" label="返回对话" hint="退出宽屏代码审查" onPress={r.closeWideDiff}/>
+                <Action variant="ghost" size="sm" centered touch icon="back" label="返回对话" hint="退出代码审查" onPress={r.closeWideDiff}/>
               </View>
             </If>
           </View>
@@ -1058,8 +1058,8 @@ export function RepositoryWorkbench(p:{
                 </If>
                 <Button testID="header-git-branch"
                   accessibilityLabel={'Git 分支 '+(repo()!.branch || '游离 HEAD')}
-                  accessibilityHint="打开 Git 管理（分支）"
-                  tooltip={tooltip('打开 Git 分支管理')}
+                  accessibilityHint="管理 Git 分支"
+                  tooltip={tooltip('管理 Git 分支')}
                   hitSlop={p.compact()?{top:8,bottom:8,left:4,right:4}:undefined}
                   onPress={()=>{hapticSelection();r.openGitInspector({section:'branches'});}}
                   class={'flex-row items-center gap-1 px-1 rounded hover:bg-muted/70 active:bg-muted '+focusRingClass}
@@ -1080,8 +1080,8 @@ export function RepositoryWorkbench(p:{
                 <If when={localChangeCount()>0}>
                   <Button testID="header-git-changes"
                     accessibilityLabel={'查看 Git 本地改动（'+localChangeCount()+' 项）'}
-                    accessibilityHint="打开 Git 管理（改动）"
-                    tooltip={tooltip('打开 Git 改动管理')}
+                    accessibilityHint="查看本地改动"
+                    tooltip={tooltip('查看本地改动')}
                     hitSlop={p.compact()?{top:8,bottom:8,left:4,right:4}:undefined}
                     onPress={()=>{hapticSelection();r.openGitInspector({section:'changes'});}}
                     class={'flex-row items-center gap-1 px-1.5 rounded bg-warning/12 hover:bg-warning/20 active:bg-warning/25 '+focusRingClass}
@@ -1089,7 +1089,7 @@ export function RepositoryWorkbench(p:{
                     style={{flexShrink:0,minHeight:20,...pressTransition()}}>
                     <StatusDot tone="warning"/>
                     <Text class={`${typeClass.micro} font-medium text-warning`} style={{...tabular,numberOfLines:1}}>
-                      {localChangeCount()+(p.compact()?' 项改动':' 项本地改动')}
+                      {localChangeCount()+' 项改动'}
                     </Text>
                   </Button>
                 </If>
@@ -1121,8 +1121,8 @@ export function RepositoryWorkbench(p:{
                   <If when={topbar.showDesktopRepoMemory()}>
                     <View testID="desktop-header-repo-memory">
                       <IconButton size="md" icon="skill"
-                        label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审核)`:'仓库记忆'}
-                        hint={pendingMemoryCount()>0?`仓库记忆 · ${pendingMemoryCount()} 条协调员提议待审核`:'查看和管理仓库长期记忆'}
+                        label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审)`:'仓库记忆'}
+                        hint={pendingMemoryCount()>0?`${pendingMemoryCount()} 条待审记忆`:'管理仓库长期记忆'}
                         badge={pendingMemoryBadge()}
                         tone={pendingMemoryCount()>0?'warning':undefined}
                         selected={!!p.repoMemoryOpen?.()}
@@ -1131,7 +1131,7 @@ export function RepositoryWorkbench(p:{
                   </If>
                   <If when={canTerminal()}>
                     <IconButton size="md" icon="terminal"
-                      label="终端" hint={(desktopTerminalOpen()?'收起终端，后台继续运行':'展开终端')+' ('+keymap.label('ctrl+`')+')'}
+                      label="终端" hint={(desktopTerminalOpen()?'收起终端':'打开终端')+' ('+keymap.label('ctrl+`')+')'}
                       selected={desktopTerminalOpen()} onPress={()=>desktopTerminalOpen()?closeTerminalView():openTerminal()}/>
                   </If>
                   {p.sessionToolbarAction?.()}
@@ -1142,7 +1142,7 @@ export function RepositoryWorkbench(p:{
                   <If when={topbar.showDesktopInspector()}>
                     <IconButton size="md" icon="panelRight" label="检查器"
                       dot={inspectorAttentionDot()}
-                      hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板、改动、画布与 Git'}
+                      hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 打开检查器':'打开检查器'}
                       selected={!!visibleInspector()} onPress={toggleInspector}/>
                   </If>
                 </>}>
@@ -1152,8 +1152,8 @@ export function RepositoryWorkbench(p:{
                     <If when={topbar.showDesktopRepoMemory()}>
                       <View testID="desktop-compact-header-repo-memory">
                         <IconButton size="md" touch icon="skill"
-                          label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审核)`:'仓库记忆'}
-                          hint={pendingMemoryCount()>0?`仓库记忆 · ${pendingMemoryCount()} 条协调员提议待审核`:'查看和管理仓库长期记忆'}
+                          label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审)`:'仓库记忆'}
+                          hint={pendingMemoryCount()>0?`${pendingMemoryCount()} 条待审记忆`:'管理仓库长期记忆'}
                           badge={pendingMemoryBadge()}
                           tone={pendingMemoryCount()>0?'warning':undefined}
                           selected={!!p.repoMemoryOpen?.()}
@@ -1166,7 +1166,7 @@ export function RepositoryWorkbench(p:{
                     <If when={topbar.showDesktopInspector()}>
                       <IconButton size="md" touch icon="panelRight" label="检查器"
                         dot={inspectorAttentionDot()}
-                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板、改动、画布与 Git'}
+                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 打开检查器':'打开检查器'}
                         selected={!!visibleInspector()} onPress={toggleInspector}/>
                     </If>
                   </>

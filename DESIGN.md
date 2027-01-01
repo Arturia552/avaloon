@@ -229,6 +229,8 @@ Avaloon 是供长时间阅读和操作的暖纸极简工程台。让用户先看
 >
 > 对话中生成的文档、代码和图表将在这里展示。
 
+主空态和筛选无结果优先复用 [EmptyState](shared/ui/Primitives.tsx)，通过 `title`、`description` 和可选操作按钮保持结构一致。
+
 ## Spacing & Layout
 
 ### 4px 间距令牌（`space`）
@@ -304,13 +306,13 @@ Avaloon 是供长时间阅读和操作的暖纸极简工程台。让用户先看
 | 悬浮导航、工具组、分段栏 | 优先使用 `regular`，尤其是下方会滚过文字时。保持标签、图标、选中态和焦点清晰。若透出的内容干扰识别，增加底面遮挡或改用实底 |
 | 照片或视频上方的少量控制 | 仅在确需看清下方媒体时考虑 `clear`，先检查最亮和最暗画面下的对比度。不要把 `clear` 当作次级文字或弱化卡片的通用样式 |
 
-**当前实现**
+**当前实现与移动端材质边界**
 
 - [tokens.ts](shared/ui/tokens.ts) 的 `supportsLiquidGlass()` 仅在 iOS 判断原生能力，优先读取平台标志，再参考系统版本。版本未知且没有标志时也可能返回真。共享表面按判断结果附加 `glassEffect` 和 `glassTintColor`，其他平台沿用各自底色、渐变与边界。
-- 手机悬浮顶栏用 `mobileHeaderIslandSurface()`，操作组用 `mobileGlassIslandSurface()`，抽屉顶栏辅助按钮可用 `mobileSheetActionSurface()`。`mobileHeaderBackdropSurface()`、`mobileGlassEdgeMask()` 和 `floatingBottomBackdropSurface()` 处理边缘渐隐，在 Windows、Linux、Android 上回退到渐变。渐隐本身不代表原生玻璃。
+- **高斯模糊层**：保留 [MobileEdgeDrawer](shared/ui/Dialog.tsx) 联动 [MobileStageDepth](shared/ui/Dialog.tsx) 的抽屉景深高斯模糊，以及顶部/底部 `mobileHeaderBackdropSurface()`、`mobileGlassEdgeMask()` 和 `floatingBottomBackdropSurface()` 的边缘渐隐。边缘渐隐在 Windows、Linux、Android 上回退到渐变，渐隐本身不代表原生玻璃。
+- **悬浮导航与操作层玻璃**：手机悬浮顶栏用 `mobileHeaderIslandSurface()`，检查器顶部分段与返回/操作岛、侧栏浮岛（含底部设置与额度触发岛）及浮动操作按钮用 `mobileGlassIslandSurface()`，抽屉顶栏辅助按钮用 `mobileSheetActionSurface()`，底部悬浮输入栏用 `floatingComposerSurface({mobile:true})`。上述操作层统一使用 `regular` Liquid Glass，不将 `clear` 用作正文或弱化卡片。
+- **正文与列表卡片实底**：所有正文、列表、Diff、Git/GitHub、公告板与提示卡片统一使用 `mobileMinimalCardSurface()` 实底（主卡默认 20 圆角或列表卡 16 圆角，次级内嵌块 `{tone:'muted',radius:14}`，错误卡 `{tone:'danger',radius:16}`）。[RepoInspector](desktop/components/RepoInspector.tsx) 在手机非停靠布局中传入的 `mobileGlass` 仅控制悬浮顶/底留白与边缘渐隐布局，内部 [公告板](desktop/components/RepoInspectorBoard.tsx)、任务、Diff、画布与 Git/GitHub 卡片全部采用 `mobileMinimalCardSurface()` 实底。
 - `AppPopover surface="glass"` 使用手机顶栏表面。`AppSheet` 的 `glass` 只在全屏侧边面板分支使用，调用 `mobileGlassPanelSurface()` 绘制半透明渐变。底部面板仍按 `surface` 选底。不能从属性名推断各端效果一致。
-
-**场景例外** [RepoInspector](desktop/components/RepoInspector.tsx) 在手机非停靠布局中传入 `mobileGlass`。[公告板卡片](desktop/components/RepoInspectorBoard.tsx) 的 `cardSurface` 目前也用 `mobileGlassCardSurface`，部分弱化条目用 `clear`。新增正文列表按上表选择实底，不沿用这处特例。
 
 ## Shapes
 
@@ -365,7 +367,8 @@ Avaloon 是供长时间阅读和操作的暖纸极简工程台。让用户先看
 | 锚定配置、补充说明 | `AppPopover`、`StatusHint` | 含表单或多种控件的浮层用前者，简短状态解释用后者。已有定位锚点的自定义内容可用 `AppOverlay` |
 | 独立表单、简短确认 | `AppDialog`、`confirmAlert` | 表单按[弹窗与抽屉布局](#弹窗与抽屉布局)分区。确认走已有宿主 `ConfirmDialogHost` 或平台对话框，沿用取消、危险和默认按钮层级 |
 | 边缘面板、底部操作 | `AppSheet`、`AppSheetHeader` | 明确 `side`、`surface`、`open`、`onOpenChange` 和 `accessibilityLabel`。底部面板标题用 `AppSheetHeader` |
-| 行状态、加载、进度 | `StatusDot`、`Spinner`、`AppProgress`、`TopProgressBar` | 点配状态文字，局部加载用旋转指示，任务进度用条形，顶部窄条用后者。按钮忙碌优先用自身 `busy` 和 `busyLabel` |
+| 行状态、加载、进度 | `StatusDot`、`Spinner`、`AppProgress`、`TopProgressBar`、`SkeletonBlock`、`createDelayedReveal` | 点配状态文字，局部加载用旋转指示，确定/不定任务进度用条形，原位刷新用顶部窄条。结构化首次加载用 `createDelayedReveal` (默认 150ms) 搭配对齐的 `SkeletonBlock` 占位；按钮忙碌优先用自身 `busy` 和 `busyLabel` |
+| 空状态与筛选无结果 | `EmptyState` | 渲染短句 `title` (`headingClass`)、一至两行 `description` (`captionClass`)、可选 `icon` 与就近操作按钮 (`actionLabel`、`onAction`、`actionVariant`，移动端自动触控尺寸)。紧凑或左对齐场景传 `compact`、`align="start"` |
 
 ### 按钮层级与尺寸
 
@@ -377,7 +380,7 @@ Avaloon 是供长时间阅读和操作的暖纸极简工程台。让用户先看
 | `IconButton` | 顶栏或行尾的熟悉操作，如[复盘](desktop/components/RetrospectiveDialog.tsx)的复制、关闭。保留可访问名称和完整命中区 | 当用户只能靠悬停提示才能区分两个动作时，改用可见文字。手机尤其不能依赖悬停 |
 | `InlineAction` | 与正文同基线的短引用或展开入口，如[候选卡](desktop/components/CandidateCard.tsx)的错误详情 | 避免承载唯一的提交、删除入口。手机窄行放不下或与其他链接过近时，移至独立操作行 |
 
-同一决策区最多一个实心 `variant="primary"`。次强调或列表内重复操作用 `tonal`。标准次操作用默认 `secondary`，卡内可加 `shape="card"` 取得低对比底和细边。取消、关闭或工具用 `ghost`。纯文字用 `text`，链接色文字用 `subtle`，行尾紧凑操作用 `chip`。危险操作按相同位置选 `danger`、`danger-text` 或 `danger-chip`，保留红褐文字和图标。新代码避免 `Action` 的旧布尔别名和 `run`。
+同一决策区最多一个实心 `variant="primary"`。次强调或列表内重复操作用 `tonal`。标准次操作用默认 `secondary`，卡内可加 `shape="card"` 取得低对比底和细边。取消、关闭或工具用 `ghost`。纯文字用 `text`，链接色文字用 `subtle`，行尾紧凑操作用 `chip`。危险操作按相同位置选 `danger`、`danger-text` 或 `danger-chip`，保留红褐文字和图标。`Action` 统一使用 `variant` 与 `onPress`，已移除历史布尔别名与 `run`。
 
 下表为普通 `Action` 文本按钮的最小高度 / 字号 / 圆角，默认 `size="md"`。图标、文字变体、`ghost`、`compact`、`shape="composer"` 和桌面弹窗另有尺寸逻辑。
 
@@ -398,7 +401,7 @@ Avaloon 是供长时间阅读和操作的暖纸极简工程台。让用户先看
 累积布局偏移 [Cumulative Layout Shift (CLS)](https://web.dev/articles/cls) 是衡量网页视觉稳定性的 Web 核心指标。它将短时间内连续发生的非预期布局偏移分组，取页面生命周期内各组累计得分的最大值。NSH 桌面端和移动端按[可观察的结果](#视觉无障碍与验收)验收，不套用 Web 的 CLS 阈值。
 
 - **按钮** [Action](shared/ui/Button.tsx) 进入 `busy` 时用 `Spinner` 替换 `icon` 或 `leadingIcon`，两者都没有时显示底部进度条。按 `label` 和 `busyLabel` 中较宽的一项预留文字空间，图标与旋转指示共用原位置。进出忙态时保持按钮宽高和相邻操作的位置稳定。
-- **异步内容** 按图片比例、摘要预计行数等预留空间。首次加载时若使用骨架屏 (Skeleton Screen)，让占位块与真实内容的分区、对齐、内外间距和预计尺寸一致。允许正文按实际长度自然换行和增长。
+- **异步内容** 按图片比例、摘要预计行数等预留空间。结构化首次加载优先组合 [createDelayedReveal](shared/ui/Primitives.tsx)（默认延迟 150ms，仅在持续等待达阈值后显现，完成或清理时立即复位，绝不延迟展示结果）与 [SkeletonBlock](shared/ui/Primitives.tsx)（底色取 `bg-muted/65`、默认圆角 `radius.sm`，遵守 `reduceMotion()` 与活跃生命周期，开启减少动态效果时静态渲染），让占位块与真实内容的分区、对齐、内外间距和预计尺寸一致。确认结果为空后再展示 [EmptyState](shared/ui/Primitives.tsx)，允许正文按实际长度自然换行和增长。
 - **弹窗与滚动区** 在正文区内替换占位内容，给进度和状态提示留位，避免弹窗反复移动或把底部操作挤出视口。加载与原位刷新的切换时机见[首次加载、刷新与重试](INTERACTION.md#首次加载刷新与重试)。
 
 ### 字段与分段控件

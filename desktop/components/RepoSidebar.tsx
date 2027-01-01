@@ -1,10 +1,10 @@
 import {Animated,batch,cleanup,colorScheme,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type JSX,type PressEvent,type ViewStyle} from 'nsh';
 import {Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,Button,Tab} from 'nsh/base';
 import {
-  Action,AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,AppTabs,Glyph,IconButton,MotionScope,Spinner,StatusDot,
-  captionClass,chatLayout,chatType,color,discussionBadgeSurface,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
+  AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,AppTabs,EmptyState,Glyph,IconButton,MotionScope,Spinner,StatusDot,
+  captionClass,chatLayout,chatType,color,createDelayedReveal,discussionBadgeSurface,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,mobileGlassBottomOffset,
-  mobileGlassBottomPadBottom,mobileGlassBottomPadTop,mobileGlassCardSurface,mobileGlassEdgeMask,mobileGlassIslandSurface,
+  mobileGlassBottomPadBottom,mobileGlassBottomPadTop,mobileGlassEdgeMask,mobileGlassIslandSurface,
   mobileGlassTopFadeTail,mobileGlassTopOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,space,spring,tabular,textScale,tooltip,typeClass,typeScale,withAlpha,type SemanticTone,type StatusDotProps
 } from '../../shared/ui';
 import {matchRanges} from './matchRanges';
@@ -500,7 +500,7 @@ function formatMobileActiveDetail(
     return branch?`分支 ${branch}`:'';
   }
   if(req.state==='draft'){
-    return draftPending==='awaitingAnswer'?'等待回答澄清问题':'等待确认讨论方案';
+    return draftPending==='awaitingAnswer'?'等待回答问题':'等待确认方案';
   }
   return branch?`分支 ${branch}`:'';
 }
@@ -1924,14 +1924,30 @@ export function RepoSidebar(p:{
     </If>;
   }
 
-  const renderEmptySearch=()=><View class="py-6 items-center">
-    <If when={sidebarSearching()} else={<Text class={captionClass}>无匹配结果</Text>}>
-      <View class="flex-row items-center gap-2">
-        <Spinner size={14} tone="muted"/>
-        <Text class={captionClass}>正在检索...</Text>
+  const showSidebarSearching=createDelayedReveal(()=>sidebarSearching());
+
+  const renderEmptySearch=()=><If when={sidebarSearching()} else={
+    <View class={phone()?'py-2':undefined} style={phone()?mobileMinimalCardSurface({radius:20,shadow:false}):undefined}>
+      <EmptyState
+        testID="sidebar-search-empty"
+        compact
+        icon="search"
+        title="无匹配结果"
+        description="换个关键词，或清空搜索查看全部会话。"
+        actionLabel="清空搜索"
+        actionVariant={phone()?'tonal':'secondary'}
+        onAction={()=>{hapticSelection();filter.set('');}}/>
+    </View>
+  }>
+    <If when={showSidebarSearching()}>
+      <View class="py-6 items-center" accessibilityLiveRegion="polite">
+        <View class="flex-row items-center gap-2">
+          <Spinner size={14} tone="muted"/>
+          <Text class={captionClass}>正在检索</Text>
+        </View>
       </View>
     </If>
-  </View>;
+  </If>;
 
   function SearchField(){
     const focused=signal(false);
@@ -1947,14 +1963,14 @@ export function RepoSidebar(p:{
         ...(phone()?mobileGlassIslandSurface({elevated:focused()}):{})
       }}>
       <View class="shrink-0"><Glyph name="search" size={p.compact()?16:14} tone="muted"/></View>
-      <AppInput variant="plain" autoFocus={p.compact()} autoCorrect={false} accessibilityLabel="搜索会话、消息、公告板或记忆" placeholder="搜索会话、消息、公告板或记忆"
+      <AppInput variant="plain" autoFocus={p.compact()} autoCorrect={false} accessibilityLabel="搜索仓库或会话" placeholder="搜索仓库或会话"
         class={p.compact()?`flex-1 bg-transparent ${typeClass.body} text-foreground py-2`:`flex-1 bg-transparent ${typeClass.caption} text-foreground py-1`}
         style={{minWidth:0}} value={filter()} onChange={e=>filter.set(e.value)}/>
-      <If when={sidebarSearching()}>
+      <If when={showSidebarSearching()}>
         <View class="shrink-0"><Spinner size={14} tone="muted"/></View>
       </If>
       <If when={!p.compact() && !!filter()}>
-        <IconButton size="sm" icon="close" label="清空筛选" onPress={()=>filter.set('')}/>
+        <IconButton size="sm" icon="close" label="清空搜索" onPress={()=>filter.set('')}/>
       </If>
     </View>;
   }
@@ -2192,9 +2208,15 @@ export function RepoSidebar(p:{
                       </View>
                     </If>
                     <If when={machine().repos.length===0}>
-                      <Text class={`${layoutSpace.rowPad} ${captionClass}`}>
-                        {machine().isLocal?'暂无本地仓库':(!machine().online?'离线未缓存仓库':'暂无可访问仓库')}
-                      </Text>
+                      <EmptyState
+                        compact
+                        align="start"
+                        icon={machine().isLocal?'folderPlus':'folder'}
+                        title={machine().isLocal?'暂无本地仓库':(!machine().online?'离线未缓存仓库':'暂无可访问仓库')}
+                        description={machine().isLocal?'添加 Git 仓库后可开始会话。':(!machine().online?'恢复连接后会自动同步仓库列表。':'请先在目标 PC 添加本地仓库。')}
+                        actionLabel={machine().isLocal?'添加本地仓库':undefined}
+                        actionVariant="secondary"
+                        onAction={machine().isLocal?()=>{p.onCloseDrawer();peerStore.localRepo.openAddRepoDialog();}:undefined}/>
                     </If>
                     <If when={machine().repos.length>0}>
                       <Accordion multiple value={openMachineRepoRoots()} class="gap-1"
@@ -2357,7 +2379,7 @@ export function RepoSidebar(p:{
                                               const cur=item();
                                               peerStore.openHandoffDialog({mode:'transfer',sourcePcId:machineId,root,requirement:cur.id,candidate:cur.candidate});
                                             }}/>
-                                          <AppMenuItem size="sm" icon="branch" disabled={!canPatch()} label="仅投递补丁"
+                                          <AppMenuItem size="sm" icon="branch" disabled={!canPatch()} label="投递补丁"
                                             onSelect={()=>{
                                               const cur=item();
                                               peerStore.openHandoffDialog({mode:'patch',sourcePcId:machineId,root,requirement:cur.id,candidate:cur.candidate});
@@ -2448,22 +2470,14 @@ export function RepoSidebar(p:{
                 style={reduceMotion()?undefined:{opacity:mobileViewOpacity,transform:[{translateX:mobileViewShift}]}}>
                 <If when={mobileActiveGroups().total>0} else={
                   <View testID="sidebar-mobile-active-empty"
-                    class="px-5 py-7 items-center gap-3"
                     style={mobileMinimalCardSurface({radius:20,shadow:false})}>
-                    <View accessible={false} class="w-11 h-11 rounded-full items-center justify-center"
-                      style={{backgroundColor:color.surfaceSubtle}}>
-                      <Glyph name="resolveCheck" size={20} tone="muted" animate={false}/>
-                    </View>
-                    <View class="items-center gap-1">
-                      <Text class={`${typeClass.heading} text-foreground`}>暂无正在执行的会话</Text>
-                      <Text class={`${captionClass} text-center`}>
-                        当前没有运行中或待你处理的会话，可切回仓库列表查看全部会话或新建需求。
-                      </Text>
-                    </View>
-                    <View class="pt-1">
-                      <Action variant="tonal" size="md" touch centered label="查看全部仓库"
-                        onPress={()=>{hapticSelection();setMobileView('repos');}}/>
-                    </View>
+                    <EmptyState
+                      icon="resolveCheck"
+                      title="暂无活跃会话"
+                      description="运行中或待你决定的会话将汇总在这里。"
+                      actionLabel="查看全部仓库"
+                      actionVariant="tonal"
+                      onAction={()=>{hapticSelection();setMobileView('repos');}}/>
                   </View>
                 }>
                   <>
@@ -2485,6 +2499,19 @@ export function RepoSidebar(p:{
                     })}
                   </>
                 </If>
+              </View>
+            </If>
+
+            <If when={phone() && !query() && mobileView()==='repos' && visibleRepos().length===0}>
+              <View testID="sidebar-mobile-repos-empty"
+                style={mobileMinimalCardSurface({radius:20,shadow:false})}>
+                <EmptyState
+                  icon="folder"
+                  title="尚未添加仓库"
+                  description="在 PC 侧栏添加本地 Git 仓库后将同步到这里。"
+                  actionLabel={p.onRemoteSettings?'切换 PC':undefined}
+                  actionVariant="tonal"
+                  onAction={p.onRemoteSettings}/>
               </View>
             </If>
 
@@ -2708,7 +2735,7 @@ export function RepoSidebar(p:{
             <View class="p-2 pt-3 gap-1">
               <If when={!isMobile}>
                 <SidebarQuotaSection quota={p.quota} collapsed={false} compact={p.compact()} mobile={isMobile} visible={()=>!p.railCollapsed()}
-                  canLogin={p.quotaCanLogin?.()} onLogin={p.onQuotaLogin}/>
+                  canLogin={p.quotaCanLogin?.()} onLogin={p.onQuotaLogin} onRemoteSettings={p.onRemoteSettings}/>
               </If>
               <SettingsButton/>
             </View>
@@ -2890,7 +2917,7 @@ export function RepoSidebar(p:{
                           <Button accessibilityLabel={'切换 PC · '+remote().name} onPress={p.onRemoteSettings}
                             class={`flex-1 flex-row items-center justify-between ${layoutSpace.inlineGap} px-4 py-2 rounded-[20px] overflow-hidden ${focusRingClass}`}
                             activeStyle={pressScale()}
-                            style={{minWidth:0,minHeight:mobileIslandSize(),borderRadius:20,...mobileGlassCardSurface(),...pressTransition()}}>
+                            style={{minWidth:0,minHeight:mobileIslandSize(),borderRadius:20,...mobileGlassIslandSurface(),...pressTransition()}}>
                             <View class="flex-1" style={{minWidth:0}}>
                               <View class="flex-row items-center gap-2" style={{minWidth:0}}>
                                 <View class="shrink-0"><StatusDot tone={remote().tone} pulse={remote().tone==='warning'}/></View>
@@ -2955,7 +2982,7 @@ export function RepoSidebar(p:{
           <View class="w-full items-center justify-center gap-2 py-3">
             <If when={!isMobile}>
               <SidebarQuotaSection quota={p.quota} collapsed compact={false} mobile={isMobile} visible={p.railCollapsed}
-                canLogin={p.quotaCanLogin?.()} onLogin={p.onQuotaLogin}/>
+                canLogin={p.quotaCanLogin?.()} onLogin={p.onQuotaLogin} onRemoteSettings={p.onRemoteSettings}/>
             </If>
             <SettingsButton/>
           </View>

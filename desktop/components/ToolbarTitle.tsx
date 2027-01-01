@@ -4,7 +4,7 @@ import {AppPopover,AppScroll,chatType,focusRingClass} from '../../shared/ui';
 
 /** Single-line toolbar heading; desktop relies on native hover expansion and uses a popover for multiline titles, while mobile detects ellipsis truncation. */
 export function ToolbarTitle(p:{title:string}){
-  const titleStyle=platform.desktop?{...chatType.title,fontSize:17,lineHeight:24}:chatType.title;
+  const titleStyle=chatType.title;
   const hasNewline=()=>/[\r\n]/.test(p.title);
   const width=platform.desktop?null:signal(0);
   const naturalWidth=platform.desktop?null:signal(0);

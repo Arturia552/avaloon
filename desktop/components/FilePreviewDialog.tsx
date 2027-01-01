@@ -1,14 +1,19 @@
-import {cleanup,Clipboard,computed,effect,linkedSignal,resource,signal,Text,untracked,View} from 'nsh';
+import {cleanup,Clipboard,computed,effect,linkedSignal,platform,resource,signal,Text,untracked,View} from 'nsh';
 import type {EditorRange,EditorRef,EditorSelection} from 'nsh/base';
 import type {GitFileReadResponse,GitFileTarget} from '../../shared/git';
 import {formatAccessError} from '../../shared/request';
 import {sourceCodeReference,type SourceSelection} from '../store/diffReference';
 import type {FilePreviewTarget,RepoStore} from '../store/repoStore';
 import {
-  Action,AppCodeEditor,AppDialog,AppProgress,AppSheet,IconButton,
-  captionClass,chatLayout,codeFont,createRetainedValue,dialogStyles,hapticImpact,pushToast,space,typeClass,typeScale
+  Action,AppCodeEditor,AppDialog,AppSheet,IconButton,SkeletonBlock,StatusDot,
+  captionClass,chatLayout,codeFont,color,createDelayedReveal,createRetainedValue,dialogStyles,
+  hapticImpact,layoutSpace,mobileMinimalCardSurface,pushToast,space,typeClass,typeScale
 } from '../../shared/ui';
 import {splitPathParts} from './inspectorShared';
+
+const PREVIEW_SKELETON_WIDTHS:readonly `${number}%`[]=[
+  '42%','76%','62%','86%','50%','72%','38%','80%','56%','68%'
+];
 
 function orderedRange(selection?:EditorSelection):EditorRange|null{
   if(!selection)return null;
@@ -71,6 +76,7 @@ function FilePreviewContent(p:{
     if(!key)return res.data;
     return res.key===key?res.data:undefined;
   });
+  const showLoadingSkeleton=createDelayedReveal(()=>source.loading() && loaded()===undefined);
 
   const range=linkedSignal<EditorRange|null>(()=>{
     void p.liveTarget();
@@ -147,20 +153,20 @@ function FilePreviewContent(p:{
     hapticImpact('light');
     try{
       await Clipboard.writeText(path);
-      pushToast('已复制路径：'+path,'default');
+      pushToast('已复制文件路径','default');
     }catch{
-      pushToast('复制路径失败：'+path,'warning');
+      pushToast('复制文件路径失败','warning');
     }
   }
 
   return <View testID="file-preview-content" class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
     <View
       class={p.inSheet()
-        ? 'flex-row items-center justify-between gap-2 px-3 py-2 border-b border-border/70 bg-card'
+        ? `flex-row items-center justify-between ${layoutSpace.inlineGap} ${layoutSpace.rowPad} border-b border-border/70 bg-card`
         : 'py-3 border-b border-border/60'}
       style={p.inSheet()?{minHeight:chatLayout.toolbar,flexShrink:0}:dialogStyles.header}>
       <View class="flex-1 gap-0.5" style={{minWidth:0}}>
-        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+        <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <Text role="header" accessibilityLevel={2} class="text-foreground"
             style={{
               ...(p.inSheet()?typeScale.heading:dialogStyles.title),
@@ -189,14 +195,14 @@ function FilePreviewContent(p:{
         </Text>
       </View>
 
-      <View class="shrink-0 flex-row items-center gap-1">
+      <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
         <If when={!p.inSheet() && canQuote()}>
           <Action size="sm" variant="tonal" compact leadingIcon="quote"
             label={'引用到对话 '+lineLabel(selectedLines()!)}
             onPress={quoteToChat}/>
         </If>
         <IconButton size={p.inSheet()?'md':'sm'} touch={p.inSheet()} icon="copy"
-          label="复制相对路径" hint="复制文件相对路径"
+          label="复制路径" hint="复制文件相对路径"
           onPress={()=>void copyPath()}/>
         <IconButton size="md" touch={p.inSheet()} icon="close"
           label="关闭文件预览" onPress={p.onClose}/>
@@ -204,7 +210,7 @@ function FilePreviewContent(p:{
     </View>
 
     <If when={p.inSheet() && canQuote()}>
-      <View class="flex-row items-center justify-between gap-2 px-3 py-1.5 border-b border-border/60 bg-sidebar/60" style={{flexShrink:0}}>
+      <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap} px-3 py-1.5 border-b border-border/60 bg-sidebar/60`} style={{flexShrink:0}}>
         <Text class={captionClass} style={codeFont}>{'已选 '+lineLabel(selectedLines()!)}</Text>
         <Action size="sm" variant="tonal" compact leadingIcon="quote"
           label={'引用到对话 '+lineLabel(selectedLines()!)}
@@ -212,22 +218,33 @@ function FilePreviewContent(p:{
       </View>
     </If>
 
-    <View class={p.inSheet()?'flex-1 p-2':'flex-1 p-3'} style={{minWidth:0,minHeight:0}}>
-      <If when={source.loading() && loaded()===undefined}>
-        <View class="p-4 gap-2">
-          <Text class={captionClass}>{'正在读取 '+displayTarget().path}</Text>
-          <AppProgress class="w-full" indeterminate accessibilityLabel="正在读取文件"/>
+    <View class={p.inSheet()?`flex-1 p-2`:`flex-1 ${layoutSpace.cardPadDesktop}`} style={{minWidth:0,minHeight:0}}>
+      <If when={showLoadingSkeleton()}>
+        <View testID="file-preview-loading"
+          class={`flex-1 ${platform.desktop?`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop}`:layoutSpace.cardPadMobile} ${layoutSpace.inlineGap}`}
+          style={{minWidth:0,minHeight:0,...(platform.desktop?{}:mobileMinimalCardSurface({radius:16}))}}>
+          <Each of={PREVIEW_SKELETON_WIDTHS} key={(_,idx)=>idx}>{w=><View class={`flex-row items-center ${layoutSpace.cardGap}`}>
+            <SkeletonBlock width={28} height={13} radius={4}/>
+            <SkeletonBlock width={w()} height={13}/>
+          </View>}</Each>
         </View>
       </If>
 
       <If when={!!source.error() && loaded()===undefined && !source.loading()}>
-        <View class="p-4 gap-3">
-          <Text class={`${typeClass.label} text-destructive`}>
-            {formatAccessError(source.error(),'读取文件失败')}
-          </Text>
-          <View class="flex-row gap-2">
-            <Action size="sm" variant="secondary" label="重试" onPress={()=>reloadSeq.update(n=>n+1)}/>
-            <Action size="sm" variant="ghost" leadingIcon="copy" label="复制路径" onPress={()=>void copyPath()}/>
+        <View testID="file-preview-error"
+          class={`${platform.desktop?`rounded-[10px] bg-destructive/10 ${layoutSpace.cardPadDesktop}`:layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}
+          style={platform.desktop
+            ? {borderWidth:1,borderColor:color.tintDangerBorder}
+            : mobileMinimalCardSurface({tone:'danger',radius:16})}>
+          <View class={`flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+            <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone="danger"/></View>
+            <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
+              {formatAccessError(source.error(),'读取文件失败')}
+            </Text>
+          </View>
+          <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
+            <Action size="sm" variant="secondary" touch={p.inSheet()} label="重试" onPress={()=>reloadSeq.update(n=>n+1)}/>
+            <Action size="sm" variant="ghost" touch={p.inSheet()} leadingIcon="copy" label="复制路径" onPress={()=>void copyPath()}/>
           </View>
         </View>
       </If>

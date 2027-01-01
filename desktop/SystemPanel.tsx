@@ -15,7 +15,7 @@ import {
 import {formatRelativeAge,type QuotaProviderId} from '../shared/quota';
 import {
   Action,AppPopover,AppProgress,AppScroll,AppSelect,AppTab,AppTabs,Glyph,
-  StatusDot,StatusHint,captionClass,codeFont,color,confirmAlert,dialogStyles,focusRingClass,hapticNotify,hapticSelection,
+  SkeletonBlock,StatusDot,StatusHint,captionClass,codeFont,color,confirmAlert,dialogStyles,focusRingClass,hapticNotify,hapticSelection,
   layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,pushToast,radius,tabular,typeClass,typeScale
 } from '../shared/ui';
 import {GitHubAuthCard} from './components/GitHubAuthCard';
@@ -189,7 +189,7 @@ function CliEngineRow(p:{
     const min=p.status?.minVersion?.trim();
     const cliName=providerName.endsWith(' CLI')?providerName:`${providerName} CLI`;
     return min
-      ? `当前版本低于推荐底线 ${min}，建议升级 ${cliName}`
+      ? `当前版本低于最低要求 ${min}，建议升级 ${cliName}`
       : `当前版本过低，建议升级 ${cliName}`;
   };
   const waitingSession=computed<AuthLoginSession|null>(()=>{
@@ -204,9 +204,7 @@ function CliEngineRow(p:{
     ? resolveAccountDisplay(account(),p.auth?.authMode??p.status?.authMode)
     : {primary:'',tag:'',tooltip:''});
   const showAccountRow=()=>isReady() && (!!accountInfo().primary || showAccountActions() || p.quotaTimedOut);
-  const accountHint=(action:string)=>p.authOffline
-    ? (p.remote?action+'，离线时无法管理账号':'离线时无法管理账号')
-    : action;
+  const accountHint=(action:string)=>p.authOffline?'离线时无法管理账号':action;
   const logoutBusyBlocked=()=>p.activeTasks>0;
   const switchDisabled=()=>p.authOffline || !!p.busyAction || isAuthLoginActive(p.activeLogin);
   const logoutDisabled=()=>p.authOffline || !!p.busyAction || logoutBusyBlocked();
@@ -314,7 +312,7 @@ function CliEngineRow(p:{
         <If when={!p.remote && canLogout() && logoutBusyBlocked()}>
           <View testID={'runtime-logout-busy-hint-'+p.id}>
             <Text class={`${typeClass.micro} text-warning`} style={{textAlign:'right'}}>
-              {`当前有 ${p.activeTasks} 项活动任务，请等待完成或先停止后再退出`}
+              {`${p.activeTasks} 项任务运行中，暂不可退出`}
             </Text>
           </View>
         </If>
@@ -423,8 +421,6 @@ function SystemLoadingPlaceholder(p:{
   selectedMachine?:string;
   onSelectMachine?:(id:string)=>void;
 }){
-  const blockStyle=(width:number,height:number)=>({width,height,borderRadius:radius.sm});
-  const barClass='bg-muted/75';
   const headerClass='flex-row flex-wrap items-center justify-between gap-2 px-1';
   const envTitle=()=>p.remote?'PC 环境':p.remoteMachineName?`${p.remoteMachineName} 环境`:'本机环境';
   return <View testID="system-panel-loading" class={p.remote?layoutSpace.sectionGapMobile:layoutSpace.sectionGapDesktop}>
@@ -446,18 +442,18 @@ function SystemLoadingPlaceholder(p:{
         style={p.remote?mobileMinimalCardSurface():undefined}>
         <View class="flex-row items-center justify-between gap-2" style={{minHeight:p.remote?24:20}}>
           <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-            <View accessible={false} class={'w-[7px] h-[7px] rounded-full '+barClass}/>
-            <View accessible={false} class={barClass} style={blockStyle(128,14)}/>
+            <SkeletonBlock width={7} height={7} radius={4}/>
+            <SkeletonBlock width={128} height={14}/>
           </View>
-          <View accessible={false} class={barClass} style={blockStyle(p.remote?44:42,14)}/>
+          <SkeletonBlock width={p.remote?44:42} height={14}/>
         </View>
         <View class="flex-row items-center justify-between gap-2 pt-3 border-t border-border/60"
           style={{minHeight:p.remote?24:20}}>
           <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-            <View accessible={false} class={'w-[7px] h-[7px] rounded-full '+barClass}/>
-            <View accessible={false} class={barClass} style={blockStyle(112,14)}/>
+            <SkeletonBlock width={7} height={7} radius={4}/>
+            <SkeletonBlock width={112} height={14}/>
           </View>
-          <View accessible={false} class={barClass} style={blockStyle(p.remote?44:42,14)}/>
+          <SkeletonBlock width={p.remote?44:42} height={14}/>
         </View>
       </View>
     </View>
@@ -465,32 +461,32 @@ function SystemLoadingPlaceholder(p:{
     <View class="gap-2">
       <View class={headerClass} style={{minHeight:28}}>
         <Text class={p.titleClass} style={p.titleStyle}>{envTitle()}</Text>
-        <View accessible={false} class={barClass} style={blockStyle(64,22)}/>
+        <SkeletonBlock width={64} height={22}/>
       </View>
       <View class={p.remote?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:p.sectionClass}
         style={p.remote?mobileMinimalCardSurface():undefined}>
         <View class="flex-row items-center justify-between gap-3" style={{minHeight:p.remote?22:18}}>
-          <Text class={captionClass} style={{...p.description,flexShrink:0}}>版本</Text>
-          <View accessible={false} class={barClass} style={blockStyle(104,14)}/>
+          <Text class={captionClass} style={{...p.description,flexShrink:0}}>引擎版本</Text>
+          <SkeletonBlock width={104} height={14}/>
         </View>
         <View class="flex-row items-center justify-between gap-3 pt-3 border-t border-border/50"
           style={{minHeight:p.remote?22:18}}>
           <Text class={captionClass} style={{...p.description,flexShrink:0}}>Git</Text>
-          <View accessible={false} class={barClass} style={blockStyle(136,14)}/>
+          <SkeletonBlock width={136} height={14}/>
         </View>
         <View class="flex-row items-center justify-between gap-3 pt-3 border-t border-border/50"
           style={{minHeight:p.remote?22:18}}>
           <Text class={captionClass} style={{...p.description,flexShrink:0}}>活动任务</Text>
-          <View accessible={false} class={barClass} style={blockStyle(44,14)}/>
+          <SkeletonBlock width={44} height={14}/>
         </View>
         <View class="gap-2 pt-3 border-t border-border/60">
           <View class="flex-row items-center justify-between gap-2" style={{minHeight:28}}>
             <Text class={captionClass} style={p.description}>数据目录</Text>
-            <View accessible={false} class={barClass} style={blockStyle(64,22)}/>
+            <SkeletonBlock width={64} height={22}/>
           </View>
           <View class={`${p.remote?'':'rounded-md bg-muted/50 border border-border/60'} ${layoutSpace.rowPad}`}
             style={p.remote?{...mobileMinimalCardSurface({tone:'muted',radius:14}),minHeight:34,justifyContent:'center'}:{borderRadius:radius.sm,minHeight:34,justifyContent:'center'}}>
-            <View accessible={false} class="bg-card/85" style={blockStyle(196,14)}/>
+            <SkeletonBlock width={196} height={14}/>
           </View>
         </View>
       </View>
@@ -556,6 +552,7 @@ function SystemDetails(p:SystemProps){
   const effectiveTargetKey=()=>p.targetKey?.()??p.selectedMachine??'local';
   const combinedGithubRefreshSeq=()=>(p.refreshSeq?.()??0)+githubRefreshSeq();
   let closed=false;
+  let confirmingLogout=false;
   cleanup(()=>{closed=true;});
 
   let lastRefreshSeq=untracked(()=>p.refreshSeq?.()??0);
@@ -702,11 +699,11 @@ function SystemDetails(p:SystemProps){
   }
 
   async function handleLogout(id:AuthProviderId,cli:CliStatus){
-    if(!p.auth || !authSupported() || authOffline())return;
+    if(!p.auth || !authSupported() || authOffline() || confirmingLogout)return;
     const tasks=activeTasks();
     if(tasks>0){
       hapticNotify('warning');
-      pushToast(`当前有 ${tasks} 项活动任务，请等待完成或先停止后再退出`,'warning');
+      pushToast(`${tasks} 项任务运行中，请等待完成或停止后再退出`,'warning');
       return;
     }
     const providerName=authProviderFullLabel(id);
@@ -714,21 +711,27 @@ function SystemDetails(p:SystemProps){
     const display=resolveAccountDisplay(authItem?.account??cli.account,authItem?.authMode??cli.authMode);
     const accountLabel=display.tooltip || display.primary;
     const machineLabel=p.remoteMachineName || (p.remote?p.auth.machineName():'');
-    const answer=await confirmAlert({
-      title:`退出 ${providerName} 账号？`,
-      description:`退出后${machineLabel?` ${machineLabel} 将`:'将'}清除当前登录凭证${accountLabel?`（${accountLabel}）`:''}，再次使用需重新登录。`,
-      closeOnEscape:true,
-      closeOnBackdropPress:true,
-      actions:[
-        {id:'cancel',label:'取消',role:'cancel'},
-        {id:'logout',label:'退出登录',role:'destructive'}
-      ]
-    });
+    confirmingLogout=true;
+    let answer:Awaited<ReturnType<typeof confirmAlert>>|undefined;
+    try{
+      answer=await confirmAlert({
+        title:`退出 ${providerName} 账号？`,
+        description:`退出后${machineLabel?` ${machineLabel} 将`:'将'}清除当前登录凭证${accountLabel?`（${accountLabel}）`:''}，再次使用需重新登录。`,
+        closeOnEscape:true,
+        closeOnBackdropPress:true,
+        actions:[
+          {id:'cancel',label:'取消',role:'cancel'},
+          {id:'logout',label:'退出登录',role:'destructive'}
+        ]
+      });
+    }finally{
+      confirmingLogout=false;
+    }
     if(closed || answer?.action!=='logout')return;
     const liveTasks=activeTasks();
     if(liveTasks>0){
       hapticNotify('warning');
-      pushToast(`当前有 ${liveTasks} 项活动任务，请等待完成或先停止后再退出`,'warning');
+      pushToast(`${liveTasks} 项任务运行中，请等待完成或停止后再退出`,'warning');
       return;
     }
     const res=await p.auth.logout(id);
@@ -868,7 +871,7 @@ function SystemDetails(p:SystemProps){
         <View class={p.remote?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:sectionClass}
           style={p.remote?mobileMinimalCardSurface():undefined}>
           <View class="flex-row items-center justify-between gap-3">
-            <Text class={captionClass} style={{...description,flexShrink:0}}>原生扩展版本</Text>
+            <Text class={captionClass} style={{...description,flexShrink:0}}>引擎版本</Text>
             <Text class={valueMediumClass} style={{...tabular,flexShrink:1,minWidth:0,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
               {data().release}
             </Text>

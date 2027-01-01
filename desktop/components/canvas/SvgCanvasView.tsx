@@ -1,8 +1,8 @@
-import {Canvas,computed,Image,linkedSignal,signal,Text,View} from 'nsh';
+import {Canvas,colorScheme,computed,Image,linkedSignal,signal,Text,View} from 'nsh';
 import {sanitizeSvg} from '../../../shared/canvas';
 import {
   Action,AppScroll,AppTab,AppTabs,Glyph,IconButton,
-  captionClass,radius,space,tabular,typeClass
+  captionClass,color,radius,space,tabular,typeClass
 } from '../../../shared/ui';
 
 type SvgBackdrop='light'|'dark'|'checker';
@@ -41,10 +41,11 @@ function extractSvgAspect(svg:string):{width:number;height:number}{
 function CheckerBackdrop(p:{width:number;height:number}){
   return <Canvas accessible={false} style={{position:'absolute',top:0,left:0,width:p.width,height:p.height,pointerEvents:'none'}}
     draw={cx=>{
+      void colorScheme();
       const tile=12;
-      cx.fillStyle='#f4f3ee';
+      cx.fillStyle=color.canvas;
       cx.fillRect(0,0,p.width,p.height);
-      cx.fillStyle='#e3e2db';
+      cx.fillStyle=color.line;
       for(let y=0;y<p.height;y+=tile){
         for(let x=0;x<p.width;x+=tile){
           if(((x/tile)+(y/tile))%2===0)cx.fillRect(x,y,tile,tile);
@@ -76,7 +77,12 @@ export function SvgCanvasView(p:SvgCanvasViewProps){
     zoom.set(Math.max(ZOOM_MIN,Math.min(ZOOM_MAX,zoom()+delta)));
   }
 
-  const stageBg=()=>backdrop()==='dark'?'#181a19':backdrop()==='light'?'#ffffff':'transparent';
+  const stageBg=()=>{
+    if(backdrop()==='checker')return 'transparent';
+    const darkTheme=colorScheme()==='dark';
+    if(backdrop()==='dark')return darkTheme?color.paper:color.ink;
+    return darkTheme?color.ink:color.paper;
+  };
 
   return <View testID="canvas-svg-view" class="flex-1" style={{minWidth:0,minHeight:0}}>
     <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32}}>
@@ -145,7 +151,7 @@ export function SvgCanvasView(p:SvgCanvasViewProps){
         <Glyph name="image" size={24} tone="muted"/>
         <Text class={`${typeClass.heading} text-foreground`}>无法渲染 SVG</Text>
         <Text class={`${captionClass} text-center`} style={{maxWidth:360}}>
-          {loadError() || '内容中未包含有效的 <svg> 根节点，或内容已被安全净化清空。'}
+          {loadError() || '未检测到有效的 <svg> 根节点，可查看源码或带错返修。'}
         </Text>
         <View class="flex-row items-center gap-2">
           <If when={!!p.onSwitchToSource}>

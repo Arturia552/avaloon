@@ -1,7 +1,8 @@
 import {batch,cleanup,computed,effect,linkedSignal,signal,Text,untracked,View} from 'nsh';
 import {
-  APP_SHEET_DETENTS,Action,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,RadioGroup,RadioOption,StatusDot,StatusHint,
-  captionClass,chatType,codeFontFamily,hapticNotify,headingClass,layoutSpace,
+  APP_SHEET_DETENTS,Action,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,
+  EmptyState,IconButton,RadioGroup,RadioOption,SkeletonBlock,StatusDot,StatusHint,
+  captionClass,chatType,codeFontFamily,createDelayedReveal,hapticNotify,headingClass,layoutSpace,
   mobileMinimalCardSurface,mobileTouchSize,
   pushToast,typeClass
 } from '../shared/ui';
@@ -14,6 +15,23 @@ import type {Binding} from './session';
 
 export type {PeerOverviewItem};
 export type HandoffSheetMode='handoff'|'patch';
+
+export type HandoffSessionError={
+  root:string;
+  requirement:string;
+  mode:HandoffSheetMode;
+  targetPcId?:string;
+  targetName?:string;
+  message:string;
+};
+
+export function formatHandoffErrorTitle(err:Pick<HandoffSessionError,'mode'|'targetName'>):string{
+  const target=err.targetName?.trim();
+  if(err.mode==='patch'){
+    return target?`向 ${target} 投递补丁失败`:'投递补丁失败';
+  }
+  return target?`迁移至 ${target} 失败`:'迁移会话失败';
+}
 
 export function normalizePeersOverview(raw:unknown,currentPcId:string):PeerOverviewItem[]{
   const list=Array.isArray(raw)
@@ -37,7 +55,7 @@ export function readRequirementHandoff(req:Requirement|undefined):{handoffToPc:s
 
 function HandoffStatus(p:{name:string;reclaiming:boolean}){
   return <StatusHint label={p.reclaiming?'正在迁回当前 PC':'已迁至 '+p.name}
-    description={p.reclaiming?'正在取回会话和最新改动。':'当前 PC 只读。可在目标 PC 继续操作，或将会话和最新改动迁回。'}
+    description={p.reclaiming?'取回会话记录和最新改动。':'当前 PC 只读，可在目标 PC 继续或迁回。'}
     trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileTouchSize()??44}}>
       <StatusDot tone="warning" activity={p.reclaiming?'running':'static'}/>
       <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -59,11 +77,14 @@ export function PeerHandoffSheet(p:{
   pairedBindings:()=>Binding[];
   peers:()=>PeerOverviewItem[];
   peersLoading:()=>boolean;
+  peersLoaded?:()=>boolean;
   peersError?:()=>string;
   onRefreshPeers:()=>void;
   reclaiming:()=>boolean;
   onReclaim:()=>Promise<boolean>;
   onSwitchPc:(pcId:string,target?:{root?:string;req?:string})=>void;
+  handoffError?:()=>HandoffSessionError|null;
+  onHandoffErrorChange?:(error:HandoffSessionError|null)=>void;
 }){
   const r=()=>p.repo;
   const req=()=>r().selectedRequirement();
@@ -76,9 +97,18 @@ export function PeerHandoffSheet(p:{
     return opened?current+1:current;
   });
   const runVerify=signal(false);
-  const autoSwitch=linkedSignal(()=>{void openSeq();return true;});
   const submitting=signal(false);
+  let activeAutoSwitch=true;
+  const autoSwitch=linkedSignal(()=>{
+    void openSeq();
+    return untracked(submitting)?activeAutoSwitch:true;
+  });
+  function setAutoSwitch(checked:boolean){
+    activeAutoSwitch=checked;
+    autoSwitch.set(checked);
+  }
   let activeSubmittingMode:HandoffSheetMode|null=null;
+  let activeSubmittingTarget='';
   const submittingMode=linkedSignal<HandoffSheetMode|null>(()=>{
     void openSeq();
     return untracked(submitting)?activeSubmittingMode:null;
@@ -87,13 +117,26 @@ export function PeerHandoffSheet(p:{
     activeSubmittingMode=mode;
     submittingMode.set(mode);
   }
-  const sheetError=linkedSignal(()=>{void openSeq();return '';});
+  const fallbackError=signal<HandoffSessionError|null>(null);
+  const activeHandoffError=computed<HandoffSessionError|null>(()=>
+    p.handoffError?p.handoffError():fallbackError()
+  );
+  function setHandoffError(next:HandoffSessionError|null){
+    if(p.onHandoffErrorChange)p.onHandoffErrorChange(next);
+    else fallbackError.set(next);
+  }
   let closed=false;
   const lifetime=new AbortController();
   cleanup(()=>{closed=true;lifetime.abort();});
 
   const activeMode=computed<HandoffSheetMode>(()=>submittingMode()??p.mode());
   const availablePeers=computed(()=>p.peers().filter(peer=>peer.online && !peer.revoked));
+  const peersLoaded=computed(()=>p.peersLoaded?p.peersLoaded():(!p.peersLoading() || p.peers().length>0));
+  const initialPeersLoading=computed(()=>
+    p.open() && p.online() && p.peersLoading() && !availablePeers().length && !peersLoaded() && !p.peersError?.() && !submitting()
+  );
+  const showPeersSkeleton=createDelayedReveal(initialPeersLoading);
+
   type SelectionState={pcId:string;wentOffline:boolean};
   let sawAvailablePeers=false;
   let lastOpenSeq=0;
@@ -107,7 +150,15 @@ export function PeerHandoffSheet(p:{
       lastOpenSeq=seq;
       sawAvailablePeers=false;
       const cached=untracked(p.online)?list:[];
-      const next:SelectionState={pcId:cached.length===1?cached[0].pcId:'',wentOffline:false};
+      const failedTarget=untracked(activeHandoffError)?.targetPcId??'';
+      const preferred=untracked(submitting) && activeSubmittingTarget
+        ? activeSubmittingTarget
+        : failedTarget && cached.some(peer=>peer.pcId===failedTarget)
+          ? failedTarget
+          : cached.length===1
+            ? cached[0].pcId
+            : '';
+      const next:SelectionState={pcId:preferred,wentOffline:false};
       if(!loading && (list.length || next.pcId))sawAvailablePeers=true;
       lastSelection=next;
       return next;
@@ -140,7 +191,7 @@ export function PeerHandoffSheet(p:{
     if(!p.open())return;
     let active=true;
     queueMicrotask(()=>{
-      if(active && !closed)p.onRefreshPeers();
+      if(active && !closed && !untracked(submitting))p.onRefreshPeers();
     });
     return ()=>{active=false;};
   });
@@ -167,10 +218,15 @@ export function PeerHandoffSheet(p:{
     const requirement=r().requirement();
     if(!canSubmit() || !target || !root || !requirement)return;
     const mode=p.mode();
+    const shouldRunVerify=runVerify();
+    const shouldAutoSwitch=autoSwitch();
+    const sameSession=()=>untracked(r().activeRepo)===root && untracked(r().requirement)===requirement;
+    activeSubmittingTarget=target.pcId;
+    activeAutoSwitch=shouldAutoSwitch;
     batch(()=>{
       submitting.set(true);
       setSubmittingMode(mode);
-      sheetError.set('');
+      setHandoffError(null);
     });
     try{
       if(mode==='handoff'){
@@ -178,19 +234,20 @@ export function PeerHandoffSheet(p:{
           root,
           requirement,
           targetPcId:target.pcId,
-          runVerify:runVerify()
+          runVerify:shouldRunVerify
         },{signal:lifetime.signal});
         if(closed)return;
+        setHandoffError(null);
         const paired=isPaired(target.pcId);
-        p.onClose();
+        if(sameSession() && untracked(p.open))p.onClose();
         hapticNotify('success');
-        if(paired && autoSwitch()){
+        if(paired && shouldAutoSwitch){
           const targetRoot=res?.targetRoot?.trim() || target.matchedRoot || root;
           const targetReq=res?.requirement?.trim() || requirement;
-          pushToast(`已迁移会话并切换到 ${target.name}`,'success');
+          pushToast(`会话已迁至 ${target.name}，正在切换`,'success');
           p.onSwitchPc(target.pcId,{root:targetRoot,req:targetReq});
         }else{
-          await r().refresh(root);
+          await r().refresh(root).catch(()=>{});
           if(closed)return;
           pushToast(`会话已迁至 ${target.name}`,'success');
         }
@@ -203,18 +260,32 @@ export function PeerHandoffSheet(p:{
           ...(candidate?{candidate}:{})
         },{signal:lifetime.signal});
         if(closed)return;
-        p.onClose();
+        setHandoffError(null);
+        if(sameSession() && untracked(p.open))p.onClose();
         hapticNotify('success');
-        await r().refresh(root);
+        await r().refresh(root).catch(()=>{});
         if(closed)return;
         pushToast(`已向 ${target.name} 投递补丁`,'success');
       }
     }catch(err){
       if(!closed && !isAbortError(err)){
-        sheetError.set(formatAccessError(err));
+        const reason=formatAccessError(err);
+        const nextError:HandoffSessionError={
+          root,
+          requirement,
+          mode,
+          targetPcId:target.pcId,
+          targetName:target.name,
+          message:reason
+        };
+        setHandoffError(nextError);
         hapticNotify('error');
+        if(!untracked(p.open)){
+          pushToast(`${formatHandoffErrorTitle(nextError)}：${reason}`,'danger');
+        }
       }
     }finally{
+      activeSubmittingTarget='';
       if(!closed){
         batch(()=>{
           submitting.set(false);
@@ -230,7 +301,7 @@ export function PeerHandoffSheet(p:{
     onClose={()=>{if(!untracked(p.open) && !untracked(submitting))setSubmittingMode(null);}}
     footerClass="w-full"
     footerStyle={{flexShrink:0}}
-    footer={<If when={selectedPeer()}>
+    footer={<If when={selectedPeer() || submitting()}>
       <View class="border-t border-border/60 bg-background px-4 py-3">
         <Action size="lg" touch fullWidth centered variant="primary"
           label={activeMode()==='handoff'?'迁移会话':'投递补丁'}
@@ -257,7 +328,7 @@ export function PeerHandoffSheet(p:{
           <If when={activeMode()==='patch' || !handoff().isHandedOff}>
             <Text class={captionClass}>
               {activeMode()==='handoff'
-                ? '迁移会话记录和代码改动后，当前 PC 上的会话只读。'
+                ? '迁移会话和改动后，当前 PC 将变为只读。'
                 : '仅发送候选补丁，会话留在当前 PC。'}
             </Text>
           </If>
@@ -265,7 +336,7 @@ export function PeerHandoffSheet(p:{
             <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface()}>
               <HandoffStatus name={handoffTargetName()} reclaiming={p.reclaiming()}/>
               <Text class={captionClass}>
-                会话和最新改动将一起迁回。
+                迁回时将同步会话和最新改动。
               </Text>
               <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
                 <Action size="md" touch centered variant="tonal" label="迁回当前 PC"
@@ -296,16 +367,11 @@ export function PeerHandoffSheet(p:{
                   busy={p.peersLoading()} busyLabel="正在刷新" disabled={!p.online()} onPress={p.onRefreshPeers}/>
               </If>
             </View>
-            <If when={p.peersLoading() && !submitting()}>
-              <View class="px-4 py-2" style={mobileMinimalCardSurface()}>
-                <MobileActivity label="正在查询设备" description="仅列出与当前 PC 配对且在线的所有者设备。"/>
-              </View>
-            </If>
-            <If when={p.peersError?.()}>
-              {msg=><View class={`${layoutSpace.rowPad} flex-row items-center ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
+            <If when={availablePeers().length>0 && !!p.peersError?.()}>
+              <View class={`${layoutSpace.rowPad} flex-row items-center ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
                 <StatusDot tone="danger"/>
-                <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{msg()}</Text>
-              </View>}
+                <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{p.peersError?.()}</Text>
+              </View>
             </If>
             <If when={targetWentOffline()}>
               <Text accessibilityLiveRegion="polite" class={`${typeClass.label} text-warning`}>
@@ -313,22 +379,53 @@ export function PeerHandoffSheet(p:{
               </Text>
             </If>
             <If when={!availablePeers().length}>
-              <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={mobileMinimalCardSurface()}>
-                <If when={!p.peersLoading()}>
-                  <View class={layoutSpace.tightGap}>
-                    <Text class={headingClass}>暂无可用目标</Text>
-                    <Text class={captionClass}>
-                      目标 PC 需在线、开启远程访问并与当前 PC 配对。
-                    </Text>
-                    <If when={!p.online()}>
-                      <Text class={captionClass}>请重连当前 PC 后刷新。</Text>
-                    </If>
+              <If when={!!p.peersError?.() && !p.peersLoading()} else={
+                <If when={initialPeersLoading()} else={
+                  <View style={mobileMinimalCardSurface()}>
+                    <EmptyState
+                      testID="peer-handoff-empty"
+                      icon="remote"
+                      compact
+                      title="暂无可用目标"
+                      description={p.online()
+                        ? '目标 PC 需在线、开启远程访问并与当前 PC 配对。'
+                        : '当前 PC 未连接，重连后可刷新列表。'}
+                      actionLabel={p.peersLoading()?'正在刷新':'刷新列表'}
+                      actionVariant="primary"
+                      actionBusy={p.peersLoading()}
+                      actionDisabled={!p.online()}
+                      onAction={p.onRefreshPeers}/>
                   </View>
+                }>
+                  <If when={showPeersSkeleton()}>
+                    <View testID="peer-handoff-skeleton" class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={mobileMinimalCardSurface()}>
+                      <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+                        <SkeletonBlock width={18} height={18} radius={9}/>
+                        <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
+                          <SkeletonBlock width="46%" height={16}/>
+                          <SkeletonBlock width="68%" height={12}/>
+                        </View>
+                      </View>
+                      <View class={`border-t border-border/50 pt-3 flex-row items-center ${layoutSpace.inlineGap}`}>
+                        <SkeletonBlock width={18} height={18} radius={9}/>
+                        <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
+                          <SkeletonBlock width="38%" height={16}/>
+                          <SkeletonBlock width="60%" height={12}/>
+                        </View>
+                      </View>
+                    </View>
+                  </If>
                 </If>
-                <Action size="lg" touch fullWidth variant="primary" leadingIcon="refresh"
-                  label="刷新设备列表" busy={p.peersLoading()} busyLabel="正在查找在线 PC"
-                  disabled={!p.online()} onPress={p.onRefreshPeers}/>
-              </View>
+              }>
+                <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
+                  <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+                    <View style={{flexShrink:0}}><StatusDot tone="danger"/></View>
+                    <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{p.peersError?.()}</Text>
+                  </View>
+                  <Action size="md" touch fullWidth centered variant="secondary" shape="card" leadingIcon="refresh"
+                    label="重试" busy={p.peersLoading()} busyLabel="正在刷新" disabled={!p.online()} onPress={p.onRefreshPeers}/>
+                </View>
+              </If>
             </If>
 
             <If when={availablePeers().length>0}>
@@ -364,7 +461,7 @@ export function PeerHandoffSheet(p:{
               <View class="py-3">
                 <AppSwitch
                   accessibilityLabel="迁入后立即启动验证"
-                  label="目标 PC 导入候选后立即验证"
+                  label="迁入后立即验证候选"
                   checked={runVerify()}
                   disabled={submitting()}
                   onChange={e=>runVerify.set(e.checked)}/>
@@ -373,26 +470,30 @@ export function PeerHandoffSheet(p:{
                 <View class="border-t border-border/50 py-3">
                   <AppSwitch
                     accessibilityLabel="迁移后自动切换至目标 PC"
-                    label="迁移后自动切换到目标 PC 并打开会话"
+                    label="迁移后切换到目标 PC"
                     checked={autoSwitch()}
                     disabled={submitting()}
-                    onChange={e=>autoSwitch.set(e.checked)}/>
+                    onChange={e=>setAutoSwitch(e.checked)}/>
                 </View>
               </If>
             </View>
           </If>
 
-          <If when={sheetError()}>
-            {msg=><View class={`${layoutSpace.rowPad} flex-row items-center ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
-              <StatusDot tone="danger"/>
-              <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{msg()}</Text>
+          <If when={activeHandoffError()}>
+            {err=><View testID="peer-handoff-error" class={`${layoutSpace.rowPad} flex-row items-start ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
+              <View class="pt-1" style={{flexShrink:0}}><StatusDot tone="danger"/></View>
+              <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
+                <Text class={`${typeClass.label} text-destructive`} style={{minWidth:0}}>{formatHandoffErrorTitle(err())}</Text>
+                <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-foreground`} style={{minWidth:0}}>{err().message}</Text>
+              </View>
+              <IconButton size="sm" compact touch icon="close" label="关闭提示" onPress={()=>setHandoffError(null)}/>
             </View>}
           </If>
 
           <If when={submitting()}>
             <View class="px-4 py-2" style={mobileMinimalCardSurface()}>
-              <MobileActivity label={activeMode()==='handoff'?'正在同步会话和改动':'正在发送候选补丁'}
-                description={activeMode()==='handoff'?'迁移完成后，当前 PC 上的会话将变为只读。':'投递完成后，会话仍留在当前 PC。'}/>
+              <MobileActivity label={activeMode()==='handoff'?'正在同步会话与改动':'正在投递候选补丁'}
+                description={activeMode()==='handoff'?'可先收起面板，迁移将在后台继续。':'可先收起面板，投递将在后台继续。'}/>
             </View>
           </If>
         </View>

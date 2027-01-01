@@ -41,7 +41,7 @@ export type ActionShape='default'|'composer'|'card';
 export interface ActionProps{
   /** Accessible and visible label of the command. */
   label:string;
-  /** Semantic visual variant (defaults to secondary, or legacy boolean flags). */
+  /** Semantic visual variant (defaults to secondary). */
   variant?:ActionVariant;
   /** Control size scale. */
   size?:ControlSize;
@@ -70,16 +70,6 @@ export interface ActionProps{
   hint?:string;
   /** Command handler (preferred NSH naming). */
   onPress?:(trigger:ActionOrigin)=>void;
-  /** @deprecated Use onPress instead. */
-  run?:(trigger:ActionOrigin)=>void;
-  /** @deprecated Use variant="danger" instead. */
-  danger?:boolean;
-  /** @deprecated Use variant="primary" instead. */
-  primary?:boolean;
-  /** @deprecated Use variant="ghost" instead. */
-  quiet?:boolean;
-  /** @deprecated Use variant="subtle" instead. */
-  link?:boolean;
 }
 
 interface GlyphHover{
@@ -166,19 +156,12 @@ export function Action(p:ActionProps){
       scheduleInitialFocus(boundNode);
     }
   });
-  const resolveVariant=():ActionVariant=>{
-    if(p.variant)return p.variant;
-    if(p.link)return 'subtle';
-    if(p.primary)return 'primary';
-    if(p.quiet)return 'ghost';
-    if(p.danger)return 'danger';
-    return 'secondary';
-  };
+  const resolveVariant=():ActionVariant=>p.variant??'secondary';
   const isChip=()=>resolveVariant()==='chip' || resolveVariant()==='danger-chip';
   const isDangerChip=()=>resolveVariant()==='danger-chip';
   const isQuietChip=()=>resolveVariant()==='chip' && !!p.compact;
   const isCompact=()=>!!p.compact || isChip();
-  const isDanger=()=>resolveVariant()==='danger' || resolveVariant()==='danger-text' || isDangerChip() || !!p.danger;
+  const isDanger=()=>resolveVariant()==='danger' || resolveVariant()==='danger-text' || isDangerChip();
   const isSubtle=()=>resolveVariant()==='subtle';
   const isText=()=>isSubtle() || resolveVariant()==='text' || resolveVariant()==='danger-text';
   const isGhost=()=>resolveVariant()==='ghost';
@@ -230,7 +213,7 @@ export function Action(p:ActionProps){
   };
   const label=()=>p.busy && p.busyLabel?p.busyLabel:p.label;
   const showBar=()=>!!p.busy && !p.icon && !p.leadingIcon;
-  const invoke=()=>{if(!disabled())(p.onPress??p.run)?.(origin);};
+  const invoke=()=>{if(!disabled())p.onPress?.(origin);};
   const glyphTone=():IconTone=>{
     if(cardBusy())return 'default';
     if(disabled())return 'muted';
@@ -374,8 +357,6 @@ export interface IconButtonProps{
   elevated?:boolean;
   touch?:boolean;
   onPress?:()=>void;
-  /** @deprecated Use onPress */
-  run?:()=>void;
 }
 
 /** Icon-only button supporting optional status dot, scalable counter badge, and elevated glass surface. */
@@ -409,7 +390,7 @@ export function IconButton(p:IconButtonProps){
   return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} accessibilityLabel={p.label} accessibilityHint={p.hint} tooltip={tooltip(p.hint??p.label)}
     selected={p.selected} expanded={p.expanded} disabled={disabled()} busy={p.busy}
     hitSlop={hitSlop()}
-    onPress={()=>(p.onPress??p.run)?.()}
+    onPress={()=>p.onPress?.()}
     class={'items-center justify-center relative '+(p.busy?'':'disabled:opacity-40 ')+radiusClass()+' '+surfaceClass()+' '+focusRingClass}
     hoverStyle={p.elevated?{boxShadow:softShadow()}:undefined}
     activeStyle={pressScale(true)}
@@ -440,8 +421,6 @@ export interface PillButtonProps{
   muted?:boolean;
   touch?:boolean;
   onPress?:()=>void;
-  /** @deprecated Use onPress */
-  run?:()=>void;
 }
 
 /** Floating rounded pill button used for scroll-to-bottom and quick status triggers. */
@@ -455,7 +434,7 @@ export function PillButton(p:PillButtonProps){
     return {top:y,bottom:y,left:6,right:6};
   };
   const mobileSurface=platform.os==='ios' || platform.os==='android';
-  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} busy={p.busy} disabled={p.busy} accessibilityLabel={p.label} onPress={()=>(p.onPress??p.run)?.()} hitSlop={hitSlop()}
+  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} busy={p.busy} disabled={p.busy} accessibilityLabel={p.label} onPress={()=>p.onPress?.()} hitSlop={hitSlop()}
     class={`relative flex-row items-center justify-center ${layoutSpace.inlineGap} px-3 py-1 rounded-2xl `+(mobileSurface?'bg-card/95':'bg-card/85')+' hover:bg-card active:bg-accent '+focusRingClass}
     hoverStyle={{boxShadow:softShadow()}}
     activeStyle={pressScale()}
@@ -477,8 +456,6 @@ export interface CompactIconButtonProps{
   text?:string;
   wide?:boolean;
   onPress?:()=>void;
-  /** @deprecated Use onPress */
-  run?:()=>void;
 }
 
 /** Dense inline icon button with optional trailing caption for message toolbars. */
@@ -495,7 +472,7 @@ export function CompactIconButton(p:CompactIconButtonProps){
     return {top:y,bottom:y,left:1,right:1};
   };
   return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} disabled={p.busy} busy={p.busy} accessibilityLabel={p.label} tooltip={!p.text?tooltip(p.hint ?? p.label):undefined} hitSlop={hitSlop()}
-    onPress={()=>(p.onPress??p.run)?.()}
+    onPress={()=>p.onPress?.()}
     class={`flex-row items-center justify-center ${layoutSpace.tightGap} ${p.text?'px-2 py-1':'p-1'} rounded-md hover:bg-muted active:bg-accent `+focusRingClass}
     activeStyle={pressScale(true)}
     style={{minHeight:touchDim()??24,minWidth:p.text?undefined:touchDim(),...pressTransition(true)}}>
@@ -525,8 +502,6 @@ export interface NavItemProps{
   description?:string;
   icon?:SymbolName;
   onPress?:()=>void;
-  /** @deprecated Use onPress */
-  run?:()=>void;
 }
 
 /** Sidebar navigation list item with optional leading icon, status dot, and trailing metadata. */
@@ -534,7 +509,7 @@ export function NavItem(p:NavItemProps){
   const hasIconProp=hasGetter(p,'icon') || !!p.icon || hasGetter(p,'highlight') || !!p.highlight;
   const hover=hasIconProp?glyphHover(()=>!!p.icon || !!p.highlight):noopGlyphHover;
   return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} accessibilityLabel={p.label} accessibilityHint={p.description||p.meta}
-    selected={p.current} onPress={()=>(p.onPress??p.run)?.()}
+    selected={p.current} onPress={()=>p.onPress?.()}
     class={p.borderless
       ? (`flex-row items-center ${layoutSpace.inlineGap} px-2 py-1 rounded-lg bg-transparent hover:bg-muted/80 active:bg-accent `+focusRingClass)
       : (`flex-row items-center ${layoutSpace.inlineGap} px-3 py-1 rounded-lg bg-transparent hover:bg-muted/80 active:bg-accent selected:bg-accent `+focusRingClass)}
@@ -560,8 +535,6 @@ export interface InlineActionProps{
   expanded?:boolean;
   selected?:boolean;
   onPress?:(origin:ActionOrigin)=>void;
-  /** @deprecated Use onPress */
-  run?:(origin:ActionOrigin)=>void;
 }
 
 /** Baseline-aligned inline interactive chip for in-app references and disclosures. */
@@ -607,7 +580,7 @@ export function InlineAction(p:InlineActionProps){
     style={chipStyle()}
     hoverStyle={chipHover()}
     activeStyle={pressScale()}
-    onPress={()=>(p.onPress??p.run)?.(origin)}>
+    onPress={()=>p.onPress?.(origin)}>
     <Text classList={{
         'text-link group-hover:text-link-hover group-focus-visible:text-link-hover':isLink(),
         'text-lead-ink':!isLink() && !isQuiet() && !!p.expanded,
@@ -616,6 +589,3 @@ export function InlineAction(p:InlineActionProps){
       style={{fontSize:p.size??typeScale.body.fontSize,fontWeight:p.bold || p.expanded?600:isLink()?500:400}}>{p.label}</Text>
   </Button>;
 }
-
-/** @deprecated Use InlineAction instead (NSH reserves link semantics for external targets). */
-export const InlineLink=InlineAction;

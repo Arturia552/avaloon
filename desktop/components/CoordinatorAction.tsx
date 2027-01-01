@@ -1,5 +1,5 @@
 import {computed,platform,Text,View} from 'nsh';
-import {Action,color,hapticImpact,IconButton,layoutSpace,StatusDot,typeClass,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
+import {Action,color,hapticImpact,IconButton,layoutSpace,mobileMinimalCardSurface,StatusDot,typeClass,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
 import {
   canResumeCandidate,canResumeRequirement,canReviewCandidate,canSimplifyCandidate,canWakeSleepingTask,
   isControlAction,isRequirementHandedOff,isTaskActive,isTaskSleeping,shouldDemoteCandidateDelivery,skipFullVerificationOf,visibleCandidateReview,
@@ -285,8 +285,8 @@ export function getRestartSleepingRecoveryState(
   const canResume=!options?.readOnly && canResumeRequirement(req,enabled);
   const title=`重启后有 ${sleepingCount} 个任务保持休眠`;
   const description=stoppedCount>0
-    ? `应用重启中断了 ${stoppedCount} 个任务，${sleepingCount} 个休眠任务与公告板游标已保留。点击继续执行将恢复会话、重置 Watchdog 并触发唤醒检查。`
-    : `会话已停止但仍保留 ${sleepingCount} 个休眠任务与公告板游标。点击继续执行将恢复会话、重置 Watchdog 并触发唤醒检查。`;
+    ? `重启中断了 ${stoppedCount} 个任务，${sleepingCount} 个休眠任务已保留。点击继续执行将恢复会话并检查唤醒。`
+    : `会话已停止，${sleepingCount} 个休眠任务已保留。点击继续执行将恢复会话并检查唤醒。`;
   return {
     visible:true,
     sleepingCount,
@@ -299,11 +299,13 @@ export function getRestartSleepingRecoveryState(
 }
 
 function restartSleepingCardSurface(mobileGlass?:boolean){
-  if(mobileGlass){
-    return {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder};
-  }
-  if(!platform.desktop){
-    return {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder,borderRadius:16};
+  if(mobileGlass || !platform.desktop){
+    return {
+      ...mobileMinimalCardSurface({tone:'muted',radius:16}),
+      backgroundColor:color.tintWarning,
+      borderWidth:1,
+      borderColor:color.tintWarningBorder
+    };
   }
   return {borderWidth:1,borderColor:color.tintWarningBorder};
 }
@@ -315,11 +317,9 @@ export function RestartSleepingRecoveryBanner(p:{repo:RepoStore;compact?:boolean
     r.enabledSessionTasks(),
     {readOnly:r.readOnly()}
   ));
-  const cardClass=()=>`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass
-    ? 'rounded-xl'
-    : !platform.desktop
-      ? ''
-      : 'rounded-[10px] bg-warning/10');
+  const cardClass=()=>`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass || !platform.desktop
+    ? ''
+    : 'rounded-[10px] bg-warning/10');
   const resumeDisabled=()=>!!r.selectedRequirement()?.stopping || r.disconnected() || r.discussing();
 
   return <If when={recovery().visible}>

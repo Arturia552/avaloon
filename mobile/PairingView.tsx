@@ -12,10 +12,10 @@ export type PairingStage=''|'scan'|'album'|'code'|'connecting'|'lan';
 
 const fieldClass=`bg-background border border-border focus:border-ring rounded-[12px] ${layoutSpace.rowPad} ${typeClass.body} text-foreground`;
 const pairingSteps={
-  lan:{label:'正在申请配对',description:'正在向附近的 PC 发送配对请求，请保持两端在同一局域网。'},
-  connecting:{label:'正在连接 PC',description:'正在建立加密连接，连接后请核对两端的校验码。'},
-  code:{label:'正在验证短码',description:'正在通过远端域名验证短码并获取配对信息。'},
-  album:{label:'正在识别二维码',description:'正在从所选图片中读取 PC 配对信息。'}
+  lan:{label:'正在申请配对',description:'请保持两端在同一局域网。'},
+  connecting:{label:'正在连接 PC',description:'建立加密连接后请核对校验码。'},
+  code:{label:'正在验证短码',description:'通过远端域名获取配对信息。'},
+  album:{label:'正在识别二维码',description:'从所选图片读取配对信息。'}
 };
 
 export function PairingView(p:{pending:string;stage:PairingStage;message:string;scan:()=>void;album:()=>void;
@@ -26,6 +26,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
   const discoveryActive=computed(()=>!p.stage && lifecycle()==='active');
   const peers=linkedSignal<LanDiscoveredPeer[]>(()=>{void discoveryActive();return [];});
   const discovering=linkedSignal(()=>{void discoveryActive();return false;});
+  const discoveredOnce=linkedSignal(()=>{void discoveryActive();return false;});
   const discoveryError=signal(false);
   const nearby=()=>peers().filter(peer=>!p.paired(peer.pcId));
   const refresh=signal(0);
@@ -45,7 +46,10 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
         batch(()=>{peers.set([]);discoveryError.set(true);});
       }finally{
         if(!stopped){
-          discovering.set(false);
+          batch(()=>{
+            discovering.set(false);
+            discoveredOnce.set(true);
+          });
           timer=setTimeout(discover,8000);
         }
       }
@@ -219,10 +223,10 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
         </If>
         <If when={!p.stage && !p.pending}>
           <If when={p.cameraError} else={
-            <Button accessibilityLabel="扫码连接" accessibilityHint="在 PC 的设置中打开远程访问，显示配对二维码" onPress={p.scan}
+            <Button accessibilityLabel="扫码连接" accessibilityHint="在 PC 远程访问设置中生成二维码" onPress={p.scan}
               class={`absolute inset-2 items-center justify-center ${layoutSpace.cardGap} px-6 rounded-[18px] active:bg-muted/60 ${focusRingClass}`}>
               <Text class={`${typeClass.display} text-foreground`}>扫码连接</Text>
-              <Text class={`${captionClass} text-center`}>在 PC 设置的远程访问中生成二维码。</Text>
+              <Text class={`${captionClass} text-center`}>在 PC 远程访问设置中生成二维码。</Text>
             </Button>
           }>{reason=><View class={`items-center ${layoutSpace.cardGap} px-5`}>
             <Text accessibilityLiveRegion="polite" class={`text-center ${typeClass.label} text-destructive`}>{reason()}</Text>
@@ -240,7 +244,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
       <If when={p.pending} else={
         <View class={layoutSpace.inlineGap}>
           <Action size="lg" touch fullWidth centered label="从相册识别二维码" variant="secondary"
-            busy={p.stage==='album'} disabled={!!p.stage} onPress={p.album}/>
+            busy={p.stage==='album'} busyLabel="正在识别" disabled={!!p.stage} onPress={p.album}/>
           <Collapsible open={expanded()} reveal revealSpring={spring.fluid} content={
             <View class="pt-2">
               <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.sectionGapMobile}`} style={mobileMinimalCardSurface()}>
@@ -278,7 +282,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
         </View>
       }>
         <Text class={`${captionClass} text-center`}>两端六位数字一致后，在 PC 上授权。</Text>
-        <StatusHint label="等待 PC 授权" description="请在 PC 上核对校验码。数字不一致时，请拒绝授权并重新配对。"
+        <StatusHint label="等待 PC 授权" description="数字不一致时，请拒绝授权并重新配对。"
           style={{alignSelf:'center'}} trigger={
             <View class={`flex-row items-center justify-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileTouchSize()??44}}>
               <StatusDot tone="warning" activity="waiting" intensity="strong"/>
@@ -299,9 +303,9 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
           </View>
           <If when={nearby().length} else={
             <View class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.cardPadMobile}`} style={mobileMinimalCardSurface()}>
-              <If when={discovering() && !discoveryError()}><StatusDot tone="primary" activity="running"/></If>
+              <If when={!discoveredOnce() && !discoveryError()}><StatusDot tone="primary" activity="running"/></If>
               <Text class={captionClass} style={{flexShrink:1}}>{discoveryError()?'搜索失败，请检查本地网络权限后刷新。':
-                discovering()?'正在搜索':'未找到可配对的 PC。请接入同一局域网，确认 PC 已开启远程访问。'}</Text>
+                !discoveredOnce()?'正在搜索附近的 PC':'未找到附近的 PC。请接入同一局域网并开启 PC 远程访问。'}</Text>
             </View>
           }>
             <View class="px-4 py-1" style={mobileMinimalCardSurface()}>

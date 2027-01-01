@@ -5,7 +5,7 @@ import {
 import {formatAccessError} from '../../shared/request';
 import {
   Action,AppProgress,AppScroll,Glyph,IconButton,StatusDot,
-  codeFont,color,hapticNotify,layoutSpace,mobileMinimalCardSurface,motion,pushToast,softShadow,space,spring,typeClass,typeScale,
+  codeFont,color,createDelayedReveal,hapticNotify,layoutSpace,mobileMinimalCardSurface,motion,pushToast,softShadow,space,spring,typeClass,typeScale,
   type IconTone,type SemanticTone,type SymbolName
 } from '../../shared/ui';
 import {repoBasename,type RepoStore} from '../store/repoStore';
@@ -82,18 +82,16 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
   });
 
   // Delay revealing pure loading cards to prevent flashing on fast local switches.
-  const revealedRoot=signal('');
-  let revealTimer:ReturnType<typeof setTimeout>|undefined;
+  const shownRoot=signal('');
+  const needsLoadingDelay=computed(()=>{
+    const curRoot=root();
+    return !!curRoot && phase()==='loading' && shownRoot()!==curRoot;
+  });
+  const loadingRevealed=createDelayedReveal(needsLoadingDelay,REPO_LOAD_REVEAL_DELAY_MS);
   let copyTimer:ReturnType<typeof setTimeout>|undefined;
   let cardAnim:CompositeAnimation|undefined;
   let disposed=false;
 
-  function clearRevealTimer(){
-    if(revealTimer!==undefined){
-      clearTimeout(revealTimer);
-      revealTimer=undefined;
-    }
-  }
   function clearCopyTimer(){
     if(copyTimer!==undefined){
       clearTimeout(copyTimer);
@@ -102,34 +100,22 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
   }
   cleanup(()=>{
     disposed=true;
-    clearRevealTimer();
     clearCopyTimer();
     cardAnim?.stop();
     cardAnim=undefined;
   });
 
   effect(()=>{
-    const curPhase=phase();
     const curRoot=root();
-    clearRevealTimer();
     if(!curRoot)return;
-    if(curPhase!=='loading'){
+    if(phase()!=='loading' || loadingRevealed()){
       untracked(()=>{
-        if(revealedRoot()!==curRoot)revealedRoot.set(curRoot);
+        if(shownRoot()!==curRoot)shownRoot.set(curRoot);
       });
-      return;
     }
-    if(untracked(revealedRoot)===curRoot)return;
-    revealTimer=setTimeout(()=>{
-      revealTimer=undefined;
-      if(!disposed && untracked(phase)==='loading' && untracked(root)===curRoot){
-        revealedRoot.set(curRoot);
-      }
-    },REPO_LOAD_REVEAL_DELAY_MS);
-    return clearRevealTimer;
   });
 
-  const cardVisible=computed(()=>phase()!=='loading' || revealedRoot()===root());
+  const cardVisible=computed(()=>phase()!=='loading' || (!!root() && shownRoot()===root()) || loadingRevealed());
   const cardOpacity=createAnimatedValue(untracked(cardVisible)?1:0);
   const cardShift=createAnimatedValue(untracked(cardVisible)?0:8);
   let wasVisible=untracked(cardVisible);
@@ -439,7 +425,7 @@ export function RepositoryLoadState(p:RepositoryLoadStateProps){
                 <>
                   <Action variant="ghost" size="md" centered touch={p.compact()} fullWidth={p.compact()}
                     label="添加本地仓库" onPress={r.openAddRepoDialog}/>
-                  <Action variant="ghost" danger size="md" centered touch={p.compact()} fullWidth={p.compact()}
+                  <Action variant="danger-text" size="md" centered touch={p.compact()} fullWidth={p.compact()}
                     disabled={removing()} busy={removing()} busyLabel="正在移除"
                     label="从列表移除" onPress={()=>void r.removeRepo(root())}/>
                 </>

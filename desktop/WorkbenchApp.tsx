@@ -357,7 +357,9 @@ export function WorkbenchApp(p:{
     initialMethod?:AuthLoginMethod;
   }|null>(null);
   const retroTarget=signal<RetroTarget|null>(null);
+  const retroSaving=signal(false);
   const memoryDialog=signal<RepoMemoryDialogRequest|null>(null);
+  const memorySaving=signal(false);
 
   let closed=false;
   let foldedEdited=false;
@@ -939,12 +941,12 @@ export function WorkbenchApp(p:{
       else if(mobileComposerSheets.closeTop())return true;
       else if(mobileMoreOpen())mobileMoreOpen.set(false);
       else if(searchOpen())searchOpen.set(false);
-      else if(memoryDialog())memoryDialog.set(null);
-      else if(retroTarget())retroTarget.set(null);
-      else if(peerStore?.handoffDialog())peerStore.closeHandoffDialog();
-      else if(cur.addRepoOpen())cur.setAddRepoOpen(false);
+      else if(memoryDialog()){if(!memorySaving())memoryDialog.set(null);}
+      else if(retroTarget()){if(!retroSaving())retroTarget.set(null);}
+      else if(peerStore?.handoffDialog()){if(!peerStore.handoffBusy())peerStore.closeHandoffDialog();}
+      else if(cur.addRepoOpen()){if(!cur.addRepoLoading())cur.setAddRepoOpen(false);}
       else if(cur.workspacesRepo())cur.closeWorkspaces();
-      else if(cur.commitWorkspaceDialog())cur.closeCommitWorkspaceDialog();
+      else if(cur.commitWorkspaceDialog()){if(!cur.commitWorkspaceMode())cur.closeCommitWorkspaceDialog();}
       else if(cur.filePreview())cur.closeFilePreview();
       else if(settingsTab())closeSettings();
       else if(drawer())drawer.set(false);
@@ -1484,7 +1486,7 @@ export function WorkbenchApp(p:{
 
     <Each of={[activeStore()]} key={s=>s.peerId||'local'}>
       {store=><>
-        <RepoDialogs repo={store()} peerStore={peerStore} width={width} compact={compact}/>
+        <RepoDialogs repo={store()} peerStore={peerStore} width={width} compact={compact} onOpenRemoteSettings={openRemote}/>
         <FilePreviewDialog repo={store()} width={width} compact={compact}/>
       </>}
     </Each>
@@ -1497,6 +1499,7 @@ export function WorkbenchApp(p:{
           memoryDialog.set({root,initialTab:tab??'active'});
         });
       }}
+      onSavingChange={saving=>retroSaving.set(saving)}
       onClose={()=>retroTarget.set(null)}/>
     <RepoMemoryDialog
       request={memoryDialog}
@@ -1505,6 +1508,7 @@ export function WorkbenchApp(p:{
       viewportWidth={width}
       onOpenSource={openMemorySource}
       onMutated={root=>{void activeStore().refresh(root);}}
+      onSavingChange={saving=>memorySaving.set(saving)}
       onClose={()=>memoryDialog.set(null)}/>
     <If when={!mobile}>
       <CommandPaletteDialog open={searchOpen} onClose={()=>searchOpen.set(false)}

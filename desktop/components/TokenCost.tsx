@@ -255,7 +255,7 @@ export function TokenCost(p:{
             <If when={error()}><Text class={`${typeClass.caption} text-destructive`}>{error()}</Text></If>
             <View class="flex-row justify-end gap-2">
               <Action size="sm" touch={p.compact} variant="ghost" label="取消" disabled={saving()} onPress={()=>editing.set(false)}/>
-              <Action size="sm" touch={p.compact} variant="primary" label="保存单价" busy={saving()} onPress={()=>void save()}/>
+              <Action size="sm" touch={p.compact} variant="primary" label="保存单价" busy={saving()} busyLabel="保存中" onPress={()=>void save()}/>
             </View>
           </If>
         </View>;

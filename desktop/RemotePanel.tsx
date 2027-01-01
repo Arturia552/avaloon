@@ -11,7 +11,7 @@ import {
 import {formatAccessError} from '../shared/request';
 import {callWorkbenchOperation,desktopRequest} from './client';
 import {
-  Action,AppInput,AppProgress,AppSelect,AppSwitch,Collapsible,Glyph,StatusDot,
+  Action,AppInput,AppProgress,AppSelect,AppSwitch,Collapsible,EmptyState,Glyph,StatusDot,
   captionClass,chatType,codeFont,color,confirmAlert,dialogStyles,easeOutCurve,focusRingClass,layoutSpace,motion,pressScale,pressTransition,pushToast,radius,softShadow,spring,tabular,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
 
@@ -361,7 +361,7 @@ export function RemotePanel(){
     try{
       answer=await confirmAlert({
         title:'移除 "'+peer.name+'"？',
-        description:'将从此 PC 的已配对列表中移除该节点及其仓库路径映射。',
+        description:'将移除该 PC 的配对记录及仓库路径映射。',
         closeOnEscape:true,
         closeOnBackdropPress:true,
         actions:[
@@ -668,7 +668,7 @@ export function RemotePanel(){
                   }</If>
                   <If when={!binaryInstalling() && !tunnelBinary().available}>
                     <Text class={captionClass} style={dialogStyles.description}>
-                      跨网 Cloudflare Tunnel 需要 cloudflared（仅局域网直连无需安装）。可一键下载托管版本，或在高级设置中填写自定义路径。
+                      仅跨网 Tunnel 需要此组件；可下载托管版本，或在高级设置中指定路径。
                     </Text>
                   </If>
                 </View>
@@ -700,14 +700,14 @@ export function RemotePanel(){
                 <AppInput accessibilityLabel="PC 名称" value={name()} onChange={e=>{configTouched=true;name.set(e.value);}}/>
               </View>
               <View class="gap-2">
-                <Text class="text-foreground" style={dialogStyles.label}>Cloudflare Tunnel 域名 (可选，留空仅用局域网直连)</Text>
-                <AppInput autoCorrect={false} spellCheck={false} accessibilityLabel="Cloudflare Tunnel 域名" placeholder="pc.example.com"
+                <Text class="text-foreground" style={dialogStyles.label}>Cloudflare Tunnel 域名（可选）</Text>
+                <AppInput autoCorrect={false} spellCheck={false} accessibilityLabel="Cloudflare Tunnel 域名" placeholder="例如 pc.example.com"
                   value={domain()} onChange={e=>{configTouched=true;domain.set(e.value);}}/>
               </View>
               <View class="gap-2">
                 <Text class="text-foreground" style={dialogStyles.label}>Tunnel Token</Text>
                 <AppInput masked autoCorrect={false} spellCheck={false} accessibilityLabel="Tunnel Token"
-                  placeholder={hasTunnelToken()?'留空沿用原 Token':'配置公网域名时必填，从 Cloudflare Zero Trust 获取'}
+                  placeholder={hasTunnelToken()?'留空沿用已保存的 Token':'配置域名时必填，来自 Cloudflare Zero Trust'}
                   value={token()} onChange={e=>{configTouched=true;token.set(e.value);}}/>
               </View>
               <View style={dialogStyles.actions}>
@@ -726,11 +726,11 @@ export function RemotePanel(){
             <View class="flex-1 gap-1" style={{minWidth:0}}>
               <Text class="text-foreground" style={dialogStyles.title}>配对与授权</Text>
               <Text class={captionClass} style={dialogStyles.description}>
-                {data().pending?'核对 6 位校验码后确认授权。'
-                  :!canInvite()?'开启远程访问，待局域网就绪或 Tunnel 连通后再邀请。'
-                  :data().invite?(inviteHasMobileQr()?'手机扫码，其他 PC 粘贴配对口令。':'手机连入同一局域网后，在"附近的 PC"找到本机，点"申请配对"。无需口令。')
-                  :tunnelOnline()?'生成一次性邀请，配对手机或其他 PC。'
-                  :'手机连入同一局域网后，在"附近的 PC"找到本机，点"申请配对"。无需口令。'}
+                {data().pending?'核对两端 6 位校验码后确认授权。'
+                  :!canInvite()?'开启远程访问且网络就绪后可生成邀请。'
+                  :data().invite?(inviteHasMobileQr()?'手机扫码，其他 PC 粘贴下方配对口令。':'其他 PC 粘贴下方配对口令；同局域网手机可直接发起配对。')
+                  :tunnelOnline()?'生成一次性邀请，用于配对手机或其他 PC。'
+                  :'同局域网手机可在「附近的 PC」申请配对；跨机 PC 可生成配对口令。'}
               </Text>
             </View>
             <If when={!data().invite && !data().pending}>
@@ -815,8 +815,7 @@ export function RemotePanel(){
                 </View>}
               </If>
               <Text class={captionClass} style={dialogStyles.description}>
-                {inviteHasMobileQr()?'邀请 5 分钟内有效，仅可使用一次。'
-                  :'在其他 PC 粘贴一次性口令，5 分钟内有效。'}
+                一次性有效，5 分钟后过期。
               </Text>
               <View style={dialogStyles.actions}>
                 <Action variant="ghost" size="sm" centered disabled={busy()}
@@ -833,9 +832,9 @@ export function RemotePanel(){
               <Text class="text-foreground" style={dialogStyles.title}>局域网内的 PC</Text>
               <If when={!(lanReady() && lanPeers().length>0)}>
                 <Text class={captionClass} style={dialogStyles.description}>
-                  {!data().enabled?'开启远程访问后自动发现局域网内的 PC，免域名直连。'
-                    :!lanReady() || data().lanDiscovery===false?'无法搜索局域网，可在下方「高级网络与后台运行」中粘贴配对口令连接。'
-                    :'局域网内未发现待配对的 PC。跨网连接可在下方展开高级设置粘贴配对口令。'}
+                  {!data().enabled?'开启远程访问后自动发现同局域网 PC。'
+                    :!lanReady() || data().lanDiscovery===false?'当前无法发现局域网 PC，可在下方高级设置中粘贴配对口令。'
+                    :'未发现待配对的局域网 PC，跨网可在下方高级设置中粘贴口令。'}
                 </Text>
               </If>
             </View>
@@ -935,12 +934,20 @@ export function RemotePanel(){
                           <View class="gap-1">
                             <Text class="text-foreground" style={dialogStyles.label}>仓库路径映射</Text>
                             <Text class={captionClass} style={dialogStyles.description}>
-                              为跨机迁移与补丁投递指定本机仓库对应的远端路径（留空默认按 Git 源地址与根提交自动匹配）。
+                              为跨机操作指定本机仓库对应的远端路径。
                             </Text>
                           </View>
 
                           <If when={overrides().length>0} else={
-                            <Text class={captionClass} style={dialogStyles.description}>暂无手动路径映射</Text>
+                            <View class="rounded-lg bg-card border border-border/70">
+                              <EmptyState
+                                testID={'peer-repo-mappings-empty-'+peer().pcId}
+                                compact
+                                align="start"
+                                icon="folder"
+                                title="暂无手动路径映射"
+                                description="默认按仓库自动匹配；远端目录不同时可在下方添加映射。"/>
+                            </View>
                           }>
                             <View class="gap-1.5">
                               <Each of={overrides()} key={item=>item.localRoot}>
@@ -968,7 +975,7 @@ export function RemotePanel(){
 
                           <If when={localRepos().length>0} else={
                             <Text class={captionClass} style={dialogStyles.description}>
-                              请先在侧栏添加本机 Git 仓库后再配置路径映射。
+                              先在侧栏添加本机仓库后再配置映射。
                             </Text>
                           }>
                             <View class="gap-2 rounded-lg bg-card/70 border border-border/60 p-2.5">
@@ -1102,7 +1109,7 @@ export function RemotePanel(){
                       </Text>
                     </View>
                     <Action variant="ghost" size="sm" centered disabled={busy()} busy={operation()==='cancelOutbound'}
-                      label="取消配对" onPress={()=>void cancelOutbound()}/>
+                      busyLabel="正在取消" label="取消配对" onPress={()=>void cancelOutbound()}/>
                   </View>
                   <View class="rounded-lg bg-card border border-border px-4 py-3 items-center">
                     <Text accessibilityLabel={'配对校验码 '+out().code.split('').join(' ')}
@@ -1126,7 +1133,7 @@ export function RemotePanel(){
                       value={directPortInput()}
                       onChange={e=>{configTouched=true;directPortInput.set(e.value);}}/>
                     <Text class={`flex-1 ${captionClass}`} style={{...dialogStyles.description,minWidth:200}}>
-                      默认 41821，填 0 自动分配随机端口；端口被占用时自动回退。
+                      默认 41821，填 0 自动分配，冲突时自动回退。
                     </Text>
                   </View>
                 </View>
@@ -1135,12 +1142,12 @@ export function RemotePanel(){
                   <AppSwitch
                     disabled={busy()}
                     checked={allowCgnatDirect()}
-                    accessibilityLabel="允许虚拟内网直连（100.64.0.0/10，如 Tailscale / ZeroTier）"
+                    accessibilityLabel="允许虚拟内网直连"
                     onChange={e=>{configTouched=true;allowCgnatDirect.set(e.checked);}}>
                     <View class="flex-1 gap-1" style={{minWidth:0}}>
-                      <Text class="text-foreground" style={dialogStyles.label}>允许虚拟内网直连（100.64.0.0/10，如 Tailscale / ZeroTier）</Text>
+                      <Text class="text-foreground" style={dialogStyles.label}>允许虚拟内网直连</Text>
                       <Text class={captionClass} style={dialogStyles.description}>
-                        开启后优先局域网直连并按需探测虚拟内网地址，关闭则仅限局域网私有地址与公网隧道。
+                        支持 Tailscale、ZeroTier 等虚拟内网地址（100.64.0.0/10）；关闭则仅走局域网或隧道。
                       </Text>
                     </View>
                   </AppSwitch>
@@ -1169,9 +1176,9 @@ export function RemotePanel(){
                   </View>
                 </View>
                 <View class="gap-2">
-                  <Text class="text-foreground" style={dialogStyles.label}>自定义 cloudflared 路径 (可选)</Text>
+                  <Text class="text-foreground" style={dialogStyles.label}>自定义 cloudflared 路径（可选）</Text>
                   <AppInput autoCorrect={false} spellCheck={false} accessibilityLabel="自定义 cloudflared 路径"
-                    placeholder="留空自动使用应用托管版本或系统 PATH"
+                    placeholder="留空自动使用托管版本或系统 PATH"
                     value={customPath()} onChange={e=>{configTouched=true;customPath.set(e.value);}}/>
                 </View>
                 <If when={data().enabled && !showConfig()}>
@@ -1187,7 +1194,7 @@ export function RemotePanel(){
               <View class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.cardPadDesktop} gap-2`}>
                 <View class="gap-1">
                   <Text class="text-foreground" style={dialogStyles.label}>后台运行</Text>
-                  <Text class={captionClass} style={dialogStyles.description}>关闭主窗口后，应用始终留在系统托盘。可从托盘重新打开或退出。</Text>
+                  <Text class={captionClass} style={dialogStyles.description}>关闭窗口后留在系统托盘，可从托盘重新打开或退出。</Text>
                 </View>
                 <If when={readingLogin()}>
                   <View class="flex-row items-center justify-between gap-2 pt-1">

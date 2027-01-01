@@ -3,9 +3,9 @@ import {Button} from 'nsh/base';
 import type {GitChangeStatus,GitDiffResponse,GitStatusEntry,GitStatusResponse} from '../../../shared/git';
 import {formatAccessError} from '../../../shared/request';
 import {
-  Action,AppInput,AppScroll,Glyph,IconButton,StatusDot,
+  Action,AppInput,AppScroll,EmptyState,IconButton,StatusDot,
   captionClass,codeFont,confirmAlert,focusRingClass,hapticImpact,hapticNotify,hapticSelection,
-  mobileTouchSize,pressScale,pressTransition,pushToast,space,tabular,typeClass
+  layoutSpace,mobileTouchSize,pressScale,pressTransition,pushToast,space,tabular,typeClass
 } from '../../../shared/ui';
 import type {RepoStore} from '../../store/repoStore';
 import {splitPathParts} from '../inspectorShared';
@@ -124,11 +124,18 @@ export function GitChangesView(p:{
     return !!st && st.canCommit && commitMessage().trim().length>0 && !writeBlocked();
   });
 
+  const diffTargetKey=computed(()=>{
+    const sel=selected();
+    if(!sel || !p.root)return '';
+    return `${p.root}\0${sel.scope}\0${sel.path}`;
+  });
+
   const diffReqKey=computed(()=>{
     const sel=selected();
     if(!sel || !p.root || r.disconnected())return false as const;
     return {
       key:`${p.root}\0${sel.scope}\0${sel.path}\0${diffTick()}`,
+      targetKey:`${p.root}\0${sel.scope}\0${sel.path}`,
       root:p.root,
       path:sel.path,
       staged:sel.scope==='staged',
@@ -138,23 +145,33 @@ export function GitChangesView(p:{
 
   const diffRes=resource(
     diffReqKey,
-    async(req,{signal:abort}):Promise<{key:string;data:GitDiffResponse}>=>{
+    async(req,{signal:abort}):Promise<{key:string;targetKey:string;data:GitDiffResponse}>=>{
       const data=await r.git.diff({
         root:req.root,
         path:req.path,
         staged:req.staged,
         ...(req.untracked?{untracked:true}:{})
       },{signal:abort});
-      return {key:req.key,data};
+      return {key:req.key,targetKey:req.targetKey,data};
     }
   );
 
-  const currentDiff=computed<GitDiffResponse|undefined>(()=>{
+  // Retain loaded diff during in-place refresh of the same file/scope so DiffView keeps scroll position.
+  const retainedDiff=linkedSignal<GitDiffResponse|undefined>(()=>{
+    void diffTargetKey();
+    return undefined;
+  });
+
+  let lastAppliedDiffRes:{key:string;targetKey:string;data:GitDiffResponse}|undefined;
+  effect(()=>{
     const req=diffReqKey();
     const res=diffRes();
-    if(!req || !res || res.key!==req.key)return undefined;
-    return res.data;
+    if(!req || !res || res===lastAppliedDiffRes || res.key!==req.key || res.targetKey!==diffTargetKey())return;
+    lastAppliedDiffRes=res;
+    retainedDiff.set(res.data);
   });
+
+  const currentDiff=computed<GitDiffResponse|undefined>(()=>retainedDiff());
 
   async function runMutation(
     key:string,
@@ -220,16 +237,16 @@ export function GitChangesView(p:{
     const single=paths.length===1?paths[0]:'';
     const answer=await confirmAlert({
       title:untrackedGroup
-        ? (single?'确认删除未跟踪文件':'确认删除 '+paths.length+' 个未跟踪文件')
-        : (single?'确认丢弃文件改动':'确认丢弃 '+paths.length+' 个文件的改动'),
+        ? (single?'删除未跟踪文件？':`删除 ${paths.length} 个未跟踪文件？`)
+        : (single?'丢弃文件改动？':`丢弃 ${paths.length} 个文件的改动？`),
       description:untrackedGroup
-        ? (single?`将永久删除未跟踪文件「${single}」，此操作无法撤销。`:`将永久删除这 ${paths.length} 个未跟踪文件，此操作无法撤销。`)
-        : (single?`将永久丢弃「${single}」的未暂存修改并还原，此操作无法撤销。`:`将永久丢弃这 ${paths.length} 个文件的未暂存修改并还原，此操作无法撤销。`),
+        ? (single?`将永久删除「${single}」，无法撤销。`:`将永久删除这 ${paths.length} 个未跟踪文件，无法撤销。`)
+        : (single?`将丢弃「${single}」的未暂存修改并还原，无法撤销。`:`将丢弃这 ${paths.length} 个文件的未暂存修改并还原，无法撤销。`),
       closeOnEscape:true,
       closeOnBackdropPress:true,
       actions:[
         {id:'cancel',label:'取消',role:'cancel'},
-        {id:'discard',label:untrackedGroup?'确认删除':'确认丢弃',role:'destructive'}
+        {id:'discard',label:untrackedGroup?'删除文件':'丢弃改动',role:'destructive'}
       ]
     });
     if(disposed || answer?.action!=='discard')return;
@@ -276,20 +293,18 @@ export function GitChangesView(p:{
     const isDir=computed(()=>isDirectoryEntryPath(entry().path));
     const badge=computed(()=>gitChangeBadge(entry().status));
     const active=computed(()=>selected()?.path===entry().path && selected()?.scope===scope);
-    const rowBusy=computed(()=>
-      busyKey()==='stage:'+entry().path
-      || busyKey()==='unstage:'+entry().path
-      || busyKey()==='discard:'+entry().path
-    );
+    const stageBusy=computed(()=>busyKey()==='stage:'+entry().path);
+    const unstageBusy=computed(()=>busyKey()==='unstage:'+entry().path);
+    const discardBusy=computed(()=>busyKey()==='discard:'+entry().path);
     const touchMinH=()=>p.compact || !platform.desktop?(mobileTouchSize()??44):34;
 
-    return <View class="flex-row items-center gap-1 rounded-lg px-2 py-1"
+    return <View class={`flex-row items-center ${layoutSpace.tightGap} rounded-lg px-2 py-1`}
       classList={{'bg-accent':active(),'hover:bg-muted/70':!active()}}
       style={{minWidth:0,minHeight:touchMinH()}}>
       <Button accessibilityLabel={`查看 ${SCOPE_LABELS[scope]} 文件 ${entry().path}`}
         selected={active()}
         onPress={()=>selectEntry(entry(),scope)}
-        class={'flex-1 flex-row items-center gap-2 py-1 rounded-md '+focusRingClass}
+        class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} py-1 rounded-md `+focusRingClass}
         activeStyle={pressScale()}
         style={{minWidth:0,minHeight:touchMinH()-4,...pressTransition()}}>
         <View class={`shrink-0 px-1.5 py-0.5 rounded ${badge().bg}`}>
@@ -310,7 +325,7 @@ export function GitChangesView(p:{
           </If>
         </View>
       </Button>
-      <View class="shrink-0 flex-row items-center gap-1">
+      <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
         <If when={entry().status!=='D' && !isDir()}>
           <IconButton size="sm" compact touch={p.compact} icon="fileCode" iconSize={13}
             label={'查看全文 '+entry().path} hint="查看全文"
@@ -319,21 +334,21 @@ export function GitChangesView(p:{
         <If when={scope==='staged'}>
           <IconButton size="sm" compact touch={p.compact} icon="minus" iconSize={13}
             label={'取消暂存 '+entry().path} hint="取消暂存"
-            busy={rowBusy()} disabled={writeBlocked()}
+            busy={unstageBusy()} disabled={writeBlocked()}
             onPress={()=>unstageEntry(entry())}/>
         </If>
         <If when={scope==='unstaged' || scope==='untracked' || scope==='conflict'}>
           <IconButton size="sm" compact touch={p.compact} icon="plus" iconSize={13}
             label={(scope==='conflict'?'标记已解决 ':'暂存 ')+entry().path}
             hint={scope==='conflict'?'暂存以标记已解决':'暂存'}
-            busy={rowBusy()} disabled={writeBlocked()}
+            busy={stageBusy()} disabled={writeBlocked()}
             onPress={()=>stageEntry(entry())}/>
         </If>
         <If when={scope==='unstaged' || scope==='untracked'}>
           <IconButton size="sm" compact touch={p.compact} icon="trash" iconSize={13} danger
             label={(scope==='untracked'?'删除未跟踪文件 ':'丢弃改动 ')+entry().path}
             hint={scope==='untracked'?'删除文件':'丢弃改动'}
-            disabled={writeBlocked()}
+            busy={discardBusy()} disabled={writeBlocked()}
             onPress={()=>void confirmDiscardPaths([entry().path],scope==='untracked')}/>
         </If>
       </View>
@@ -350,10 +365,10 @@ export function GitChangesView(p:{
   }){
     return <If when={opts.items().length>0}>
       <View testID={opts.testID}
-        class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`}
+        class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
         style={{minWidth:0,...gitCardStyle(p.mobileGlass,opts.tone)}}>
-        <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+        <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
             <If when={opts.tone==='danger'}>
               <StatusDot tone="danger"/>
             </If>
@@ -368,7 +383,7 @@ export function GitChangesView(p:{
           </View>
           {opts.headerActions()}
         </View>
-        <View class="gap-1" style={{minWidth:0}}>
+        <View class={layoutSpace.tightGap} style={{minWidth:0}}>
           <Each of={opts.items()} key={item=>opts.scope+':'+item.path}>
             {item=>renderFileRow(item,opts.scope)}
           </Each>
@@ -381,9 +396,9 @@ export function GitChangesView(p:{
     const st=()=>p.status();
     const hasUnstagedOrUntracked=computed(()=>(st()?.unstagedCount??0)+(st()?.untrackedCount??0)>0);
     return <View testID="git-commit-card"
-      class={`${gitCardClass(p.mobileGlass,p.compact)} gap-3`}
+      class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.cardGap}`}
       style={{minWidth:0,...gitCardStyle(p.mobileGlass)}}>
-      <View class="flex-row items-center justify-between gap-2">
+      <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
         <Text class={`${typeClass.heading} text-foreground`}>提交改动</Text>
         <If when={st()}>
           {s=><Text class={captionClass} style={tabular}>
@@ -395,22 +410,22 @@ export function GitChangesView(p:{
       <If when={!!st()?.detached}>
         <GitNoticeBanner testID="git-commit-detached" tone="warning" compact={p.compact}
           text="当前处于游离 HEAD，请先切换到本地分支后再提交。"
-          actionLabel="去分支页" onAction={p.onOpenBranches}/>
+          actionLabel="切换分支" onAction={p.onOpenBranches}/>
       </If>
 
       <If when={!!st()?.hasConflicts}>
         <GitNoticeBanner testID="git-commit-conflicts" tone="danger" compact={p.compact}
-          text={`存在 ${st()!.conflictCount} 个未解决的合并冲突文件，请先处理冲突并暂存后再提交。`}/>
+          text={`存在 ${st()!.conflictCount} 个合并冲突，请解决并暂存后再提交。`}/>
       </If>
 
       <If when={!st()?.detached && !st()?.hasConflicts && (!!st()?.merging || !!st()?.rebasing)}>
         <GitNoticeBanner tone="warning" compact={p.compact}
-          text={st()?.merging?'仓库正在合并中，请先完成或中止合并。':'仓库正在变基中，请先完成或中止变基。'}/>
+          text={st()?.merging?'正在合并中，请先完成或中止合并。':'正在变基中，请先完成或中止变基。'}/>
       </If>
 
       <AppInput testID="git-commit-message" multiline
         accessibilityLabel="提交说明"
-        placeholder="输入提交说明（首行建议简明描述本次变更）"
+        placeholder="输入提交说明"
         readonly={writeBlocked() || !st()?.canCommit}
         value={commitMessage()}
         onChange={e=>{
@@ -421,12 +436,12 @@ export function GitChangesView(p:{
 
       <If when={!!st()?.canCommit && (st()?.stagedCount??0)===0 && !!st()?.hasChanges}>
         <Text class={captionClass}>
-          当前暂存区为空，可先暂存指定文件，或直接点击「一键暂存并提交」。
+          暂存区为空，可直接一键暂存并提交，或先暂存指定文件。
         </Text>
       </If>
 
-      <View class="flex-row flex-wrap items-center justify-between gap-2">
-        <View class="flex-row flex-wrap items-center gap-2">
+      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+        <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
           <If when={(st()?.stagedCount??0)>0} else={
             <Action size="sm" variant="primary" touch={p.compact}
               leadingIcon="check" label="一键暂存并提交"
@@ -451,7 +466,7 @@ export function GitChangesView(p:{
         <If when={hasUnstagedOrUntracked()}>
           <Action size="sm" variant="ghost" compact touch={p.compact}
             leadingIcon="plus" label="全部暂存"
-            disabled={writeBlocked()} busy={busyKey()==='stage-all'}
+            disabled={writeBlocked()} busy={busyKey()==='stage-all'} busyLabel="暂存中"
             onPress={stageAll}/>
         </If>
       </View>
@@ -471,14 +486,14 @@ export function GitChangesView(p:{
 
       <If when={p.status()}>
         {st=><If when={st().hasChanges} else={
-          <View testID="git-changes-empty"
-            class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`}
-            style={gitCardStyle(p.mobileGlass,'muted')}>
-            <View class="flex-row items-center gap-2">
-              <Glyph name="resolveCheck" size={16} tone="success"/>
-              <Text class={`${typeClass.heading} text-foreground`}>工作区干净</Text>
-            </View>
-            <Text class={captionClass}>当前没有未提交的修改或未跟踪文件。</Text>
+          <View class={gitCardClass(p.mobileGlass,p.compact)} style={gitCardStyle(p.mobileGlass,'muted')}>
+            <EmptyState testID="git-changes-empty" compact
+              icon="resolveCheck"
+              title="工作区干净"
+              description="当前没有未提交的修改或未跟踪文件。"
+              actionLabel="查看分支"
+              actionVariant="secondary"
+              onAction={p.onOpenBranches}/>
           </View>
         }>
           {renderCommitCard()}
@@ -498,10 +513,10 @@ export function GitChangesView(p:{
             scope:'staged',
             items:stagedEntries,
             tone:'default',
-            headerActions:()=><View class="flex-row items-center gap-1">
+            headerActions:()=><View class={`flex-row items-center ${layoutSpace.tightGap}`}>
               <Action size="sm" compact variant="ghost" touch={p.compact}
                 leadingIcon="minus" label="全部取消暂存"
-                disabled={writeBlocked()} busy={busyKey()==='unstage-all'}
+                disabled={writeBlocked()} busy={busyKey()==='unstage-all'} busyLabel="取消中"
                 onPress={unstageAll}/>
             </View>
           })}
@@ -512,14 +527,14 @@ export function GitChangesView(p:{
             scope:'unstaged',
             items:unstagedEntries,
             tone:'default',
-            headerActions:()=><View class="flex-row items-center gap-1">
+            headerActions:()=><View class={`flex-row items-center ${layoutSpace.tightGap}`}>
               <Action size="sm" compact variant="ghost" touch={p.compact}
                 leadingIcon="plus" label="全部暂存"
-                disabled={writeBlocked()} busy={busyKey()==='stage-unstaged'}
+                disabled={writeBlocked()} busy={busyKey()==='stage-unstaged'} busyLabel="暂存中"
                 onPress={()=>stageGroup('stage-unstaged',unstagedEntries())}/>
               <Action size="sm" compact variant="danger-text" touch={p.compact}
                 label="丢弃全部"
-                disabled={writeBlocked()} busy={busyKey()==='discard-unstaged'}
+                disabled={writeBlocked()} busy={busyKey()==='discard-unstaged'} busyLabel="丢弃中"
                 onPress={()=>void confirmDiscardPaths(unstagedEntries().map(e=>e.path),false)}/>
             </View>
           })}
@@ -530,14 +545,14 @@ export function GitChangesView(p:{
             scope:'untracked',
             items:untrackedEntries,
             tone:'default',
-            headerActions:()=><View class="flex-row items-center gap-1">
+            headerActions:()=><View class={`flex-row items-center ${layoutSpace.tightGap}`}>
               <Action size="sm" compact variant="ghost" touch={p.compact}
                 leadingIcon="plus" label="全部暂存"
-                disabled={writeBlocked()} busy={busyKey()==='stage-untracked'}
+                disabled={writeBlocked()} busy={busyKey()==='stage-untracked'} busyLabel="暂存中"
                 onPress={()=>stageGroup('stage-untracked',untrackedEntries())}/>
               <Action size="sm" compact variant="danger-text" touch={p.compact}
                 label="全部删除"
-                disabled={writeBlocked()} busy={busyKey()==='discard-untracked'}
+                disabled={writeBlocked()} busy={busyKey()==='discard-untracked'} busyLabel="删除中"
                 onPress={()=>void confirmDiscardPaths(untrackedEntries().map(e=>e.path),true)}/>
             </View>
           })}
@@ -556,15 +571,18 @@ export function GitChangesView(p:{
       if(!cur)return undefined;
       return entries().find(e=>e.path===cur.path);
     });
-    return <View testID="git-change-detail" class="flex-1 gap-2" style={{minWidth:0,minHeight:0}}>
+    return <View testID="git-change-detail" class={`flex-1 ${layoutSpace.inlineGap}`} style={{minWidth:0,minHeight:0}}>
       <If when={sel()} else={
-        <View class="flex-1 items-center justify-center p-6 rounded-[10px] border border-border/70 bg-sidebar/35">
-          <Text class={captionClass}>点击左侧改动文件查看差异并引用代码行到对话</Text>
+        <View class={`flex-1 items-center justify-center ${gitCardClass(p.mobileGlass,p.compact)}`}
+          style={gitCardStyle(p.mobileGlass,'muted')}>
+          <EmptyState compact icon="fileDiff"
+            title="未选择改动文件"
+            description="从左侧选择文件查看差异，或选中代码行引用到对话。"/>
         </View>
       }>
         {cur=><>
-          <View class="flex-row flex-wrap items-center justify-between gap-2 pb-1 border-b border-border/60" style={{flexShrink:0,minWidth:0}}>
-            <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+          <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap} pb-1 border-b border-border/60`} style={{flexShrink:0,minWidth:0}}>
+            <View class={`flex-1 flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
               <If when={showBack}>
                 <IconButton size="sm" compact touch={p.compact} icon="back" label="返回改动列表"
                   onPress={()=>{hapticSelection();selected.set(null);}}/>
@@ -589,7 +607,7 @@ export function GitChangesView(p:{
                 </If>
               </View>
             </View>
-            <View class="shrink-0 flex-row items-center gap-1">
+            <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
               <If when={canPreviewFile()}>
                 <Action size="sm" compact variant="secondary" touch={p.compact}
                   leadingIcon="fileCode" label="查看全文"
@@ -598,18 +616,22 @@ export function GitChangesView(p:{
               <If when={cur().scope==='staged' && !!matchedEntry()}>
                 <Action size="sm" compact variant="ghost" touch={p.compact}
                   leadingIcon="minus" label="取消暂存"
+                  busy={busyKey()==='unstage:'+cur().path} busyLabel="取消中"
                   disabled={writeBlocked()}
                   onPress={()=>unstageEntry(matchedEntry()!)}/>
               </If>
               <If when={cur().scope!=='staged' && !!matchedEntry()}>
                 <Action size="sm" compact variant="tonal" touch={p.compact}
                   leadingIcon="plus" label={cur().scope==='conflict'?'标记解决':'暂存'}
+                  busy={busyKey()==='stage:'+cur().path}
+                  busyLabel={cur().scope==='conflict'?'处理中':'暂存中'}
                   disabled={writeBlocked()}
                   onPress={()=>stageEntry(matchedEntry()!)}/>
               </If>
               <If when={cur().scope==='unstaged' || cur().scope==='untracked'}>
                 <IconButton size="sm" compact touch={p.compact} icon="trash" danger
                   label={cur().scope==='untracked'?'删除未跟踪文件':'丢弃改动'}
+                  busy={busyKey()==='discard:'+cur().path}
                   disabled={writeBlocked()}
                   onPress={()=>void confirmDiscardPaths([cur().path],cur().scope==='untracked')}/>
               </If>
@@ -621,7 +643,7 @@ export function GitChangesView(p:{
             patch={currentDiff()?.diff??''}
             path={cur().path}
             loading={diffRes.loading() && !currentDiff()}
-            error={diffRes.error()?formatAccessError(diffRes.error(),'读取文件差异失败'):''}
+            error={diffRes.error() && !diffRes.loading()?formatAccessError(diffRes.error(),'读取文件差异失败'):''}
             truncated={currentDiff()?.truncated}
             emptyText={cur().status==='D'?'文件已删除，无更多文本内容':'该文件暂无文本差异'}
             compact={p.compact}
@@ -640,7 +662,7 @@ export function GitChangesView(p:{
         {renderDetailPane(true)}
       </If>
     }>
-      <View class="flex-1 flex-row gap-3" style={{minWidth:0,minHeight:0}}>
+      <View class={`flex-1 flex-row ${layoutSpace.cardGap}`} style={{minWidth:0,minHeight:0}}>
         <View style={{width:300,flexShrink:0,minHeight:0}}>
           {renderListPane()}
         </View>

@@ -8,14 +8,17 @@ import type {
 } from '../../../shared/git';
 import {formatAccessError} from '../../../shared/request';
 import {
-  Action,AppProgress,AppScroll,AppSelect,AppTab,AppTabs,Glyph,IconButton,StatusDot,
-  captionClass,codeFont,focusRingClass,formatMessageTime,hapticSelection,
-  mobileTouchSize,pressScale,pressTransition,space,tabular,typeClass,
+  Action,AppScroll,AppSelect,AppTab,AppTabs,EmptyState,Glyph,IconButton,SkeletonBlock,StatusDot,
+  captionClass,codeFont,createDelayedReveal,focusRingClass,formatMessageTime,hapticSelection,
+  layoutSpace,mobileTouchSize,pressScale,pressTransition,radius,space,tabular,typeClass,
   type SemanticTone
 } from '../../../shared/ui';
 import type {RepoStore} from '../../store/repoStore';
 import {ReportBody,openExternalLink} from '../../WorkbenchUI';
-import {GitNoticeBanner,GitStatPair,formatIsoTime,gitCardClass,gitCardStyle,gitSubCardClass,gitSubCardStyle,quoteTextToChat} from './gitShared';
+import {
+  GitNoticeBanner,GitStatPair,formatIsoTime,
+  gitCardClass,gitCardStyle,gitListCardClass,gitListCardStyle,gitSubCardClass,gitSubCardStyle,quoteTextToChat
+} from './gitShared';
 
 type GitHubTabKind='pulls'|'issues';
 type SelectedDetail={kind:'pull'|'issue';number:number}|null;
@@ -93,10 +96,10 @@ function pullFileStatusBadge(status:string):{label:string;bg:string;text:string}
 
 function LabelChips(p:{labels:readonly GitHubLabel[]}){
   return <If when={p.labels.length>0}>
-    <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
+    <View class={`flex-row flex-wrap items-center ${layoutSpace.tightGap}`} style={{minWidth:0}}>
       <Each of={p.labels} key={l=>l.name}>{label=>{
         const dotColor=()=>validHexColor(label().color);
-        return <View class="flex-row items-center gap-1 px-1.5 py-0.5 rounded bg-muted/75 border border-border/60">
+        return <View class={`flex-row items-center ${layoutSpace.tightGap} px-1.5 py-0.5 rounded bg-muted/75 border border-border/60`}>
           <If when={dotColor()}>
             {hex=><View accessible={false} class="w-[7px] h-[7px] rounded-full" style={{backgroundColor:hex()}}/>}
           </If>
@@ -137,16 +140,16 @@ export function GitHubView(p:{
   const pullsList=signal<GitHubPullSummary[]>([]);
   const pullsHasMore=signal(false);
   const pullsPage=signal(1);
+  const pullsLoadedScope=signal('');
   const issuesList=signal<GitHubIssueSummary[]>([]);
   const issuesHasMore=signal(false);
   const issuesPage=signal(1);
+  const issuesLoadedScope=signal('');
   const listLoading=signal(false);
   const listLoadingMore=signal(false);
   const listError=signal('');
   const latestRateLimit=signal<GitHubRateLimit|undefined>(undefined);
 
-  let loadedPullsScope='';
-  let loadedIssuesScope='';
   let listGen=0;
   let listAbort:AbortController|null=null;
   let disposed=false;
@@ -160,9 +163,9 @@ export function GitHubView(p:{
     void p.root;
     listAbort?.abort();
     listGen++;
-    loadedPullsScope='';
-    loadedIssuesScope='';
     batch(()=>{
+      pullsLoadedScope.set('');
+      issuesLoadedScope.set('');
       pullsList.set([]);
       pullsHasMore.set(false);
       pullsPage.set(1);
@@ -187,11 +190,13 @@ export function GitHubView(p:{
     }
   });
 
-  // Repo detection resource.
+  // Repo detection resource (retain previous response during same-repo refresh).
+  const repoScope=computed(()=>p.root?`${p.root}\0${selectedRemote()}`:'');
   const repoReqKey=computed(()=>{
     if(!p.root || r.disconnected())return false as const;
     return {
       key:`${p.root}\0${selectedRemote()}\0${p.refreshSeq()}\0${localSeq()}`,
+      scope:`${p.root}\0${selectedRemote()}`,
       root:p.root,
       remote:selectedRemote() || undefined
     };
@@ -199,25 +204,34 @@ export function GitHubView(p:{
 
   const repoRes=resource(
     repoReqKey,
-    async(req,{signal:abort}):Promise<{key:string;data:GitHubRepoResponse}>=>{
+    async(req,{signal:abort}):Promise<{key:string;scope:string;data:GitHubRepoResponse}>=>{
       const data=await r.git.github.repo({
         root:req.root,
         ...(req.remote?{remote:req.remote}:{})
       },{signal:abort});
-      return {key:req.key,data};
+      return {key:req.key,scope:req.scope,data};
     }
   );
 
-  const repoInfo=computed<GitHubRepoResponse|undefined>(()=>{
-    const req=repoReqKey();
-    const res=repoRes();
-    if(!req || !res || res.key!==req.key)return undefined;
-    return res.data;
+  const retainedRepoInfo=linkedSignal<GitHubRepoResponse|undefined>(()=>{
+    void repoScope();
+    return undefined;
   });
 
+  let lastAppliedRepoRes:{key:string;scope:string;data:GitHubRepoResponse}|undefined;
+  effect(()=>{
+    const req=repoReqKey();
+    const res=repoRes();
+    if(!req || !res || res===lastAppliedRepoRes || res.key!==req.key || res.scope!==repoScope())return;
+    lastAppliedRepoRes=res;
+    retainedRepoInfo.set(res.data);
+  });
+
+  const repoInfo=computed<GitHubRepoResponse|undefined>(()=>retainedRepoInfo());
+  const repoConnected=computed(()=>!!repoInfo()?.connected);
   const activeRemote=computed(()=>selectedRemote() || repoInfo()?.remoteName || '');
 
-  // Auth status resource.
+  // Auth status resource (retain previous response across refreshes to avoid flicker).
   const authReqKey=computed(()=>{
     if(r.disconnected())return false as const;
     return {
@@ -234,12 +248,17 @@ export function GitHubView(p:{
     }
   );
 
-  const authStatus=computed<GitHubAuthStatus|undefined>(()=>{
+  const retainedAuthStatus=signal<GitHubAuthStatus|undefined>(undefined);
+  let lastAppliedAuthRes:{key:string;data:GitHubAuthStatus}|undefined;
+  effect(()=>{
     const req=authReqKey();
     const res=authRes();
-    if(!req || !res || res.key!==req.key)return undefined;
-    return res.data;
+    if(!req || !res || res===lastAppliedAuthRes || res.key!==req.key)return;
+    lastAppliedAuthRes=res;
+    retainedAuthStatus.set(res.data);
   });
+
+  const authStatus=computed<GitHubAuthStatus|undefined>(()=>retainedAuthStatus());
 
   const effectiveRateLimit=computed<GitHubRateLimit|undefined>(()=>
     latestRateLimit() ?? p.branchStatus()?.rateLimit ?? authStatus()?.rateLimit
@@ -264,11 +283,11 @@ export function GitHubView(p:{
       if(append)listLoadingMore.set(true);
       else{
         listLoading.set(true);
-        if(kind==='pulls' && loadedPullsScope!==scope){
+        if(kind==='pulls' && untracked(pullsLoadedScope)!==scope){
           pullsList.set([]);
           pullsHasMore.set(false);
           pullsPage.set(1);
-        }else if(kind==='issues' && loadedIssuesScope!==scope){
+        }else if(kind==='issues' && untracked(issuesLoadedScope)!==scope){
           issuesList.set([]);
           issuesHasMore.set(false);
           issuesPage.set(1);
@@ -287,8 +306,8 @@ export function GitHubView(p:{
           forceRefresh
         },{signal:abort.signal});
         if(disposed || gen!==listGen || abort.signal.aborted)return;
-        loadedPullsScope=scope;
         batch(()=>{
+          pullsLoadedScope.set(scope);
           if(append){
             const prev=untracked(pullsList);
             const seen=new Set(prev.map(i=>i.number));
@@ -310,8 +329,8 @@ export function GitHubView(p:{
           forceRefresh
         },{signal:abort.signal});
         if(disposed || gen!==listGen || abort.signal.aborted)return;
-        loadedIssuesScope=scope;
         batch(()=>{
+          issuesLoadedScope.set(scope);
           if(append){
             const prev=untracked(issuesList);
             const seen=new Set(prev.map(i=>i.number));
@@ -339,25 +358,29 @@ export function GitHubView(p:{
   }
 
   effect(()=>{
-    const info=repoInfo();
+    const connected=repoConnected();
     const kind=tabKind();
     const st=stateFilter();
     const remote=activeRemote();
     const root=p.root;
     void p.refreshSeq();
     void localSeq();
-    if(!info?.connected || !root || r.disconnected())return;
+    if(!connected || !root || r.disconnected())return;
     const force=untracked(forceRefreshFlag);
     void fetchItems(root,remote,kind,st,1,false,force);
   });
 
-  // PR Detail resource.
+  // PR Detail resource (retain previous detail during same-PR refresh).
+  const pullDetailScope=computed(()=>{
+    const sel=selectedDetail();
+    return sel?.kind==='pull' && p.root?`${p.root}\0${activeRemote()}\0${sel.number}`:'';
+  });
   const pullDetailKey=computed(()=>{
     const sel=selectedDetail();
-    const info=repoInfo();
-    if(!sel || sel.kind!=='pull' || !info?.connected || !p.root || r.disconnected())return false as const;
+    if(!sel || sel.kind!=='pull' || !repoConnected() || !p.root || r.disconnected())return false as const;
     return {
       key:`${p.root}\0${activeRemote()}\0pull\0${sel.number}\0${detailTick()}`,
+      scope:`${p.root}\0${activeRemote()}\0${sel.number}`,
       root:p.root,
       remote:activeRemote() || undefined,
       number:sel.number,
@@ -367,7 +390,7 @@ export function GitHubView(p:{
 
   const pullDetailRes=resource(
     pullDetailKey,
-    async(req,{signal:abort}):Promise<{key:string;data:GitHubPullDetailResponse}>=>{
+    async(req,{signal:abort}):Promise<{key:string;scope:string;data:GitHubPullDetailResponse}>=>{
       try{
         const data=await r.git.github.pullDetail({
           root:req.root,
@@ -376,27 +399,40 @@ export function GitHubView(p:{
           forceRefresh:req.forceRefresh
         },{signal:abort});
         if(!abort.aborted && data.rateLimit)latestRateLimit.set(data.rateLimit);
-        return {key:req.key,data};
+        return {key:req.key,scope:req.scope,data};
       }finally{
         if(!abort.aborted && untracked(detailForceRefresh))detailForceRefresh.set(false);
       }
     }
   );
 
-  const pullDetail=computed<GitHubPullDetailResponse|undefined>(()=>{
-    const req=pullDetailKey();
-    const res=pullDetailRes();
-    if(!req || !res || res.key!==req.key)return undefined;
-    return res.data;
+  const retainedPullDetail=linkedSignal<GitHubPullDetailResponse|undefined>(()=>{
+    void pullDetailScope();
+    return undefined;
   });
 
-  // Issue Detail resource.
+  let lastAppliedPullDetailRes:{key:string;scope:string;data:GitHubPullDetailResponse}|undefined;
+  effect(()=>{
+    const req=pullDetailKey();
+    const res=pullDetailRes();
+    if(!req || !res || res===lastAppliedPullDetailRes || res.key!==req.key || res.scope!==pullDetailScope())return;
+    lastAppliedPullDetailRes=res;
+    retainedPullDetail.set(res.data);
+  });
+
+  const pullDetail=computed<GitHubPullDetailResponse|undefined>(()=>retainedPullDetail());
+
+  // Issue Detail resource (retain previous detail during same-Issue refresh).
+  const issueDetailScope=computed(()=>{
+    const sel=selectedDetail();
+    return sel?.kind==='issue' && p.root?`${p.root}\0${activeRemote()}\0${sel.number}`:'';
+  });
   const issueDetailKey=computed(()=>{
     const sel=selectedDetail();
-    const info=repoInfo();
-    if(!sel || sel.kind!=='issue' || !info?.connected || !p.root || r.disconnected())return false as const;
+    if(!sel || sel.kind!=='issue' || !repoConnected() || !p.root || r.disconnected())return false as const;
     return {
       key:`${p.root}\0${activeRemote()}\0issue\0${sel.number}\0${detailTick()}`,
+      scope:`${p.root}\0${activeRemote()}\0${sel.number}`,
       root:p.root,
       remote:activeRemote() || undefined,
       number:sel.number,
@@ -406,7 +442,7 @@ export function GitHubView(p:{
 
   const issueDetailRes=resource(
     issueDetailKey,
-    async(req,{signal:abort}):Promise<{key:string;data:GitHubIssueDetailResponse}>=>{
+    async(req,{signal:abort}):Promise<{key:string;scope:string;data:GitHubIssueDetailResponse}>=>{
       try{
         const data=await r.git.github.issueDetail({
           root:req.root,
@@ -415,19 +451,42 @@ export function GitHubView(p:{
           forceRefresh:req.forceRefresh
         },{signal:abort});
         if(!abort.aborted && data.rateLimit)latestRateLimit.set(data.rateLimit);
-        return {key:req.key,data};
+        return {key:req.key,scope:req.scope,data};
       }finally{
         if(!abort.aborted && untracked(detailForceRefresh))detailForceRefresh.set(false);
       }
     }
   );
 
-  const issueDetail=computed<GitHubIssueDetailResponse|undefined>(()=>{
+  const retainedIssueDetail=linkedSignal<GitHubIssueDetailResponse|undefined>(()=>{
+    void issueDetailScope();
+    return undefined;
+  });
+
+  let lastAppliedIssueDetailRes:{key:string;scope:string;data:GitHubIssueDetailResponse}|undefined;
+  effect(()=>{
     const req=issueDetailKey();
     const res=issueDetailRes();
-    if(!req || !res || res.key!==req.key)return undefined;
-    return res.data;
+    if(!req || !res || res===lastAppliedIssueDetailRes || res.key!==req.key || res.scope!==issueDetailScope())return;
+    lastAppliedIssueDetailRes=res;
+    retainedIssueDetail.set(res.data);
   });
+
+  const issueDetail=computed<GitHubIssueDetailResponse|undefined>(()=>retainedIssueDetail());
+
+  const activeListScope=computed(()=>`${p.root}\0${activeRemote()}\0${stateFilter()}`);
+  const hasLoadedCurrentList=computed(()=>
+    (tabKind()==='pulls'?pullsLoadedScope():issuesLoadedScope())===activeListScope()
+  );
+  const currentListCount=computed(()=>tabKind()==='pulls'?pullsList().length:issuesList().length);
+  const isAnonymousAuth=computed(()=>(authStatus()?.source ?? repoInfo()?.authSource ?? 'anonymous')==='anonymous');
+
+  const showRepoSkeleton=createDelayedReveal(()=>repoRes.loading() && !repoInfo());
+  const showListSkeleton=createDelayedReveal(()=>
+    repoConnected() && !r.disconnected() && (listLoading() || !hasLoadedCurrentList()) && !listError() && currentListCount()===0
+  );
+  const showPullDetailSkeleton=createDelayedReveal(()=>pullDetailRes.loading() && !pullDetail());
+  const showIssueDetailSkeleton=createDelayedReveal(()=>issueDetailRes.loading() && !issueDetail());
 
   function refreshAll(){
     hapticSelection();
@@ -473,9 +532,9 @@ export function GitHubView(p:{
     });
 
     return <View testID="github-auth-bar"
-      class="flex-row flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60"
+      class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap} pt-2 border-t border-border/60`}
       style={{minWidth:0}}>
-      <View class="flex-1 flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+      <View class={`flex-1 flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
         <View class="flex-row items-center gap-1.5">
           <StatusDot tone={meta().tone}/>
           <Text class={`${typeClass.caption} font-medium text-foreground`}>{meta().label}</Text>
@@ -512,10 +571,10 @@ export function GitHubView(p:{
     const newPrUrl=()=>p.branchStatus()?.newPrUrl || '';
 
     return <View testID="github-repo-header"
-      class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`}
+      class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
       style={{flexShrink:0,...gitCardStyle(p.mobileGlass)}}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-        <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+        <View class={`flex-1 flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <Glyph name="remote" size={15} tone="muted"/>
           <If when={info().remotes.length>1} else={
             <Text class={`${typeClass.heading} text-foreground`}
@@ -531,16 +590,16 @@ export function GitHubView(p:{
               }}/>
           </If>
         </View>
-        <View class="shrink-0 flex-row flex-wrap items-center gap-1">
+        <View class={`shrink-0 flex-row flex-wrap items-center ${layoutSpace.tightGap}`}>
           <If when={!!newPrUrl()}>
             <Action size="sm" compact variant="tonal" touch={p.compact}
               leadingIcon="plus" label="新建 PR"
-              hint="在 GitHub 浏览器中创建 Pull Request"
+              hint="在浏览器中创建 Pull Request"
               onPress={()=>void openExternalLink(newPrUrl())}/>
           </If>
           <If when={!!info().htmlUrl}>
             <IconButton size="sm" compact touch={p.compact} icon="expand" iconSize={13}
-              label="在 GitHub 打开仓库" hint="在浏览器中打开 GitHub 仓库"
+              label="在 GitHub 打开仓库" hint="在浏览器中打开仓库"
               onPress={()=>void openExternalLink(info().htmlUrl!)}/>
           </If>
           <IconButton size="sm" compact touch={p.compact} icon="refresh" iconSize={13}
@@ -561,15 +620,15 @@ export function GitHubView(p:{
     const touchMinH=()=>p.compact || !platform.desktop?(mobileTouchSize()??44):undefined;
 
     return <View testID={'github-pr-row-'+item().number}
-      class={'rounded-lg border p-3 gap-2 '+(active()?'bg-accent/75 border-ring/40':'bg-card border-border/75')}
-      style={{minWidth:0}}>
+      class={`${gitListCardClass(p.mobileGlass,active())} ${layoutSpace.inlineGap}`}
+      style={{minWidth:0,...gitListCardStyle(p.mobileGlass,active())}}>
       <Button accessibilityLabel={`查看 Pull Request #${item().number} ${item().title}`}
         selected={active()}
         onPress={()=>{hapticSelection();detailForceRefresh.set(false);selectedDetail.set({kind:'pull',number:item().number});}}
         class={'w-full gap-1.5 '+focusRingClass}
         activeStyle={pressScale()}
         style={{minWidth:0,minHeight:touchMinH(),alignItems:'stretch',...pressTransition()}}>
-        <View class="flex-row items-start gap-2" style={{minWidth:0}}>
+        <View class={`flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <View class={`shrink-0 px-1.5 py-0.5 rounded ${badge().bg}`}>
             <Text class={`${typeClass.micro} font-medium ${badge().text}`}>{badge().label}</Text>
           </View>
@@ -579,7 +638,7 @@ export function GitHubView(p:{
           </Text>
         </View>
 
-        <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+        <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <Text class={`${typeClass.micro} text-muted-foreground`}
             style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
             {`${item().headRef} -> ${item().baseRef}`}
@@ -588,7 +647,7 @@ export function GitHubView(p:{
 
         <LabelChips labels={item().labels}/>
 
-        <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+        <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <Text class={captionClass} style={codeFont}>{'@'+item().author.login}</Text>
           <If when={!!updated()}>
             <Text class={captionClass} style={tabular}>{updated()}</Text>
@@ -599,7 +658,7 @@ export function GitHubView(p:{
         </View>
       </Button>
 
-      <View class="flex-row flex-wrap items-center justify-end gap-1 pt-1 border-t border-border/50">
+      <View class={`flex-row flex-wrap items-center justify-end ${layoutSpace.tightGap} pt-1 border-t border-border/50`}>
         <Action size="sm" compact variant="ghost" touch={p.compact}
           leadingIcon="quote" label="引用到对话"
           disabled={r.readOnly() || !item().quoteText}
@@ -619,15 +678,15 @@ export function GitHubView(p:{
     const touchMinH=()=>p.compact || !platform.desktop?(mobileTouchSize()??44):undefined;
 
     return <View testID={'github-issue-row-'+item().number}
-      class={'rounded-lg border p-3 gap-2 '+(active()?'bg-accent/75 border-ring/40':'bg-card border-border/75')}
-      style={{minWidth:0}}>
+      class={`${gitListCardClass(p.mobileGlass,active())} ${layoutSpace.inlineGap}`}
+      style={{minWidth:0,...gitListCardStyle(p.mobileGlass,active())}}>
       <Button accessibilityLabel={`查看 Issue #${item().number} ${item().title}`}
         selected={active()}
         onPress={()=>{hapticSelection();detailForceRefresh.set(false);selectedDetail.set({kind:'issue',number:item().number});}}
         class={'w-full gap-1.5 '+focusRingClass}
         activeStyle={pressScale()}
         style={{minWidth:0,minHeight:touchMinH(),alignItems:'stretch',...pressTransition()}}>
-        <View class="flex-row items-start gap-2" style={{minWidth:0}}>
+        <View class={`flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <View class={`shrink-0 px-1.5 py-0.5 rounded ${badge().bg}`}>
             <Text class={`${typeClass.micro} font-medium ${badge().text}`}>{badge().label}</Text>
           </View>
@@ -639,7 +698,7 @@ export function GitHubView(p:{
 
         <LabelChips labels={item().labels}/>
 
-        <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+        <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
           <Text class={captionClass} style={codeFont}>{'@'+item().author.login}</Text>
           <If when={!!updated()}>
             <Text class={captionClass} style={tabular}>{updated()}</Text>
@@ -655,7 +714,7 @@ export function GitHubView(p:{
         </View>
       </Button>
 
-      <View class="flex-row flex-wrap items-center justify-end gap-1 pt-1 border-t border-border/50">
+      <View class={`flex-row flex-wrap items-center justify-end ${layoutSpace.tightGap} pt-1 border-t border-border/50`}>
         <Action size="sm" compact variant="ghost" touch={p.compact}
           leadingIcon="quote" label="引用到对话"
           disabled={r.readOnly() || !item().quoteText}
@@ -667,14 +726,161 @@ export function GitHubView(p:{
     </View>;
   }
 
+  function renderListSkeleton(testID?:string){
+    return <View testID={testID} class={layoutSpace.inlineGap} style={{minWidth:0}}>
+      <Each of={['82%','68%','76%'] as const} key={w=>w}>{w=><View
+        class={`${gitListCardClass(p.mobileGlass)} ${layoutSpace.inlineGap}`}
+        style={{minWidth:0,...gitListCardStyle(p.mobileGlass)}}>
+        <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+          <SkeletonBlock width={38} height={18}/>
+          <SkeletonBlock width={w()} height={16}/>
+        </View>
+        <SkeletonBlock width="52%" height={12}/>
+        <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+          <SkeletonBlock width={68} height={13}/>
+          <SkeletonBlock width={56} height={13}/>
+        </View>
+        <View class={`flex-row items-center justify-end ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
+          <SkeletonBlock width={72} height={22} radius={radius.control}/>
+          <SkeletonBlock width={82} height={22} radius={radius.control}/>
+        </View>
+      </View>}</Each>
+    </View>;
+  }
+
+  function renderDetailSkeleton(testID:string,isPull:boolean){
+    return <View testID={testID} class={layoutSpace.cardGap} style={{minWidth:0}}>
+      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+        style={gitCardStyle(p.mobileGlass)}>
+        <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+          <SkeletonBlock width={44} height={18}/>
+          <SkeletonBlock width={42} height={14}/>
+          <SkeletonBlock width={74} height={14}/>
+        </View>
+        <SkeletonBlock width="84%" height={18}/>
+        <If when={isPull}>
+          <SkeletonBlock width="58%" height={13}/>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
+            <SkeletonBlock width={62} height={14}/>
+            <SkeletonBlock width={62} height={14}/>
+            <SkeletonBlock width={56} height={14}/>
+          </View>
+        </If>
+      </View>
+      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+        style={gitCardStyle(p.mobileGlass)}>
+        <SkeletonBlock width={64} height={18}/>
+        <SkeletonBlock width="94%" height={14}/>
+        <SkeletonBlock width="82%" height={14}/>
+        <SkeletonBlock width="60%" height={14}/>
+      </View>
+      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+        style={gitCardStyle(p.mobileGlass)}>
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+          <SkeletonBlock width={88} height={18}/>
+          <SkeletonBlock width={34} height={14}/>
+        </View>
+        <View class={`${gitSubCardClass(p.mobileGlass)} ${layoutSpace.tightGap}`}
+          style={gitSubCardStyle(p.mobileGlass)}>
+          <SkeletonBlock width={96} height={14}/>
+          <SkeletonBlock width="76%" height={13}/>
+        </View>
+        <View class={`${gitSubCardClass(p.mobileGlass)} ${layoutSpace.tightGap}`}
+          style={gitSubCardStyle(p.mobileGlass)}>
+          <SkeletonBlock width={84} height={14}/>
+          <SkeletonBlock width="62%" height={13}/>
+        </View>
+      </View>
+    </View>;
+  }
+
+  function renderRepoSkeleton(){
+    return <View testID="github-repo-loading" class={`flex-1 ${layoutSpace.inlineGap}`} style={{minWidth:0,minHeight:0}}>
+      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+        style={{flexShrink:0,...gitCardStyle(p.mobileGlass)}}>
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+          <SkeletonBlock width={148} height={18}/>
+          <View class={`flex-row items-center ${layoutSpace.tightGap}`}>
+            <SkeletonBlock width={62} height={24} radius={radius.control}/>
+            <SkeletonBlock width={26} height={24} radius={radius.control}/>
+          </View>
+        </View>
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap} pt-2 border-t border-border/60`}>
+          <SkeletonBlock width={156} height={14}/>
+          <SkeletonBlock width={64} height={22} radius={radius.control}/>
+        </View>
+      </View>
+      <If when={p.wideSplit()} else={renderListSkeleton()}>
+        <View class={`flex-1 flex-row ${layoutSpace.cardGap}`} style={{minWidth:0,minHeight:0}}>
+          <View style={{width:310,flexShrink:0,minHeight:0}}>
+            {renderListSkeleton()}
+          </View>
+          <View class="flex-1" style={{minWidth:0,minHeight:0}}>
+            {renderDetailSkeleton('github-repo-detail-loading',true)}
+          </View>
+        </View>
+      </If>
+    </View>;
+  }
+
+  function renderListEmpty(){
+    const isPulls=()=>tabKind()==='pulls';
+    const state=()=>stateFilter();
+    const showAuth=()=>isAnonymousAuth() && !!p.onOpenSettings;
+    const title=()=>{
+      const noun=isPulls()?'Pull Request':'Issue';
+      if(state()==='open')return `暂无开放 ${noun}`;
+      if(state()==='closed')return `暂无已关闭 ${noun}`;
+      return `暂无 ${noun}`;
+    };
+    const description=()=>{
+      if(state()!=='all'){
+        return showAuth()
+          ? '可切换至「全部」查看，私有仓库需先配置认证。'
+          : '可切换至「全部」查看历史记录，或刷新列表。';
+      }
+      if(showAuth())return '当前为匿名访问，私有仓库需配置认证后查看。';
+      return '当前仓库暂无相关记录，稍后可刷新查看。';
+    };
+    const primaryLabel=()=>state()!=='all'?'查看全部':(showAuth()?'配置认证':'刷新');
+    const primaryAction=()=>{
+      if(state()!=='all'){
+        hapticSelection();
+        stateFilter.set('all');
+        return;
+      }
+      if(showAuth()){
+        p.onOpenSettings?.();
+        return;
+      }
+      refreshAll();
+    };
+    return <View class={`${gitCardClass(p.mobileGlass,p.compact)} items-center ${layoutSpace.inlineGap}`}
+      style={gitCardStyle(p.mobileGlass,'muted')}>
+      <EmptyState testID="github-items-empty" compact
+        icon={isPulls()?'review':'search'}
+        title={title()}
+        description={description()}
+        actionLabel={primaryLabel()}
+        actionVariant={state()==='all' && showAuth()?'tonal':'secondary'}
+        actionBusy={state()==='all' && !showAuth() && listLoading()}
+        onAction={primaryAction}/>
+      <If when={state()!=='all' && showAuth()}>
+        <Action size="sm" compact variant="ghost" touch={p.compact}
+          leadingIcon="settings" label="配置认证"
+          onPress={()=>p.onOpenSettings?.()}/>
+      </If>
+    </View>;
+  }
+
   function renderListPane(){
     const isPulls=()=>tabKind()==='pulls';
     const hasMore=()=>isPulls()?pullsHasMore():issuesHasMore();
     const curPage=()=>isPulls()?pullsPage():issuesPage();
     const count=()=>isPulls()?pullsList().length:issuesList().length;
 
-    return <View class="flex-1 gap-2" style={{minWidth:0,minHeight:0}}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{flexShrink:0,minWidth:0}}>
+    return <View class={`flex-1 ${layoutSpace.inlineGap}`} style={{minWidth:0,minHeight:0}}>
+      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{flexShrink:0,minWidth:0}}>
         <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="GitHub 列表类型">
           <AppTab label="Pull Requests" selected={isPulls()}
             onPress={()=>{hapticSelection();tabKind.set('pulls');}}/>
@@ -682,7 +888,7 @@ export function GitHubView(p:{
             onPress={()=>{hapticSelection();tabKind.set('issues');}}/>
         </AppTabs>
 
-        <View class="flex-row items-center gap-1">
+        <View class={`flex-row items-center ${layoutSpace.tightGap}`}>
           <Each of={STATE_OPTIONS} key={opt=>opt.value}>{opt=>{
             const active=()=>stateFilter()===opt().value;
             return <Action size="sm" compact
@@ -700,11 +906,8 @@ export function GitHubView(p:{
           paddingBottom:(p.mobileGlass?(p.bottomInset?.()??0):0)+space.xl,
           gap:space.sm
         }}>
-        <If when={listLoading() && count()===0}>
-          <View class="p-4 gap-2">
-            <Text class={captionClass}>{isPulls()?'正在加载 Pull Requests...':'正在加载 Issues...'}</Text>
-            <AppProgress class="w-full" indeterminate accessibilityLabel="正在加载列表"/>
-          </View>
+        <If when={showListSkeleton()}>
+          {renderListSkeleton('github-items-loading')}
         </If>
 
         <If when={!!listError() && !listLoading()}>
@@ -712,23 +915,18 @@ export function GitHubView(p:{
             actionLabel="重试" onAction={refreshAll}/>
         </If>
 
-        <If when={!listLoading() && !listError() && count()===0}>
-          <View class={`${gitCardClass(p.mobileGlass,p.compact)} gap-1`} style={gitCardStyle(p.mobileGlass,'muted')}>
-            <Text class={`${typeClass.heading} text-foreground`}>
-              {isPulls()?'暂无匹配的 Pull Request':'暂无匹配的 Issue'}
-            </Text>
-            <Text class={captionClass}>可切换状态筛选（开放 / 已关闭 / 全部）或刷新查看。</Text>
-          </View>
+        <If when={hasLoadedCurrentList() && !listLoading() && !listError() && count()===0}>
+          {renderListEmpty()}
         </If>
 
         <If when={isPulls()} else={
-          <View class="gap-2" style={{minWidth:0}}>
+          <View class={layoutSpace.inlineGap} style={{minWidth:0}}>
             <Each of={issuesList()} key={i=>i.number}>
               {item=>renderIssueRow(item)}
             </Each>
           </View>
         }>
-          <View class="gap-2" style={{minWidth:0}}>
+          <View class={layoutSpace.inlineGap} style={{minWidth:0}}>
             <Each of={pullsList()} key={pr=>pr.number}>
               {item=>renderPullRow(item)}
             </Each>
@@ -755,8 +953,8 @@ export function GitHubView(p:{
         paddingBottom:(p.mobileGlass?(p.bottomInset?.()??0):0)+space.xl,
         gap:space.md
       }}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-        <View class="flex-row items-center gap-1">
+      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+        <View class={`flex-row items-center ${layoutSpace.tightGap}`}>
           <If when={showBack}>
             <Action size="sm" compact variant="ghost" touch={p.compact}
               leadingIcon="back" label="返回列表"
@@ -767,7 +965,7 @@ export function GitHubView(p:{
             onPress={refreshDetail}/>
         </View>
         <If when={d()}>
-          {res=><View class="flex-row flex-wrap items-center gap-1">
+          {res=><View class={`flex-row flex-wrap items-center ${layoutSpace.tightGap}`}>
             <Action size="sm" compact variant="tonal" touch={p.compact}
               leadingIcon="quote" label="引用到对话"
               disabled={r.readOnly() || !(res().quoteText || res().pull.quoteText)}
@@ -779,14 +977,11 @@ export function GitHubView(p:{
         </If>
       </View>
 
-      <If when={pullDetailRes.loading() && !d()}>
-        <View class="p-4 gap-2">
-          <Text class={captionClass}>正在加载 Pull Request 详情...</Text>
-          <AppProgress class="w-full" indeterminate accessibilityLabel="正在加载 PR 详情"/>
-        </View>
+      <If when={showPullDetailSkeleton()}>
+        {renderDetailSkeleton('github-pull-detail-loading',true)}
       </If>
 
-      <If when={!!pullDetailRes.error() && !d() && !pullDetailRes.loading()}>
+      <If when={!!pullDetailRes.error() && !pullDetailRes.loading()}>
         <GitNoticeBanner tone="danger" compact={p.compact}
           text={formatAccessError(pullDetailRes.error(),'读取 PR 详情失败')}
           actionLabel="重试" onAction={refreshDetail}/>
@@ -799,8 +994,8 @@ export function GitHubView(p:{
           const badge=computed(()=>pullStateBadge(pr()));
           const overall=computed(()=>overallCheckMeta(checks().overall));
           return <>
-            <View class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`} style={gitCardStyle(p.mobileGlass)}>
-              <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+            <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`} style={gitCardStyle(p.mobileGlass)}>
+              <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
                 <View class={`shrink-0 px-1.5 py-0.5 rounded ${badge().bg}`}>
                   <Text class={`${typeClass.micro} font-medium ${badge().text}`}>{badge().label}</Text>
                 </View>
@@ -815,7 +1010,7 @@ export function GitHubView(p:{
                 {`${pr().headRef} -> ${pr().baseRef}`}
               </Text>
               <LabelChips labels={pr().labels}/>
-              <View class="flex-row flex-wrap items-center gap-2 pt-1 border-t border-border/50">
+              <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap} pt-1 border-t border-border/50`}>
                 <Text class={captionClass} style={tabular}>{pr().commitsCount+' 次提交'}</Text>
                 <Text class={captionClass} style={tabular}>{pr().changedFiles+' 个文件'}</Text>
                 <GitStatPair added={pr().additions} removed={pr().deletions} compact={p.compact}/>
@@ -829,10 +1024,10 @@ export function GitHubView(p:{
 
             <If when={checks().total>0 || checks().overall!=='none'}>
               <View testID="github-pull-checks"
-                class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`}
+                class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
                 style={gitCardStyle(p.mobileGlass)}>
-                <View class="flex-row flex-wrap items-center justify-between gap-2">
-                  <View class="flex-row items-center gap-2">
+                <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+                  <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
                     <StatusDot tone={overall().tone} activity={checks().overall==='pending'?'running':'static'}/>
                     <Text class={`${typeClass.heading} text-foreground`}>{overall().label}</Text>
                   </View>
@@ -840,13 +1035,13 @@ export function GitHubView(p:{
                     {`通过 ${checks().passed} · 失败 ${checks().failed} · 进行中 ${checks().pending}`}
                   </Text>
                 </View>
-                <View class="gap-1">
+                <View class={layoutSpace.tightGap}>
                   <Each of={checks().items} key={(c,idx)=>c.name+':'+idx}>{item=>{
                     const tone=()=>checkTone(item().status,item().conclusion);
                     const stateText=()=>item().conclusion || item().status;
-                    return <View class="flex-row items-center justify-between gap-2 rounded-lg px-2 py-1.5 bg-sidebar/40 border border-border/50"
-                      style={{minWidth:0}}>
-                      <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+                    return <View class={`${gitSubCardClass(p.mobileGlass)} flex-row items-center justify-between ${layoutSpace.inlineGap}`}
+                      style={{minWidth:0,...gitSubCardStyle(p.mobileGlass)}}>
+                      <View class={`flex-1 flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
                         <StatusDot tone={tone()} activity={tone()==='primary'?'running':'static'}/>
                         <View class="flex-1" style={{minWidth:0}}>
                           <Text class={`${typeClass.caption} font-medium text-foreground`}
@@ -858,7 +1053,7 @@ export function GitHubView(p:{
                           </If>
                         </View>
                       </View>
-                      <View class="shrink-0 flex-row items-center gap-1">
+                      <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
                         <Text class={captionClass}>{stateText()}</Text>
                         <If when={!!item().htmlUrl}>
                           <IconButton size="sm" compact touch={p.compact} icon="expand" iconSize={12}
@@ -872,7 +1067,7 @@ export function GitHubView(p:{
               </View>
             </If>
 
-            <View class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`} style={gitCardStyle(p.mobileGlass)}>
+            <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`} style={gitCardStyle(p.mobileGlass)}>
               <Text class={`${typeClass.heading} text-foreground`}>说明</Text>
               <If when={!!pr().body.trim()} else={
                 <Text class={captionClass}>无正文说明</Text>
@@ -883,18 +1078,19 @@ export function GitHubView(p:{
 
             <If when={res().files.length>0}>
               <View testID="github-pull-files"
-                class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`}
+                class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
                 style={gitCardStyle(p.mobileGlass)}>
-                <View class="flex-row items-center justify-between gap-2">
+                <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
                   <Text class={`${typeClass.heading} text-foreground`}>变更文件</Text>
                   <Text class={captionClass} style={tabular}>{res().files.length+' 个'}</Text>
                 </View>
-                <View class="gap-1.5">
+                <View class={layoutSpace.tightGap}>
                   <Each of={res().files} key={f=>f.filename}>{file=>{
                     const stBadge=computed(()=>pullFileStatusBadge(file().status));
                     const expanded=computed(()=>expandedPatchFiles().has(file().filename));
-                    return <View class="rounded-lg border border-border/60 bg-sidebar/35 p-2 gap-1.5" style={{minWidth:0}}>
-                      <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+                    return <View class={`${gitSubCardClass(p.mobileGlass)} ${layoutSpace.tightGap}`}
+                      style={{minWidth:0,...gitSubCardStyle(p.mobileGlass)}}>
+                      <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
                         <View class="flex-1 flex-row items-center gap-1.5" style={{minWidth:0}}>
                           <View class={`shrink-0 px-1.5 py-0.5 rounded ${stBadge().bg}`}>
                             <Text class={`${typeClass.micro} font-medium ${stBadge().text}`}>{stBadge().label}</Text>
@@ -904,11 +1100,11 @@ export function GitHubView(p:{
                             {file().filename}
                           </Text>
                         </View>
-                        <View class="shrink-0 flex-row items-center gap-1">
+                        <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
                           <GitStatPair added={file().additions} removed={file().deletions} compact={p.compact}/>
                           <If when={file().status.toLowerCase()!=='removed'}>
                             <IconButton size="sm" compact touch={p.compact} icon="fileCode" iconSize={13}
-                              label={'查看全文 '+file().filename} hint="查看本地工作区全文"
+                              label={'查看全文 '+file().filename} hint="查看工作区全文"
                               onPress={()=>r.openFilePreview(file().filename,undefined,{workspaceOnly:true})}/>
                           </If>
                           <If when={!!file().patch}>
@@ -933,20 +1129,20 @@ export function GitHubView(p:{
             </If>
 
             <View testID="github-pull-comments"
-              class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`}
+              class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
               style={gitCardStyle(p.mobileGlass)}>
-              <View class="flex-row items-center justify-between gap-2">
+              <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
                 <Text class={`${typeClass.heading} text-foreground`}>评审与讨论</Text>
                 <Text class={captionClass} style={tabular}>{res().comments.length+' 条'}</Text>
               </View>
               <If when={res().comments.length>0} else={
-                <Text class={captionClass}>暂无评审或评论记录</Text>
+                <Text class={captionClass}>暂无评审或评论</Text>
               }>
-                <View class="gap-2">
+                <View class={layoutSpace.inlineGap}>
                   <Each of={res().comments} key={c=>c.kind+':'+c.id}>{comment=>{
                     const revBadge=computed(()=>reviewStateMeta(comment().state));
                     return <View class={`${gitSubCardClass(p.mobileGlass)} gap-1.5`} style={gitSubCardStyle(p.mobileGlass)}>
-                      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+                      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
                         <View class="flex-row flex-wrap items-center gap-1.5" style={{minWidth:0}}>
                           <Text class={`${typeClass.caption} font-semibold text-foreground`} style={codeFont}>
                             {'@'+comment().author.login}
@@ -992,8 +1188,8 @@ export function GitHubView(p:{
         paddingBottom:(p.mobileGlass?(p.bottomInset?.()??0):0)+space.xl,
         gap:space.md
       }}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-        <View class="flex-row items-center gap-1">
+      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+        <View class={`flex-row items-center ${layoutSpace.tightGap}`}>
           <If when={showBack}>
             <Action size="sm" compact variant="ghost" touch={p.compact}
               leadingIcon="back" label="返回列表"
@@ -1004,7 +1200,7 @@ export function GitHubView(p:{
             onPress={refreshDetail}/>
         </View>
         <If when={d()}>
-          {res=><View class="flex-row flex-wrap items-center gap-1">
+          {res=><View class={`flex-row flex-wrap items-center ${layoutSpace.tightGap}`}>
             <Action size="sm" compact variant="tonal" touch={p.compact}
               leadingIcon="quote" label="引用到对话"
               disabled={r.readOnly() || !(res().quoteText || res().issue.quoteText)}
@@ -1016,14 +1212,11 @@ export function GitHubView(p:{
         </If>
       </View>
 
-      <If when={issueDetailRes.loading() && !d()}>
-        <View class="p-4 gap-2">
-          <Text class={captionClass}>正在加载 Issue 详情...</Text>
-          <AppProgress class="w-full" indeterminate accessibilityLabel="正在加载 Issue 详情"/>
-        </View>
+      <If when={showIssueDetailSkeleton()}>
+        {renderDetailSkeleton('github-issue-detail-loading',false)}
       </If>
 
-      <If when={!!issueDetailRes.error() && !d() && !issueDetailRes.loading()}>
+      <If when={!!issueDetailRes.error() && !issueDetailRes.loading()}>
         <GitNoticeBanner tone="danger" compact={p.compact}
           text={formatAccessError(issueDetailRes.error(),'读取 Issue 详情失败')}
           actionLabel="重试" onAction={refreshDetail}/>
@@ -1034,8 +1227,8 @@ export function GitHubView(p:{
           const issue=()=>res().issue;
           const badge=computed(()=>issueStateBadge(issue().state,issue().stateReason));
           return <>
-            <View class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`} style={gitCardStyle(p.mobileGlass)}>
-              <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+            <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`} style={gitCardStyle(p.mobileGlass)}>
+              <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
                 <View class={`shrink-0 px-1.5 py-0.5 rounded ${badge().bg}`}>
                   <Text class={`${typeClass.micro} font-medium ${badge().text}`}>{badge().label}</Text>
                 </View>
@@ -1054,7 +1247,7 @@ export function GitHubView(p:{
               </If>
             </View>
 
-            <View class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`} style={gitCardStyle(p.mobileGlass)}>
+            <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`} style={gitCardStyle(p.mobileGlass)}>
               <Text class={`${typeClass.heading} text-foreground`}>正文</Text>
               <If when={!!issue().body.trim()} else={
                 <Text class={captionClass}>无正文说明</Text>
@@ -1064,20 +1257,20 @@ export function GitHubView(p:{
             </View>
 
             <View testID="github-issue-comments"
-              class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`}
+              class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
               style={gitCardStyle(p.mobileGlass)}>
-              <View class="flex-row items-center justify-between gap-2">
+              <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
                 <Text class={`${typeClass.heading} text-foreground`}>评论</Text>
                 <Text class={captionClass} style={tabular}>{res().comments.length+' 条'}</Text>
               </View>
               <If when={res().comments.length>0} else={
                 <Text class={captionClass}>暂无评论</Text>
               }>
-                <View class="gap-2">
+                <View class={layoutSpace.inlineGap}>
                   <Each of={res().comments} key={c=>c.id}>{comment=><View
                     class={`${gitSubCardClass(p.mobileGlass)} gap-1.5`} style={gitSubCardStyle(p.mobileGlass)}>
-                    <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-                      <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+                    <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+                      <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
                         <Text class={`${typeClass.caption} font-semibold text-foreground`} style={codeFont}>
                           {'@'+comment().author.login}
                         </Text>
@@ -1107,8 +1300,11 @@ export function GitHubView(p:{
   function renderDetailPane(showBack:boolean){
     const sel=selectedDetail;
     return <If when={sel()} else={
-      <View class="flex-1 items-center justify-center p-6 rounded-[10px] border border-border/70 bg-sidebar/35">
-        <Text class={captionClass}>选择左侧 Pull Request 或 Issue 查看详情与讨论</Text>
+      <View class={`flex-1 items-center justify-center ${gitCardClass(p.mobileGlass,p.compact)}`}
+        style={gitCardStyle(p.mobileGlass,'muted')}>
+        <EmptyState compact icon="review"
+          title="未选择 PR 或 Issue"
+          description="从左侧选择条目查看详情、检查与讨论。"/>
       </View>
     }>
       {item=><If when={item().kind==='pull'} else={renderIssueDetail(showBack)}>
@@ -1117,20 +1313,17 @@ export function GitHubView(p:{
     </If>;
   }
 
-  return <View testID="git-github-view" class="flex-1 gap-2" style={{minWidth:0,minHeight:0}}>
+  return <View testID="git-github-view" class={`flex-1 ${layoutSpace.inlineGap}`} style={{minWidth:0,minHeight:0}}>
     <If when={r.disconnected() && !repoInfo()}>
       <GitNoticeBanner tone="muted" compact={p.compact}
-        text="连接已中断，恢复连接后可查看 GitHub PR、Issue 与检查状态。"/>
+        text="当前离线，重连后可查看 GitHub PR、Issue 与检查状态。"/>
     </If>
 
-    <If when={repoRes.loading() && !repoInfo()}>
-      <View class="p-4 gap-2">
-        <Text class={captionClass}>正在识别 GitHub 远程仓库...</Text>
-        <AppProgress class="w-full" indeterminate accessibilityLabel="正在识别 GitHub 仓库"/>
-      </View>
+    <If when={showRepoSkeleton()}>
+      {renderRepoSkeleton()}
     </If>
 
-    <If when={!!repoRes.error() && !repoInfo() && !repoRes.loading()}>
+    <If when={!!repoRes.error() && !repoRes.loading()}>
       <GitNoticeBanner tone="danger" compact={p.compact}
         text={formatAccessError(repoRes.error(),'读取 GitHub 仓库信息失败')}
         actionLabel="重试" onAction={refreshAll}/>
@@ -1140,25 +1333,15 @@ export function GitHubView(p:{
       {info=><If when={info().connected} else={
         <AppScroll class="flex-1" contentStyle={{paddingBottom:(p.mobileGlass?(p.bottomInset?.()??0):0)+space.xl,gap:space.md}}>
           <View testID="github-no-remote-empty"
-            class={`${gitCardClass(p.mobileGlass,p.compact)} gap-3`}
+            class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.cardGap}`}
             style={gitCardStyle(p.mobileGlass)}>
-            <View class="flex-row items-center gap-2">
-              <Glyph name="remote" size={16} tone="muted"/>
-              <Text class={`${typeClass.heading} text-foreground`}>未检测到 GitHub 远程仓库</Text>
-            </View>
-            <Text class={captionClass}>
-              当前仓库未配置 github.com 远端地址。配置 GitHub remote 后，可在此只读查看 Pull Requests、Issues 与 CI 检查状态，并一键引用到对话。
-            </Text>
-            <View class="flex-row flex-wrap items-center gap-2">
-              <Action size="sm" variant="secondary" touch={p.compact}
-                leadingIcon="refresh" label="重新检测"
-                onPress={refreshAll}/>
-              <If when={!!p.onOpenSettings}>
-                <Action size="sm" variant="ghost" touch={p.compact}
-                  leadingIcon="settings" label="GitHub 凭据设置"
-                  onPress={()=>p.onOpenSettings?.()}/>
-              </If>
-            </View>
+            <EmptyState compact icon="remote"
+              title="未检测到 GitHub 远程仓库"
+              description="配置 github.com 远端后，可查看 PR、Issue 与 CI 检查。"
+              actionLabel="重新检测"
+              actionVariant="secondary"
+              actionBusy={repoRes.loading()}
+              onAction={refreshAll}/>
             {renderAuthBar()}
           </View>
         </AppScroll>
@@ -1172,7 +1355,7 @@ export function GitHubView(p:{
                 {renderDetailPane(true)}
               </If>
             }>
-              <View class="flex-1 flex-row gap-3" style={{minWidth:0,minHeight:0}}>
+              <View class={`flex-1 flex-row ${layoutSpace.cardGap}`} style={{minWidth:0,minHeight:0}}>
                 <View style={{width:310,flexShrink:0,minHeight:0}}>
                   {renderListPane()}
                 </View>

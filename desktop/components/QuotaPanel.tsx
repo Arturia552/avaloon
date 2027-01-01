@@ -1,4 +1,4 @@
-import {colorScheme,computed,linkedSignal,platform,Text,untracked,View,windowSize} from 'nsh';
+import {computed,linkedSignal,platform,Text,untracked,View,windowSize} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   formatRelativeAge,
@@ -16,10 +16,10 @@ import {
 } from '../../shared/quota';
 import type {QuotaStore} from '../store/quotaStore';
 import {
-  APP_SHEET_DETENTS,Action,AppPopover,AppProgress,AppScroll,AppSheet,AppSheetHeader,Glyph,ProviderGlyph,Spinner,StatusDot,
-  captionClass,chatType,color,focusRingClass,layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,
+  APP_SHEET_DETENTS,Action,AppPopover,AppProgress,AppScroll,AppSheet,AppSheetHeader,EmptyState,Glyph,ProviderGlyph,SkeletonBlock,Spinner,StatusDot,
+  captionClass,chatType,color,createDelayedReveal,focusRingClass,layoutSpace,mobileGlassIslandSurface,mobileMinimalCardSurface,
   mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,radius,space,tabular,toneTextClass,tooltip,typeClass,typeScale,
-  withAlpha,type SemanticTone
+  type SemanticTone
 } from '../../shared/ui';
 
 function textToneClass(severity:QuotaSeverity):string{
@@ -79,10 +79,10 @@ export function QuotaProviderDetail(p:{provider:ProviderQuota;nowMs:number;compa
                   if(p.compact){
                     return <View class="gap-1.5">
                       <View class="flex-row items-center gap-2.5">
-                        <Text class="text-[13px] font-medium text-foreground"
+                        <Text class={`${typeClass.label} text-foreground`}
                           style={{maxWidth:'40%',numberOfLines:1,textOverflow:'ellipsis'}}>{win().label}</Text>
                         <Text class={`flex-1 ${captionClass}`} style={{...tabular,minWidth:0}}>{countdown()}</Text>
-                        <Text class={`text-[13px] font-semibold ${toneTextClass(sev())}`}
+                        <Text class={`${typeClass.label} font-semibold ${toneTextClass(sev())}`}
                           accessibilityLabel={`剩余额度 ${win().remainingPercent}%`}
                           style={{...tabular,flexShrink:0}}>{win().remainingPercent+'%'}</Text>
                       </View>
@@ -222,6 +222,51 @@ function MobileProviderStatusHint(p:{provider:ProviderQuota}){
   </If>;
 }
 
+const QUOTA_SKELETON_ROWS:readonly {
+  readonly key:string;
+  readonly titleWidth:number;
+  readonly rows:readonly {readonly labelWidth:number;readonly metaWidth:number}[];
+}[]=[
+  {key:'primary',titleWidth:84,rows:[{labelWidth:62,metaWidth:44},{labelWidth:50,metaWidth:54}]},
+  {key:'secondary',titleWidth:104,rows:[{labelWidth:58,metaWidth:48},{labelWidth:46,metaWidth:40}]}
+];
+
+function QuotaLoadingSkeleton(p:{touch:boolean}){
+  const iconSize=p.touch?16:15;
+  const barWidth=p.touch?56:52;
+  const rowMinHeight=p.touch?22:18;
+  return <View testID="quota-detail-loading" accessibilityLiveRegion="polite" accessibilityLabel="正在查询额度"
+    class={p.touch?layoutSpace.cardGap:'gap-2'}>
+    <Each of={QUOTA_SKELETON_ROWS} key={item=>item.key}>
+      {card=><View
+        class={p.touch
+          ? `${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`
+          : `rounded-[10px] bg-card border border-border ${layoutSpace.rowPad} gap-2`}
+        style={p.touch?mobileMinimalCardSurface():{borderRadius:radius.sheet}}>
+        <View class="flex-row items-center justify-between gap-2">
+          <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+            <SkeletonBlock width={iconSize} height={iconSize} radius={Math.ceil(iconSize/2)}/>
+            <SkeletonBlock width={card().titleWidth} height={p.touch?16:14}/>
+          </View>
+          <SkeletonBlock width={42} height={p.touch?14:12}/>
+        </View>
+        <View class="gap-2">
+          <Each of={card().rows} key="index">
+            {row=><View class="flex-row items-center gap-2" style={{minHeight:rowMinHeight}}>
+              <SkeletonBlock width={row().labelWidth} height={p.touch?14:12}/>
+              <View class="flex-1 flex-row items-center justify-end gap-2" style={{minWidth:0}}>
+                <SkeletonBlock width={row().metaWidth} height={12}/>
+                <SkeletonBlock width={barWidth} height={4} radius={2}/>
+                <SkeletonBlock width={56} height={12}/>
+              </View>
+            </View>}
+          </Each>
+        </View>
+      </View>}
+    </Each>
+  </View>;
+}
+
 export function QuotaDetailBody(p:{
   quota:QuotaStore;
   touch:boolean;
@@ -229,10 +274,12 @@ export function QuotaDetailBody(p:{
   showRefresh?:boolean;
   canLogin?:boolean;
   onLogin?:(provider:QuotaProviderId)=>void;
+  onRemoteSettings?:()=>void;
 }){
   const q=p.quota;
   const showTitle=()=>p.titleVisible!==false;
   const showRefresh=()=>p.showRefresh!==false;
+  const showLoadingSkeleton=createDelayedReveal(()=>q.loading());
   const snap=()=>q.snapshot();
   const providers=computed(()=>snap()?.providers??[]);
   const updatedText=computed(()=>{
@@ -274,15 +321,29 @@ export function QuotaDetailBody(p:{
         </View>
       </If>
 
-      <If when={q.loading()}>
-        <View class="px-4 py-5" style={mobileMinimalCardSurface()}>
-          <AppProgress class="w-full" indeterminate accessibilityLabel="正在查询额度"/>
-        </View>
+      <If when={showLoadingSkeleton()}>
+        <QuotaLoadingSkeleton touch/>
       </If>
 
       <If when={!q.loading() && !providers().length && q.offline()}>
-        <View class={layoutSpace.cardPadMobile} style={mobileMinimalCardSurface()}>
-          <Text class={captionClass}>离线时暂无额度缓存</Text>
+        <View style={mobileMinimalCardSurface()}>
+          <EmptyState testID="quota-empty-offline" compact icon="remote"
+            title="离线时暂无额度缓存"
+            description="恢复连接后会自动同步各引擎额度。"
+            actionLabel={p.onRemoteSettings?'远程设置':undefined}
+            actionVariant="tonal"
+            onAction={p.onRemoteSettings}/>
+        </View>
+      </If>
+      <If when={!q.loading() && !providers().length && !q.offline() && !q.error()}>
+        <View style={mobileMinimalCardSurface()}>
+          <EmptyState testID="quota-empty-uncached" compact icon="retro"
+            title="暂无额度数据"
+            description="刷新后可查看各引擎剩余额度。"
+            actionLabel="刷新额度"
+            actionVariant="tonal"
+            actionBusy={q.refreshing()}
+            onAction={()=>void q.refresh(true)}/>
         </View>
       </If>
       <If when={!q.loading() && !q.offline() && !!q.error()}>
@@ -365,15 +426,29 @@ export function QuotaDetailBody(p:{
       </View>
     </View>
 
-    <If when={q.loading()}>
-      <View class="rounded-[10px] bg-card border border-border px-3 py-4" style={{borderRadius:radius.sheet}}>
-        <AppProgress class="w-full" indeterminate accessibilityLabel="正在查询额度"/>
-      </View>
+    <If when={showLoadingSkeleton()}>
+      <QuotaLoadingSkeleton touch={false}/>
     </If>
 
     <If when={!q.loading() && !providers().length && q.offline()}>
-      <View class="rounded-[10px] bg-card border border-border px-3 py-3" style={{borderRadius:radius.sheet}}>
-        <Text class={captionClass}>离线时暂无额度缓存</Text>
+      <View class="rounded-[10px] bg-card border border-border" style={{borderRadius:radius.sheet}}>
+        <EmptyState testID="quota-empty-offline" compact icon="remote"
+          title="离线时暂无额度缓存"
+          description="恢复连接后会自动同步各引擎额度。"
+          actionLabel={p.onRemoteSettings?'远程设置':undefined}
+          actionVariant="secondary"
+          onAction={p.onRemoteSettings}/>
+      </View>
+    </If>
+    <If when={!q.loading() && !providers().length && !q.offline() && !q.error()}>
+      <View class="rounded-[10px] bg-card border border-border" style={{borderRadius:radius.sheet}}>
+        <EmptyState testID="quota-empty-uncached" compact icon="retro"
+          title="暂无额度数据"
+          description="刷新后可查看各引擎剩余额度。"
+          actionLabel="刷新额度"
+          actionVariant="secondary"
+          actionBusy={q.refreshing()}
+          onAction={()=>void q.refresh(true)}/>
       </View>
     </If>
     <If when={!q.loading() && !q.offline() && !!q.error()}>
@@ -436,6 +511,7 @@ export function SidebarQuotaSection(p:{
   visible?:()=>boolean;
   canLogin?:boolean;
   onLogin?:(provider:QuotaProviderId)=>void;
+  onRemoteSettings?:()=>void;
 }){
   const visible=computed(()=>p.visible?!!p.visible():true);
   const open=linkedSignal(()=>{
@@ -455,6 +531,11 @@ export function SidebarQuotaSection(p:{
     setOpen(false);
     p.onLogin?.(provider);
   };
+  const handleRemoteSettings=()=>{
+    setOpen(false);
+    p.onRemoteSettings?.();
+  };
+  const showTriggerLoading=createDelayedReveal(()=>!!p.quota?.loading());
   const touch=()=>!platform.desktop || p.mobile;
   const readyItems=()=>p.quota?.summary()??[];
   const worstTone=computed<SemanticTone>(()=>{
@@ -483,9 +564,8 @@ export function SidebarQuotaSection(p:{
   };
   const glassTriggerStyle=()=>({
     padding:0,
-    ...mobileGlassCardSurface({tone:isOpen()?'accent':'default'}),
+    ...mobileGlassIslandSurface({selected:isOpen()}),
     borderRadius:radius.dialog,
-    boxShadow:[{x:0,y:1,blur:6,color:withAlpha(color.shadowSoft,colorScheme()==='dark'?0.18:0.04)}],
     ...pressTransition()
   });
 
@@ -495,7 +575,7 @@ export function SidebarQuotaSection(p:{
     const body=()=><If when={readyItems().length>0} else={
       <View class="flex-row items-center justify-between gap-2">
         <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-          <If when={q.loading()} else={<Glyph name="retro" size={14} tone="muted"/>}>
+          <If when={showTriggerLoading()} else={<Glyph name="retro" size={14} tone="muted"/>}>
             <Spinner size={12} tone="muted"/>
           </If>
           <Text class={touch()?`${typeClass.label} text-foreground`:`${typeClass.caption} font-medium text-muted-foreground`}>
@@ -574,7 +654,7 @@ export function SidebarQuotaSection(p:{
       classList={{'bg-accent':isOpen()}}
       activeStyle={pressScale(true)}
       style={{minWidth:38,minHeight:38,...pressTransition(true)}}>
-      <If when={p.quota?.loading()} else={<Glyph name="retro" size={16} tone={isOpen()?'default':'muted'}/>}>
+      <If when={showTriggerLoading()} else={<Glyph name="retro" size={16} tone={isOpen()?'default':'muted'}/>}>
         <Spinner size={16}/>
       </If>
       <If when={worstTone()!=='muted'}>
@@ -596,7 +676,9 @@ export function SidebarQuotaSection(p:{
           popupStyle={{backgroundColor:color.surfaceSubtle}}
           trigger={p.collapsed?<CollapsedTrigger/>:<ExpandedTrigger asButton/>}>
           <AppScroll style={{maxHeight:windowSize().height*0.7}}>
-            <QuotaDetailBody quota={q} touch={false} canLogin={p.canLogin} onLogin={p.onLogin?handleQuickLogin:undefined}/>
+            <QuotaDetailBody quota={q} touch={false} canLogin={p.canLogin}
+              onLogin={p.onLogin?handleQuickLogin:undefined}
+              onRemoteSettings={p.onRemoteSettings?handleRemoteSettings:undefined}/>
           </AppScroll>
         </AppPopover>
       }>
@@ -635,7 +717,9 @@ export function SidebarQuotaSection(p:{
                 </Button>
               ):undefined}/>
             <AppScroll style={{flex:1,minHeight:0}}>
-              <QuotaDetailBody quota={q} touch titleVisible={false} showRefresh={false} canLogin={p.canLogin} onLogin={p.onLogin?handleQuickLogin:undefined}/>
+              <QuotaDetailBody quota={q} touch titleVisible={false} showRefresh={false} canLogin={p.canLogin}
+                onLogin={p.onLogin?handleQuickLogin:undefined}
+                onRemoteSettings={p.onRemoteSettings?handleRemoteSettings:undefined}/>
             </AppScroll>
           </AppSheet>
         </>

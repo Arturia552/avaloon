@@ -1,8 +1,11 @@
-import {batch,cleanup,computed,effect,lifecycle,linkedSignal,network,signal,Storage,untracked,View,type JSX} from 'nsh';
+import {batch,cleanup,computed,effect,lifecycle,linkedSignal,network,safeArea,signal,Storage,Text,untracked,View,type JSX} from 'nsh';
 import type {createApkUpdate} from './apkUpdate';
 import {WorkbenchApp,type WorkbenchNavigation} from '../desktop/WorkbenchApp';
 import {canonicalAttachmentPath,createRepoStore,isRequirementActive,isTaskActive,type RepoSnapshot,type Requirement,type TaskRow} from '../desktop/store/repoStore';
-import {confirmAlert,hapticNotify,hapticSelection,pushToast} from '../shared/ui';
+import {
+  Action,IconButton,StatusDot,confirmAlert,hapticNotify,hapticSelection,layoutSpace,
+  mobileFloatingHeaderOffset,mobileMinimalCardSurface,pushToast,space,typeClass
+} from '../shared/ui';
 import {codedError,formatAccessError,isAbortError,type RequestFn,type RequestOptions} from '../shared/request';
 import {getNativeTerminalClientEngine} from '../shared/nativeEngines';
 import type {ChatStreamEvent} from '../shared/stream';
@@ -12,8 +15,8 @@ import type {NotificationLink,RemoteNotice} from '../shared/remote-protocol';
 import type {NotificationController} from './notifications';
 import {agentOptionsKey,type OfflineCache} from './offlineCache';
 import {
-  normalizePeersOverview,PeerHandoffSheet,
-  readRequirementHandoff,type HandoffSheetMode,type PeerOverviewItem
+  formatHandoffErrorTitle,normalizePeersOverview,PeerHandoffSheet,
+  readRequirementHandoff,type HandoffSessionError,type HandoffSheetMode,type PeerOverviewItem
 } from './PeerHandoffSheet';
 import {
   openNativeWorkspaceClient,remoteEventError,type RemoteClientFactory,type TimerHandle,
@@ -708,6 +711,7 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
   const handoffMode=signal<HandoffSheetMode>('handoff');
   const peers=signal<PeerOverviewItem[]>([]);
   const peersLoading=signal(false);
+  const peersLoaded=signal(false);
   const peersError=signal('');
   const reclaiming=signal(false);
   const terminalTracker=createTerminalKeepAliveTracker();
@@ -783,12 +787,37 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
   });
   isHandoffOpen=handoffOpen;
 
+  const handoffError=linkedSignal<HandoffSessionError|null>(()=>{
+    void repo.activeRepo();
+    void repo.requirement();
+    return null;
+  });
+  const currentHandoffError=computed<HandoffSessionError|null>(()=>{
+    const err=handoffError();
+    if(!err)return null;
+    return err.root===repo.activeRepo() && err.requirement===repo.requirement()?err:null;
+  });
+  function handleHandoffErrorChange(next:HandoffSessionError|null){
+    if(!next){
+      handoffError.set(null);
+      return;
+    }
+    if(next.root===untracked(repo.activeRepo) && next.requirement===untracked(repo.requirement)){
+      handoffError.set(next);
+    }
+  }
+  function dismissHandoffError(){
+    hapticSelection();
+    handoffError.set(null);
+  }
+
   let peerFetchSeq=0;
   async function refreshPeers(){
     if(!online()){
       batch(()=>{
         peers.set([]);
         peersLoading.set(false);
+        peersLoaded.set(false);
         peersError.set('');
       });
       return;
@@ -805,6 +834,7 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
         batch(()=>{
           peers.set(normalizePeersOverview(raw,pc()));
           peersError.set('');
+          peersLoaded.set(true);
           peersLoading.set(false);
         });
       }
@@ -933,12 +963,18 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
     && !repo.activeInspector()
   );
   const isHandedOff=computed(()=>readRequirementHandoff(repo.selectedRequirement()).isHandedOff);
+  const showHandoffErrorBanner=computed<HandoffSessionError|null>(()=>{
+    const err=currentHandoffError();
+    if(!err || handoffOpen() || (p.pairing?.()??false))return null;
+    if(!activeSessionHeaderVisible() || !sessionVisible())return null;
+    return err;
+  });
 
   return <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column',position:'relative'}}>
     <WorkbenchApp request={request} repo={repo} apkSettings={p.apk?.render} apkStatusDot={p.apk?.statusDot} remoteSettings={p.remoteSettings} remoteStatus={p.remoteStatus}
       mobileSessionActions={{
         canHandoff:activeSessionHeaderVisible,
-        openHandoff:()=>openHandoff('handoff'),
+        openHandoff:()=>openHandoff(currentHandoffError()?.mode??'handoff'),
         isHandedOff
       }}
       readOnly={readOnly} openingRequirement={()=>p.link()?.pc===pc() || p.handoffTarget?.()?.pc===pc()} onNavigation={nav=>{
@@ -952,6 +988,40 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
       read:name=>Storage.getItem(key('layout',name)),write:(name,value)=>store(key('layout',name),value)
     }}/>
 
+    <If when={showHandoffErrorBanner()}>
+      {err=><View testID="workspace-handoff-error-banner"
+        style={{
+          position:'absolute',
+          top:mobileFloatingHeaderOffset(safeArea().top)+space.sm,
+          left:space.md,
+          right:space.md,
+          zIndex:26,
+          pointerEvents:'box-none'
+        }}>
+        <View accessibilityLiveRegion="polite"
+          class={`${layoutSpace.rowPad} ${layoutSpace.inlineGap}`}
+          style={mobileMinimalCardSurface({tone:'danger',radius:16})}>
+          <View class={`flex-row items-start ${layoutSpace.inlineGap}`}>
+            <View class="pt-1" style={{flexShrink:0}}><StatusDot tone="danger"/></View>
+            <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
+              <Text class={`${typeClass.label} text-destructive`} style={{minWidth:0}}>
+                {formatHandoffErrorTitle(err())}
+              </Text>
+              <Text class={`${typeClass.caption} text-foreground`} style={{minWidth:0,numberOfLines:3,textOverflow:'ellipsis'}}>
+                {err().message}
+              </Text>
+            </View>
+            <IconButton size="sm" compact touch icon="close" label="关闭跨机失败提示" onPress={dismissHandoffError}/>
+          </View>
+          <View class={`flex-row flex-wrap items-center justify-end ${layoutSpace.inlineGap}`}>
+            <Action size="sm" touch variant="secondary" shape="card"
+              label="重新打开跨机面板"
+              onPress={()=>openHandoff(err().mode)}/>
+          </View>
+        </View>
+      </View>}
+    </If>
+
     <If when={p.shares.pending().length>0 && !p.pairing?.() && sessionVisible() && !repo.activeInspector()}>
       <TextShareBar shares={p.shares} repo={repo} pcName={p.binding.name} choose={()=>getNav()?.openSessions()}/>
     </If>
@@ -959,8 +1029,8 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
     <PeerHandoffSheet open={handoffOpen} mode={handoffMode} onModeChange={m=>handoffMode.set(m)}
       onClose={()=>handoffOpen.set(false)} repo={repo} request={request} online={online}
       currentPcId={pc()} pairedBindings={pairedBindings} peers={peers} peersLoading={peersLoading}
-      peersError={peersError}
+      peersLoaded={peersLoaded} peersError={peersError}
       onRefreshPeers={()=>{void refreshPeers();}} reclaiming={reclaiming} onReclaim={reclaimSession}
-      onSwitchPc={switchPc}/>
+      onSwitchPc={switchPc} handoffError={currentHandoffError} onHandoffErrorChange={handleHandoffErrorChange}/>
   </View>;
 }

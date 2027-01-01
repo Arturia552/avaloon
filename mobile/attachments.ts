@@ -1,6 +1,6 @@
 import {Picker} from 'nsh';
-import {AlertDialog} from 'nsh/base';
 import {MobileNative} from 'avaloon-mobile-native';
+import {confirmAlert} from '../shared/ui';
 import {
   ATTACHMENT_MAX_MEDIA_FILE_BYTES,attachedBytes,attachmentQuotaErrorMessage,canonicalRepoFilePath,
   checkAttachmentBatchQuota,formatMobileUploadPath,isImageFilename,isReusableRepoFile,
@@ -63,14 +63,15 @@ const MEDIA_PICKER_EXTENSIONS=['mp4','m4v','webm','mov','mkv','mp3','wav','m4a',
 async function selectAndUpload({request,uploadBinary,uploadFile}:UploadMethods,signal:AbortSignal,attached:string[],progress?:RequestOptions['onUploadProgress']):Promise<PickUploadsResult>{
   const remaining=remainingAttachmentSlots(attached);
   if(remaining<=0)throw Error(attachmentQuotaErrorMessage('count'));
-  const choice=await AlertDialog.show({title:'添加附件',presentation:'actionSheet',actions:[
+  const choice=await confirmAlert({title:'添加附件',presentation:'actionSheet',actions:[
     {id:'images',label:'从相册选择'},{id:'media',label:'选择音视频'},{id:'files',label:'选择文件'},{id:'cancel',label:'取消',role:'cancel'}
   ]});
-  if(choice.action!=='images' && choice.action!=='media' && choice.action!=='files')return {paths:[]};
+  const action=choice?.action;
+  if(action!=='images' && action!=='media' && action!=='files')return {paths:[]};
   signal.throwIfAborted();
-  const picked=choice.action==='images'
+  const picked=action==='images'
     ? await Picker.pickImages({multiple:true,limit:remaining,format:'compatible'})
-    : choice.action==='media'
+    : action==='media'
       ? await Picker.pickFiles({
         multiple:true,
         limit:remaining,
@@ -83,7 +84,7 @@ async function selectAndUpload({request,uploadBinary,uploadFile}:UploadMethods,s
     if(!item.file){
       const name='name' in item?item.name:'';
       const mime='type' in item?item.type:'';
-      const isMedia=choice.action==='media' || mediaKindFor(name,mime)!==null;
+      const isMedia=action==='media' || mediaKindFor(name,mime)!==null;
       throw Error(attachmentQuotaErrorMessage(isMedia?'media_file_size':'file_size'));
     }
     return item.file;
@@ -102,7 +103,7 @@ async function selectAndUpload({request,uploadBinary,uploadFile}:UploadMethods,s
       progress?.(paths.length+1,files.length);
       const mime=file.type || mediaMimeForFilename(file.name) || '';
       const isMedia=mediaKindFor(file.name,mime)!==null;
-      const isImg:boolean=!isMedia && (choice.action==='images' || mime.startsWith('image/') || isImageFilename(file.name));
+      const isImg:boolean=!isMedia && (action==='images' || mime.startsWith('image/') || isImageFilename(file.name));
       let uri:string|undefined;
       if(uploadFile || (isImg && canPreview)){
         try{uri=URL.createObjectURL(file);}catch{/* Older runtimes use the byte transport. */}

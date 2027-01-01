@@ -1,4 +1,4 @@
-import {Animated,batch,cleanup,Clipboard,computed,createAnimatedValue,effect,linkedSignal,localeSettings,reduceMotion,signal,Text,untracked,View,type CompositeAnimation} from 'nsh';
+import {Animated,batch,cleanup,Clipboard,computed,createAnimatedValue,effect,linkedSignal,localeSettings,platform,reduceMotion,signal,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {Button,type TextViewBlock,type TextViewDocument,type TextViewInline,type TextViewTable} from 'nsh/base';
 import {formatAccessError} from '../../shared/request';
 import {activityTitle,isAgentOperation,shouldShowWorkspaceBadge,taskWorkspace,type TaskActivity} from '../../shared/tasks';
@@ -11,7 +11,7 @@ import {
 } from './inspectorShared';
 import {
   Action,AppScroll,Collapsible,Glyph,IconButton,StatusDot,TextView,actionRef,captionClass,chatType,codeFont,color,easeOutCurve,focusRingClass,
-  formatDuration,formatMessageTime,hapticImpact,hapticSelection,layoutSpace,mobileGlassCardSurface,mobileTouchSize,motion,pressScale,pressTransition,pushToast,space,spring,tabular,toneTextClass,typeClass,typeScale,
+  formatDuration,formatMessageTime,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,pushToast,space,spring,tabular,toneTextClass,typeClass,typeScale,
   type SemanticTone,type SymbolName,type TextViewStyles
 } from '../../shared/ui';
 import {
@@ -979,14 +979,17 @@ function ProgressLine(p:{text:string;active?:boolean;failed?:boolean;note?:boole
 }
 
 function DirectRollbackConflictAlert(p:{
-  repo:RepoStore;taskId:string;conflicts:readonly string[];compact:boolean;
+  repo:RepoStore;taskId:string;conflicts:readonly string[];compact:boolean;mobileSurface?:boolean;radius?:number;
   testID:string;forceTestID:string;class:string;heading:string;cancelLabel:string;maxPaths?:number;
 }){
   const pathText=()=>p.maxPaths && p.conflicts.length>p.maxPaths
     ? p.conflicts.slice(0,p.maxPaths).join('\n')+`\n… 等共 ${p.conflicts.length} 个文件`
     : p.conflicts.join('\n');
-  return <View testID={p.testID} class={`${p.class} bg-destructive/10 px-3 py-2 gap-1`}
-    style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
+  const mobile=()=>!!p.mobileSurface || !platform.desktop;
+  return <View testID={p.testID} class={`${p.class} px-3 py-2 gap-1`+(mobile()?'':' bg-destructive/10')}
+    style={mobile()
+      ? {...mobileMinimalCardSurface({tone:'danger',radius:p.radius??16}),minWidth:0}
+      : {borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
     <Text class={`${typeClass.caption} font-semibold text-destructive`}>{p.heading}</Text>
     <If when={p.conflicts.length>0}>
       <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>{pathText()}</Text>
@@ -1006,11 +1009,14 @@ function DirectRollbackConflictAlert(p:{
 }
 
 function DirectPromoteErrorAlert(p:{
-  repo:RepoStore;title:string;conflicts:readonly string[];compact:boolean;
+  repo:RepoStore;title:string;conflicts:readonly string[];compact:boolean;mobileSurface?:boolean;radius?:number;
   testID:string;class:string;dismissLabel:string;
 }){
-  return <View testID={p.testID} class={`${p.class} bg-destructive/10 px-3 py-2 gap-1`}
-    style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
+  const mobile=()=>!!p.mobileSurface || !platform.desktop;
+  return <View testID={p.testID} class={`${p.class} px-3 py-2 gap-1`+(mobile()?'':' bg-destructive/10')}
+    style={mobile()
+      ? {...mobileMinimalCardSurface({tone:'danger',radius:p.radius??16}),minWidth:0}
+      : {borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
     <Text class={`${typeClass.caption} font-semibold text-destructive`}>{p.title}</Text>
     <If when={p.conflicts.length>0}>
       <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>
@@ -1024,7 +1030,7 @@ function DirectPromoteErrorAlert(p:{
   </View>;
 }
 
-function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:boolean;mixedWorkspace:()=>boolean;muted?:boolean}){
+function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:boolean;mobileGlass?:boolean;mixedWorkspace:()=>boolean;muted?:boolean}){
   const r=p.repo,t=p.task;
   const spec=computed(()=>getTaskSpec(t()));
   const view=()=>t().view;
@@ -1146,7 +1152,7 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
       </View>
     </If>
     <If when={rollbackConflict()}>{conflict=><DirectRollbackConflictAlert repo={r} taskId={t().id}
-      conflicts={conflict().conflicts} compact={p.compact}
+      conflicts={conflict().conflicts} compact={p.compact} mobileSurface={p.mobileGlass}
       testID={'inspector-direct-conflict-'+t().id} forceTestID={'inspector-force-rollback-direct-'+t().id}
       class="ml-9 mr-2 mb-1 rounded-[10px]"
       heading={'检测到 '+conflict().conflicts.length+' 个文件存在二次修改冲突'}
@@ -1373,6 +1379,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   const canViewDiff=()=>isTaskDiffable(t());
   const showStopIcon=()=>r.mobile && compact() && !!t().enabled && active();
   const replacedBadge=()=>!t().enabled && taskStage(t())!=='已替换';
+  const mobileSurface=()=>!!p.mobileGlass || !platform.desktop;
 
   return <View class="flex-1" style={{minHeight:0,...(reduceMotion()?{}:{opacity:detailOpacity,transform:[{translateX:detailShift}]})}}>
     <If when={p.docked}>
@@ -1456,15 +1463,15 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
 
         <If when={workspaceMode()==='readonly' || workspaceMode()==='direct'}>
           <View testID="task-workspace-hint"
-            class={`${layoutSpace.rowPad} flex-row items-start gap-2 `+(p.mobileGlass
-              ? 'rounded-xl'
+            class={`${layoutSpace.rowPad} flex-row items-start gap-2 `+(mobileSurface()
+              ? ''
               : workspaceMode()==='direct'
                 ? 'rounded-[10px] bg-warning/10'
                 : 'rounded-[10px] bg-sidebar/55 border border-border/70')}
-            style={p.mobileGlass
+            style={mobileSurface()
               ? (workspaceMode()==='direct'
-                ? {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder}
-                : mobileGlassCardSurface({tone:'muted',variant:'clear'}))
+                ? {...mobileMinimalCardSurface({tone:'muted',radius:14}),backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder}
+                : mobileMinimalCardSurface({tone:'muted',radius:14}))
               : (workspaceMode()==='direct'
                 ? {borderWidth:1,borderColor:color.tintWarningBorder}
                 : undefined)}>
@@ -1475,20 +1482,20 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
               style={{minWidth:0,userSelect:'text'}}>
               {workspaceMode()==='readonly'
                 ? (active()
-                  ? '只读任务：直接在当前目录运行，不创建隔离工作区，不会修改仓库文件。'
-                  : '只读任务：在当前目录运行，不产生代码改动或候选提交。')
+                  ? '只读任务在当前目录运行，不会修改仓库文件。'
+                  : '只读任务在当前目录运行，不产生代码改动或候选提交。')
                 : (active()
-                  ? '主工作区原地修改：直接在当前工作区编辑并复用未提交现场与构建缓存，不经候选合并。'
+                  ? '主工作区任务直接修改当前目录，不经过候选合并。'
                   : canViewDiff()
-                    ? '主工作区原地修改：改动已直接写入当前工作区，无需走候选合并，可点击右上角查看改动。'
-                    : '主工作区原地修改：改动已直接写入当前工作区，无需走候选合并。')}
+                    ? '改动已写入当前工作区，可点击右上角查看改动。'
+                    : '改动已写入当前工作区，无需候选合并。')}
             </Text>
           </View>
         </If>
 
         <If when={workspaceMode()==='direct'?directSafety():null}>{safety=><View testID="task-direct-safety-card"
-          class={`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
-          style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
+          class={`${layoutSpace.rowPad} gap-2 `+(mobileSurface()?'':'rounded-[10px] bg-sidebar/55 border border-border/70')}
+          style={mobileSurface()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
           <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
             <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
               <StatusDot tone={safety().rolledBack?'muted':safety().promoted?'success':'warning'}/>
@@ -1506,16 +1513,16 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           </View>
           <Text class={`${typeClass.caption} text-muted-foreground`} style={{userSelect:'text'}}>
             {safety().rolledBack
-              ? `已按任务范围恢复 ${safety().changedCount} 个文件至执行前快照，未影响其余未提交改动。`
+              ? `已按任务范围恢复 ${safety().changedCount} 个文件，不影响其余未提交改动。`
               : safety().promoted
                 ? (canRollbackDirect()
-                  ? '直改改动已应用至隔离候选工作区并进入验证/审查。如需清理主工作区以便快速合并，仍可回滚直改。'
-                  : '直改改动已应用至隔离候选工作区并进入验证/审查流程。')
+                  ? '改动已转入候选审查。如需清理主工作区，仍可回滚直改。'
+                  : '改动已转入隔离候选工作区进行验证与审查。')
                 : safety().changedCount>0
                   ? (canCommitDirect()
-                    ? '可直接提交主工作区改动、按任务路径范围一键回滚至执行前快照（保留其余未提交改动），或转入隔离候选工作区执行验证与 AI 审查。'
-                    : '可按任务路径范围一键回滚至执行前快照（保留其余未提交改动），或转入隔离候选工作区执行验证与 AI 审查。')
-                  : '本次直改任务未产生可回滚或转正的文件改动。'}
+                    ? '可直接提交改动、按任务范围回滚，或转入候选验证与审查。'
+                    : '可按任务范围回滚直改，或转入候选验证与审查。')
+                  : '本次任务未产生可回滚或转入候选的文件改动。'}
           </Text>
           <If when={(safety().paths?.length??0)>0}>
             <Text class={`${typeClass.micro} text-muted-foreground`} style={{...codeFont,userSelect:'text'}}>
@@ -1562,27 +1569,27 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
             </View>
           </If>
           <If when={directConflict()}>{conflict=><DirectRollbackConflictAlert repo={r} taskId={t().id}
-            conflicts={conflict().conflicts} compact={compact()}
+            conflicts={conflict().conflicts} compact={compact()} mobileSurface={p.mobileGlass} radius={14}
             testID="task-detail-direct-conflict" forceTestID="task-detail-force-rollback-direct"
             class="rounded-lg"
             heading={'检测到 '+conflict().conflicts.length+' 个文件在直改后被再次修改'}
             cancelLabel="保留本地改动"/>}</If>
           <If when={promoteError()}>{err=><DirectPromoteErrorAlert repo={r} title={err().title}
-            conflicts={err().conflicts} compact={compact()}
+            conflicts={err().conflicts} compact={compact()} mobileSurface={p.mobileGlass} radius={14}
             testID="task-detail-direct-promote-error" class="rounded-lg" dismissLabel="关闭提示"/>}</If>
         </View>}</If>
 
         <If when={sleeping()}>
           <View testID="task-sleep-card"
-            class={`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass
-              ? 'rounded-xl'
+            class={`${layoutSpace.rowPad} gap-2 `+(mobileSurface()
+              ? ''
               : waitingOnUser()
                 ? 'rounded-[10px] bg-warning/10'
                 : 'rounded-[10px] bg-action-soft/45')}
-            style={p.mobileGlass
+            style={mobileSurface()
               ? (waitingOnUser()
-                ? {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder}
-                : mobileGlassCardSurface({tone:'default'}))
+                ? {...mobileMinimalCardSurface({tone:'muted',radius:16}),backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder}
+                : mobileMinimalCardSurface({tone:'default',radius:16}))
               : (waitingOnUser()
                 ? {borderWidth:1,borderColor:color.tintWarningBorder}
                 : {borderWidth:1,borderColor:color.tintAccentBorder})}>
@@ -1637,8 +1644,8 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
 
         <If when={!sleeping() && unreadMentions()>0}>
           <View testID="task-unread-mentions-hint"
-            class={`${layoutSpace.rowPad} flex-row items-center justify-between gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
-            style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
+            class={`${layoutSpace.rowPad} flex-row items-center justify-between gap-2 `+(mobileSurface()?'':'rounded-[10px] bg-sidebar/55 border border-border/70')}
+            style={mobileSurface()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
             <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
               <StatusDot tone="lead"/>
               <Text class={`flex-1 ${typeClass.caption} text-foreground`} style={tabular}>
@@ -1650,8 +1657,8 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           </View>
         </If>
 
-        <If when={failure()}>{e=><View class={`${layoutSpace.rowPad} gap-1 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-destructive/10')}
-          style={p.mobileGlass?mobileGlassCardSurface({tone:'danger'}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
+        <If when={failure()}>{e=><View class={`${layoutSpace.rowPad} gap-1 `+(mobileSurface()?'':'rounded-[10px] bg-destructive/10')}
+          style={mobileSurface()?mobileMinimalCardSurface({tone:'danger',radius:16}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
           <View class="flex-row items-center gap-2">
             <StatusDot tone="danger"/>
             <Text class={`${typeClass.caption} font-semibold text-destructive`}>执行异常</Text>
@@ -1773,8 +1780,8 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
             <Collapsible open={showCmds()} reveal={!reduceMotion() && detailUserToggled()} revealSpring={spring.fluid} content={
               <View style={{minWidth:0}}>
                 <View testID="task-operations-panel"
-                  class={(p.mobileGlass?'rounded-xl p-3':'rounded-[10px] bg-sidebar/55 border border-border/70 p-2')+' gap-2'}
-                  style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
+                  class={(mobileSurface()?'p-3':'rounded-[10px] bg-sidebar/55 border border-border/70 p-2')+' gap-2'}
+                  style={mobileSurface()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
                   <If when={!!operationSummary().breakdownText || operationSummary().hasFilterToggle}>
                     <View class="flex-row flex-wrap items-center justify-between gap-2 pb-2 border-b border-border/60" style={{minWidth:0}}>
                       <Text testID="task-operations-breakdown" class={`${typeClass.micro} text-muted-foreground`}
@@ -1917,6 +1924,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
       : []
   );
   const promoteSessionError=computed(()=>r.directPromoteError());
+  const mobileSurface=()=>!!p.mobileGlass || !platform.desktop;
 
   return <If when={selectedTask()} else={
     <AppScroll class="flex-1">
@@ -1944,16 +1952,16 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
               </View>
             </View>
             <If when={promoteSessionError()}>{err=><DirectPromoteErrorAlert repo={r} title={err().title}
-              conflicts={err().conflicts} compact={compact()}
+              conflicts={err().conflicts} compact={compact()} mobileSurface={p.mobileGlass}
               testID="inspector-direct-promote-error" class="mx-2 mb-1 rounded-[10px]" dismissLabel="关闭"/>}</If>
             <Each of={activeTasks()} key={t=>t.id}>
-              {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} mixedWorkspace={mixedWorkspace}/>}
+              {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} mobileGlass={p.mobileGlass} mixedWorkspace={mixedWorkspace}/>}
             </Each>
           </View>
         </If>
 
         <If when={!tasks().length && !steps().length}>
-          <InspectorEmptyCard repo={r} kind="tasks" compact={compact()}/>
+          <InspectorEmptyCard repo={r} kind="tasks" compact={compact()} mobileGlass={p.mobileGlass}/>
         </If>
 
         <If when={steps().length>0 || replacedTasks().length>0}>
@@ -1972,8 +1980,8 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
                   </View>
                 </Button>
                 <Collapsible open={showSteps()} reveal={!reduceMotion() && listUserToggled()} revealSpring={spring.fluid} content={
-                  <View class={`mx-1 rounded-[10px] ${layoutSpace.rowPad}`+(p.mobileGlass?'':' bg-sidebar/45 border border-border/70')}
-                    style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
+                  <View class={`mx-1 ${layoutSpace.rowPad}`+(mobileSurface()?'':' rounded-[10px] bg-sidebar/45 border border-border/70')}
+                    style={mobileSurface()?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
                     <Each of={steps()} key={e=>e.id}>{(row,idx)=>
                       <BuildStepRow step={row} last={idx()===steps().length-1} running={building()} now={p.now}/>
                     }</Each>
@@ -1997,7 +2005,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
                 <Collapsible open={showReplaced()} reveal={!reduceMotion() && listUserToggled()} revealSpring={spring.fluid} content={
                   <View class="gap-1">
                     <Each of={replacedTasks()} key={t=>t.id}>
-                      {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} mixedWorkspace={mixedWorkspace} muted/>}
+                      {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} mobileGlass={p.mobileGlass} mixedWorkspace={mixedWorkspace} muted/>}
                     </Each>
                   </View>
                 }/>

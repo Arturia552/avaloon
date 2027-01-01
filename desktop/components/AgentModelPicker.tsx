@@ -1,8 +1,8 @@
 import {batch,cleanup,computed,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type JSX,type ViewRef} from 'nsh';
 import {Button,Toggle,ToggleGroup,type CommandItem} from 'nsh/base';
 import {
-  Action,AppScroll,Command,Glyph,IconButton,ProviderGlyph,Spinner,type CommandRef,
-  captionClass,chatType,color,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,
+  Action,AppScroll,Command,EmptyState,Glyph,IconButton,ProviderGlyph,Spinner,type CommandRef,
+  captionClass,chatType,color,createDelayedReveal,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,
   mobileTouchSize,motion,pressScale,pressTransition,softShadow,springCurve,tooltip,typeClass,typeScale
 } from '../../shared/ui';
 import {
@@ -221,7 +221,36 @@ export function createAgentModelCatalog(opts:CreateAgentModelCatalogOptions):Age
     return cat?modelOptions(cat,model):null;
   }
 
-  const options=computed<AgentOptions|null>(()=>hasConfig()?optionsFor(selectedModel()):null);
+  const loading=()=>Boolean(entry()?.loading());
+  const error=()=>entry()?.error()??'';
+
+  let cachedOptionsKey='';
+  let cachedOptionsValue:AgentOptions|null=null;
+  const options=computed<AgentOptions|null>(()=>{
+    const provider=selectedProvider();
+    if(!hasConfig() || !isRetained() || !provider){
+      cachedOptionsKey='';
+      cachedOptionsValue=null;
+      return null;
+    }
+    const scope=opts.cacheScopeKey?.()??'';
+    const model=selectedModel();
+    const key=`${scope}\0${opts.root()}\0${provider}\0${model??''}`;
+    if(key!==cachedOptionsKey){
+      cachedOptionsKey=key;
+      cachedOptionsValue=null;
+    }
+    const current=optionsFor(model);
+    if(current){
+      cachedOptionsValue=current;
+      return current;
+    }
+    if(loading() && cachedOptionsValue){
+      return cachedOptionsValue;
+    }
+    cachedOptionsValue=null;
+    return null;
+  });
 
   let cachedSourceKey='';
   let cachedModels:AgentOption[]=[];
@@ -287,8 +316,6 @@ export function createAgentModelCatalog(opts:CreateAgentModelCatalogOptions):Age
   });
 
   const inputs=computed(()=>options()?.inputModalities?.map(input=>inputNames[input]??input).join('、'));
-  const loading=()=>Boolean(entry()?.loading());
-  const error=()=>entry()?.error()??'';
   const modelsLoading=()=>modelListSource().models.length===0 && !options() && !!entry()
     && (loading() || (!isOffline() && opts.open() && !error()));
   const effortsLoading=()=>!options() && !!entry()
@@ -383,6 +410,7 @@ export function SessionModelList(p:{
   const hasQuery=computed(()=>!!p.query?.trim());
   const current=()=>p.config?.provider===p.provider;
   const alert=()=>p.catalog.error() || (current()?p.catalog.warning():'');
+  const showModelsLoading=createDelayedReveal(()=>p.catalog.modelsLoading());
   const modelId=(id:string)=>id==='default'?null:id.slice('model:'.length);
   const items=computed(()=>{
     const disabled=p.disabled;
@@ -481,7 +509,10 @@ export function SessionModelList(p:{
       listStyle={{minHeight:0,flexShrink:1,maxHeight:windowSize().height*0.6}}
       itemClass="justify-center rounded-lg hover:bg-muted focus:bg-muted active:bg-muted checked:bg-accent disabled:opacity-50"
       empty={<If when={!alert()}>
-        <Text class={`px-3 py-3 text-center ${captionClass}`}>未找到匹配的模型</Text>
+        <EmptyState compact title="未找到匹配的模型"
+          description={hasQuery()?'换个关键词，或清空搜索查看全部模型。':undefined}
+          actionLabel={hasQuery()?'清空搜索':undefined}
+          onAction={hasQuery()?()=>p.onQuery(''):undefined}/>
       </If>}
       renderItem={entry=>{
         const inherit=entry.id==='inherit';
@@ -508,14 +539,22 @@ export function SessionModelList(p:{
           <If when={entry.checked}><Glyph name="check" size={16} tone="primary"/></If>
         </View>;
       }}/>
-    <If when={p.catalog.modelsLoading()}>
-      <View class="items-center py-3" accessibilityLiveRegion="polite"><Spinner size={14} tone="muted"/></View>
+    <If when={showModelsLoading()}>
+      <View class="flex-row items-center justify-center gap-2 py-3" accessibilityLiveRegion="polite">
+        <Spinner size={14} tone="muted"/>
+        <Text class={captionClass}>正在加载模型</Text>
+      </View>
     </If>
     <If when={alert()}>
       {msg=><Text class={`px-3 py-2 ${typeClass.caption} text-destructive`}>{msg()}</Text>}
     </If>
     <If when={!p.catalog.modelsLoading() && !alert() && !hasQuery() && !p.catalog.models().length}>
-      <Text class={`px-3 py-3 text-center ${captionClass}`}>暂无可选模型，可点击刷新</Text>
+      <EmptyState compact title="暂无可选模型"
+        description={p.catalog.offline()?'离线时无法读取模型列表。':'刷新目录以重新读取可用模型。'}
+        actionLabel={!p.catalog.offline()?'刷新模型':undefined}
+        actionBusy={p.catalog.loading()}
+        actionDisabled={p.disabled}
+        onAction={()=>p.catalog.refresh(true)}/>
     </If>
     <If when={current() && !hasQuery() && p.catalog.inputs()}>
       {inputs=><Text class={`px-3 pt-2 ${captionClass}`}>{'当前模型支持输入 '+inputs()}</Text>}
@@ -526,6 +565,8 @@ export function SessionModelList(p:{
 /** Shared provider, model, and reasoning-effort selector. */
 export function AgentModelPicker(p:AgentModelPickerProps){
   const isOffline=()=>p.catalog.offline();
+  const showModelsLoading=createDelayedReveal(()=>p.catalog.modelsLoading());
+  const showEffortsLoading=createDelayedReveal(()=>p.catalog.effortsLoading());
   const rowHeight=()=>p.touch?(mobileTouchSize()??44):28;
   const modelListMinHeight=()=>rowHeight()*2.5;
   const rowTextStyle=()=>p.touch
@@ -707,10 +748,10 @@ export function AgentModelPicker(p:AgentModelPickerProps){
       <Each of={p.catalog.models()} key={m=>m.id}>
         {m=>modelRow(()=>m().id,()=>modelLabel(m()))}
       </Each>
-      <If when={p.showModelsLoadingAndEmpty && p.catalog.modelsLoading()}>
+      <If when={p.showModelsLoadingAndEmpty && showModelsLoading()}>
         <View class={stacked?'flex-row items-center justify-center gap-2 px-3 py-3':'flex-row items-center gap-2 px-2 py-2'} accessibilityLiveRegion="polite">
           <Spinner size={stacked?14:12} tone="muted"/>
-          <Text class={captionClass} style={{flexShrink:1}}>正在加载模型列表...</Text>
+          <Text class={captionClass} style={{flexShrink:1}}>正在加载模型</Text>
         </View>
       </If>
       <If when={p.showModelsLoadingAndEmpty && !p.catalog.modelsLoading() && p.catalog.models().length===0 && !isOffline() && !p.catalog.error()}>
@@ -794,6 +835,12 @@ export function AgentModelPicker(p:AgentModelPickerProps){
               <Each of={p.catalog.models()} key={m=>m.id}>
                 {m=>drillModelRow(()=>m().id,()=>modelLabel(m()))}
               </Each>
+              <If when={p.showModelsLoadingAndEmpty && showModelsLoading()}>
+                <View class="flex-row items-center justify-center gap-2 px-3 py-3" accessibilityLiveRegion="polite">
+                  <Spinner size={14} tone="muted"/>
+                  <Text class={captionClass} style={{flexShrink:1}}>正在加载模型</Text>
+                </View>
+              </If>
             </View>
           </AppScroll>
         </View>
@@ -877,12 +924,14 @@ export function AgentModelPicker(p:AgentModelPickerProps){
         </View>
       </If>
     </>}>
-      <View class={drill()?'flex-row items-center justify-center gap-2 px-3 py-4':'flex-row items-center gap-2 px-2 py-3'}
-        style={drill()?{minHeight:modelListMinHeight()}:undefined}
-        accessibilityLiveRegion="polite">
-        <Spinner size={drill()?16:12} tone="muted"/>
-        <Text class={drill()?`${typeClass.label} text-muted-foreground`:captionClass} style={{flexShrink:1}}>正在加载推理强度...</Text>
-      </View>
+      <If when={showEffortsLoading()}>
+        <View class={drill()?'flex-row items-center justify-center gap-2 px-3 py-4':'flex-row items-center gap-2 px-2 py-3'}
+          style={drill()?{minHeight:modelListMinHeight()}:undefined}
+          accessibilityLiveRegion="polite">
+          <Spinner size={drill()?16:12} tone="muted"/>
+          <Text class={drill()?`${typeClass.label} text-muted-foreground`:captionClass} style={{flexShrink:1}}>正在加载推理强度</Text>
+        </View>
+      </If>
     </If>;
   }
 
@@ -1013,10 +1062,10 @@ export function AgentModelPicker(p:AgentModelPickerProps){
           </View>
         </If>
       </View>
-      <If when={p.catalog.effortsLoading()}>
+      <If when={showEffortsLoading()}>
         <View class="flex-row items-center gap-2" accessibilityLiveRegion="polite">
           <Spinner size={12} tone="muted"/>
-          <Text class={captionClass}>正在加载推理强度...</Text>
+          <Text class={captionClass}>正在加载推理强度</Text>
         </View>
       </If>
       <If when={efforts().length>0}>
@@ -1028,7 +1077,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
                 class={'flex-row items-center gap-1 px-2 rounded-lg hover:bg-muted disabled:opacity-50 '+focusRingClass}
                 style={{marginRight:-8,minHeight:rowHeight()}}>
                 <Glyph name="reuse" size={14} tone="muted"/>
-                <Text class="text-muted-foreground" style={{fontSize:p.touch?13:12,lineHeight:p.touch?18:16,fontWeight:500}}>恢复默认</Text>
+                <Text class="text-muted-foreground" style={{...(p.touch?typeScale.label:typeScale.caption),fontWeight:500}}>恢复默认</Text>
               </Button>
             </If>
           </View>
@@ -1177,9 +1226,13 @@ export function AgentModelPicker(p:AgentModelPickerProps){
               <Text class={captionClass}>该模型无额外推理强度</Text>
             </If>
           </>}>
-            <View class="flex-row items-center gap-2 py-1" accessibilityLiveRegion="polite">
-              <Spinner size={14} tone="muted"/>
-              <Text class={captionClass} style={{flexShrink:1}}>正在加载推理强度...</Text>
+            <View class="flex-row items-center gap-2 py-1" style={{minHeight:p.touch?(mobileTouchSize()??40):30}}>
+              <If when={showEffortsLoading()}>
+                <View class="flex-row items-center gap-2" accessibilityLiveRegion="polite">
+                  <Spinner size={14} tone="muted"/>
+                  <Text class={captionClass} style={{flexShrink:1}}>正在加载推理强度</Text>
+                </View>
+              </If>
             </View>
           </If>
         </View>

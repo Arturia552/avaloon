@@ -1,4 +1,4 @@
-import {batch,cleanup,Clipboard,colorScheme,computed,effect,linkedSignal,openUrl,signal,Text,untracked,View,windowSize,type JSX} from 'nsh';
+import {batch,cleanup,Clipboard,colorScheme,computed,effect,linkedSignal,openUrl,platform,signal,Text,untracked,View,windowSize,type JSX} from 'nsh';
 import {DiffView} from 'nsh/base';
 import {FileDialog,isAvailable as desktopAvailable} from 'nsh/desktop';
 import {writeFile} from 'fs/promises';
@@ -22,9 +22,9 @@ import {formatAccessError} from '../../shared/request';
 import {sourceCodeReference} from '../store/diffReference';
 import {isRequirementActive,type RepoStore} from '../store/repoStore';
 import {
-  Action,AppDialog,AppInput,AppMenu,AppMenuItem,AppMenuSeparator,AppSelect,AppTab,AppTabs,Glyph,IconButton,Spinner,
-  captionClass,codeFont,confirmAlert,dialogStyles,hapticImpact,hapticSelection,mobileGlassCardSurface,mobileTouchSize,
-  pushToast,space,tabular,typeClass,typeScale
+  Action,AppDialog,AppInput,AppMenu,AppMenuItem,AppMenuSeparator,AppSelect,AppTab,AppTabs,EmptyState,Glyph,IconButton,SkeletonBlock,TopProgressBar,
+  captionClass,codeFont,color,confirmAlert,createDelayedReveal,dialogStyles,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
+  pushToast,radius,space,tabular,typeClass,typeScale
 } from '../../shared/ui';
 import {CanvasStandaloneWindow,canOpenStandaloneCanvasWindow} from './canvas/CanvasStandaloneWindow';
 import {ChartCanvasView} from './canvas/ChartCanvasView';
@@ -117,6 +117,86 @@ function isHttpUrl(raw:string):boolean{
   }catch{
     return false;
   }
+}
+
+const CODE_SKELETON_WIDTHS:readonly `${number}%`[]=['38%','76%','62%','86%','50%','72%','58%','44%'];
+const DIFF_SKELETON_WIDTHS:readonly `${number}%`[]=['68%','82%','54%','76%','46%','88%','60%'];
+
+function CanvasDetailSkeleton(p:{kind?:CanvasKind;mode:CanvasViewMode;compact:boolean;bottomInset:number}){
+  const pad=()=>p.compact?space.md:space.lg;
+  const isCode=()=>p.mode==='source' || p.kind==='code';
+  const isChart=()=>p.mode==='preview' && p.kind==='chart';
+  const isVisual=()=>p.mode==='preview' && (p.kind==='svg' || p.kind==='mermaid' || p.kind==='html' || p.kind==='react' || p.kind==='vue');
+
+  return <View testID="canvas-detail-skeleton" class="flex-1" style={{minWidth:0,minHeight:0,paddingBottom:space.xl+p.bottomInset}}>
+    <If when={!isChart()}>
+      <View class="flex-row items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32}}>
+        <SkeletonBlock width={88} height={14}/>
+        <SkeletonBlock width={64} height={14}/>
+      </View>
+    </If>
+    <If when={isCode()} else={
+      <If when={isChart()} else={
+        <If when={isVisual()} else={
+          <View style={{padding:pad(),gap:space.md}}>
+            <SkeletonBlock width="48%" height={22}/>
+            <View class="gap-2">
+              <SkeletonBlock width="100%" height={14}/>
+              <SkeletonBlock width="92%" height={14}/>
+              <SkeletonBlock width="74%" height={14}/>
+            </View>
+            <SkeletonBlock height={88} radius={radius.control}/>
+            <View class="gap-2">
+              <SkeletonBlock width="88%" height={14}/>
+              <SkeletonBlock width="62%" height={14}/>
+            </View>
+          </View>
+        }>
+          <View style={{padding:pad(),gap:space.md}}>
+            <SkeletonBlock height={p.compact?220:300} radius={radius.sheet}/>
+            <View class="items-center">
+              <SkeletonBlock width="32%" height={14}/>
+            </View>
+          </View>
+        </If>
+      }>
+        <View style={{padding:pad(),gap:space.md}}>
+          <View class="gap-1">
+            <View class="flex-row items-center justify-between gap-2">
+              <SkeletonBlock width="42%" height={20}/>
+              <SkeletonBlock width={52} height={14}/>
+            </View>
+            <SkeletonBlock width="64%" height={14}/>
+          </View>
+          <SkeletonBlock height={p.compact?220:280} radius={radius.md}/>
+          <View class="flex-row items-center gap-3">
+            <SkeletonBlock width={56} height={14}/>
+            <SkeletonBlock width={64} height={14}/>
+            <SkeletonBlock width={48} height={14}/>
+          </View>
+        </View>
+      </If>
+    }>
+      <View style={{padding:pad(),gap:space.sm}}>
+        <Each of={CODE_SKELETON_WIDTHS} key="index">
+          {w=><SkeletonBlock width={w()} height={14}/>}
+        </Each>
+      </View>
+    </If>
+  </View>;
+}
+
+function CanvasDiffSkeleton(p:{bottomInset:number}){
+  return <View testID="canvas-compare-skeleton" class="flex-1"
+    style={{padding:space.md,gap:space.sm,paddingBottom:space.xl+p.bottomInset}}>
+    <SkeletonBlock width="55%" height={20}/>
+    <Each of={DIFF_SKELETON_WIDTHS} key="index">
+      {w=><View class="flex-row items-center gap-3">
+        <SkeletonBlock width={28} height={14}/>
+        <SkeletonBlock width={w()} height={14}/>
+      </View>}
+    </Each>
+  </View>;
 }
 
 export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
@@ -228,6 +308,27 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     if(!summary || baseVer<=0)return false;
     return r.canvas.isDetailLoading(summary.id,baseVer);
   });
+
+  const compareLoadError=computed(()=>{
+    if(mode()!=='diff')return '';
+    const summary=selectedSummary();
+    const baseVer=compareBaseVersion();
+    if(!summary || baseVer<=0)return '';
+    return r.canvas.detailError(summary.id,baseVer);
+  });
+
+  const listInitialLoading=computed(()=>!selectedSummary() && r.canvas.listLoading());
+  const detailInitialLoading=computed(()=>!!selectedSummary() && !detail() && detailLoading());
+  const compareInitialLoading=computed(()=>mode()==='diff' && !!selectedSummary() && compareBaseVersion()>0 && !compareDetail() && compareLoading());
+  const showListSkeleton=createDelayedReveal(listInitialLoading);
+  const showDetailSkeleton=createDelayedReveal(detailInitialLoading);
+  const showCompareSkeleton=createDelayedReveal(compareInitialLoading);
+  const refreshingInPlace=computed(()=>
+    (r.canvas.listLoading() && canvases().length>0)
+    || (detailLoading() && !!detail())
+    || (compareLoading() && !!compareDetail())
+  );
+  const mobileSurface=()=>!!p.mobileGlass || !platform.desktop;
 
   effect(()=>{
     const root=r.activeRepo(),rid=r.requirement();
@@ -780,7 +881,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   const selectClass=(extra?:string)=>(extra?extra+' ':'')+'overflow-hidden hover:bg-muted'
     +(p.mobileGlass?'':' border-transparent bg-secondary/75');
   const selectSurfaceStyle=()=>p.mobileGlass
-    ? {...mobileGlassCardSurface({tone:'muted',variant:'clear'}),borderRadius:10,paddingVertical:0}
+    ? {...mobileMinimalCardSurface({tone:'muted',radius:14}),paddingVertical:0}
     : {borderWidth:0};
 
   function handleCanvasChange(e:{value?:unknown}){
@@ -812,6 +913,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     const s=selectedSummary();
     if(s){
       void r.canvas.loadDetail(s.id,{version:selectedVersion() || s.currentVersion,theme:activeThemeArg(),force:true});
+      if(mode()==='diff' && compareBaseVersion()>0 && !compareDetail()){
+        void r.canvas.loadDetail(s.id,{version:compareBaseVersion(),force:true});
+      }
       if(isWebSandboxKind(s.kind)){
         runtimeError.set('');
         reloadKey.set(reloadKey()+1);
@@ -976,9 +1080,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         <If when={isCompact()} else={
           <View class="flex-row items-center gap-2" style={{minWidth:0}}>
             <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
-              <If when={canvasSelectItems().length>0} else={
-                <Text class={captionClass}>暂无画布产物</Text>
-              }>
+              <If when={canvasSelectItems().length>0} else={<View class="flex-1"/>}>
                 <AppSelect compact accessibilityLabel="选择画布产物"
                   items={canvasSelectItems()}
                   value={selectedSummary()?.id??''}
@@ -1010,11 +1112,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           </View>
         }>
           <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-            <If when={canvasSelectItems().length>0} else={
-              <View class="flex-1 flex-row items-center" style={{minWidth:0}}>
-                <Text class={captionClass}>暂无画布产物</Text>
-              </View>
-            }>
+            <If when={canvasSelectItems().length>0} else={<View class="flex-1"/>}>
               <AppSelect compact accessibilityLabel="选择画布产物"
                 items={canvasSelectItems()}
                 value={selectedSummary()?.id??''}
@@ -1065,7 +1163,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         <View class={isMobileStage()?'flex-1 flex-row items-center gap-1':'flex-row items-center gap-2'}
           style={{minWidth:0,flexGrow:1,flexShrink:1}}>
           <If when={canvasSelectItems().length>0} else={
-            <Text class={captionClass}>暂无画布产物</Text>
+            <Text class={captionClass}>画布</Text>
           }>
             <AppSelect compact accessibilityLabel="选择画布产物"
               items={canvasSelectItems()}
@@ -1133,51 +1231,77 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     </If>
 
     <If when={!!runtimeError()}>
-      <View testID="canvas-runtime-error-banner"
-        class="px-3 py-2 border-b border-destructive/30 bg-destructive/10 flex-row flex-wrap items-center justify-between gap-2">
+      <View testID="canvas-runtime-error-banner" accessibilityLiveRegion="polite"
+        class={mobileSurface()
+          ? `mx-3 mt-2 ${layoutSpace.rowPad} flex-row flex-wrap items-center justify-between gap-2`
+          : 'px-3 py-2 border-b bg-destructive/10 flex-row flex-wrap items-center justify-between gap-2'}
+        style={mobileSurface()
+          ? mobileMinimalCardSurface({tone:'danger',radius:16})
+          : {borderBottomColor:color.tintDangerBorder}}>
         <Text class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:160,numberOfLines:2}}>
           {'渲染报错：'+runtimeError()}
         </Text>
         <View class="shrink-0 flex-row items-center gap-1">
           <If when={!r.readOnly()}>
-            <Action size="sm" compact variant="tonal" leadingIcon="quote" label="带错返修"
+            <Action size="sm" compact touch={isCompact()} variant="tonal" leadingIcon="quote" label="带错返修"
               onPress={()=>repairErrorInChat()}/>
           </If>
-          <IconButton size="sm" compact icon="close" label="关闭错误提示" onPress={()=>runtimeError.set('')}/>
+          <IconButton size="sm" compact touch={isCompact()} icon="close" label="关闭错误提示" onPress={()=>runtimeError.set('')}/>
         </View>
       </View>
     </If>
 
     <If when={selectedSummary()} else={
-      <View testID="canvas-empty-state" class="flex-1 items-center justify-center p-6 gap-2"
-        style={{paddingBottom:space.xl+bottomPad()}}>
-        <Glyph name="panelRight" size={24} tone="muted"/>
-        <Text class={`${typeClass.heading} text-foreground text-center`}>当前会话尚无画布产物</Text>
-        <Text class={`${captionClass} text-center`} style={{maxWidth:340}}>
-          原生对话、协调员与子任务通过画布工具生成的文档、代码、SVG、图表、Mermaid、HTML、React 与 Vue 产物会集中显示在此处，支持版本切换与对比。
-        </Text>
-      </View>
+      <If when={listInitialLoading()} else={
+        <EmptyState
+          testID="canvas-empty-state"
+          class="flex-1"
+          style={{paddingBottom:space.xl+bottomPad()}}
+          icon="panelRight"
+          title="暂无画布产物"
+          description="对话中生成的文档、代码和图表将在这里展示。"/>
+      }>
+        <If when={showListSkeleton()} else={<View class="flex-1"/>}>
+          <CanvasDetailSkeleton mode="preview" compact={isCompact()} bottomInset={bottomPad()}/>
+        </If>
+      </If>
     }>
-      {summary=><View class="flex-1" style={{minWidth:0,minHeight:0}}>
-        <If when={detailLoading() && !detail()}>
-          <View class="flex-1 items-center justify-center p-6 gap-2"
-            style={{paddingBottom:space.xl+bottomPad()}}>
-            <Spinner size={18}/>
-            <Text class={`${captionClass} text-center`}>正在加载画布内容...</Text>
-          </View>
-        </If>
-
-        <If when={!detailLoading() && !detail() && !!detailLoadError()}>
-          <View class="flex-1 items-center justify-center p-6 gap-3"
-            style={{paddingBottom:space.xl+bottomPad()}}>
-            <Text class={`${typeClass.caption} text-destructive text-center`} style={{maxWidth:360}}>{detailLoadError()}</Text>
-            <Action size="sm" centered touch={isCompact()} variant="secondary" label="重试"
-              onPress={()=>void r.canvas.loadDetail(summary().id,{version:selectedVersion() || summary().currentVersion,theme:activeThemeArg(),force:true})}/>
-          </View>
-        </If>
-
-        <If when={detail()}>
+      {summary=><View class="flex-1 relative" style={{minWidth:0,minHeight:0}}>
+        <TopProgressBar active={refreshingInPlace()} zIndex={10} accessibilityLabel="正在刷新画布"/>
+        <If when={detail()} else={
+          <If when={!detailLoading() && !!detailLoadError()} else={
+            <If when={showDetailSkeleton()} else={<View class="flex-1"/>}>
+              <CanvasDetailSkeleton kind={summary().kind} mode={mode()} compact={isCompact()} bottomInset={bottomPad()}/>
+            </If>
+          }>
+            <EmptyState
+              testID="canvas-detail-error"
+              class="flex-1"
+              style={{paddingBottom:space.xl+bottomPad()}}
+              icon="panelRight"
+              title="无法加载画布内容"
+              description={detailLoadError()}
+              actionLabel="重试"
+              actionVariant="secondary"
+              onAction={()=>void r.canvas.loadDetail(summary().id,{version:selectedVersion() || summary().currentVersion,theme:activeThemeArg(),force:true})}/>
+          </If>
+        }>
           {loaded=><View class="flex-1" style={{minWidth:0,minHeight:0}}>
+            <If when={!detailLoading() && !!detailLoadError()}>
+              <View testID="canvas-refresh-error-banner" accessibilityLiveRegion="polite"
+                class={mobileSurface()
+                  ? `mx-3 mt-2 ${layoutSpace.rowPad} flex-row flex-wrap items-center justify-between gap-2`
+                  : 'px-3 py-2 border-b bg-destructive/10 flex-row flex-wrap items-center justify-between gap-2'}
+                style={mobileSurface()
+                  ? mobileMinimalCardSurface({tone:'danger',radius:16})
+                  : {borderBottomColor:color.tintDangerBorder}}>
+                <Text class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:160,numberOfLines:2}}>
+                  {'刷新失败：'+detailLoadError()}
+                </Text>
+                <Action size="sm" compact touch={isCompact()} variant="secondary" label="重试"
+                  onPress={()=>void r.canvas.loadDetail(summary().id,{version:selectedVersion() || summary().currentVersion,theme:activeThemeArg(),force:true})}/>
+              </View>
+            </If>
             <If when={mode()==='preview'}>
               <If when={loaded().kind==='markdown'}>
                 <MarkdownCanvasView content={loaded().content} compact={p.compact} bottomInset={bottomPad()}/>
@@ -1258,12 +1382,12 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                       <Glyph name="expand" size={22} tone="muted"/>
                       <Text class={`${typeClass.heading} text-foreground text-center`}>已在独立窗口中预览</Text>
                       <Text class={`${captionClass} text-muted-foreground text-center`}>
-                        为避免重复挂载 WebView，当前画布正在独立窗口中预览，关闭独立窗口后将自动恢复此处展示。
+                        当前画布已在独立窗口中打开，关闭窗口后将恢复此处展示。
                       </Text>
                       <View class="flex-row items-center gap-2" style={{flexWrap:'wrap'}}>
-                        <Action size="sm" variant="primary" icon="close" label="关闭独立窗口并恢复"
+                        <Action size="sm" variant="primary" leadingIcon="close" label="关闭独立窗口并恢复"
                           onPress={()=>{hapticSelection();standaloneOpen.set(false);}}/>
-                        <Action size="sm" variant="secondary" icon="fileCode" label="查看源码"
+                        <Action size="sm" variant="secondary" leadingIcon="fileCode" label="查看源码"
                           onPress={()=>{hapticSelection();mode.set('source');}}/>
                       </View>
                     </View>
@@ -1292,11 +1416,13 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
             <If when={mode()==='diff'}>
               <View class="flex-1" style={{minWidth:0,minHeight:0}}>
                 <If when={compareSelectItems().length>0} else={
-                  <View class="flex-1 items-center justify-center p-6 gap-2"
-                    style={{paddingBottom:space.xl+bottomPad()}}>
-                    <Text class={`${typeClass.heading} text-foreground text-center`}>暂无历史版本可对比</Text>
-                    <Text class={`${captionClass} text-center`} style={{maxWidth:340}}>画布产生多个版本后可在此查看任意版本间的行级差异。</Text>
-                  </View>
+                  <EmptyState
+                    testID="canvas-diff-empty"
+                    class="flex-1"
+                    style={{paddingBottom:space.xl+bottomPad()}}
+                    icon="fileDiff"
+                    title="暂无历史版本可对比"
+                    description="画布保存多个版本后，可在此对比任意版本差异。"/>
                 }>
                   <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32,minWidth:0}}>
                     <View class="flex-row items-center gap-2" style={{minWidth:0}}>
@@ -1315,22 +1441,33 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                     <Text class={captionClass} style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{loaded().slug}</Text>
                   </View>
 
-                  <If when={compareLoading() && !compareDetail()} else={
-                    <DiffView
+                  <If when={compareDetail()} else={
+                    <If when={!compareLoading() && !!compareLoadError()} else={
+                      <If when={showCompareSkeleton()} else={<View class="flex-1"/>}>
+                        <CanvasDiffSkeleton bottomInset={bottomPad()}/>
+                      </If>
+                    }>
+                      <EmptyState
+                        testID="canvas-compare-error"
+                        class="flex-1"
+                        style={{paddingBottom:space.xl+bottomPad()}}
+                        icon="fileDiff"
+                        title="无法加载对比版本"
+                        description={compareLoadError()}
+                        actionLabel="重试"
+                        actionVariant="secondary"
+                        onAction={()=>void r.canvas.loadDetail(summary().id,{version:compareBaseVersion(),force:true})}/>
+                    </If>
+                  }>
+                    {base=><DiffView
                       class="flex-1"
-                      oldValue={compareDetail()?.content??''}
+                      oldValue={base().content}
                       newValue={loaded().content}
                       language={sourceLanguageFor(loaded())}
                       layout={p.compact?'unified':'split'}
                       inline="wordAlt"
                       lineHeight={r.mobile?24:22}
-                      contentInset={{bottom:bottomPad()}}/>
-                  }>
-                    <View class="flex-1 items-center justify-center p-6 gap-2"
-                      style={{paddingBottom:space.xl+bottomPad()}}>
-                      <Spinner size={16}/>
-                      <Text class={`${captionClass} text-center`}>正在加载对比版本...</Text>
-                    </View>
+                      contentInset={{bottom:bottomPad()}}/>}
                   </If>
                 </If>
               </View>

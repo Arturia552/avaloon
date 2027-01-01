@@ -1,7 +1,7 @@
-import {computed,linkedSignal,Text,untracked,View} from 'nsh';
+import {cleanup,computed,linkedSignal,signal,Text,untracked,View} from 'nsh';
 import {
-  Action,AppCheckbox,AppDialog,AppInput,AppProgress,AppScroll,AppSwitch,Glyph,IconButton,RadioGroup,RadioOption,StatusDot,
-  captionClass,chatType,codeFont,dialogStyles,hapticImpact,layoutSpace,space,tabular,typeClass,typeScale
+  Action,AppCheckbox,AppDialog,AppInput,AppProgress,AppScroll,AppSwitch,EmptyState,Glyph,IconButton,RadioGroup,RadioOption,StatusDot,
+  captionClass,chatType,codeFont,createRetainedValue,dialogStyles,hapticImpact,layoutSpace,space,tabular,typeClass,typeScale
 } from '../../shared/ui';
 import {
   defaultWorkspaceCommitMessage,matchWorkspacePaths,parseWorkspaceChanges,repoBasename,reviewBlocksMerge,
@@ -32,20 +32,22 @@ function splitWorkspaceEntryPath(raw:string):{name:string;dir:string}{
 function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>number;compact:()=>boolean}){
   const r=p.repo;
   const dlg=()=>r.commitWorkspaceDialog();
-  const targetRoot=()=>dlg()?.root??'';
+  const retained=createRetainedValue(dlg);
+  const activeDlg=()=>retained.value();
+  const targetRoot=()=>activeDlg()?.root??'';
   const targetRepo=()=>targetRoot()?r.repoFor(targetRoot()):null;
   const targetSnap=()=>targetRoot()?r.snapshots()[targetRoot()]??null:null;
   const targetReq=()=>{
-    const rid=dlg()?.requirement;
+    const rid=activeDlg()?.requirement;
     return rid?targetSnap()?.requirements.find(item=>item.id===rid):undefined;
   };
   const targetTasks=()=>{
-    const rid=dlg()?.requirement;
+    const rid=activeDlg()?.requirement;
     return rid?(targetSnap()?.tasks??[]).filter(item=>item.requirement===rid && !!item.enabled):[];
   };
   const entries=computed(()=>parseWorkspaceChanges(targetRepo()));
   const selectedSet=linkedSignal<Set<string>>(()=>{
-    const current=dlg();
+    const current=activeDlg();
     if(!current)return new Set();
     const list=untracked(entries);
     if(current.initialPaths?.length){
@@ -63,7 +65,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
     return next;
   });
   const message=linkedSignal<string>(()=>{
-    const current=dlg();
+    const current=activeDlg();
     if(!current)return '';
     if(current.initialMessage!==undefined)return current.initialMessage;
     return untracked(()=>defaultWorkspaceCommitMessage(targetReq(),targetTasks(),targetRepo(),current.initialPaths));
@@ -71,7 +73,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
   const busy=()=>!!r.commitWorkspaceMode();
   const commitBusy=()=>r.commitWorkspaceMode()==='commit';
   const mergeBusy=()=>r.commitWorkspaceMode()==='commit-and-merge';
-  const committing=()=>busy() || (!!targetRoot() && r.actionBusy('commit-workspace',targetRoot(),dlg()?.requirement??''));
+  const committing=()=>busy() || (!!targetRoot() && r.actionBusy('commit-workspace',targetRoot(),activeDlg()?.requirement??''));
   const branch=()=>targetRepo()?.branch?.trim()||'';
   const detached=()=>!!targetRepo() && !branch();
   const hasConflict=computed(()=>entries().some(item=>item.status==='U'));
@@ -89,7 +91,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
     && message().trim().length>0
   );
   const canMergeAfterCommit=computed(()=>{
-    const current=dlg();
+    const current=activeDlg();
     if(!current || current.allowMergeCandidate===false)return false;
     const req=targetReq();
     const repo=targetRepo();
@@ -151,8 +153,9 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
     padding={p.compact()?space.lg:space.xxl}
     closeOnEscape={!busy()} closeOnBackdropPress={!busy()}
     onOpenChange={e=>{if(!e.open && !busy())r.closeCommitWorkspaceDialog();}}
+    onClose={retained.clear}
     cardStyle={{width:p.dialogWidth(540),maxHeight:'85%',overflow:'hidden',flexDirection:'column'}}>
-    <If when={dlg()}>{current=><>
+    <If when={activeDlg()}>{current=><>
       <View class="py-3 border-b border-border/60" style={dialogStyles.header}>
         <View class="flex-1 gap-1" style={{minWidth:0}}>
           <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>
@@ -191,7 +194,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
               class={`flex-row items-start gap-2 rounded-[10px] border border-warning/35 bg-warning/10 ${layoutSpace.rowPad}`}>
               <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone="warning"/></View>
               <Text class={`flex-1 ${typeClass.caption} text-foreground/90`} style={{minWidth:0}}>
-                当前处于游离 HEAD，请先切换到目标分支后再提交主工作区改动。
+                当前处于游离 HEAD，请先切换分支再提交。
               </Text>
             </View>
           </If>
@@ -201,14 +204,14 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
               class={`flex-row items-start gap-2 rounded-[10px] border border-destructive/35 bg-destructive/10 ${layoutSpace.rowPad}`}>
               <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone="danger"/></View>
               <Text class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:0}}>
-                工作区存在未解决冲突的文件，请先解决冲突后再提交。
+                存在未解决的冲突文件，请先解决后再提交。
               </Text>
             </View>
           </If>
 
           <If when={entries().length>0} else={
             <View class={`rounded-[10px] border border-border bg-sidebar/40 ${layoutSpace.rowPad}`}>
-              <Text class={captionClass}>当前主工作区没有未提交改动。</Text>
+              <Text class={captionClass}>主工作区暂无未提交改动。</Text>
             </View>
           }>
             <View class="gap-2">
@@ -257,7 +260,7 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
           <View class="gap-2">
             <Text class="text-foreground" style={dialogStyles.label}>提交说明</Text>
             <AppInput testID="commit-workspace-message" multiline accessibilityLabel="提交说明"
-              placeholder="输入本次提交说明（支持中英文与多行）"
+              placeholder="例如：修复工作区提交校验"
               readonly={busy()}
               value={message()}
               onChange={e=>{
@@ -302,23 +305,63 @@ function CommitWorkspaceDialog(p:{repo:RepoStore;dialogWidth:(max:number)=>numbe
 }
 
 /** Modal dialogs for adding local repositories, managing worktrees, committing workspace changes, and handing off sessions across peers. */
-export function RepoDialogs(p:{repo:RepoStore;peerStore?:PeerStore;width:()=>number;compact:()=>boolean}){
+export function RepoDialogs(p:{
+  repo:RepoStore;
+  peerStore?:PeerStore;
+  width:()=>number;
+  compact:()=>boolean;
+  onOpenRemoteSettings?:()=>void;
+}){
   const r=p.repo;
   const local=!r.mobile && !r.isRemotePeer;
   const ps=p.peerStore;
+  const liveWorkspacesRepo=()=>r.workspacesRepo() || null;
+  const retainedWorkspacesRepo=createRetainedValue(liveWorkspacesRepo);
+  const activeWorkspacesRepo=()=>retainedWorkspacesRepo.value()??'';
   const handoff=()=>ps?.handoffDialog()??null;
-  const canVerify=()=>handoff()?.mode==='transfer';
-  const handoffTargets=()=>ps && handoff()?ps.handoffTargetsFor(handoff()!.sourcePcId):[];
+  const retainedHandoff=createRetainedValue(handoff);
+  const activeHandoff=()=>retainedHandoff.value();
+  const canVerify=()=>activeHandoff()?.mode==='transfer';
+  const handoffTargets=()=>ps && activeHandoff()?ps.handoffTargetsFor(activeHandoff()!.sourcePcId):[];
   const targetPc=linkedSignal(()=>{
-    const dlg=handoff();
+    const dlg=activeHandoff();
     if(!dlg)return '';
-    const list=ps?ps.handoffTargetsFor(dlg.sourcePcId):[];
+    const list=untracked(()=>ps?ps.handoffTargetsFor(dlg.sourcePcId):[]);
     return list[0]?.pcId??'';
   });
-  const remoteRoot=linkedSignal(()=>{void handoff();return '';});
-  const runVerify=linkedSignal(()=>{void handoff();return false;});
-  const workspacesSnap=()=>r.workspacesRepo()?r.snapshots()[r.workspacesRepo()]??null:null;
-  const workspacesMeta=()=>r.repoFor(r.workspacesRepo());
+  const selectedTargetPc=computed(()=>{
+    const picked=targetPc();
+    return picked && handoffTargets().some(item=>item.pcId===picked)?picked:'';
+  });
+  const remoteRoot=linkedSignal(()=>{void activeHandoff();return '';});
+  const runVerify=linkedSignal(()=>{void activeHandoff();return false;});
+  const refreshingWorkspaces=signal(false);
+  const refreshingPeers=signal(false);
+  let disposed=false;
+  cleanup(()=>{disposed=true;});
+
+  async function refreshWorkspaces(root:string){
+    if(!root || r.disconnected() || refreshingWorkspaces())return;
+    refreshingWorkspaces.set(true);
+    try{
+      await r.refresh(root);
+    }finally{
+      if(!disposed)refreshingWorkspaces.set(false);
+    }
+  }
+
+  async function refreshHandoffPeers(){
+    if(!ps || ps.handoffBusy() || refreshingPeers())return;
+    refreshingPeers.set(true);
+    try{
+      await ps.refreshPeers();
+    }finally{
+      if(!disposed)refreshingPeers.set(false);
+    }
+  }
+
+  const workspacesSnap=()=>activeWorkspacesRepo()?r.snapshots()[activeWorkspacesRepo()]??null:null;
+  const workspacesMeta=()=>activeWorkspacesRepo()?r.repoFor(activeWorkspacesRepo()):null;
   const workspacesChangeCount=()=>parseWorkspaceChanges(workspacesMeta()).length;
   const idleSpacesCount=()=>(workspacesSnap()?.spaces??[]).filter(s=>!!s.idle && !s.active).length;
   const dialogWidth=(max:number)=>Math.min(max,Math.max(300,p.width()-space.gutter));
@@ -359,23 +402,24 @@ export function RepoDialogs(p:{repo:RepoStore;peerStore?:PeerStore;width:()=>num
       </If>
     </AppDialog>
 
-    <AppDialog open={!!r.workspacesRepo()} testID="repo-workspaces-dialog" accessibilityLabel="工作区管理" padding={p.compact()?space.lg:space.xxl}
+    <AppDialog open={Boolean(liveWorkspacesRepo())} testID="repo-workspaces-dialog" accessibilityLabel="工作区管理" padding={p.compact()?space.lg:space.xxl}
       onOpenChange={e=>{if(!e.open)r.closeWorkspaces();}}
+      onClose={retainedWorkspacesRepo.clear}
       cardStyle={{width:dialogWidth(560),maxHeight:'80%',overflow:'hidden',flexDirection:'column'}}>
-      <If when={!!r.workspacesRepo()}>
-        <>
+      <If when={retainedWorkspacesRepo.value()}>
+        {repoRoot=><>
           <View class="py-3" style={dialogStyles.header}>
             <View class="flex-1 gap-1" style={{minWidth:0}}>
               <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>
-                {repoBasename(r.workspacesRepo())+' · 工作区管理'}
+                {repoBasename(repoRoot())+' · 工作区管理'}
               </Text>
               <Text class={captionClass} style={{...dialogStyles.description,numberOfLines:1,textOverflow:'ellipsis'}}>
-                {r.workspacesRepo()}
+                {repoRoot()}
               </Text>
             </View>
             <If when={local}>
-              <IconButton size="md" touch={p.compact()} icon="folder" disabled={r.readOnly()} busy={r.actionBusy('reveal',r.workspacesRepo(),'')}
-                label="打开仓库目录" onPress={()=>void r.reveal()}/>
+              <IconButton size="md" touch={p.compact()} icon="folder" disabled={r.readOnly()} busy={r.actionBusy('reveal',repoRoot(),'')}
+                label="打开仓库目录" onPress={()=>{if(r.workspacesRepo())void r.reveal();}}/>
             </If>
             <IconButton size="md" touch={p.compact()} icon="close" label="关闭工作区管理" onPress={r.closeWorkspaces}/>
           </View>
@@ -392,34 +436,47 @@ export function RepoDialogs(p:{repo:RepoStore;peerStore?:PeerStore;width:()=>num
                     </Text>
                   </View>
                   <View class="flex-row flex-wrap items-center gap-2">
-                    <If when={workspacesChangeCount()>0 && !r.disconnected() && !r.repoReadOnly(r.workspacesRepo())}>
+                    <If when={workspacesChangeCount()>0 && !r.disconnected() && !r.repoReadOnly(repoRoot())}>
                       <View testID="workspaces-commit-button">
                         <Action size="sm" variant="tonal" compact touch={p.compact()}
                           label="提交改动"
-                          disabled={r.repoBusy(r.workspacesRepo())}
+                          disabled={r.repoBusy(repoRoot())}
                           onPress={()=>{
                             const root=r.workspacesRepo();
+                            if(!root)return;
                             r.closeWorkspaces();
                             r.openCommitWorkspaceDialog({root});
                           }}/>
                       </View>
                     </If>
                     <If when={idleSpacesCount()>0}>
-                      <Action size="sm" variant="ghost" busy={r.actionBusy('prune-worktrees',r.workspacesRepo(),'')} busyLabel="清理中" label={'清理闲置 ('+idleSpacesCount()+')'} disabled={r.readOnly()}
-                        onPress={()=>void r.pruneWorktrees(r.workspacesRepo())}/>
+                      <Action size="sm" variant="ghost" busy={r.actionBusy('prune-worktrees',repoRoot(),'')} busyLabel="清理中" label={'清理闲置 ('+idleSpacesCount()+')'} disabled={r.readOnly()}
+                        onPress={()=>{if(r.workspacesRepo())void r.pruneWorktrees(repoRoot());}}/>
                     </If>
                   </View>
                 </View>
               </View></If>
-              <If when={r.repoLoading(r.workspacesRepo())}><AppProgress class="w-full" indeterminate accessibilityLabel="正在读取工作区"/></If>
+              <If when={r.repoLoading(repoRoot())}><AppProgress class="w-full" indeterminate accessibilityLabel="正在读取工作区"/></If>
               <If when={!!r.workspacesError()}>
                 <Text class="text-destructive" style={{...typeScale.label,fontWeight:400}}>{r.workspacesError()}</Text>
               </If>
               <If when={!!workspacesSnap() && !workspacesSnap()?.spaces.length}>
-                <Text class={captionClass}>暂无隔离工作区</Text>
+                <View class="rounded-[10px] border border-border bg-card">
+                  <EmptyState
+                    testID="workspaces-empty"
+                    compact
+                    icon="system"
+                    title="暂无隔离工作区"
+                    description="会话并行修改代码时会自动创建隔离工作区，并在这里展示。"
+                    actionLabel={!r.disconnected()?'刷新工作区':undefined}
+                    actionVariant="secondary"
+                    actionBusy={refreshingWorkspaces() || r.repoLoading(repoRoot())}
+                    actionDisabled={refreshingWorkspaces() || r.repoLoading(repoRoot()) || r.repoBusy(repoRoot())}
+                    onAction={!r.disconnected()?()=>void refreshWorkspaces(repoRoot()):undefined}/>
+                </View>
               </If>
               <If when={!!workspacesSnap()?.spaces.length}>
-                <Text class={captionClass}>删除或清理工作区后，未提交的改动无法恢复。</Text>
+                <Text class={captionClass}>删除或清理工作区后，未提交改动无法恢复。</Text>
               </If>
               <Each of={workspacesSnap()?.spaces??[]} key={ws=>ws.id}>{ws=>
                 <View class={workspaceCardClass}>
@@ -432,27 +489,28 @@ export function RepoDialogs(p:{repo:RepoStore;peerStore?:PeerStore;width:()=>num
                   <Text class={captionClass}>{ws().dir}</Text>
                   <View class="flex-row flex-wrap items-center gap-2">
                     <If when={local}>
-                      <IconButton size="sm" touch={p.compact()} icon="folder" disabled={r.readOnly()} busy={r.actionBusy('reveal',r.workspacesRepo(),ws().id)}
-                        label={r.actionBusy('reveal',r.workspacesRepo(),ws().id)?'正在打开目录':'打开工作区目录'} onPress={()=>void r.reveal(ws().id)}/>
+                      <IconButton size="sm" touch={p.compact()} icon="folder" disabled={r.readOnly()} busy={r.actionBusy('reveal',repoRoot(),ws().id)}
+                        label={r.actionBusy('reveal',repoRoot(),ws().id)?'正在打开目录':'打开工作区目录'} onPress={()=>{if(r.workspacesRepo())void r.reveal(ws().id);}}/>
                     </If>
-                    <Action size="sm" variant="danger-text" busy={r.actionBusy('remove-worktree',r.workspacesRepo(),ws().id)} busyLabel="删除中" label="删除工作区" hint={ws().active?'运行中，无法删除':undefined} disabled={!!ws().active || r.readOnly()}
-                      onPress={()=>void r.removeWorktree(r.workspacesRepo(),ws().id)}/>
+                    <Action size="sm" variant="danger-text" busy={r.actionBusy('remove-worktree',repoRoot(),ws().id)} busyLabel="删除中" label="删除工作区" hint={ws().active?'运行中，无法删除':undefined} disabled={!!ws().active || r.readOnly()}
+                      onPress={()=>{if(r.workspacesRepo())void r.removeWorktree(repoRoot(),ws().id);}}/>
                   </View>
                 </View>
               }</Each>
             </View>
           </AppScroll>
-        </>
+        </>}
       </If>
     </AppDialog>
 
     <AppDialog open={!!handoff()} testID="peer-handoff-dialog"
-      accessibilityLabel={handoff()?.mode==='patch'?'仅投递补丁':'迁移会话'}
+      accessibilityLabel={activeHandoff()?.mode==='patch'?'仅投递补丁':'迁移会话'}
       padding={p.compact()?space.lg:space.xxl}
       closeOnEscape={!ps?.handoffBusy()} closeOnBackdropPress={!ps?.handoffBusy()}
-      onOpenChange={e=>{if(!e.open)ps?.closeHandoffDialog();}}
+      onOpenChange={e=>{if(!e.open && !ps?.handoffBusy())ps?.closeHandoffDialog();}}
+      onClose={retainedHandoff.clear}
       cardStyle={{width:dialogWidth(480),...dialogStyles.form}}>
-      <If when={handoff()}>
+      <If when={activeHandoff()}>
         {dlg=><>
           <View class="flex-row items-center justify-between gap-2">
             <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>
@@ -462,16 +520,45 @@ export function RepoDialogs(p:{repo:RepoStore;peerStore?:PeerStore;width:()=>num
           </View>
           <Text class={captionClass} style={dialogStyles.description}>
             {dlg().mode==='patch'
-              ? '候选补丁将应用到目标 PC 的工作区。原 PC 上的会话仍可编辑。'
-              : '会话、对话历史和代码改动将迁至目标 PC。原 PC 上的会话将转为只读。'}
+              ? '候选补丁将应用到目标 PC 的工作区，当前 PC 会话仍可继续编辑。'
+              : '会话、历史记录与代码改动将迁至目标 PC，当前 PC 会话转为只读。'}
           </Text>
           <View class="gap-2">
-            <Text class="text-foreground" style={dialogStyles.label}>目标 PC</Text>
-            <If when={handoffTargets().length>0} else={<Text class={captionClass} style={dialogStyles.description}>暂无在线的自有 PC。请在「设置 - 远程访问」配对并保持目标 PC 在线。</Text>}>
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="text-foreground" style={dialogStyles.label}>目标 PC</Text>
+              <If when={!!ps}>
+                <Action variant="ghost" size="sm" compact touch={p.compact()}
+                  leadingIcon="refresh" label="刷新"
+                  busy={refreshingPeers()} busyLabel="刷新中"
+                  disabled={ps?.handoffBusy() || refreshingPeers()}
+                  onPress={()=>void refreshHandoffPeers()}/>
+              </If>
+            </View>
+            <If when={handoffTargets().length>0} else={
+              <View class="rounded-[10px] border border-border bg-card">
+                <EmptyState
+                  testID="handoff-targets-empty"
+                  compact
+                  icon="remote"
+                  title="暂无在线的自有 PC"
+                  description="配对目标 PC 并保持在线后，可在此选择跨机目标。"
+                  actionLabel={p.onOpenRemoteSettings?'前往远程设置':'刷新列表'}
+                  actionVariant="secondary"
+                  actionBusy={!p.onOpenRemoteSettings && refreshingPeers()}
+                  actionDisabled={ps?.handoffBusy() || (!p.onOpenRemoteSettings && refreshingPeers())}
+                  onAction={p.onOpenRemoteSettings
+                    ? ()=>{
+                      if(ps?.handoffBusy())return;
+                      ps?.closeHandoffDialog();
+                      p.onOpenRemoteSettings?.();
+                    }
+                    : ()=>void refreshHandoffPeers()}/>
+              </View>
+            }>
               <RadioGroup accessibilityLabel="目标 PC" class="gap-2">
                 <Each of={handoffTargets()} key={item=>item.pcId}>
                   {item=><RadioOption
-                    checked={targetPc()===item().pcId}
+                    checked={selectedTargetPc()===item().pcId}
                     label={item().name+' ('+(item().linkMode==='direct'?'直连':'隧道')+')'}
                     onSelect={()=>targetPc.set(item().pcId)}/>}
                 </Each>
@@ -499,17 +586,22 @@ export function RepoDialogs(p:{repo:RepoStore;peerStore?:PeerStore;width:()=>num
               label={dlg().mode==='patch'?'投递补丁':'迁移会话'}
               busy={ps?.handoffBusy()}
               busyLabel={dlg().mode==='patch'?'正在投递补丁':'正在迁移会话'}
-              disabled={ps?.handoffBusy() || !targetPc()}
-              onPress={()=>void ps?.executeHandoff({
-                mode:dlg().mode,
-                sourcePcId:dlg().sourcePcId,
-                root:dlg().root,
-                requirement:dlg().requirement,
-                candidate:dlg().candidate,
-                targetPcId:targetPc(),
-                remoteRoot:remoteRoot(),
-                runVerify:canVerify() && runVerify()
-              })}/>
+              disabled={ps?.handoffBusy() || !selectedTargetPc()}
+              onPress={()=>{
+                const live=handoff();
+                const targetId=selectedTargetPc();
+                if(!live || !targetId)return;
+                void ps?.executeHandoff({
+                  mode:live.mode,
+                  sourcePcId:live.sourcePcId,
+                  root:live.root,
+                  requirement:live.requirement,
+                  candidate:live.candidate,
+                  targetPcId:targetId,
+                  remoteRoot:remoteRoot(),
+                  runVerify:canVerify() && runVerify()
+                });
+              }}/>
           </View>
         </>}
       </If>

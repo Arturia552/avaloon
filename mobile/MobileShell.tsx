@@ -1,7 +1,12 @@
 import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,network,platform,reduceMotion,safeArea,signal,Storage,Text,untracked,UrlScheme,View,type CompositeAnimation,type JSX} from 'nsh';
 import {BackHandler} from 'nsh/mobile';
-import {AlertDialog,Button} from 'nsh/base';
-import {APP_SHEET_DETENTS,Action,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppToaster,FontScaleSettings,Glyph,MotionScope,captionClass,codeFontFamily,focusRingClass,hapticNotify,hapticSelection,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,pushToast,space,spring,StatusDot,StatusHint,typeClass,typeScale,type SemanticTone} from '../shared/ui';
+import {Button} from 'nsh/base';
+import {
+  APP_SHEET_DETENTS,Action,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppToaster,EmptyState,FontScaleSettings,Glyph,IconButton,MotionScope,
+  captionClass,codeFontFamily,confirmAlert,createDelayedReveal,focusRingClass,hapticNotify,hapticSelection,headingClass,layoutSpace,
+  mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,pushToast,space,spring,StatusDot,StatusHint,
+  typeClass,typeScale,type SemanticTone
+} from '../shared/ui';
 import {isDisconnectErrorMessage} from '../desktop/store/repoStore';
 import {MobileNative} from 'avaloon-mobile-native';
 import type {LanDiscoveredPeer,PairLink,NotificationLink} from '../shared/remote-protocol';
@@ -50,34 +55,51 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     }
     return cache;
   }
-  let resolveInit!:()=>void;
-  let rejectInit!:(error:unknown)=>void;
-  const init=new Promise<void>((resolve,reject)=>{resolveInit=resolve;rejectInit=reject;});
-  void init.catch(()=>{});
+  let init:Promise<void>=Promise.resolve();
+  const initLoading=signal(false);
+  function loadInitial(){
+    if(untracked(initLoading) || untracked(loaded))return init;
+    let resolveInit!:()=>void;
+    let rejectInit!:(error:unknown)=>void;
+    const attempt=new Promise<void>((resolve,reject)=>{resolveInit=resolve;rejectInit=reject;});
+    void attempt.catch(()=>{});
+    init=attempt;
+    batch(()=>{
+      initLoading.set(true);
+      message.set('');
+    });
+    void (async()=>{
+      const [raw,pcs,last]=await Promise.all(['mobile-identity','mobile-pcs','mobile-selected'].map(k=>Storage.getItem(k)));
+      identity=raw?JSON.parse(raw):{id:MobileNative.randomHex(16),seed:MobileNative.randomHex(32)};
+      if(!raw)await Storage.setItem('mobile-identity',JSON.stringify(identity));
+      if(closed)return;
+      const records:Binding[]=pcs?JSON.parse(pcs):[];
+      const pc=records.find(p=>p.pc===last)?.pc??(last==null && records.length===1?records[0].pc:'');
+      batch(()=>{
+        bindings.set(records);
+        selected.set(pc);
+        pairing.set(!pc);
+        loaded.set(true);
+        initLoading.set(false);
+      });
+    })().then(resolveInit,e=>{
+      if(!closed){
+        batch(()=>{
+          message.set(formatAccessError(e) || '读取配对记录失败，请重试');
+          initLoading.set(false);
+        });
+      }
+      rejectInit(e);
+    });
+    return attempt;
+  }
   let initStarted=false;
   effect(()=>{
     if(initStarted)return;
     initStarted=true;
-    untracked(()=>{
-      void (async()=>{
-        const [raw,pcs,last]=await Promise.all(['mobile-identity','mobile-pcs','mobile-selected'].map(k=>Storage.getItem(k)));
-        identity=raw?JSON.parse(raw):{id:MobileNative.randomHex(16),seed:MobileNative.randomHex(32)};
-        if(!raw)await Storage.setItem('mobile-identity',JSON.stringify(identity));
-        if(closed)return;
-        const records:Binding[]=pcs?JSON.parse(pcs):[];
-        const pc=records.find(p=>p.pc===last)?.pc??(last==null && records.length===1?records[0].pc:'');
-        batch(()=>{
-          bindings.set(records);
-          selected.set(pc);
-          pairing.set(!pc);
-          loaded.set(true);
-        });
-      })().then(resolveInit,e=>{
-        if(!closed)message.set(formatAccessError(e) || '读取配对记录失败，请重试');
-        rejectInit(e);
-      });
-    });
+    untracked(()=>{void loadInitial();});
   });
+  const showInitialLoading=createDelayedReveal(()=>!loaded() && initLoading());
   function endAttempt(){
     work?.abort();work=undefined;
     batch(()=>{pending.set('');stage.set('');cameraReady.set(false);cameraError.set('');});
@@ -127,9 +149,16 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     void Storage.setItem('mobile-selected',pc).catch(e=>message.set(formatAccessError(e) || '无法记住所选 PC，请重试'));
   }
   async function choosePaired(){
-    const result=await AlertDialog.show({title:'选择已配对 PC',presentation:'actionSheet',
-      actions:[...bindings().map(b=>({id:'pc-'+b.pc,label:b.name})),{id:'cancel',label:'取消',role:'cancel'}]});
-    if(!closed && result.action?.startsWith('pc-'))select(result.action.slice(3));
+    const list=bindings();
+    if(!list.length)return;
+    const result=await confirmAlert({
+      title:'选择已配对 PC',
+      presentation:'actionSheet',
+      actions:[...list.map(b=>({id:'pc-'+b.pc,label:b.name})),{id:'cancel',label:'取消',role:'cancel'}]
+    });
+    if(closed || !result?.action)return;
+    const picked=list.find(b=>'pc-'+b.pc===result.action);
+    if(picked)select(picked.pc);
   }
   async function start(initial:Exclude<PairingStage,''>,getRoute:(signal:AbortSignal)=>Promise<PairLink|LanDiscoveredPeer|undefined>){
     const controller=new AbortController();
@@ -201,7 +230,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     if(token?.kind==='short_code'){await start('code',signal=>redeem(token.host,token.code,signal));return;}
     const target=MobileNative.parseRemoteLink(url) as PairLink|NotificationLink;
     if(!('kind' in target)){await start('connecting',async()=>target);return;}
-    if(!bindings().some(b=>b.pc===target.pc))throw Error('该通知来自尚未配对的 PC，请先配对该 PC 后再查看');
+    if(!bindings().some(b=>b.pc===target.pc))throw Error('该通知来自未配对的 PC，请先配对后再查看');
     batch(()=>{
       if(target.pc!==selected())select(target.pc);
       else if(pairing())cancel();
@@ -277,10 +306,12 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     if(untracked(forgetting).includes(binding.pc))return;
     forgetting.set([...untracked(forgetting),binding.pc]);
     try{
-      const result=await AlertDialog.show({title:'移除 '+binding.name+'？',
-        description:'仅清除此手机上该 PC 的配对记录、未发送草稿、离线缓存、布局设置和上次打开的仓库记录。PC 上的数据不受影响。再次连接需重新配对。',
-        actions:[{id:'cancel',label:'取消',role:'cancel'},{id:'remove',label:'移除 PC',role:'destructive'}]});
-      if(result.action!=='remove' || closed)return;
+      const result=await confirmAlert({
+        title:'移除 '+binding.name+'？',
+        description:'仅清除此手机上的配对记录、本地草稿与缓存，不影响 PC 上的数据。再次连接需重新配对。',
+        actions:[{id:'cancel',label:'取消',role:'cancel'},{id:'remove',label:'移除 PC',role:'destructive'}]
+      });
+      if(result?.action!=='remove' || closed)return;
       await saveBindings(
         records=>records.filter(b=>b.pc!==binding.pc),
         ()=>{if(selected()===binding.pc)select('');}
@@ -322,8 +353,8 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
   });
   const current=()=>bindings().find(b=>b.pc===selected());
   const statusTone=():SemanticTone=>status()==='已加密连接'?'success':status().startsWith('正在')?'warning':'muted';
-  const connectionDetail=()=>status()==='已加密连接'?'可以查看和操作 PC 上的仓库。':
-    status().startsWith('正在')?'正在与已配对的 PC 建立加密连接。':'当前只能查看缓存，连接恢复后可继续操作。';
+  const connectionDetail=()=>status()==='已加密连接'?'可查看并操作 PC 仓库。':
+    status().startsWith('正在')?'正在建立加密连接。':'当前仅可查看缓存，重连后可继续操作。';
   const noticeSummary=():{tone:SemanticTone;badge:string;detail:string}=>{
     const accessErr=notifications.accessError?.();
     if(accessErr){
@@ -334,14 +365,14 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
         return {
           tone:'danger',
           badge:'权限已拒绝',
-          detail:'请在系统设置中允许 Avaloon 发送通知。'
+          detail:'请在系统设置中允许 Avaloon 通知。'
         };
       case 'default':
         return {
           tone:'warning',
           badge:notifications.requesting()?'等待授权':'未授权',
-          detail:notifications.requesting()?'请在系统提示中确认是否允许通知。':notifications.enabled()
-            ?'授权后，切换会话或退到后台也能收到提醒。'
+          detail:notifications.requesting()?'请在系统弹窗中确认是否允许通知。':notifications.enabled()
+            ?'授权后，切到其他会话或后台也能收到提醒。'
             :'本地通知已关闭。'
         };
       case 'granted':{
@@ -350,8 +381,8 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
           tone:enabled?'success':'muted',
           badge:enabled?'已授权':'已关闭',
           detail:enabled
-            ?'切换会话或退到后台时提醒任务进展。'
-            :'系统已允许通知。'
+            ?'切到其他会话或后台时提醒任务进展。'
+            :'系统已允许，当前已关闭提醒。'
         };
       }
       case 'unavailable':
@@ -386,66 +417,78 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     <View class={layoutSpace.inlineGap}>
       <Text role="header" accessibilityLevel={3} class={headingClass}>已配对 PC</Text>
       <If when={bindings().length} else={
-        <View class={layoutSpace.cardPadMobile} style={mobileMinimalCardSurface()}>
-          <Text class={captionClass}>暂无已配对 PC</Text>
+        <View style={mobileMinimalCardSurface()}>
+          <EmptyState
+            testID="paired-pcs-empty"
+            icon="remote"
+            compact
+            title="暂无已配对 PC"
+            description="扫码或输入短码配对后，可在此切换设备与查看连接状态。"
+            actionLabel="配对 PC"
+            actionVariant="primary"
+            onAction={()=>{
+              hapticSelection();batch(()=>{close();pairing.set(true);message.set('');});
+            }}/>
         </View>
       }>
-        <View class="p-2" style={mobileMinimalCardSurface()}>
-          <Each of={bindings()} key={b=>b.pc}>{(b,idx)=>{
-            const isCurrent=()=>b().pc===selected();
-            const isConnecting=()=>status().startsWith('正在');
-            const statusEmphasized=()=>statusTone()==='warning' || statusTone()==='danger';
-            const address=()=>{
-              const route=isCurrent()?activeRoute():undefined;
-              return route?(route.mode==='direct'?'直连':'隧道')+' - '+routeHost(route.url):routeHost(b().url);
-            };
-            return <View class={idx()>0?'border-t border-border/50 pt-2 mt-2 px-1 py-1':'px-1 py-1'}>
-              <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
-                <Button accessibilityLabel={b().name} accessibilityHint={isCurrent()?[status(),address()].filter(Boolean).join('，'):'切换到 '+b().name} selected={isCurrent()} onPress={()=>{
-                  batch(()=>{
-                    if(!isCurrent())select(b().pc);
-                    close();
-                  });
-                }}
-                  class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-[14px] hover:bg-muted/60 active:bg-muted ${focusRingClass}`}
-                  classList={{'bg-muted/55':isCurrent()}}
-                  activeStyle={pressScale()}
-                  style={{minWidth:0,minHeight:mobileTouchSize()??44,...pressTransition()}}>
-                  <If when={!isCurrent()}><StatusDot tone="muted"/></If>
-                  <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
-                    <Text class="text-foreground" style={{...typeScale.heading,fontWeight:isCurrent()?600:500,numberOfLines:1,textOverflow:'ellipsis'}}>{b().name}</Text>
-                    <If when={address()}>
-                      {h=><Text class={captionClass} style={{fontFamily:codeFontFamily,numberOfLines:1,textOverflow:'ellipsis'}}>{h()}</Text>}
-                    </If>
-                  </View>
-                  <If when={isCurrent()}><Glyph name="check" size={16} tone="default"/></If>
-                </Button>
-                <Action size="md" touch centered variant="ghost" danger label="移除" hint={'移除已配对的 '+b().name}
-                  disabled={forgetting().includes(b().pc)}
-                  onPress={()=>void forget(b()).catch(e=>message.set(formatAccessError(e)))}/>
-              </View>
-              <If when={isCurrent()}>
-                <View class="pl-3 pt-1">
-                  <StatusHint label={b().name+' - '+status()} description={[address(),connectionDetail()].filter(Boolean).join('\n')}
-                    trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:32}}>
-                      <StatusDot tone={statusTone()} activity={isConnecting()?'running':'static'} intensity={statusEmphasized()?'strong':'subtle'}/>
-                      <If when={statusEmphasized()} else={
-                        <Text accessibilityLiveRegion="polite" class={captionClass}>{status()}</Text>
-                      }>
-                        <PillBadge label={status()} tone={statusTone()} size="md" live/>
+        <>
+          <View class="p-2" style={mobileMinimalCardSurface()}>
+            <Each of={bindings()} key={b=>b.pc}>{(b,idx)=>{
+              const isCurrent=()=>b().pc===selected();
+              const isConnecting=()=>status().startsWith('正在');
+              const statusEmphasized=()=>statusTone()==='warning' || statusTone()==='danger';
+              const address=()=>{
+                const route=isCurrent()?activeRoute():undefined;
+                return route?(route.mode==='direct'?'直连':'隧道')+' - '+routeHost(route.url):routeHost(b().url);
+              };
+              return <View class={idx()>0?'border-t border-border/50 pt-2 mt-2 px-1 py-1':'px-1 py-1'}>
+                <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+                  <Button accessibilityLabel={b().name} accessibilityHint={isCurrent()?[status(),address()].filter(Boolean).join('，'):'切换到 '+b().name} selected={isCurrent()} onPress={()=>{
+                    batch(()=>{
+                      if(!isCurrent())select(b().pc);
+                      close();
+                    });
+                  }}
+                    class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-[14px] hover:bg-muted/60 active:bg-muted ${focusRingClass}`}
+                    classList={{'bg-muted/55':isCurrent()}}
+                    activeStyle={pressScale()}
+                    style={{minWidth:0,minHeight:mobileTouchSize()??44,...pressTransition()}}>
+                    <If when={!isCurrent()}><StatusDot tone="muted"/></If>
+                    <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
+                      <Text class="text-foreground" style={{...typeScale.heading,fontWeight:isCurrent()?600:500,numberOfLines:1,textOverflow:'ellipsis'}}>{b().name}</Text>
+                      <If when={address()}>
+                        {h=><Text class={captionClass} style={{fontFamily:codeFontFamily,numberOfLines:1,textOverflow:'ellipsis'}}>{h()}</Text>}
                       </If>
-                    </View>}/>
+                    </View>
+                    <If when={isCurrent()}><Glyph name="check" size={16} tone="default"/></If>
+                  </Button>
+                  <Action size="md" touch centered variant="danger-text" label="移除" hint={'移除已配对的 '+b().name}
+                    disabled={forgetting().includes(b().pc)}
+                    onPress={()=>void forget(b()).catch(e=>message.set(formatAccessError(e)))}/>
                 </View>
-              </If>
-            </View>;
-          }}</Each>
-        </View>
+                <If when={isCurrent()}>
+                  <View class="pl-3 pt-1">
+                    <StatusHint label={b().name+' - '+status()} description={[address(),connectionDetail()].filter(Boolean).join('\n')}
+                      trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:32}}>
+                        <StatusDot tone={statusTone()} activity={isConnecting()?'running':'static'} intensity={statusEmphasized()?'strong':'subtle'}/>
+                        <If when={statusEmphasized()} else={
+                          <Text accessibilityLiveRegion="polite" class={captionClass}>{status()}</Text>
+                        }>
+                          <PillBadge label={status()} tone={statusTone()} size="md" live/>
+                        </If>
+                      </View>}/>
+                  </View>
+                </If>
+              </View>;
+            }}</Each>
+          </View>
+          <View class="pt-1">
+            <Action size="lg" touch fullWidth centered variant="secondary" label="配对其他 PC" onPress={()=>{
+              hapticSelection();batch(()=>{close();pairing.set(true);message.set('');});
+            }}/>
+          </View>
+        </>
       </If>
-      <View class="pt-1">
-        <Action size="lg" touch fullWidth centered variant={bindings().length?'secondary':'primary'} label={bindings().length?'配对其他 PC':'配对 PC'} onPress={()=>{
-          hapticSelection();batch(()=>{close();pairing.set(true);message.set('');});
-        }}/>
-      </View>
     </View>
     <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={mobileMinimalCardSurface()}>
       <View class={`flex-row items-center justify-between ${layoutSpace.cardGap}`}>
@@ -485,15 +528,26 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
       </If>
       <If when={notifications.permission()==='denied' && notifications.settingsAvailable()}>
         <Action touch fullWidth variant="secondary" label="前往系统设置"
-          onPress={()=>void notifications.openSettings().then(opened=>{if(!opened)message.set('无法打开设置，请手动开启系统通知权限');}).catch(err=>message.set(formatAccessError(err)))}/>
+          onPress={()=>void notifications.openSettings().then(opened=>{if(!opened)message.set('无法打开系统设置，请手动开启通知权限');}).catch(err=>message.set(formatAccessError(err)))}/>
       </If>
     </View>
   </View>;
   return <View class="flex-1 bg-background" style={{minHeight:0,
     ...(reduceMotion()?{}:{transform:[{translateX:backShift},{scale:backScale}]})}}>
     <If when={loaded()} else={<View class={`flex-1 items-center justify-center ${layoutSpace.cardPadMobile}`} style={{paddingTop:'env(safe-area-inset-top)',paddingBottom:'env(safe-area-inset-bottom)',paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)'}}>
-      <If when={message()} else={<MobileActivity label="正在加载已配对 PC" description="正在读取此手机保存的配对记录。"/>}>
-        <Text class={`${typeClass.label} text-destructive`}>{message()}</Text>
+      <If when={message()} else={
+        <If when={showInitialLoading()}>
+          <MobileActivity label="正在加载已配对 PC" description="读取本地保存的配对记录。"/>
+        </If>
+      }>
+        {err=><View class={`w-full ${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={{maxWidth:360,...mobileMinimalCardSurface({tone:'danger',radius:16})}}>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+            <View style={{flexShrink:0}}><StatusDot tone="danger"/></View>
+            <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{err()}</Text>
+          </View>
+          <Action size="md" touch fullWidth centered variant="secondary" shape="card" leadingIcon="refresh"
+            label="重试" busy={initLoading()} busyLabel="正在重试" onPress={()=>void loadInitial()}/>
+        </View>}
       </If>
     </View>}>
       <>
@@ -534,12 +588,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
                   <View style={{flexShrink:0}}><StatusDot tone="danger"/></View>
                   <Text class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0,numberOfLines:3,textOverflow:'ellipsis'}}>{err()}</Text>
                 </View>
-                <Button accessibilityLabel="关闭提示" hitSlop={Math.max(8,Math.ceil(((mobileTouchSize()??44)-24)/2))} onPress={()=>message.set('')}
-                  class={'items-center justify-center rounded-full hover:bg-muted/70 active:bg-muted '+focusRingClass}
-                  activeStyle={pressScale(true)}
-                  style={{width:24,height:24,flexShrink:0,...pressTransition(true)}}>
-                  <Glyph name="close" size={14} tone="muted"/>
-                </Button>
+                <IconButton size="sm" compact touch icon="close" label="关闭提示" onPress={()=>message.set('')}/>
               </View>
             </View>}</If>
           </View>

@@ -2,9 +2,9 @@ import {batch,cleanup,Clipboard,computed,effect,linkedSignal,List,localeSettings
 import {Button} from 'nsh/base';
 import {formatAccessError} from '../../shared/request';
 import {
-  Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,
-  Glyph,IconButton,StatusDot,StatusHint,Toolbar,
-  captionClass,chatType,codeFont,color,createRetainedValue,dialogStyles,focusRingClass,
+  Action,AppDialog,AppInput,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,
+  EmptyState,Glyph,IconButton,SkeletonBlock,StatusDot,Toolbar,
+  captionClass,chatType,codeFont,color,createDelayedReveal,createRetainedValue,dialogStyles,focusRingClass,
   formatMessageTime,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
   pressScale,pressTransition,pushToast,space,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
@@ -75,6 +75,30 @@ const cardStyle=(compact:boolean,extra?:ViewStyle):ViewStyle|undefined=>compact
 
 const EMPTY_MEMORIES:RepoMemory[]=[];
 
+function RepoMemoryLoadingSkeleton(p:{compact:()=>boolean}){
+  return <View testID="repo-memory-loading-skeleton" accessibilityLabel="正在读取仓库记忆" accessibilityLiveRegion="polite"
+    class={p.compact()?layoutSpace.sectionGapMobile:'gap-2'} style={{minWidth:0}}>
+    <Each of={[0,1,2]} key="index">{item=><View class={cardClass(p.compact(),'gap-2')} style={cardStyle(p.compact())}>
+      <View class="flex-row items-center justify-between gap-2">
+        <View class="flex-row items-center gap-1">
+          <SkeletonBlock width={44} height={18} radius={4}/>
+          <If when={item()===0}><SkeletonBlock width={36} height={18} radius={4}/></If>
+        </View>
+        <SkeletonBlock width={48} height={14} radius={4}/>
+      </View>
+      <SkeletonBlock width={item()===1?'56%':'68%'} height={18}/>
+      <View class="gap-1.5">
+        <SkeletonBlock width="100%" height={14}/>
+        <SkeletonBlock width={item()===2?'74%':'86%'} height={14}/>
+      </View>
+      <View class="flex-row items-center gap-2 pt-1">
+        <SkeletonBlock width={68} height={14} radius={4}/>
+        <SkeletonBlock width={116} height={18} radius={4}/>
+      </View>
+    </View>}</Each>
+  </View>;
+}
+
 function RepoMemoryDialogContent(p:{
   retainedRequest:()=>RepoMemoryDialogRequest;
   liveRequest:()=>RepoMemoryDialogRequest|null;
@@ -117,12 +141,30 @@ function RepoMemoryDialogContent(p:{
   const formError=signal('');
   const pendingHighlightId=signal(initialReq.highlightMemoryId?.trim()??'');
   const highlightedMemoryId=signal('');
-  const savingEditor=p.saving;
+  const savingAction=signal<''|'save'|'save-and-accept'>('');
+  const savingEditor=()=>!!savingAction();
+  const isMutating=computed(()=>
+    savingEditor()
+    || store.creating()
+    || store.promoting()
+    || store.items().some(item=>store.isItemBusy(item.id))
+  );
 
   let lastReq:RepoMemoryDialogRequest|null=initialReq;
   let highlightSawLoading=false;
   let disposed=false;
-  cleanup(()=>{disposed=true;});
+  effect(()=>{
+    const next=isMutating();
+    if(untracked(p.saving)!==next)p.saving.set(next);
+  });
+  cleanup(()=>{
+    disposed=true;
+    if(untracked(p.saving))p.saving.set(false);
+  });
+
+  function handleClose(){
+    if(!isMutating())p.onClose();
+  }
 
   function applyPromoteEditor(payload:RepoMemoryPromotePayload){
     batch(()=>{
@@ -274,7 +316,7 @@ function RepoMemoryDialogContent(p:{
     const pinned=formPinned();
 
     formError.set('');
-    savingEditor.set(true);
+    savingAction.set(acceptAfterEdit?'save-and-accept':'save');
     try{
       if(current.mode==='create'){
         const created=await store.createMemory({kind,title,body,tags,pinned,status:'active'});
@@ -341,7 +383,7 @@ function RepoMemoryDialogContent(p:{
         }
       }
     }finally{
-      if(!disposed)savingEditor.set(false);
+      if(!disposed)savingAction.set('');
     }
   }
 
@@ -418,6 +460,10 @@ function RepoMemoryDialogContent(p:{
       return cur.mode==='edit' && cur.memory.status==='proposed';
     };
     const busy=()=>savingEditor() || store.creating() || store.promoting();
+    const saveOnlyBusy=()=>savingAction()==='save';
+    const primarySubmitBusy=()=>showSaveAndAccept()
+      ? savingAction()==='save-and-accept'
+      : busy();
 
     return <View testID="repo-memory-editor" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
       <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
@@ -513,12 +559,12 @@ function RepoMemoryDialogContent(p:{
         <Action variant="ghost" size="sm" touch={p.compact()} label="取消" disabled={busy()} onPress={closeEditor}/>
         <If when={showSaveAndAccept()}>
           <Action variant="secondary" size="sm" touch={p.compact()} label="仅保存修改"
-            busy={busy()} disabled={busy() || !store.canMutate()}
+            busy={saveOnlyBusy()} busyLabel="保存中" disabled={busy() || !store.canMutate()}
             onPress={()=>void submitEditor(false)}/>
         </If>
         <Action variant="primary" size="sm" touch={p.compact()}
           label={showSaveAndAccept()?'保存并采纳':submitLabel()}
-          busy={busy()} busyLabel="保存中"
+          busy={primarySubmitBusy()} busyLabel="保存中"
           disabled={busy() || !store.canMutate()}
           onPress={()=>void submitEditor(showSaveAndAccept())}/>
       </View>
@@ -599,7 +645,7 @@ function RepoMemoryDialogContent(p:{
       </Text>
 
       <View style={{minWidth:0}}>
-        <ReportBody body={mem().body} small repo={p.repo()} repoRoot={displayRoot()} onPreview={p.onPreview} onAfterNavigate={p.onClose}/>
+        <ReportBody body={mem().body} small repo={p.repo()} repoRoot={displayRoot()} onPreview={p.onPreview} onAfterNavigate={handleClose}/>
       </View>
 
       <If when={mem().tags.length>0}>
@@ -636,8 +682,10 @@ function RepoMemoryDialogContent(p:{
           }>
             <Button testID={'repo-memory-source-'+mem().id}
               accessibilityLabel="跳转到记忆来源会话"
+              disabled={isMutating()}
               hitSlop={mobileTouchSize()?{top:3,bottom:3,left:2,right:2}:undefined}
               onPress={()=>{
+                if(isMutating())return;
                 hapticSelection();
                 p.onOpenSource?.({
                   root:displayRoot(),
@@ -755,37 +803,37 @@ function RepoMemoryDialogContent(p:{
     const tab=store.tab();
     const hasFilter=store.category()!=='all' || !!store.search().trim() || (tab==='active' && store.pinnedOnly());
     const title=hasFilter
-      ? '当前筛选下暂无仓库记忆'
+      ? '当前筛选下暂无记忆'
       : tab==='active'
-        ? '暂无生效中的仓库记忆'
+        ? '暂无生效记忆'
         : tab==='proposed'
-          ? '暂无待审核的记忆提议'
-          : '暂无已归档或已替代的记忆';
+          ? '暂无待审核提议'
+          : '暂无归档记忆';
     const desc=hasFilter
-      ? '可切换分类、清空搜索词或重置筛选查看其他条目。'
+      ? '调整分类、搜索词或重置筛选查看其他条目。'
       : tab==='active'
-        ? '将仓库架构决策、接口契约、踩坑经验与复盘规则沉淀于此，后续会话会自动注入上下文。'
+        ? '沉淀架构约定、契约与避坑经验，后续会话会自动引用。'
         : tab==='proposed'
-          ? '协调员在协作中识别到可长期复用的架构或避坑经验时，会提交提议供你一键采纳或忽略。'
-          : '已归档、已替代或已忽略的历史条目会保留在此以便追溯或恢复。';
+          ? '协调员在协作中总结出长期经验后，会提交到这里待审核。'
+          : '已归档、替代或忽略的历史条目会保留在此，随时可恢复。';
+    const canCreate=!hasFilter && tab==='active' && store.canMutate();
 
-    return <View testID="repo-memory-empty" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
-      <View class="gap-1">
-        <Text class="text-foreground" style={chatType.role}>{title}</Text>
-        <Text class={captionClass}>{desc}</Text>
-      </View>
-      <View class="flex-row flex-wrap items-center gap-2">
-        <If when={hasFilter}>
-          <Action variant="subtle" size="sm" compact touch={p.compact()} label="重置筛选" onPress={store.resetFilters}/>
-        </If>
-        <If when={!hasFilter && tab==='active' && store.canMutate()}>
-          <Action variant="primary" size="sm" touch={p.compact()} leadingIcon="plus" label="新建仓库记忆" onPress={openCreateEditor}/>
-        </If>
-      </View>
+    return <View class={p.compact()?'overflow-hidden':'rounded-[10px] border border-border bg-card'} style={cardStyle(p.compact())}>
+      <EmptyState
+        testID="repo-memory-empty"
+        icon={hasFilter?'search':'skill'}
+        title={title}
+        description={desc}
+        compact={p.compact()}
+        actionLabel={hasFilter?'重置筛选':canCreate?'新建仓库记忆':undefined}
+        actionVariant={hasFilter?'secondary':'primary'}
+        onAction={hasFilter?store.resetFilters:canCreate?openCreateEditor:undefined}/>
     </View>;
   }
 
-  const showListBody=computed(()=>!store.loading() && (!store.error() || store.items().length>0));
+  const isInitialLoading=computed(()=>store.loading() && !store.items().length);
+  const showInitialSkeleton=createDelayedReveal(isInitialLoading);
+  const showListBody=computed(()=>!isInitialLoading() && (!store.error() || store.items().length>0));
   const listItems=computed(()=>showListBody()?store.filteredItems():EMPTY_MEMORIES);
 
   const renderListHeader=()=><View class={p.compact()?`${layoutSpace.sectionGapMobile} pb-4`:'gap-3 pb-3'} style={{minWidth:0}}>
@@ -876,14 +924,6 @@ function RepoMemoryDialogContent(p:{
       </View>
     </View>
 
-    <If when={store.loading() && !store.items().length}>
-      <View class="py-10 items-center gap-2">
-        <StatusHint label="正在读取仓库记忆" trigger={
-          <View class="py-2"><AppProgress class="w-48" indeterminate accessibilityLabel="正在读取仓库记忆"/></View>
-        }/>
-      </View>
-    </If>
-
     <If when={!!store.error() && !store.items().length}>
       <View class={p.compact()?`${layoutSpace.cardPadMobile} gap-2`:`${layoutSpace.cardPadDesktop} rounded-[10px] bg-destructive/10 gap-2`}
         style={p.compact()?mobileMinimalCardSurface({tone:'danger'}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
@@ -895,9 +935,14 @@ function RepoMemoryDialogContent(p:{
     </If>
   </View>;
 
-  const renderListEmpty=()=><If when={showListBody()}>
-    {renderEmptyState()}
-  </If>;
+  const renderListEmpty=()=><>
+    <If when={showInitialSkeleton()}>
+      <RepoMemoryLoadingSkeleton compact={p.compact}/>
+    </If>
+    <If when={showListBody()}>
+      {renderEmptyState()}
+    </If>
+  </>;
 
   return <View testID="repo-memory-dialog" class={p.compact()?'flex-1 flex-col bg-background':'flex-1 flex-col'} style={{minHeight:0}}>
     <If when={p.compact()} else={
@@ -919,7 +964,7 @@ function RepoMemoryDialogContent(p:{
             label="复制 Markdown" hint={exportHint()} onPress={()=>void copyMarkdown()}/>
           <IconButton size="sm" icon="refresh" busy={store.refreshing()} disabled={store.offline() || !displayRoot()}
             label="刷新仓库记忆" hint="刷新仓库记忆列表" onPress={()=>void store.refresh()}/>
-          <IconButton size="sm" icon="close" disabled={savingEditor()} label="关闭仓库记忆" onPress={p.onClose}/>
+          <IconButton size="sm" icon="close" disabled={isMutating()} label="关闭仓库记忆" onPress={handleClose}/>
         </Toolbar>
       </View>
     }>
@@ -940,7 +985,7 @@ function RepoMemoryDialogContent(p:{
             </If>
             <IconButton size="md" touch icon="copy" busy={store.exporting()} disabled={store.offline() || !displayRoot()}
               label="复制 Markdown" hint={exportHint()} onPress={()=>void copyMarkdown()}/>
-            <IconButton size="md" touch icon="close" disabled={savingEditor()} label="关闭仓库记忆" onPress={p.onClose}/>
+            <IconButton size="md" touch icon="close" disabled={isMutating()} label="关闭仓库记忆" onPress={handleClose}/>
           </Toolbar>
         </View>
       </View>
@@ -1009,15 +1054,29 @@ export function RepoMemoryDialog(p:{
   onPreview?:OpenPreviewFn;
   onOpenSource?:(target:RepoMemorySourceTarget)=>void;
   onMutated?:(root:string)=>void;
+  onSavingChange?:(saving:boolean)=>void;
   onClose:()=>void;
 }){
   const retained=createRetainedValue(p.request);
   const isOpen=()=>Boolean(p.request());
   const mounted=computed(()=>Boolean(retained.value()));
-  const savingEditor=linkedSignal(()=>{
+  const saving=linkedSignal(()=>{
     void mounted();
     void p.compact();
     return false;
+  });
+  const effectiveSaving=computed(()=>isOpen() && saving());
+  let lastReportedSaving=false;
+  function reportSaving(next:boolean){
+    if(next===lastReportedSaving)return;
+    lastReportedSaving=next;
+    untracked(()=>p.onSavingChange?.(next));
+  }
+  effect(()=>{
+    reportSaving(effectiveSaving());
+  });
+  cleanup(()=>{
+    reportSaving(false);
   });
   const localPreview=linkedSignal<PreviewRequest|null>(()=>{
     void p.request();
@@ -1032,7 +1091,7 @@ export function RepoMemoryDialog(p:{
     const clamped=Math.max(0,Math.min(images.length-1,Math.trunc(initialIndex || 0)));
     localPreview.set({images:images.slice(),initialIndex:clamped});
   };
-  const closeBlocked=()=>savingEditor() || Boolean(localPreview());
+  const closeBlocked=()=>saving() || Boolean(localPreview());
   const cardWidth=()=>Math.min(860,Math.max(320,p.viewportWidth()-40));
   const content=()=><If when={retained.value()}>
     {activeReq=><RepoMemoryDialogContent
@@ -1044,7 +1103,7 @@ export function RepoMemoryDialog(p:{
       onOpenSource={p.onOpenSource}
       onMutated={p.onMutated}
       onClose={p.onClose}
-      saving={savingEditor}/>}
+      saving={saving}/>}
   </If>;
 
   return <>

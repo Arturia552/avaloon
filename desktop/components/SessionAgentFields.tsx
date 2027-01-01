@@ -223,7 +223,7 @@ export function SessionAgentFields(p:OptionSource & {
     const textClass=()=>p.topBar
       ? `${typeClass.heading} text-foreground`
       : quietBar()
-        ? `text-[13px] leading-[18px] font-medium ${open()?'text-foreground':'text-muted-foreground group-hover:text-foreground'}`
+        ? `${typeClass.label} ${open()?'text-foreground':'text-muted-foreground group-hover:text-foreground'}`
         : `${compactPill()?typeClass.micro:typeClass.caption} font-medium text-foreground`;
     return <>
       <View accessibilityLabel={providerLabels[p.value.lead.provider]} class="shrink-0">

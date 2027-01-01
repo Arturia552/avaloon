@@ -209,7 +209,7 @@ export function RepoComposer(p:{
     if(!text.startsWith('$'))return {skills:[],prefix:'',body:text};
     return splitLeadingSkills(text,r.skills()??[]);
   });
-  const inputMetric=r.mobile?{fontSize:16,lineHeight:22}:typeScale.body;
+  const inputMetric=typeScale.body;
   const composerHeight=createComposerInputHeight({
     metric:()=>inputMetric,
     maxLines:r.mobile?6:undefined,
@@ -358,8 +358,8 @@ export function RepoComposer(p:{
   const dragOverLabel=()=>{
     const kind=p.dragOver?.();
     if(kind==='code')return '松开引用代码';
-    if(kind==='file-path')return '松开仅插入路径引用';
-    return '松开添加附件（按住 Shift 仅插入路径）';
+    if(kind==='file-path')return '松开插入路径';
+    return '松开添加附件（按住 Shift 插入路径）';
   };
   const composerLit=()=>editing() || isDragOver();
 
@@ -379,7 +379,7 @@ export function RepoComposer(p:{
   const mobileCollapsed=computed(()=>r.mobile && !editing() && !composerFocused() && !composing()
     && !addMenuOpen() && !settingsPopupOpen() && !pickerOpen());
   const separateMobileSend=()=>r.mobile && nativeDualSend() && !mobileCollapsed();
-  const mobilePlaceholder=()=>nativeLive()?'输入下一条消息（默认排队）':inactive()?'说说你想做什么':'继续补充或调整';
+  const mobilePlaceholder=()=>nativeLive()?'输入消息（默认排队）':inactive()?'输入消息或问题':'继续补充或调整';
   const mobileDraftSummary=computed(()=>parsedLeading().body.trim().replace(/\s+/g,' '));
 
   function applyPrediction(text:string){
@@ -618,10 +618,10 @@ export function RepoComposer(p:{
         r.bindComposer(el,pos=>{workflowSkill.set(null);dismissedSkillStart.set(null);focusAt(pos);},triggerInterruptShortcut);
         scheduleAutoFocus(untracked(()=>p.autoFocusRequest?.()??0),el);
       }}
-      accessibilityLabel="输入消息或补充说明"
+      accessibilityLabel="输入消息"
       placeholder={r.mobile
         ? mobilePlaceholder()
-        : nativeLive()?'输入消息：Enter 排队，'+interruptShortcutLabel()+' 打断并发送':inactive()?'输入消息或问题':'继续补充或调整后，会重新评估相关任务'}
+        : nativeLive()?'输入消息（Enter 排队，'+interruptShortcutLabel()+' 打断发送）':inactive()?'输入消息或问题':'继续补充或调整'}
       prediction={desktopPrediction}
       predictionActive={()=>!r.mobile && editing() && !pickerOpen()}
       onAcceptPrediction={acceptPrediction}
@@ -700,8 +700,8 @@ export function RepoComposer(p:{
             leadingIcon={mobileCollapsed()?undefined:'send'}
             disabled={sendDisabled()}
             busy={interruptSending()} busyLabel="打断中"
-            label="打断并发送"
-            hint={r.mobile?undefined:'打断当前回复并发送 ('+interruptShortcutLabel()+')'}
+            label="打断发送"
+            hint={r.mobile?undefined:'打断回复并发送 ('+interruptShortcutLabel()+')'}
             onPress={()=>void sendMessage('interrupt')}/>
           <View style={reduceMotion()?undefined:{transform:[{scale:sendScale}]}}>
             <Action variant="primary" size={r.mobile?'md':p.compact()?'sm':'md'} shape={r.mobile?'default':'composer'} centered touch={r.mobile}
@@ -709,7 +709,7 @@ export function RepoComposer(p:{
               disabled={sendDisabled()}
               busy={queueSending()} busyLabel="入队中"
               label="排队"
-              hint={r.mobile?undefined:'加入待发送队列 (Enter)'}
+              hint={r.mobile?undefined:'排队发送 (Enter)'}
               onPress={()=>void sendMessage('queue')}/>
           </View>
         </View>
@@ -761,7 +761,7 @@ export function RepoComposer(p:{
           }}>
           <Button testID="mobile-composer-predict-accept"
             accessibilityLabel={'填入建议：'+singleLinePrediction(text())}
-            accessibilityHint="点击填入草稿并聚焦编辑"
+            accessibilityHint="填入输入框"
             hitSlop={mobilePredictAcceptHitSlop()}
             onPress={()=>{hapticImpact('light');acceptPrediction();}}
             class={'flex-row items-center gap-2 pl-2 pr-1 py-1 rounded-full active:bg-accent/70 '+focusRingClass}
@@ -1021,7 +1021,7 @@ export function RepoComposer(p:{
             <If when={desktopPrediction()}>
               {text=><Button testID="composer-predict-tab-hint"
                 accessibilityLabel={'填入预测：'+singleLinePrediction(text())}
-                accessibilityHint="点击或按 Tab、右方向键填入草稿，按 Esc 关闭"
+                accessibilityHint="按 Tab 或点击填入，Esc 关闭"
                 onPress={acceptPrediction}
                 class={'group flex-row items-center gap-1 px-2 rounded-md border border-border bg-secondary/75 hover:bg-muted active:bg-accent '+focusRingClass}
                 activeStyle={pressScale()}
@@ -1074,7 +1074,7 @@ export function RepoComposer(p:{
             <View class="flex-1" style={{minWidth:0}}>
               <If when={mobileCollapsed()}>
                 <Button testID="mobile-composer-summary" focusable={false}
-                  accessibilityLabel={['输入消息或补充说明',mobileTraySummary(),mobileDraftSummary()].filter(Boolean).join('，')}
+                  accessibilityLabel={['输入消息',mobileTraySummary(),mobileDraftSummary()].filter(Boolean).join('，')}
                   onPress={()=>composerInput?.focus()}
                   class="flex-row items-center px-1" style={{minHeight:touchSize,minWidth:0}}>
                   <Text class={mobileDraftSummary() || mobileTrayCount()?'text-foreground':'text-muted-foreground'}

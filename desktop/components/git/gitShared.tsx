@@ -3,9 +3,9 @@ import {Button,DiffView,type DiffHunk,type DiffLineRange,type DiffViewRef} from 
 import type {GitChangeStatus} from '../../../shared/git';
 import {formatAccessError} from '../../../shared/request';
 import {
-  Action,AppProgress,AppSwitch,CompactIconButton,Glyph,IconButton,StatusDot,
-  captionClass,codeFont,color,focusRingClass,formatMessageTime,hapticImpact,layoutSpace,
-  mobileGlassCardSurface,mobileGlassIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
+  Action,AppSwitch,CompactIconButton,EmptyState,Glyph,IconButton,SkeletonBlock,StatusDot,
+  captionClass,codeFont,color,createDelayedReveal,focusRingClass,formatMessageTime,hapticImpact,
+  layoutSpace,mobileGlassIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
   pushToast,radius,softShadow,space,spring,supportsDesktopBackdropBlur,tabular,textScale,typeClass,
   type SemanticTone
 } from '../../../shared/ui';
@@ -14,19 +14,14 @@ import type {RepoStore} from '../../store/repoStore';
 import {splitPathParts} from '../inspectorShared';
 import {diffContentBottomInset,diffSelectLineOnPress} from '../RepoInspectorDiff';
 
-export function gitCardClass(mobileGlass?:boolean,compact?:boolean):string{
-  const pad=compact || !platform.desktop?layoutSpace.cardPadMobile:layoutSpace.cardPadDesktop;
-  if(mobileGlass)return `rounded-xl ${pad}`;
-  if(!platform.desktop)return pad;
-  return `rounded-[10px] border border-border bg-card ${pad}`;
+export function gitCardClass(mobileGlass?:boolean,_compact?:boolean):string{
+  if(mobileGlass || !platform.desktop)return layoutSpace.cardPadMobile;
+  return `rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop}`;
 }
 
 export function gitCardStyle(mobileGlass?:boolean,tone:'default'|'muted'|'danger'='default'):ViewStyle|undefined{
-  if(mobileGlass){
-    return mobileGlassCardSurface({tone,variant:tone==='muted'?'clear':'regular'});
-  }
-  if(!platform.desktop){
-    return mobileMinimalCardSurface({tone,radius:20});
+  if(mobileGlass || !platform.desktop){
+    return mobileMinimalCardSurface({tone,radius:tone==='danger'?16:20});
   }
   if(tone==='danger'){
     return {backgroundColor:color.tintDanger,borderColor:color.tintDangerBorder};
@@ -38,15 +33,54 @@ export function gitCardStyle(mobileGlass?:boolean,tone:'default'|'muted'|'danger
 }
 
 export function gitSubCardClass(mobileGlass?:boolean):string{
-  if(mobileGlass)return `rounded-xl ${layoutSpace.rowPad}`;
-  if(!platform.desktop)return layoutSpace.rowPad;
-  return `rounded-lg border border-border/70 bg-sidebar/50 ${layoutSpace.rowPad}`;
+  if(mobileGlass || !platform.desktop)return layoutSpace.rowPad;
+  return `rounded-lg border border-border/70 bg-sidebar/55 ${layoutSpace.rowPad}`;
 }
 
 export function gitSubCardStyle(mobileGlass?:boolean):ViewStyle|undefined{
-  if(mobileGlass)return mobileGlassCardSurface({tone:'muted',variant:'clear'});
-  if(!platform.desktop)return mobileMinimalCardSurface({tone:'muted',radius:14});
+  if(mobileGlass || !platform.desktop){
+    return mobileMinimalCardSurface({tone:'muted',radius:14});
+  }
   return undefined;
+}
+
+export function gitListCardClass(mobileGlass?:boolean,active?:boolean,interactive?:boolean):string{
+  if(mobileGlass || !platform.desktop)return layoutSpace.cardPadMobile;
+  const hover=!active && interactive?' hover:bg-muted/60':'';
+  return `rounded-[10px] border ${layoutSpace.cardPadDesktop} `
+    +(active?'bg-accent/75 border-ring/40':'bg-card border-border/75'+hover);
+}
+
+export function gitListCardStyle(mobileGlass?:boolean,active?:boolean):ViewStyle|undefined{
+  if(!mobileGlass && platform.desktop)return undefined;
+  if(active){
+    return {
+      borderRadius:16,
+      backgroundColor:color.selected,
+      borderWidth:1,
+      borderColor:color.tintAccentBorderStrong
+    };
+  }
+  return mobileMinimalCardSurface({radius:16});
+}
+
+const DIFF_SKELETON_WIDTHS:readonly `${number}%`[]=['44%','78%','64%','88%','52%','72%','38%','82%'];
+
+export function GitDiffSkeleton(p:{mobileGlass?:boolean;testID?:string}){
+  return <View testID={p.testID}
+    class={`flex-1 overflow-hidden ${gitCardClass(p.mobileGlass)} ${layoutSpace.cardGap}`}
+    style={{minWidth:0,minHeight:0,...gitCardStyle(p.mobileGlass)}}>
+    <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap} pb-2 border-b border-border/60`}>
+      <SkeletonBlock width="46%" height={14}/>
+      <SkeletonBlock width={68} height={14}/>
+    </View>
+    <View class={layoutSpace.inlineGap} style={{minWidth:0}}>
+      <Each of={DIFF_SKELETON_WIDTHS} key={(_,idx)=>idx}>{w=><View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+        <SkeletonBlock width={28} height={12} radius={4}/>
+        <SkeletonBlock width={w()} height={13}/>
+      </View>}</Each>
+    </View>
+  </View>;
 }
 
 export function gitChangeBadge(status:GitChangeStatus):{label:string;short:string;bg:string;text:string}{
@@ -93,7 +127,14 @@ export function GitNoticeBanner(p:{
   compact?:boolean;
   testID?:string;
 }){
+  const mobileBanner=!platform.desktop;
   const surface=():ViewStyle=>{
+    if(mobileBanner){
+      if(p.tone==='danger')return mobileMinimalCardSurface({tone:'danger',radius:16});
+      if(p.tone==='muted')return mobileMinimalCardSurface({tone:'muted',radius:16});
+      if(p.tone==='warning')return {borderRadius:16,backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder};
+      return {borderRadius:16,backgroundColor:color.tintAccentSubtle,borderWidth:1,borderColor:color.tintAccentBorder};
+    }
     if(p.tone==='danger')return {backgroundColor:color.tintDanger,borderWidth:1,borderColor:color.tintDangerBorder};
     if(p.tone==='warning')return {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder};
     if(p.tone==='primary')return {backgroundColor:color.tintAccentSubtle,borderWidth:1,borderColor:color.tintAccentBorder};
@@ -102,11 +143,12 @@ export function GitNoticeBanner(p:{
   const dotTone=():SemanticTone=>p.tone;
   const textCls=()=>p.tone==='danger'?'text-destructive':p.tone==='warning'?'text-foreground/90':'text-foreground';
   return <View testID={p.testID}
-    class={`flex-row items-center justify-between gap-2 rounded-[10px] ${layoutSpace.rowPad}`}
+    class={`flex-row items-center justify-between ${layoutSpace.inlineGap} ${mobileBanner?'':'rounded-[10px] '}${layoutSpace.rowPad}`}
     style={{minWidth:0,...surface()}}>
-    <View class="flex-1 flex-row items-start gap-2" style={{minWidth:0}}>
+    <View class={`flex-1 flex-row items-start ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
       <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone={dotTone()}/></View>
-      <Text class={`flex-1 ${typeClass.caption} ${textCls()}`} style={{minWidth:0,userSelect:'text'}}>
+      <Text accessibilityLiveRegion={p.tone==='danger'?'polite':undefined}
+        class={`flex-1 ${typeClass.caption} ${textCls()}`} style={{minWidth:0,userSelect:'text'}}>
         {p.text}
       </Text>
     </View>
@@ -122,7 +164,7 @@ export function GitNoticeBanner(p:{
 export function GitStatPair(p:{added:number;removed:number;binary?:boolean;compact?:boolean}){
   const minW=()=>Math.round((p.compact?24:28)*textScale());
   return <If when={!!p.binary && p.added===0 && p.removed===0} else={
-    <View class="shrink-0 flex-row items-center gap-2">
+    <View class={`shrink-0 flex-row items-center ${layoutSpace.inlineGap}`}>
       <If when={p.added>0}>
         <Text class={`${typeClass.caption} text-success font-medium`}
           style={{...tabular,minWidth:minW(),textAlign:'right'}}>
@@ -248,6 +290,7 @@ export function GitDiffViewer(p:{
   }
 
   const hasSelection=computed(()=>!!selection());
+  const showDiffSkeleton=createDelayedReveal(()=>!!p.loading && !p.patch);
   const bottomInset=computed(()=>diffContentBottomInset(!!p.mobileGlass,p.bottomInset?.()??0,hasSelection()));
   const barOpacity=createAnimatedValue(1);
   const barLift=createAnimatedValue(0);
@@ -283,9 +326,9 @@ export function GitDiffViewer(p:{
     return ()=>{active=false;anim?.stop();};
   });
 
-  return <View class="flex-1 relative gap-2" style={{minWidth:0,minHeight:0}}>
+  return <View class={`flex-1 relative ${layoutSpace.inlineGap}`} style={{minWidth:0,minHeight:0}}>
     <If when={!!p.patch}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{flexShrink:0,minWidth:0}}>
+      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`} style={{flexShrink:0,minWidth:0}}>
         <AppSwitch compact accessibilityLabel="忽略空白差异" checked={ignoreWhitespace()} disabled={referencing()!==null}
           onChange={e=>{
             view()?.setSelectedLines(null);
@@ -294,7 +337,7 @@ export function GitDiffViewer(p:{
           }}>
           <Text class={captionClass}>忽略空白</Text>
         </AppSwitch>
-        <View class="shrink-0 flex-row items-center gap-1">
+        <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
           <If when={!!p.path && !!p.onOpenFullFile}>
             <Action size="sm" compact variant="ghost" touch={p.compact} leadingIcon="fileCode"
               label="查看全文" onPress={()=>p.onOpenFullFile?.(p.path!)}/>
@@ -307,14 +350,11 @@ export function GitDiffViewer(p:{
 
     <If when={!!p.truncated}>
       <GitNoticeBanner tone="warning" compact={p.compact}
-        text="差异内容较长，已截断显示；可点选单个文件查看完整差异。"/>
+        text="差异较长已截断，可选择单个文件查看完整差异。"/>
     </If>
 
-    <If when={!!p.loading && !p.patch}>
-      <View class="p-4 gap-2">
-        <Text class={captionClass}>正在加载差异...</Text>
-        <AppProgress class="w-full" indeterminate accessibilityLabel="正在加载差异"/>
-      </View>
+    <If when={showDiffSkeleton()}>
+      <GitDiffSkeleton mobileGlass={p.mobileGlass} testID="git-diff-loading"/>
     </If>
 
     <If when={!!p.error && !p.loading}>
@@ -323,13 +363,14 @@ export function GitDiffViewer(p:{
     </If>
 
     <If when={!p.loading && !p.error && !p.patch}>
-      <View class={`flex-1 items-center justify-center p-6 rounded-[10px] border border-border/70 bg-sidebar/35`}>
-        <Text class={captionClass}>{p.emptyText??'该文件暂无文本差异'}</Text>
+      <View class={`flex-1 items-center justify-center ${gitCardClass(p.mobileGlass)}`}
+        style={gitCardStyle(p.mobileGlass,'muted')}>
+        <EmptyState compact icon="fileDiff" title={p.emptyText??'暂无文本差异'}/>
       </View>
     </If>
 
     <If when={!!p.patch}>
-      <View class={'flex-1 overflow-hidden bg-card border border-border '+(p.mobileGlass?'rounded-t-xl':'rounded-[10px]')}
+      <View class={'flex-1 overflow-hidden bg-card border border-border '+(p.mobileGlass?'rounded-t-[20px]':'rounded-[10px]')}
         style={{minWidth:0,minHeight:0,...(p.mobileGlass?{borderBottomWidth:0}:{})}}>
         <DiffView class="flex-1" patch={p.patch} ignoreWhitespace={ignoreWhitespace()} layout="unified"
           inline="wordAlt" lineHeight={r.mobile?24:22}
@@ -343,11 +384,11 @@ export function GitDiffViewer(p:{
           renderFileHeader={f=>{
             const parts=splitPathParts(f.path);
             const touchHeight=r.mobile?(mobileTouchSize()??44):undefined;
-            return <View class="flex-1 flex-row items-center justify-between gap-2 px-3 bg-sidebar/55 border-b border-border/70"
+            return <View class={`flex-1 flex-row items-center justify-between ${layoutSpace.inlineGap} px-3 bg-sidebar/55 border-b border-border/70`}
               style={{minHeight:touchHeight??28,paddingVertical:space.xs,minWidth:0}}>
               <Button accessibilityLabel={(f.collapsed?'展开':'折叠')+'文件 '+f.path} expanded={!f.collapsed}
                 onPress={()=>view()?.toggleFile(f.path)}
-                class={'flex-1 flex-row items-center gap-2 '+focusRingClass}
+                class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} `+focusRingClass}
                 style={{minWidth:0,minHeight:touchHeight}}>
                 <View class="shrink-0"><Glyph name={f.collapsed?'chevronRight':'chevronDown'} size={12} tone="muted"/></View>
                 <Text class={`${typeClass.caption} text-foreground font-medium`}
@@ -361,7 +402,7 @@ export function GitDiffViewer(p:{
                   </Text>
                 </If>
               </Button>
-              <View class="shrink-0 flex-row items-center gap-2">
+              <View class={`shrink-0 flex-row items-center ${layoutSpace.inlineGap}`}>
                 <GitStatPair added={f.added} removed={f.deleted} binary={f.binary} compact={r.mobile}/>
                 <If when={!!p.onOpenFullFile}>
                   <IconButton size="sm" compact touch={r.mobile} icon="fileCode" iconSize={13}
@@ -380,7 +421,7 @@ export function GitDiffViewer(p:{
       </View>
     </If>
 
-    <If when={selectionInfo() && !r.readOnly()}>
+    <If when={!r.readOnly() ? selectionInfo() : null}>
       {info=><View testID="git-diff-selection-bar"
         class="absolute items-center"
         style={{
@@ -390,7 +431,7 @@ export function GitDiffViewer(p:{
           pointerEvents:'box-none',
           zIndex:15
         }}>
-        <View class={'flex-row items-center justify-between gap-2'+(p.mobileGlass?'':' bg-popover/95')}
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`+(p.mobileGlass?'':' bg-popover/95')}
           style={{
             width:p.compact?'100%':undefined,
             maxWidth:p.compact?'100%':460,
@@ -411,7 +452,7 @@ export function GitDiffViewer(p:{
             style={{...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
             {info().summary}
           </Text>
-          <View class="shrink-0 flex-row items-center gap-1">
+          <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
             <Action variant="primary" size="sm" centered touch={p.compact}
               label="引用所选行" disabled={referencing()!==null}
               busy={referencing()===-1} busyLabel="引用中"

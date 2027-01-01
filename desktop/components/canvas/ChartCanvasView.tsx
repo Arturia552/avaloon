@@ -1,4 +1,4 @@
-import {colorScheme,computed,linkedSignal,reduceMotion,Text,View} from 'nsh';
+import {colorScheme,computed,linkedSignal,platform,reduceMotion,Text,View} from 'nsh';
 import {
   Area,Bar,Grid,Line,Pie,Plot,PlotAxis,Sankey,Treemap,
   type ColorScale,type Curve,type PlotMotion,type Scale
@@ -6,7 +6,7 @@ import {
 import {prepareChartSpec,type NormalizedChartSpec} from '../../../shared/canvas';
 import {
   Action,AppScroll,Glyph,
-  captionClass,codeFont,color,elevatedShadow,focusRingClass,motion,space,spring,tabular,typeClass,withAlpha
+  captionClass,codeFont,color,elevatedShadow,focusRingClass,mobileMinimalCardSurface,motion,space,spring,tabular,typeClass,withAlpha
 } from '../../../shared/ui';
 
 export type ChartCanvasViewProps={
@@ -245,7 +245,7 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
         <If when={showCartesian()}>
           <Grid ticks={4} class="stroke-border/60" style={{strokeWidth:1}}/>
           <PlotAxis placement="left" ticks={4} format={v=>formatNum(v)}
-            labelClass="text-[11px] text-muted-foreground pr-2"
+            labelClass={`${typeClass.micro} text-muted-foreground pr-2`}
             lineClass="w-px bg-border/80"/>
           <PlotAxis placement="bottom"
             ticks={Math.min(6,Math.max(2,spec().xCategories.length || 5))}
@@ -255,7 +255,7 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
               const idx=Math.round(v);
               return s.xCategories[idx]??String(idx);
             }}
-            labelClass="text-[11px] text-muted-foreground pt-2"
+            labelClass={`${typeClass.micro} text-muted-foreground pt-2`}
             lineClass="h-px bg-border/80"/>
         </If>
 
@@ -320,8 +320,8 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
             valueLabel={(_d,v)=>formatNum(v)}
             nodeClass={(_d,idx)=>idx%2===0?'fill-primary':'fill-success'}
             linkClass="fill-foreground/15"
-            nodeLabelClass="text-[11px] text-muted-foreground px-1"
-            valueLabelClass="text-[11px] font-medium text-foreground"/>
+            nodeLabelClass={`${typeClass.micro} text-muted-foreground px-1`}
+            valueLabelClass={`${typeClass.micro} font-medium text-foreground`}/>
         </If>
 
         <If when={spec().chartType==='treemap'}>
@@ -338,9 +338,9 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
             paddingTop={18}
             inactiveOpacity={0.45}
             valueLabel={(_d,v)=>formatNum(v)}
-            labelClass="p-1 text-[11px] text-foreground data-dark:text-white"
-            valueLabelClass="text-[10px] text-muted-foreground data-dark:text-white/80"
-            groupLabelClass="px-1 text-[11px] font-medium text-muted-foreground"
+            labelClass={`p-1 ${typeClass.micro} text-foreground data-dark:text-white`}
+            valueLabelClass={`${typeClass.micro} text-muted-foreground data-dark:text-white/80`}
+            groupLabelClass={`px-1 ${typeClass.micro} font-medium text-muted-foreground`}
             groupClass="fill-secondary/65 stroke-border"/>
         </If>
       </Plot>
@@ -361,10 +361,14 @@ export function ChartCanvasView(p:ChartCanvasViewProps){
     <If when={validSpec()} else={
       <AppScroll class="flex-1" style={{minWidth:0,minHeight:0}}
         contentStyle={{padding:space.lg,gap:space.md,paddingBottom:space.lg+(p.bottomInset??0)}}>
-        <View testID="canvas-chart-error" class="rounded-lg border border-destructive/30 bg-destructive/8 p-4 gap-2">
+        <View testID="canvas-chart-error"
+          class={platform.desktop?'rounded-[10px] bg-destructive/10 p-4 gap-2':'p-4 gap-2'}
+          style={platform.desktop
+            ? {borderWidth:1,borderColor:color.tintDangerBorder}
+            : mobileMinimalCardSurface({tone:'danger',radius:16})}>
           <View class="flex-row items-center gap-2">
             <Glyph name="retro" size={16} tone="danger"/>
-            <Text class={`${typeClass.heading} text-destructive`}>图表规范校验失败</Text>
+            <Text class={`${typeClass.heading} text-destructive`}>无法渲染图表</Text>
           </View>
           <Text class={`${typeClass.caption} text-foreground`}>
             {prepared().error || '图表 JSON 格式不受支持'}
@@ -372,17 +376,17 @@ export function ChartCanvasView(p:ChartCanvasViewProps){
           <View class="flex-row flex-wrap items-center gap-2 pt-1">
             <If when={!!p.onReportError}>
               <Action size="sm" variant="tonal" leadingIcon="quote" label="带错返修"
-                onPress={()=>p.onReportError!(prepared().error || '图表规范校验失败')}/>
+                onPress={()=>p.onReportError!(prepared().error || '图表 JSON 格式不受支持')}/>
             </If>
             <If when={!!p.onSwitchToSource}>
-              <Action size="sm" variant="secondary" leadingIcon="fileCode" label="查看 JSON 源码"
+              <Action size="sm" variant="secondary" leadingIcon="fileCode" label="查看源码"
                 onPress={p.onSwitchToSource!}/>
             </If>
           </View>
         </View>
 
         <View class="rounded-lg border border-border bg-secondary/50 p-3">
-          <Text class="text-foreground" style={{...codeFont,fontSize:12,lineHeight:18}}>
+          <Text class={`${typeClass.caption} text-foreground`} style={codeFont}>
             {p.content.length>2000?p.content.slice(0,2000)+'\n...':p.content}
           </Text>
         </View>

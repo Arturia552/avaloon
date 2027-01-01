@@ -591,10 +591,10 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
         <Text class={`${captionClass} text-muted-foreground`}>{opt.detail}</Text>
         <View class="flex-row items-center gap-2" style={{flexWrap:'wrap'}}>
           <If when={opt.canReload!==false}>
-            <Action size="sm" variant="secondary" icon="refresh" label="重新加载" onPress={triggerReload}/>
+            <Action size="sm" variant="secondary" leadingIcon="refresh" label="重新加载" onPress={triggerReload}/>
           </If>
           <If when={!!p.onSwitchToSource}>
-            <Action size="sm" variant="primary" icon="fileCode" label="切到源码" onPress={()=>p.onSwitchToSource?.()}/>
+            <Action size="sm" variant="primary" leadingIcon="fileCode" label="切到源码" onPress={()=>p.onSwitchToSource?.()}/>
           </If>
         </View>
       </View>
@@ -641,7 +641,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   });
 
   function timeoutDetail():string{
-    return `${canvasKindLabel(p.kind)} 沙箱预览超过 12 秒未就绪，可能是当前处于弱网、离线或外网受限环境。该预览依赖 esm.sh 与 cdn.jsdelivr.net 加载运行时，请检查网络连接后点击「重新加载」，或「切到源码」查看原始内容。`;
+    return `${canvasKindLabel(p.kind)} 预览超过 12 秒未响应，可能受网络限制。请点击「重新加载」重试，或「切到源码」查看。`;
   }
 
   function preparingLabel():string{
@@ -787,13 +787,13 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
           {err=><FallbackCard title="WebView 沙箱预览不可用" detail={err()}/>}
         </If>
       }>
-        <FallbackCard title="当前环境不支持 WebView 沙箱" detail="当前平台或构建配置未启用 WebView 能力，无法运行 HTML、React、Vue 或 Mermaid 沙箱预览，请切换至源码视图查看。" canReload={false}/>
+        <FallbackCard title="当前环境不支持沙箱预览" detail="当前平台或配置未启用 WebView，无法渲染交互预览，请切到源码查看。" canReload={false}/>
       </If>
     }>
       <AppScroll testID="canvas-mermaid-svg-scroll" class="flex-1 bg-card"
         contentStyle={{flexGrow:1,alignItems:'center',justifyContent:'center',padding:space.lg,paddingBottom:space.lg+(p.bottomInset??0)}}>
         <View class="items-center justify-center rounded-[10px] border border-border/60 p-3"
-          style={{backgroundColor:p.theme==='dark'?'#1f2221':color.paper,maxWidth:zoom()<=1?'100%':undefined}}>
+          style={{backgroundColor:color.paper,maxWidth:zoom()<=1?'100%':undefined}}>
           <Image
             testID="canvas-mermaid-svg-image"
             src={cachedSvgDataUrl()!}

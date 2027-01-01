@@ -1,4 +1,4 @@
-import {Animated,Canvas,cleanup,computed,context,createAnimatedValue,createMotion,effect,lifecycle,motions,Path2D,platform,reduceMotion,Scroll,signal,split,Text,untracked,View,windowSize,type CompositeAnimation,type JSX,type ViewStyle} from 'nsh';
+import {Animated,Canvas,cleanup,computed,context,createAnimatedValue,createMotion,effect,lifecycle,linkedSignal,motions,Path2D,platform,reduceMotion,Scroll,signal,split,Text,untracked,View,windowSize,type CompositeAnimation,type JSX,type ViewStyle} from 'nsh';
 import {
   Button,Checkbox,Collapsible,Command,DiffView,Editor,Input,Link,NumberInput,Progress,Radio,RadioGroup,
   ResizablePanel,ResizablePanelGroup,Select,Switch,Tab,Tabs,TextView,TitleBar,Toast,ToastManager,ToastStack,
@@ -9,11 +9,12 @@ import {
 } from 'nsh/base';
 import {isAvailable as desktopAvailable,windowState} from 'nsh/desktop';
 import {auroraIntensity,auroraMotion,type AuroraIntensity} from './auroraMotion';
+import {Action} from './Button';
 import {DesktopDialogContext} from './Dialog';
 import {Glyph,type SymbolName} from './Icon';
 import {iconDefs} from './icons.generated';
 import {
-  codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,layoutSpace,menuSurface,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,softShadow,space,spring,statusToneColor,tabular,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
+  captionClass,codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,headingClass,layoutSpace,menuSurface,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,radius,softShadow,space,spring,statusToneColor,tabular,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
 } from './tokens';
 
 export {
@@ -829,4 +830,155 @@ export function RemoteStatusPill(p:RemoteStatusPillProps){
       </If>
     </View>
   </If>;
+}
+
+/** Delays revealing a loading state until active stays true for delayMs, resetting immediately when inactive or disposed. */
+export function createDelayedReveal(active:()=>boolean,delayMs=150):()=>boolean{
+  const delay=Number.isFinite(delayMs)?Math.max(0,delayMs):150;
+  const isActive=computed(()=>!!active());
+  const revealed=linkedSignal(()=>delay===0 && isActive());
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  let disposed=false;
+  function clearTimer(){
+    if(timer!==undefined){
+      clearTimeout(timer);
+      timer=undefined;
+    }
+  }
+  cleanup(()=>{
+    disposed=true;
+    clearTimer();
+    if(untracked(revealed))revealed.set(false);
+  });
+  if(delay>0){
+    effect(()=>{
+      const on=isActive();
+      clearTimer();
+      if(!on){
+        if(untracked(revealed))revealed.set(false);
+        return;
+      }
+      if(untracked(revealed))return;
+      timer=setTimeout(()=>{
+        timer=undefined;
+        if(!disposed && untracked(isActive)){
+          revealed.set(true);
+        }
+      },delay);
+      return clearTimer;
+    });
+  }
+  return ()=>{
+    const shown=revealed();
+    return !disposed && isActive() && shown;
+  };
+}
+
+/** Props for SkeletonBlock. */
+export interface SkeletonBlockProps{
+  class?:string;
+  width?:number|`${number}%`;
+  height:number;
+  radius?:number;
+  style?:ViewStyle;
+  testID?:string;
+}
+
+function skeletonBlockClass(p:SkeletonBlockProps):string{
+  const autoFullWidth=p.width===undefined
+    && p.style?.width===undefined
+    && p.style?.flex===undefined
+    && p.style?.flexGrow===undefined
+    && !/\b(w-|flex-1\b|flex-auto\b|grow\b|flex-grow\b)/.test(p.class??'');
+  return 'bg-muted/65'+(autoFullWidth?' w-full':'')+(p.class?' '+p.class:'');
+}
+
+function skeletonBlockStyle(p:SkeletonBlockProps):ViewStyle{
+  return {
+    ...(p.width!==undefined?{width:p.width}:{}),
+    height:p.height,
+    borderRadius:p.radius??radius.sm
+  };
+}
+
+function SkeletonPulse(p:SkeletonBlockProps){
+  const phase=createAuroraPhase(()=>auroraMotion.running,{initial:0,frameRate:30});
+  const opacity=phase.interpolate({inputRange:[0,0.5,1],outputRange:[1,0.5,1],easing:'easeInOut'});
+  return <View testID={p.testID} accessible={false} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden
+    class={skeletonBlockClass(p)}
+    style={{...skeletonBlockStyle(p),opacity,...p.style}}/>;
+}
+
+/** Theme-aligned placeholder block that stays static under reduceMotion() and gently pulses while active. */
+export function SkeletonBlock(p:SkeletonBlockProps){
+  return <If when={!reduceMotion()} else={
+    <View testID={p.testID} accessible={false} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden
+      class={skeletonBlockClass(p)}
+      style={{...skeletonBlockStyle(p),...p.style}}/>
+  }>
+    <SkeletonPulse class={p.class} width={p.width} height={p.height} radius={p.radius} style={p.style} testID={p.testID}/>
+  </If>;
+}
+
+/** Supported action button variants for EmptyState. */
+export type EmptyStateActionVariant='primary'|'secondary'|'tonal'|'ghost';
+
+/** Props for EmptyState. */
+export interface EmptyStateProps{
+  title:string;
+  description?:string;
+  icon?:SymbolName;
+  actionLabel?:string;
+  onAction?:()=>void;
+  actionVariant?:EmptyStateActionVariant;
+  actionBusy?:boolean;
+  actionDisabled?:boolean;
+  compact?:boolean;
+  align?:'center'|'start';
+  class?:string;
+  style?:ViewStyle;
+  testID?:string;
+}
+
+/** Structured empty state with short heading, optional guidance caption, icon, and nearby action. */
+export function EmptyState(p:EmptyStateProps){
+  const centered=()=>(p.align??'center')==='center';
+  const containerClass=()=>{
+    const hasPx=!!p.class && /\b(p-|px-)/.test(p.class);
+    const hasPy=!!p.class && /\b(p-|py-)/.test(p.class);
+    const px=hasPx?'':(p.compact?'px-4':'px-6');
+    const py=hasPy?'':(p.compact?'py-4':'py-6');
+    const gap=p.compact?layoutSpace.inlineGap:layoutSpace.cardGap;
+    const align=centered()?'items-center justify-center':'items-start';
+    return [px,py,gap,align,p.class].filter(Boolean).join(' ');
+  };
+  return <View testID={p.testID} class={containerClass()} style={{minWidth:0,...p.style}}>
+    <If when={p.icon}>{icon=><View accessible={false} class="shrink-0">
+      <Glyph name={icon()} size={p.compact?20:24} tone="muted" animate={false}/>
+    </View>}</If>
+    <View class={layoutSpace.tightGap+(centered()?' items-center':' items-start')}
+      style={{maxWidth:'100%',minWidth:0}}>
+      <Text class={headingClass+(centered()?' text-center':'')}
+        style={{minWidth:0,maxWidth:centered()?360:'100%'}}>
+        {p.title}
+      </Text>
+      <If when={p.description}>{desc=><Text class={captionClass+(centered()?' text-center':'')}
+        style={{minWidth:0,maxWidth:centered()?360:'100%'}}>
+        {desc()}
+      </Text>}</If>
+    </View>
+    <If when={!!p.actionLabel && !!p.onAction}>
+      <View style={p.compact?undefined:{paddingTop:space.xs}}>
+        <Action
+          label={p.actionLabel??''}
+          variant={p.actionVariant??'secondary'}
+          size={p.compact?'sm':'md'}
+          touch={!platform.desktop}
+          centered={centered()}
+          busy={p.actionBusy}
+          disabled={p.actionDisabled}
+          onPress={()=>p.onAction?.()}/>
+      </View>
+    </If>
+  </View>;
 }

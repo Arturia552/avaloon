@@ -76,7 +76,7 @@
 2. **请求关闭**。关闭按钮和允许的 `onOpenChange` 关闭事件都通知父级清空目标。此时 `open` 立即变为假，退场期间保留上一个非空对象。直接用 `target` 条件卸载整个浮层会提前清掉内容，用保留值驱动 `open` 又会让浮层无法开始关闭。
 3. **退场结束**。把 `retained.clear` 交给容器的 `onClose`。它只在源仍为空时清理，快速重开不会被旧回调清空。只需保留内容挂载时参考执行选项的 `createRetainedOpen(open)`、`visible()` 和 `onClose`。开启减少动态效果时，两种保留逻辑都可立即释放。
 
-**提交期间能否离开取决于任务。** 复盘规则保存时，组件禁用关闭和取消按钮，关闭 Escape 与遮罩通道，并在回调里复查 `ruleSaving()`。跨机面板允许收起，提交仍可继续。新增必须留在原处的流程时，同时核对父级返回路径。现有 [WorkbenchApp.tsx](desktop/WorkbenchApp.tsx) 的 `navigation.back()` 可直接清空 `retroTarget`，没有读取复盘内部的保存状态。
+**提交期间能否离开取决于任务。** 复盘规则和仓库记忆保存时，[RetrospectiveDialog.tsx](desktop/components/RetrospectiveDialog.tsx) 与 [RepoMemoryDialog.tsx](desktop/components/RepoMemoryDialog.tsx) 禁用关闭和取消按钮、关闭 Escape 与遮罩通道并在回调里复查保存状态，同时通过 `onSavingChange` 将保存态同步给 [WorkbenchApp.tsx](desktop/WorkbenchApp.tsx)。父级 `navigation.back()` 在 `memorySaving()` 或 `retroSaving()` 为真时拦截返回并保留当前弹层，不清空 `memoryDialog` 或 `retroTarget`。跨机面板允许收起，提交仍可在后台继续。新增必须留在原处的流程时，同样需要同步核对父级返回路径。
 
 ### 危险操作与确认结果
 
@@ -100,14 +100,14 @@
 | 条件不足 | 说明缺少什么和恢复方法，未发起请求时不用忙态 | 无可用设备时给刷新入口。已选目标离线后清空选择，提示 "目标 PC 不可用，请重新选择。" |
 | 可提交 | 按钮和处理函数共用条件，执行前再次读取目标 | `canSubmit` 检查连接、仓库、会话、在线目标和提交状态，投递补丁还需要候选 |
 | 提交中 | 在第一个 `await` 前标记正在提交，清除旧错误，固定操作对象与模式。锁定会改变请求含义的控件 | `submit` 设置 `submitting` 和 `submittingMode`，限制模式、目标和开关，显示 "正在迁移会话" 或 "正在投递补丁" |
-| 成功 | 根据实际结果更新原界面，说明去向 | 收起面板并提示目标名称。迁移到手机已配对的 PC 且启用自动切换时调用 `onSwitchPc` 请求切换，其余情况刷新仓库 |
-| 失败或退出 | 可恢复错误留在原处，允许改选或重试。忽略主动中止，仍挂载时在 `finally` 释放忙态 | 请求失败写入 `sheetError`。仅收起面板不会触发 `lifetime.abort()`，组件卸载才中止请求并阻止后续回写 |
+| 成功 | 根据实际结果更新原界面，说明去向 | 仅在仍停留在原会话时收起面板。迁移到手机已配对的 PC 且启用自动切换时，先提示 "会话已迁至 `<目标名>`，正在切换" 再调用 `onSwitchPc`，其余情况刷新仓库并提示结果 |
+| 失败或退出 | 可恢复错误留在原处，允许改选或重试。忽略主动中止，仍挂载时在 `finally` 释放忙态 | 请求失败按 `(root, requirement)` 写入会话级 `handoffError` 并同步给 [Workspace.tsx](mobile/Workspace.tsx)。仅收起面板不会触发 `lifetime.abort()`，组件卸载才中止请求并阻止后续回写 |
 
 `Action` 在 `disabled` 或 `busy` 为真时阻止触发。`disabled` 表示当前不能执行，`busy` 表示该动作正在执行，并显示进度指示，有 `busyLabel` 时替换标签。控件不会替调用方等待 Promise 或拦住其他入口。[RepoDialogs.tsx](desktop/components/RepoDialogs.tsx) 的 `CommitWorkspaceDialog` 让 "提交改动" 和 "提交并合并候选" 互斥，只有实际执行的一项显示忙态。不要让所有按钮同时显示 "提交中"。
 
 **写入结果不明时先核对，再重试。** 读取失败可对同一对象重试。迁移、投递等写入超时时，对端可能已经执行。新流程应先核对结果或确认操作可安全重复，再提供重试。不要自动重发，也不要把刷新失败写成迁移失败。
 
-**跨机面板目前有两处限制。** `PeerHandoffSheet` 在调用 `onSwitchPc` 前就提示已切换。提交期间若用户收起面板，失败信息仍只写入面板的 `sheetError`，下次打开时会重置。新流程应区分迁移和切换的结果，例如确认迁移后可先提示 "会话已迁至办公 PC，正在切换"。允许后台继续时，应在原会话保留可查的结果或恢复入口。
+**后台继续与失败恢复。** `PeerHandoffSheet` 在提交前固定模式、目标和自动切换选项，收起面板后迁移或投递继续在后台执行，重开面板时保留进行中的提交态与目标选中态。迁移确认并启用自动切换时，先提示 "会话已迁至 `<目标名>`，正在切换" 再触发 `onSwitchPc`。若后台提交失败，[Workspace.tsx](mobile/Workspace.tsx) 按 `(root, requirement)` 保存当前会话的失败信息并在面板收起时弹出失败 Toast、在原会话悬浮顶栏下方展示持久错误恢复条（`mobileMinimalCardSurface({tone:'danger',radius:16})`），提供 "重新打开跨机面板" 入口和关闭按钮。重开面板保留失败提示与原目标选中态，仅在重新提交、切换会话或用户主动关闭提示时清除。
 
 ### 首次加载、刷新与重试
 
@@ -115,7 +115,7 @@
 
 - **首次加载** 只在缺少数据的区域显示占位或进度。请求成功后原位替换，确认结果为空才显示空状态。失败时撤下加载提示，说明原因并提供恢复入口。
 - **原位刷新** 同一对象已有可用内容时保留显示，只更新变化的部分。保持当前滚动位置，不因刷新关闭再打开弹窗。刷新失败时保留仍有效的内容，就近提示重试。
-- **短请求** 立即给出按下反馈并防止重复提交。按钮已有忙态反馈时，不再叠加加载提示。为避免闪烁，可延后显示独立的加载指示器，但不延迟显示结果。显示指示器前确认仍在等待同一请求，已完成、已取消或已切换对象就跳过。
+- **短请求** 立即给出按下反馈并防止重复提交。按钮已有忙态反馈时，不再叠加加载提示。为避免闪烁，结构化首次加载和独立加载指示优先通过 [createDelayedReveal](shared/ui/Primitives.tsx)（默认 150ms）延后显示骨架（`SkeletonBlock`）或加载卡，但不延迟显示结果。显示指示器前确认仍在等待同一请求，已完成、已取消或已切换对象就跳过。
 
 [RepositoryWorkbench.tsx](desktop/RepositoryWorkbench.tsx) 无选中仓库时显示欢迎页，已选但没有仓库数据时进入 [RepositoryLoadState.tsx](desktop/components/RepositoryLoadState.tsx)。已有数据时保留内容，用 `TopProgressBar` 提示刷新。
 
@@ -124,7 +124,7 @@
 | 阶段 | 用户看到什么 | 下一步 |
 | --- | --- | --- |
 | `remote_connecting` | 远程正在连接或重连，优先于读取状态 | 等待自动读取，有回调时可进入远程设置 |
-| `loading` | 正在读取仓库，用不定进度 | 对尚未显示的仓库延迟 150 ms 显示加载卡，回调再检查仓库和阶段。只延迟这张卡 |
+| `loading` | 正在读取仓库，用不定进度 | 通过 `createDelayedReveal` 对尚未显示的仓库延迟 150 ms 显示加载卡，状态或仓库变化时立即复位。只延迟这张卡 |
 | `remote_offline` | 远程离线且当前无可展示的数据 | 优先提供远程设置，缺少该入口时给 "重试打开" |
 | `error` | 操作对象、错误摘要，长错误可展开原文 | `retryOpen` 按当前仓库和会话重试。仅本地桌面提供添加本地仓库和从列表移除 |
 

@@ -1,10 +1,10 @@
-import {batch,cleanup,computed,linkedSignal,platform,resource,signal,Text,untracked,View} from 'nsh';
+import {batch,cleanup,computed,effect,linkedSignal,platform,resource,signal,Text,untracked,View} from 'nsh';
 import type {GitBranchesResponse,GitLocalBranch,GitRemoteBranch,GitStatusResponse} from '../../../shared/git';
 import {formatAccessError} from '../../../shared/request';
 import {
-  Action,AppCheckbox,AppInput,AppProgress,AppScroll,AppSelect,Glyph,IconButton,StatusDot,
-  captionClass,codeFont,confirmAlert,hapticImpact,hapticNotify,hapticSelection,
-  mobileTouchSize,pushToast,space,tabular,typeClass
+  Action,AppCheckbox,AppInput,AppScroll,AppSelect,EmptyState,Glyph,IconButton,SkeletonBlock,StatusDot,
+  captionClass,codeFont,color,confirmAlert,createDelayedReveal,hapticImpact,hapticNotify,hapticSelection,
+  layoutSpace,mobileTouchSize,pushToast,radius,space,tabular,typeClass
 } from '../../../shared/ui';
 import type {RepoStore} from '../../store/repoStore';
 import {GitNoticeBanner,gitCardClass,gitCardStyle,gitSubCardClass,gitSubCardStyle} from './gitShared';
@@ -41,18 +41,29 @@ export function GitBranchesView(p:{
 
   const branchesRes=resource(
     reqKey,
-    async(req,{signal:abort}):Promise<{key:string;data:GitBranchesResponse}>=>{
+    async(req,{signal:abort}):Promise<{key:string;root:string;data:GitBranchesResponse}>=>{
       const data=await r.git.branches({root:req.root},{signal:abort});
-      return {key:req.key,data};
+      return {key:req.key,root:req.root,data};
     }
   );
 
-  const data=computed<GitBranchesResponse|undefined>(()=>{
+  // Retain previous branch list during same-repo refresh so scroll position stays intact.
+  const retainedData=linkedSignal<GitBranchesResponse|null>(()=>{
+    void p.root;
+    return null;
+  });
+
+  let lastAppliedBranchesRes:{key:string;root:string;data:GitBranchesResponse}|undefined;
+  effect(()=>{
     const req=reqKey();
     const res=branchesRes();
-    if(!req || !res || res.key!==req.key)return undefined;
-    return res.data;
+    if(!req || !res || res===lastAppliedBranchesRes || res.key!==req.key || res.root!==p.root)return;
+    lastAppliedBranchesRes=res;
+    retainedData.set(res.data);
   });
+
+  const data=computed<GitBranchesResponse|undefined>(()=>retainedData()??undefined);
+  const showInitialSkeleton=createDelayedReveal(()=>branchesRes.loading() && !data());
 
   const writeBlocked=computed(()=>
     !!data()?.writeBlockedReason
@@ -196,7 +207,7 @@ export function GitBranchesView(p:{
     if(!branch.canDelete || writeBlocked())return;
     const first=await confirmAlert({
       title:`删除本地分支「${branch.name}」？`,
-      description:'默认执行安全删除（git branch -d），仅删除已完全合并的分支。',
+      description:'将执行安全删除（git branch -d），仅移除已合并的分支。',
       closeOnEscape:true,
       closeOnBackdropPress:true,
       actions:[
@@ -224,12 +235,12 @@ export function GitBranchesView(p:{
       busyKey.set('');
       const forceAnswer=await confirmAlert({
         title:`强制删除分支「${branch.name}」？`,
-        description:`安全删除 (-d) 失败：${errMsg}\n\n是否执行强制删除（git branch -D）？未合并的提交可能难以找回。`,
+        description:`安全删除失败：${errMsg}\n\n强制删除（git branch -D）后，未合并的提交难以找回。`,
         closeOnEscape:true,
         closeOnBackdropPress:true,
         actions:[
           {id:'cancel',label:'取消',role:'cancel'},
-          {id:'force',label:'强制删除 (-D)',role:'destructive'}
+          {id:'force',label:'强制删除',role:'destructive'}
         ]
       });
       if(disposed || forceAnswer?.action!=='force')return;
@@ -244,6 +255,57 @@ export function GitBranchesView(p:{
     }
   }
 
+  function renderBranchesSkeleton(){
+    return <View testID="git-branches-loading" class={layoutSpace.cardGap} style={{minWidth:0}}>
+      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+        style={gitCardStyle(p.mobileGlass)}>
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+            <SkeletonBlock width={72} height={18}/>
+            <SkeletonBlock width={96} height={14}/>
+          </View>
+          <SkeletonBlock width={78} height={26} radius={radius.control}/>
+        </View>
+      </View>
+      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+        style={gitCardStyle(p.mobileGlass)}>
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+          <SkeletonBlock width={68} height={18}/>
+          <SkeletonBlock width={32} height={14}/>
+        </View>
+        <View class={layoutSpace.inlineGap}>
+          <Each of={['54%','68%','46%'] as const} key={w=>w}>{w=><View
+            class={`${gitSubCardClass(p.mobileGlass)} ${layoutSpace.tightGap}`}
+            style={gitSubCardStyle(p.mobileGlass)}>
+            <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+              <SkeletonBlock width={w()} height={16}/>
+              <SkeletonBlock width={52} height={24} radius={radius.control}/>
+            </View>
+            <SkeletonBlock width="40%" height={13}/>
+          </View>}</Each>
+        </View>
+      </View>
+      <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
+        style={gitCardStyle(p.mobileGlass)}>
+        <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+          <SkeletonBlock width={88} height={18}/>
+          <SkeletonBlock width={32} height={14}/>
+        </View>
+        <View class={layoutSpace.tightGap}>
+          <Each of={['62%','48%'] as const} key={w=>w}>{w=><View
+            class={`${gitSubCardClass(p.mobileGlass)} flex-row items-center justify-between ${layoutSpace.inlineGap}`}
+            style={gitSubCardStyle(p.mobileGlass)}>
+            <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
+              <SkeletonBlock width={w()} height={15}/>
+              <SkeletonBlock width={56} height={12}/>
+            </View>
+            <SkeletonBlock width={48} height={24} radius={radius.control}/>
+          </View>}</Each>
+        </View>
+      </View>
+    </View>;
+  }
+
   return <AppScroll testID="git-branches-view" class="flex-1" style={{minWidth:0,minHeight:0}}
     contentStyle={{
       paddingBottom:(p.mobileGlass?(p.bottomInset?.()??0):0)+space.xl,
@@ -251,17 +313,14 @@ export function GitBranchesView(p:{
     }}>
     <If when={r.disconnected() && !data()}>
       <GitNoticeBanner tone="muted" compact={p.compact}
-        text="连接已中断，恢复连接后可查看和管理分支。"/>
+        text="当前离线，重连后可查看和管理分支。"/>
     </If>
 
-    <If when={branchesRes.loading() && !data()}>
-      <View class="p-4 gap-2">
-        <Text class={captionClass}>正在加载分支列表...</Text>
-        <AppProgress class="w-full" indeterminate accessibilityLabel="正在加载分支列表"/>
-      </View>
+    <If when={showInitialSkeleton()}>
+      {renderBranchesSkeleton()}
     </If>
 
-    <If when={!!branchesRes.error() && !data() && !branchesRes.loading()}>
+    <If when={!!branchesRes.error() && !branchesRes.loading()}>
       <GitNoticeBanner tone="danger" compact={p.compact}
         text={formatAccessError(branchesRes.error(),'读取分支列表失败')}
         actionLabel="重试" onAction={()=>localSeq.update(n=>n+1)}/>
@@ -279,9 +338,9 @@ export function GitBranchesView(p:{
 
     <If when={data()}>
       {res=><>
-        <View class={`${gitCardClass(p.mobileGlass,p.compact)} gap-3`} style={gitCardStyle(p.mobileGlass)}>
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
-            <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+        <View class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.cardGap}`} style={gitCardStyle(p.mobileGlass)}>
+          <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+            <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
               <Glyph name="branch" size={15} tone="muted"/>
               <Text class={`${typeClass.heading} text-foreground`}>分支管理</Text>
               <Text class={captionClass} style={tabular}>
@@ -297,9 +356,9 @@ export function GitBranchesView(p:{
 
           <If when={createOpen()}>
             <View testID="git-create-branch-form"
-              class={`${gitSubCardClass(p.mobileGlass)} gap-3`}
+              class={`${gitSubCardClass(p.mobileGlass)} ${layoutSpace.cardGap}`}
               style={gitSubCardStyle(p.mobileGlass)}>
-              <View class="gap-1">
+              <View class={layoutSpace.tightGap}>
                 <Text class={`${typeClass.label} text-foreground`}>新分支名称</Text>
                 <AppInput testID="git-new-branch-input"
                   autoFocus autoCorrect={false} spellCheck={false}
@@ -315,7 +374,7 @@ export function GitBranchesView(p:{
                 </If>
               </View>
 
-              <View class="gap-1">
+              <View class={layoutSpace.tightGap}>
                 <Text class={`${typeClass.label} text-foreground`}>起点（可选）</Text>
                 <AppSelect compact accessibilityLabel="选择分支起点"
                   items={startPointItems()} value={startPoint()}
@@ -329,7 +388,7 @@ export function GitBranchesView(p:{
                 label={res().detached?'创建并切换（游离 HEAD 下自动切换）':'创建并切换到新分支'}
                 onChange={e=>switchAfterCreate.set(e.checked)}/>
 
-              <View class="flex-row items-center justify-end gap-2">
+              <View class={`flex-row items-center justify-end ${layoutSpace.inlineGap}`}>
                 <Action size="sm" variant="ghost" touch={p.compact} label="取消"
                   disabled={busyKey()==='create-branch'}
                   onPress={()=>createOpen.set(false)}/>
@@ -353,25 +412,56 @@ export function GitBranchesView(p:{
         </View>
 
         <View testID="git-local-branches-card"
-          class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`}
+          class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
           style={gitCardStyle(p.mobileGlass)}>
-          <View class="flex-row items-center justify-between gap-2">
+          <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
             <Text class={`${typeClass.heading} text-foreground`}>本地分支</Text>
             <Text class={captionClass} style={tabular}>{filteredLocal().length+' 个'}</Text>
           </View>
           <If when={filteredLocal().length>0} else={
-            <Text class={captionClass}>暂无匹配的本地分支</Text>
+            <If when={!!normalizedFilter()} else={
+              <EmptyState compact icon="branch"
+                title="暂无本地分支"
+                description="当前仓库尚无本地分支，可刷新或先提交改动。"
+                actionLabel="刷新"
+                actionVariant="secondary"
+                actionBusy={branchesRes.loading()}
+                onAction={()=>localSeq.update(n=>n+1)}/>
+            }>
+              <EmptyState compact icon="search"
+                title="无匹配的本地分支"
+                description="可调整关键词或清除筛选。"
+                actionLabel="清除筛选"
+                actionVariant="secondary"
+                onAction={()=>filterText.set('')}/>
+            </If>
           }>
-            <View class="gap-2">
+            <View class={layoutSpace.inlineGap}>
               <Each of={filteredLocal()} key={b=>b.name}>{branch=>{
                 const touchMinH=()=>p.compact || !platform.desktop?(mobileTouchSize()??44):undefined;
                 const checkoutBusy=()=>busyKey()==='checkout:'+branch().name;
                 const deleteBusy=()=>busyKey()==='delete:'+branch().name;
+                const mobileCard=!!p.mobileGlass || !platform.desktop;
+                const rowCls=()=>branch().isCurrent
+                  ? (mobileCard
+                    ? `${layoutSpace.rowPad} ${layoutSpace.tightGap}`
+                    : `rounded-lg ${layoutSpace.rowPad} ${layoutSpace.tightGap} border bg-accent/70 border-ring/35`)
+                  : `${gitSubCardClass(p.mobileGlass)} ${layoutSpace.tightGap}`;
+                const rowStyle=()=>branch().isCurrent && mobileCard
+                  ? {
+                      borderRadius:14,
+                      backgroundColor:color.selected,
+                      borderWidth:1,
+                      borderColor:color.tintAccentBorderStrong
+                    }
+                  : branch().isCurrent
+                    ? undefined
+                    : gitSubCardStyle(p.mobileGlass);
                 return <View testID={'git-local-branch-'+branch().name}
-                  class={'rounded-lg px-3 py-2 gap-1 border '+(branch().isCurrent?'bg-accent/70 border-ring/35':'bg-sidebar/40 border-border/60')}
-                  style={{minWidth:0,minHeight:touchMinH()}}>
-                  <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-                    <View class="flex-1 flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+                  class={rowCls()}
+                  style={{minWidth:0,minHeight:touchMinH(),...rowStyle()}}>
+                  <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+                    <View class={`flex-1 flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
                       <If when={branch().isCurrent}>
                         <StatusDot tone="primary"/>
                       </If>
@@ -390,7 +480,7 @@ export function GitBranchesView(p:{
                         </View>
                       </If>
                     </View>
-                    <View class="shrink-0 flex-row items-center gap-1">
+                    <View class={`shrink-0 flex-row items-center ${layoutSpace.tightGap}`}>
                       <If when={!branch().isCurrent}>
                         <Action size="sm" compact variant="secondary" touch={p.compact}
                           label="切换"
@@ -408,7 +498,7 @@ export function GitBranchesView(p:{
                     </View>
                   </View>
 
-                  <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+                  <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
                     <If when={!!branch().head}>
                       <Text class={captionClass} style={codeFont}>{branch().head.slice(0,7)}</Text>
                     </If>
@@ -442,23 +532,38 @@ export function GitBranchesView(p:{
         </View>
 
         <View testID="git-remote-branches-card"
-          class={`${gitCardClass(p.mobileGlass,p.compact)} gap-2`}
+          class={`${gitCardClass(p.mobileGlass,p.compact)} ${layoutSpace.inlineGap}`}
           style={gitCardStyle(p.mobileGlass)}>
-          <View class="flex-row items-center justify-between gap-2">
+          <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
             <Text class={`${typeClass.heading} text-foreground`}>远程跟踪分支</Text>
             <Text class={captionClass} style={tabular}>{filteredRemote().length+' 个'}</Text>
           </View>
           <If when={filteredRemote().length>0} else={
-            <Text class={captionClass}>暂无远程跟踪分支</Text>
+            <If when={!!normalizedFilter()} else={
+              <EmptyState compact icon="remote"
+                title="暂无远程跟踪分支"
+                description="配置远程仓库并执行 Fetch 后会显示在这里。"
+                actionLabel="刷新"
+                actionVariant="secondary"
+                actionBusy={branchesRes.loading()}
+                onAction={()=>localSeq.update(n=>n+1)}/>
+            }>
+              <EmptyState compact icon="search"
+                title="无匹配的远程分支"
+                description="可调整关键词或清除筛选。"
+                actionLabel="清除筛选"
+                actionVariant="secondary"
+                onAction={()=>filterText.set('')}/>
+            </If>
           }>
-            <View class="gap-1">
+            <View class={layoutSpace.tightGap}>
               <Each of={filteredRemote()} key={rb=>rb.name}>{rb=>{
                 const hasLocal=()=>localNames().has(rb().shortName);
                 const rowBusy=()=>busyKey()==='checkout-remote:'+rb().name;
-                return <View class="flex-row items-center justify-between gap-2 rounded-lg px-3 py-2 bg-sidebar/35 border border-border/50"
-                  style={{minWidth:0}}>
+                return <View class={`${gitSubCardClass(p.mobileGlass)} flex-row items-center justify-between ${layoutSpace.inlineGap}`}
+                  style={{minWidth:0,...gitSubCardStyle(p.mobileGlass)}}>
                   <View class="flex-1 gap-0.5" style={{minWidth:0}}>
-                    <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+                    <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
                       <View class="shrink-0 px-1.5 py-0.5 rounded bg-muted/80">
                         <Text class={`${typeClass.micro} text-muted-foreground`} style={codeFont}>
                           {rb().remote}
@@ -476,7 +581,7 @@ export function GitBranchesView(p:{
                   <Action size="sm" compact variant="ghost" touch={p.compact}
                     label={hasLocal()?'切到本地':'检出'}
                     hint={hasLocal()?'切换到同名本地分支 '+rb().shortName:'创建并跟踪本地分支 '+rb().shortName}
-                    disabled={writeBlocked()} busy={rowBusy()} busyLabel="检出中"
+                    disabled={writeBlocked()} busy={rowBusy()} busyLabel={hasLocal()?'切换中':'检出中'}
                     onPress={()=>checkoutRemote(rb())}/>
                 </View>;
               }}</Each>

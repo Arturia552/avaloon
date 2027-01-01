@@ -1,8 +1,8 @@
 import {Animated,batch,cleanup,computed,createAnimatedValue,effect,linkedSignal,List,platform,reduceMotion,resource,safeArea,signal,Text,untracked,View,windowSize,type CompositeAnimation,type JSX} from 'nsh';
 import {Button,DiffView,type DiffFile,type DiffHunk,type DiffLayout,type DiffLineRange,type DiffSide,type DiffStats,type DiffViewRef} from 'nsh/base';
 import {
-  APP_SHEET_DETENTS,Action,AppPopover,AppScroll,AppSelect,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,CompactIconButton,Glyph,IconButton,Spinner,StatusDot,TopProgressBar,
-  captionClass,chatType,codeFont,createRetainedValue,focusRingClass,hapticImpact,layoutSpace,mobileGlassCardSurface,mobileGlassIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
+  APP_SHEET_DETENTS,Action,AppPopover,AppScroll,AppSelect,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,CompactIconButton,EmptyState,Glyph,IconButton,Spinner,StatusDot,TopProgressBar,
+  captionClass,chatType,codeFont,color,createRetainedValue,focusRingClass,hapticImpact,layoutSpace,mobileGlassIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
   ResizablePanel,SplitGroup,pressScale,pressTransition,radius,softShadow,space,spring,supportsDesktopBackdropBlur,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
 import {formatAccessError} from '../../shared/request';
@@ -662,6 +662,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
   </>;
 
   const hasScopeRow=computed(()=>showSourceSwitcher() || fileStats().length>0 || !!file());
+  const mobileSurface=()=>!!p.mobileGlass || !platform.desktop;
 
   return <View class={'flex-1 relative px-3 gap-2'+(p.mobileGlass?'':' pt-2 pb-3')}
     style={{
@@ -685,7 +686,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                     minWidth:0,flexShrink:1,paddingVertical:0,
                     maxWidth:fileStats().length>0 || !!file() ? (file()?'38%':'48%') : '100%',
                     ...(p.mobileGlass
-                      ? {...mobileGlassCardSurface({tone:'muted',variant:'clear'}),borderRadius:10}
+                      ? mobileMinimalCardSurface({tone:'muted',radius:14})
                       : {borderWidth:0})
                   }}
                   onChange={onSourceChange}
@@ -707,12 +708,12 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                         accessibilityState={{selected:r.diffFilePickerOpen(),expanded:r.diffFilePickerOpen()}}
                         hitSlop={controlHitSlop}
                         class={'flex-row items-center gap-2 hover:bg-muted active:bg-accent overflow-hidden '
-                          +(p.mobileGlass?'px-3 rounded-[10px] ':'px-2 rounded-lg bg-secondary/75 ')+focusRingClass}
+                          +(p.mobileGlass?'px-3 ':'px-2 rounded-lg bg-secondary/75 ')+focusRingClass}
                         classList={{'bg-accent':r.diffFilePickerOpen()}}
                         activeStyle={pressScale()}
                         style={{
                           minWidth:0,flexShrink:1,height:controlHeight,minHeight:controlHeight,
-                          ...(p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):{}),
+                          ...(p.mobileGlass?mobileMinimalCardSurface({tone:'muted',radius:14}):{}),
                           ...pressTransition()
                         }}>
                         {fileTriggerContent()}
@@ -744,11 +745,11 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                     hitSlop={controlHitSlop}
                     onPress={()=>r.setDiffFilePickerOpen(!r.diffFilePickerOpen())}
                     class={'flex-row items-center gap-2 hover:bg-muted active:bg-accent selected:bg-accent overflow-hidden '
-                      +(p.mobileGlass?'px-3 rounded-[10px] ':'px-2 rounded-lg bg-secondary/75 ')+focusRingClass}
+                      +(p.mobileGlass?'px-3 ':'px-2 rounded-lg bg-secondary/75 ')+focusRingClass}
                     activeStyle={pressScale()}
                     style={{
                       minWidth:0,flexShrink:1,height:controlHeight,minHeight:controlHeight,
-                      ...(p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):{}),
+                      ...(p.mobileGlass?mobileMinimalCardSurface({tone:'muted',radius:14}):{}),
                       ...pressTransition()
                     }}>
                     {fileTriggerContent()}
@@ -853,9 +854,13 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
     </If>
 
     <If when={truncated() && !file()}>
-      <View testID="diff-truncated-banner" class={`flex-row flex-wrap items-center justify-between gap-2 rounded-lg bg-warning/10 ${layoutSpace.rowPad}`}>
+      <View testID="diff-truncated-banner"
+        class={`flex-row flex-wrap items-center justify-between gap-2 ${layoutSpace.rowPad}`+(mobileSurface()?'':' rounded-[10px] bg-warning/10')}
+        style={mobileSurface()
+          ? {...mobileMinimalCardSurface({tone:'muted',radius:16}),backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder}
+          : {borderWidth:1,borderColor:color.tintWarningBorder}}>
         <Text class={`flex-1 ${typeClass.caption} text-warning`} style={{minWidth:160}}>
-          {'共 '+fileStats().length+' 个文件。差异过长，已截断。选择单个文件查看完整差异。'}
+          {'共 '+fileStats().length+' 个文件，差异过长已截断。请选择单个文件查看完整改动。'}
         </Text>
         <If when={!p.expanded && fileStats().length>0}>
           <Action variant="subtle" size="sm" centered touch={p.compact} label="选择文件"
@@ -865,16 +870,24 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
     </If>
 
     <If when={patch()?.cachedAt}>{at=><Text class={captionClass}>{'离线缓存于 '+new Date(at()).toLocaleString()}</Text>}</If>
-    <If when={patch.error()}>{e=><View class="flex-row flex-wrap items-center gap-2">
+    <If when={patch.error()}>{e=><View accessibilityLiveRegion="polite"
+      class={`flex-row flex-wrap items-center gap-2 ${layoutSpace.rowPad}`+(mobileSurface()?'':' rounded-[10px] bg-destructive/10')}
+      style={mobileSurface()?mobileMinimalCardSurface({tone:'danger',radius:16}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
       <Text class="flex-1 text-destructive" style={{...typeScale.label,fontWeight:400,minWidth:0}}>{formatAccessError(e())}</Text>
       <Action variant="subtle" size="sm" touch={p.compact} label="重试" onPress={()=>refreshTick.set(refreshTick()+1)}/>
     </View>}</If>
-    <If when={!!fileError()}><Text class={`${typeClass.caption} text-destructive`}>{fileError()}</Text></If>
+    <If when={!!fileError()}>
+      <View accessibilityLiveRegion="polite"
+        class={`${layoutSpace.rowPad}`+(mobileSurface()?'':' rounded-[10px] bg-destructive/10')}
+        style={mobileSurface()?mobileMinimalCardSurface({tone:'danger',radius:16}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
+        <Text class={`${typeClass.caption} text-destructive`}>{fileError()}</Text>
+      </View>
+    </If>
 
     <If when={!hasDiffContent() && !patch.loading() && !patch.error()}>
       <AppScroll class="flex-1">
         <View style={p.mobileGlass?{paddingBottom:(p.bottomInset?.()??0)+space.lg}:undefined}>
-          <InspectorEmptyCard repo={r} kind="diff" compact={p.compact} running={isRunning()}
+          <InspectorEmptyCard repo={r} kind="diff" compact={p.compact} mobileGlass={p.mobileGlass} running={isRunning()}
             selectedTask={activeTask}
             refreshing={patch.loading()} onRefresh={()=>refreshTick.set(refreshTick()+1)}/>
         </View>
@@ -883,8 +896,10 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
 
     <If when={hasDiffContent()}>
       <View testID={p.mobileGlass?'mobile-diff-frosted-surface':undefined}
-        class={'flex-1 flex-row overflow-hidden bg-card border border-border '+(p.mobileGlass?'rounded-t-xl':'rounded-[10px]')}
-        style={p.mobileGlass?{minHeight:0,borderBottomWidth:0}:{minHeight:0}}>
+        class={'flex-1 flex-row overflow-hidden '+(p.mobileGlass?'':'bg-card border border-border rounded-[10px]')}
+        style={p.mobileGlass
+          ? {...mobileMinimalCardSurface({radius:16}),borderBottomLeftRadius:0,borderBottomRightRadius:0,borderBottomWidth:0,minHeight:0}
+          : {minHeight:0}}>
         <SplitGroup axis="horizontal" class="flex-1" subtleHandle disabled={!showFiles()} showThumb={showFiles()}
           handleAccessibilityLabel="调整文件列表宽度" onReset={()=>fileListWidth.set(248)}>
         <ResizablePanel visible={showFiles()} size={fileListWidth()} minSize={192} maxSize={420}
@@ -911,9 +926,15 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
           onLayout={e=>codeWidth.set(e.bounds.size.width)}
           style={{minWidth:0,minHeight:0}}>
           <If when={!!visible()} else={
-            <View class="flex-1 items-center justify-center p-4">
-              <Text class={captionClass}>{file()?'该文件无文本差异':'选择文件查看完整差异'}</Text>
-            </View>
+            <EmptyState
+              class="flex-1"
+              compact
+              icon="fileDiff"
+              title={file()?'该文件无文本差异':'请选择文件查看差异'}
+              description={file()?'可能是二进制文件，或仅变更了文件模式。':'本次差异过长，请从文件列表中选择单个文件查看。'}
+              actionLabel={!file() && !p.expanded && fileStats().length>0?'选择文件':undefined}
+              onAction={!file() && !p.expanded && fileStats().length>0?()=>r.setDiffFilePickerOpen(true):undefined}
+              actionVariant="secondary"/>
           }>
             <DiffView class="flex-1" patch={visible()} ignoreWhitespace={ignoreWhitespace()} layout={diffLayout()} inline="wordAlt" lineHeight={r.mobile?24:22}
               contentInset={{bottom:diffBottomInset()}}

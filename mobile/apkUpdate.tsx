@@ -2,7 +2,7 @@ import {appInfo,batch,cleanup,computed,effect,openUrl,signal,Storage,Text,View} 
 import {MobileNative,TextEngine,type ApkRelease} from 'avaloon-mobile-native';
 import {
   APP_SHEET_DETENTS,Action,AppProgress,AppScroll,AppSheet,AppSheetHeader,StatusDot,StatusHint,TextView,
-  captionClass,chatType,codeFont,color,createRetainedValue,hapticNotify,hapticSelection,headingClass,
+  captionClass,chatType,codeFont,color,createDelayedReveal,createRetainedValue,hapticNotify,hapticSelection,headingClass,
   layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,tabular,typeClass,typeScale,
   type SemanticTone,type TextViewStyles
 } from '../shared/ui';
@@ -112,7 +112,7 @@ async function openReleaseLink(raw:string){
     const result=await openUrl(target);
     if(result && result.opened===false){
       hapticNotify('error');
-      pushToast('无法打开链接。请检查默认浏览器或复制链接访问。','danger');
+      pushToast('无法打开链接，请检查默认浏览器后重试','danger');
     }
   }catch(e){
     hapticNotify('error');
@@ -190,6 +190,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
     lifetime.abort();
   });
   const busy=()=>phase()!=='idle';
+  const showCheckingProgress=createDelayedReveal(()=>phase()==='checking');
 
   async function check(origin:'startup'|'settings'){
     if(busy() || lifetime.signal.aborted)return;
@@ -330,11 +331,11 @@ export function createApkUpdate(options?:ApkUpdateOptions){
   };
 
   const renderFeedback=()=><>
-    <If when={phase()==='checking'}>
+    <If when={showCheckingProgress()}>
       <View class={layoutSpace.inlineGap}>
         <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
           <StatusDot tone="primary" activity="running"/>
-          <Text accessibilityLiveRegion="polite" class={captionClass}>正在获取最新 Android 版本信息</Text>
+          <Text accessibilityLiveRegion="polite" class={captionClass}>正在检查更新</Text>
         </View>
         <AppProgress indeterminate tone="primary" accessibilityLabel="检查更新进度" class="w-full"/>
       </View>
@@ -364,7 +365,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
         <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
           <StatusDot tone="warning" activity="waiting" intensity="strong"/>
           <Text accessibilityLiveRegion="polite" class={captionClass} style={{flexShrink:1}}>
-            安装包已下载，正在打开 Android 系统安装界面
+            正在打开系统安装界面
           </Text>
         </View>
         <AppProgress indeterminate tone="warning" accessibilityLabel="系统安装确认" class="w-full"/>
@@ -385,7 +386,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
         <Text accessibilityLiveRegion="polite" class={captionClass}>{message()}</Text>
       </If>
     }>
-      <StatusHint label={confirmInstall} description="如果已关闭安装界面，可再次打开并在 Android 系统中确认。"
+      <StatusHint label={confirmInstall} description="若已关闭安装界面，可再次打开确认。"
         trigger={<View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minHeight:mobileTouchSize()??44}}>
           <StatusDot tone="warning" activity="waiting" intensity="strong"/>
           <Text accessibilityLiveRegion="polite" class={captionClass} style={{flexShrink:1}}>{confirmInstall}</Text>
@@ -415,7 +416,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
           label="检查更新"
           disabled={busy()}
           busy={phase()==='checking'}
-          busyLabel="检查中"
+          busyLabel="正在检查"
           onPress={()=>void check('settings')}/>
       </View>
     </View>
@@ -425,8 +426,8 @@ export function createApkUpdate(options?:ApkUpdateOptions){
       <If when={phase()==='downloading'} else={
         <Action size="md" touch fullWidth centered variant="primary"
           disabled={busy()} busy={phase()==='installing'}
-          busyLabel="正在打开安装界面"
-          label={downloaded()===next().url?'打开系统安装界面':'下载并安装'}
+          busyLabel="正在打开安装"
+          label={downloaded()===next().url?'打开安装界面':'下载并安装'}
           onPress={()=>void download()}/>
       }>
         <View class={`flex-row items-center justify-end ${layoutSpace.inlineGap}`}>
@@ -453,8 +454,8 @@ export function createApkUpdate(options?:ApkUpdateOptions){
           <>
             <Action size="lg" touch fullWidth centered variant="primary"
               disabled={busy() || !prompt()} busy={phase()==='installing'}
-              busyLabel="正在打开安装界面"
-              label={downloaded()===rel().url?'打开系统安装界面':'下载并安装'}
+              busyLabel="正在打开安装"
+              label={downloaded()===rel().url?'打开安装界面':'下载并安装'}
               onPress={()=>void download()}/>
             <Action size="md" touch centered variant="ghost"
               label="忽略此版本"

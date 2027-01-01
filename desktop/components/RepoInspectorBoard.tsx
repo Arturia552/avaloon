@@ -4,9 +4,9 @@ import {
 } from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  Action,Glyph,Spinner,StatusDot,
-  captionClass,chatType,codeFont,color,focusRingClass,formatMessageTime,hapticSelection,
-  layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,
+  Action,EmptyState,Glyph,Spinner,StatusDot,
+  captionClass,codeFont,color,focusRingClass,formatMessageTime,hapticSelection,
+  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,
   softShadow,space,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
@@ -488,6 +488,7 @@ export function RepoInspectorBoard(p:{
   });
   const pendingMem=()=>Math.max(0,Math.trunc(p.pendingMemoryCount?.()??0));
   const expanded=linkedSignal(()=>{void r.draftKey();return true;});
+  const mobileSurface=()=>!!p.mobileGlass || !platform.desktop;
 
   function PostLink(p:{id:number;label:string;excerpt?:string|null}){
     return <Button accessibilityLabel={'定位原帖 '+p.label} onPress={()=>locatePost(p.id)}
@@ -506,10 +507,9 @@ export function RepoInspectorBoard(p:{
   }
 
   const renderOverview=()=><If when={overview()}>{data=>
-    <View testID="board-overview" style={{minWidth:0,...(p.mobileGlass
-      ? mobileGlassCardSurface({tone:'default'})
-      : !platform.desktop?mobileMinimalCardSurface({radius:16}):{})}}
-      class={`${layoutSpace.rowPad} gap-1 `+(platform.desktop?'rounded-[10px] bg-sidebar/45 border border-border/70':'')}>
+    <View testID="board-overview"
+      style={{minWidth:0,...(mobileSurface()?mobileMinimalCardSurface({radius:16}):{})}}
+      class={`${layoutSpace.rowPad} gap-1 `+(mobileSurface()?'':'rounded-[10px] bg-sidebar/45 border border-border/70')}>
       <View class="flex-row flex-wrap items-center justify-between gap-1">
         <Text class={`${typeClass.heading} text-foreground`}>协作概览</Text>
         <Action variant="ghost" compact size="sm" touch={compact()} expanded={expanded()}
@@ -606,18 +606,30 @@ export function RepoInspectorBoard(p:{
 
     const cardSurface=()=>{
       if(pinnedBanner){
-        if(p.mobileGlass)return mobileGlassCardSurface({tone:'default'});
-        if(!platform.desktop)return mobileMinimalCardSurface({tone:'default',radius:16});
+        if(mobileSurface())return {
+          ...mobileMinimalCardSurface({tone:'default',radius:16}),
+          borderWidth:1,
+          borderColor:color.tintAccentBorder
+        };
         return {borderWidth:1,borderColor:color.tintAccentBorder};
       }
-      if(p.mobileGlass){
-        if(isBlocker())return mobileGlassCardSurface({tone:'danger'});
-        if(isWatchdog())return {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder};
+      if(mobileSurface()){
+        if(isHighlighted()){
+          return {
+            ...mobileMinimalCardSurface({tone:isBlocker()?'danger':'default',radius:16}),
+            borderWidth:1.5,
+            borderColor:color.focus
+          };
+        }
+        if(isBlocker())return mobileMinimalCardSurface({tone:'danger',radius:16});
+        if(isWatchdog())return {
+          ...mobileMinimalCardSurface({tone:'muted',radius:16}),
+          backgroundColor:color.tintWarning,
+          borderWidth:1,
+          borderColor:color.tintWarningBorder
+        };
         const muted=quiet() || isSuperseded();
-        return mobileGlassCardSurface({tone:muted?'muted':'default',variant:muted?'clear':'regular'});
-      }
-      if(!platform.desktop){
-        return mobileMinimalCardSurface({tone:isBlocker()?'danger':isSuperseded() || quiet()?'muted':'default',radius:16});
+        return mobileMinimalCardSurface({tone:muted?'muted':'default',radius:muted?14:16});
       }
       if(isHighlighted())return {borderWidth:1.5,borderColor:color.focus};
       if(isBlocker())return {borderWidth:1,borderColor:color.tintDangerBorder};
@@ -627,8 +639,7 @@ export function RepoInspectorBoard(p:{
 
     const cardClass=()=>{
       const pad=pinnedBanner || quiet()?layoutSpace.rowPad:layoutSpace.cardPad;
-      if(p.mobileGlass)return `${pad} gap-2 rounded-xl`+(isSuperseded()?' opacity-70':'');
-      if(!platform.desktop)return `${pad} gap-2`+(isSuperseded()?' opacity-70':'');
+      if(mobileSurface())return `${pad} gap-2`+(isSuperseded()?' opacity-70':'');
       if(pinnedBanner)return `${pad} gap-2 rounded-[10px] bg-action-soft/45`;
       if(isBlocker())return `${pad} gap-2 rounded-[10px] bg-destructive/[0.06]`;
       if(isWatchdog())return `${pad} gap-2 rounded-[10px] bg-warning/10`;
@@ -851,26 +862,38 @@ export function RepoInspectorBoard(p:{
     </View>
   </View>;
 
-  const renderListEmpty=()=><View testID="board-empty-state"
-    class={!platform.desktop
-      ? `${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`
-      : `rounded-[10px] bg-sidebar/45 border border-border/70 ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}
-    style={!platform.desktop?mobileMinimalCardSurface({radius:20}):undefined}>
-    <Text class="text-foreground" style={chatType.role}>
-      {posts().length===0 && !truncated()?'暂无公告板消息':'当前筛选下暂无帖子'}
-    </Text>
-    <Text class={captionClass}>
-      {truncated()?'可读取全部历史后再按类型筛选。':posts().length===0
-        ? '协作期间，协调员与子任务会在此发布契约、视觉截图、阻塞告警与交接帖。你可以浏览进展、引用到对话或沉淀为仓库记忆。'
-        : '可切换筛选条件查看其他类型的协作记录。'}
-    </Text>
-    <If when={posts().length>0 && filter()!=='all'}>
-      <View class="flex-row items-center">
-        <Action variant="subtle" size="sm" compact touch={compact()} label="查看全部帖子"
-          onPress={()=>filter.set('all')}/>
-      </View>
-    </If>
-  </View>;
+  const renderListEmpty=()=>{
+    const filtered=()=>filter()!=='all';
+    const canLoadMore=()=>truncated() && !filtered();
+    const title=()=>posts().length===0 && !truncated() && !filtered()
+      ? '暂无公告板消息'
+      : '当前筛选下暂无帖子';
+    const description=()=>filtered()
+      ? (truncated()?'可清除筛选，或读取全部历史后再筛选。':'清除筛选即可查看其他协作记录。')
+      : truncated()
+        ? '当前快照未包含更早的公告板帖子。'
+        : '协作期间的契约、阻塞和交接记录将在这里展示。';
+    return <EmptyState
+      testID="board-empty-state"
+      icon="chat"
+      align="center"
+      compact={compact()}
+      title={title()}
+      description={description()}
+      actionLabel={filtered()?'清除筛选':canLoadMore()?'查看全部历史':undefined}
+      onAction={filtered()
+        ? ()=>{hapticSelection();filter.set('all');}
+        : canLoadMore()
+          ? ()=>void loadHistory()
+          : undefined}
+      actionVariant="secondary"
+      actionBusy={canLoadMore() && historyBusy()}
+      actionDisabled={canLoadMore() && r.disconnected()}
+      class={mobileSurface()
+        ? layoutSpace.cardPadMobile
+        : `rounded-[10px] bg-sidebar/45 border border-border/70 ${layoutSpace.cardPadDesktop}`}
+      style={mobileSurface()?mobileMinimalCardSurface({radius:20}):undefined}/>;
+  };
 
   return <View testID="repo-inspector-board" class="flex-1 flex-col"
     style={{minHeight:0}}

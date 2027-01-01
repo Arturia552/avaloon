@@ -711,7 +711,6 @@ export function mobileHeaderIslandSurface():ViewStyle{
 
 export type MobileGlassSurfaceVariant='sidebar'|'card';
 export type MobileGlassEffectVariant='regular'|'clear';
-export type MobileGlassCardTone='default'|'muted'|'accent'|'danger';
 export type MobileMinimalCardTone='default'|'muted'|'danger';
 
 export const mobileGlassTopFadeTail=mobileFloatingHeaderFadeTail;
@@ -811,34 +810,6 @@ export function mobileGlassTabIndicatorSurface():ViewStyle{
   };
 }
 
-/** Glass card surface for mobile inspector and sidebar cards. */
-export function mobileGlassCardSurface(options?:{tone?:MobileGlassCardTone;variant?:MobileGlassEffectVariant}):ViewStyle{
-  const tone=options?.tone??'default';
-  const effectVariant:MobileGlassEffectVariant=options?.variant??'regular';
-  let fill:string,border:string;
-  if(tone==='danger'){
-    fill=color.tintDanger;
-    border=color.tintDangerBorder;
-  }else if(tone==='accent'){
-    fill=color.tintAccent;
-    border=color.tintAccentBorder;
-  }else if(tone==='muted'){
-    fill=color.glassSurfaceMuted;
-    border=color.glassBorder;
-  }else{
-    fill=color.glassSurface;
-    border=color.glassBorder;
-  }
-  return {
-    ...nativeLiquidGlassStyle(effectVariant,withAlpha(fill,0.54)),
-    backgroundColor:fill,
-    backgroundImage:`linear-gradient(180deg, ${withAlpha(fill,0.88)} 0%, ${withAlpha(fill,0.76)} 100%)`,
-    borderWidth:1,
-    borderColor:border,
-    boxShadow:diffusedShadow('card')
-  };
-}
-
 /** Clean minimal floating card surface for mobile sheets and panels. */
 export function mobileMinimalCardSurface(options?:{tone?:MobileMinimalCardTone;radius?:number;shadow?:boolean}):ViewStyle{
   const tone=options?.tone??'default';
@@ -892,19 +863,6 @@ export function mobileSheetActionSurface():ViewStyle{
     borderWidth:1,
     borderColor:dark?color.glassBorder:withAlpha(color.surfaceHairline,0.09),
     boxShadow:diffusedShadow('card')
-  };
-}
-
-/** Translucent frosted card surface for mobile diff containers. */
-export function mobileDiffFrostedSurface(options?:{opacity?:number}):ViewStyle{
-  const alpha=Math.max(0.85,Math.min(0.90,options?.opacity??0.88));
-  const topAlpha=Math.min(0.90,Number((alpha+0.02).toFixed(2)));
-  const baseAlpha=Number(alpha.toFixed(2));
-  return {
-    backgroundColor:withAlpha(color.paper,baseAlpha),
-    backgroundImage:`linear-gradient(180deg, ${withAlpha(color.surfaceElevated,topAlpha)} 0%, ${withAlpha(color.surfaceSubtle,baseAlpha)} 100%)`,
-    borderWidth:1,
-    borderColor:withAlpha(color.line,0.86)
   };
 }
 
@@ -1123,19 +1081,18 @@ function discussionPillPalette(tone:SemanticTone):TintedPillPalette{
 }
 
 /** Interactive or static pill surface for discussion status chips. */
-export function discussionPillSurface(options:{tone:SemanticTone;interactive?:boolean;/** @deprecated Use native hoverStyle with discussionPillHoverSurface. */hovered?:boolean;scheme?:'light'|'dark'}):ViewStyle{
+export function discussionPillSurface(options:{tone:SemanticTone;interactive?:boolean;scheme?:'light'|'dark'}):ViewStyle{
   const palette=discussionPillPalette(options.tone);
   const interactive=options.interactive!==false;
-  const hovered=interactive && !!options.hovered;
   return {
-    backgroundColor:hovered?palette.hoverBg:palette.bg,
-    backgroundImage:hovered?palette.hoverGrad:palette.grad,
+    backgroundColor:palette.bg,
+    backgroundImage:palette.grad,
     borderWidth:1,
-    borderColor:hovered?palette.hoverBorder:palette.border,
+    borderColor:palette.border,
     boxShadow:interactive
       ? [
         {x:0,y:1,blur:0,inset:true,color:palette.inset},
-        {x:0,y:1,blur:hovered?5:3,color:hovered?palette.hoverShadow:palette.shadow}
+        {x:0,y:1,blur:3,color:palette.shadow}
       ]
       : [{x:0,y:1,blur:0,inset:true,color:palette.inset}]
   };

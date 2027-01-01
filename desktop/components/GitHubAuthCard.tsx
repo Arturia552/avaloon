@@ -10,10 +10,10 @@ import {
 import {formatResetCountdown,quotaSeverity} from '../../shared/quota';
 import {errorCode,formatAccessError,isAbortError,type RequestFn} from '../../shared/request';
 import {
-  Action,AppInput,AppProgress,Spinner,StatusDot,
-  captionClass,codeFont,color,confirmAlert,dialogStyles,focusRingClass,hapticNotify,isMobilePlatform,
-  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,pushToast,
-  tabular,typeClass,type SemanticTone
+  Action,AppInput,AppProgress,SkeletonBlock,StatusDot,
+  captionClass,codeFont,color,confirmAlert,createDelayedReveal,dialogStyles,focusRingClass,hapticNotify,
+  isMobilePlatform,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,
+  pushToast,radius,tabular,typeClass,type SemanticTone
 } from '../../shared/ui';
 
 export type GitHubAuthCardProps={
@@ -46,7 +46,7 @@ function ghCliStatusText(st:GitHubAuthStatus):string{
 function formatGitHubError(err:unknown,fallback:string):string{
   const code=errorCode(err);
   if(code==='ERR_OFFLINE_UNCACHED' || code==='ERR_SESSION_CLOSED'){
-    return '当前目标机器处于离线状态，重新连接后可管理 GitHub 凭据';
+    return '目标机器已离线，重连后可管理 GitHub 凭据';
   }
   return formatAccessError(err,fallback);
 }
@@ -62,7 +62,7 @@ async function openExternalProfile(raw:string){
   try{
     const result=await openUrl(target);
     if(result && result.opened===false){
-      pushToast('无法打开链接，请检查默认浏览器设置','danger');
+      pushToast('无法打开浏览器链接','danger');
     }
   }catch(e){
     pushToast('打开链接失败：'+formatAccessError(e),'danger');
@@ -80,7 +80,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
   const touch=()=>Boolean(p.remote || !platform.desktop);
   const compactLayout=()=>Boolean(p.compact || minimal() || windowSize().width<480);
   const machineName=()=>p.remoteMachineName?.trim() || '';
-  const targetScopeText=()=>machineName() || (p.remote?'该 PC ':'本机');
+  const targetScopeText=()=>machineName() || (p.remote?'该 PC':'本机');
 
   const status=signal<GitHubAuthStatus|null>(null);
   const loading=signal(false);
@@ -278,10 +278,10 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
     if(!cur?.hasPat)return;
     const req=untracked(()=>p.request);
     const key=untracked(resolvedTargetKey);
-    const fallbackText=cur.ghLoggedIn?'并自动回退至本机 gh CLI 凭据。':'并回退为匿名公开访问。';
+    const fallbackText=cur.ghLoggedIn?'并改用本机 gh CLI 凭据。':'并改用匿名公开访问。';
     const answer=await confirmAlert({
       title:'清除 GitHub PAT？',
-      description:`清除后，${targetScopeText()}将移除已保存的 Personal Access Token，${fallbackText}`,
+      description:`将移除${targetScopeText()}已保存的 PAT，${fallbackText}`,
       closeOnEscape:true,
       closeOnBackdropPress:true,
       actions:[
@@ -330,8 +330,8 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
   const description=()=>minimal()?undefined:dialogStyles.description;
   const offlineHintText=()=>{
     const name=machineName();
-    if(!p.remote && name)return `当前与 ${name} 处于离线状态，重新连接后可管理 GitHub 凭据`;
-    return '当前处于离线状态，联网后可查看或修改 GitHub 凭据';
+    if(!p.remote && name)return `与 ${name} 连接已断开，重连后可管理凭据`;
+    return '当前离线，重连后可管理 GitHub 凭据';
   };
 
   const statusTone=computed<SemanticTone>(()=>{
@@ -374,7 +374,8 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
 
   const canSave=()=>!isOffline() && !mutating() && !!patInput().trim();
   const canClear=()=>!isOffline() && !mutating() && !!status()?.hasPat;
-  const hasTopContent=()=>isOffline() || !!status() || loading() || !!loadError();
+  const showInitialSkeleton=createDelayedReveal(()=>!isOffline() && !status() && loading() && !loadError());
+  const hasTopContent=()=>isOffline() || !!status() || showInitialSkeleton() || !!loadError();
 
   function renderDangerBanner(testID:string,message:()=>string,onRetry?:()=>void){
     return <View testID={testID}
@@ -384,7 +385,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
       style={minimal()
         ? mobileMinimalCardSurface({tone:'danger',radius:14})
         : {borderWidth:1,borderColor:color.tintDangerBorder}}>
-      <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+      <View class={`flex-1 flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
         <View class="shrink-0"><StatusDot tone="danger"/></View>
         <Text accessibilityLiveRegion="polite"
           class={`flex-1 ${minimal()?typeClass.label:typeClass.caption} text-destructive`}
@@ -403,9 +404,9 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
     </View>;
   }
 
-  return <View testID="github-auth-card" class="gap-2">
-    <View class="flex-row flex-wrap items-center justify-between gap-2 px-1">
-      <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
+  return <View testID="github-auth-card" class={layoutSpace.inlineGap}>
+    <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap} px-1`}>
+      <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexShrink:1}}>
         <Text role="header" accessibilityLevel={3} class={titleClass}>GitHub 凭据</Text>
         <If when={machineName()}>
           {name=><View class="px-2 py-0.5 rounded-md bg-muted/75 shrink-0" style={{maxWidth:160}}>
@@ -420,7 +421,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
         busy={loading() && !mutating()} busyLabel="刷新中"
         disabled={isOffline() || !!mutating()}
         label="刷新状态"
-        hint="刷新目标机器的 GitHub 认证方式与 API 限额"
+        hint="刷新认证状态与 API 限额"
         onPress={()=>void loadStatus(true)}/>
     </View>
 
@@ -437,10 +438,29 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
         </View>
       </If>
 
-      <If when={!isOffline() && !status() && loading() && !loadError()}>
-        <View testID="github-auth-loading" class="flex-row items-center gap-2" style={{minHeight:minimal()?24:20}}>
-          <Spinner size={14} tone="muted"/>
-          <Text class={captionClass}>正在检测 GitHub 凭据状态...</Text>
+      <If when={showInitialSkeleton()}>
+        <View testID="github-auth-loading" class={layoutSpace.cardGap}>
+          <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+            <SkeletonBlock width={104} height={18}/>
+            <SkeletonBlock width={52} height={14}/>
+          </View>
+          <View class={`${layoutSpace.cardGap} pt-3 border-t border-border/50`}>
+            <View class={`flex-row items-center justify-between ${layoutSpace.cardGap}`}>
+              <SkeletonBlock width={72} height={14}/>
+              <SkeletonBlock width={112} height={16}/>
+            </View>
+            <View class={`flex-row items-center justify-between ${layoutSpace.cardGap} pt-3 border-t border-border/50`}>
+              <SkeletonBlock width={52} height={14}/>
+              <SkeletonBlock width={84} height={16}/>
+            </View>
+            <View class={`${layoutSpace.inlineGap} pt-3 border-t border-border/50`}>
+              <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+                <SkeletonBlock width={80} height={14}/>
+                <SkeletonBlock width={74} height={14}/>
+              </View>
+              <SkeletonBlock height={6} radius={radius.sm}/>
+            </View>
+          </View>
         </View>
       </If>
 
@@ -449,9 +469,9 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
       </If>
 
       <If when={status()}>{st=><View class={layoutSpace.cardGap}>
-        <View class="gap-1">
-          <View class="flex-row items-center justify-between gap-2">
-            <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+        <View class={layoutSpace.tightGap}>
+          <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
+            <View class={`flex-row items-center ${layoutSpace.inlineGap} flex-1`} style={{minWidth:0}}>
               <View class="shrink-0"><StatusDot tone={statusTone()}/></View>
               <Text class={`${minimal()?typeClass.heading:`${typeClass.label} font-semibold`} text-foreground`}
                 style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -470,7 +490,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
           </View>
           <If when={!st().error && st().source==='anonymous'}>
             <Text class={captionClass} style={description()}>
-              匿名访问仅支持公开仓库且 API 限额较低，建议配置只读 PAT 或登录本机 gh CLI。
+              仅支持公开仓库且限额较低，建议配置只读 PAT 或登录 gh CLI。
             </Text>
           </If>
         </View>
@@ -479,8 +499,8 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
           {err=>renderDangerBanner('github-auth-status-error',err)}
         </If>
 
-        <View class="gap-3 pt-3 border-t border-border/50">
-          <View class="flex-row items-center justify-between gap-3">
+        <View class={`${layoutSpace.cardGap} pt-3 border-t border-border/50`}>
+          <View class={`flex-row items-center justify-between ${layoutSpace.cardGap}`}>
             <Text class={captionClass} style={{...description(),flexShrink:0}}>GitHub 账号</Text>
             <If when={st().user?.login && isHttpUrl(st().user?.htmlUrl)} else={
               <Text class={`${typeClass.label} ${st().user?.login || st().authenticated?'text-foreground':'text-muted-foreground'}`}
@@ -505,7 +525,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
             </If>
           </View>
 
-          <View class="flex-row items-center justify-between gap-3 pt-3 border-t border-border/50">
+          <View class={`flex-row items-center justify-between ${layoutSpace.cardGap} pt-3 border-t border-border/50`}>
             <Text class={captionClass} style={{...description(),flexShrink:0}}>gh CLI</Text>
             <Text class={`${typeClass.label} ${st().ghLoggedIn?'text-foreground':'text-muted-foreground'}`}
               style={{minWidth:0,flexShrink:1,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -513,16 +533,16 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
             </Text>
           </View>
 
-          <View class="gap-2 pt-3 border-t border-border/50">
+          <View class={`${layoutSpace.inlineGap} pt-3 border-t border-border/50`}>
             <If when={rateLimitView()} else={
-              <View class="flex-row items-center justify-between gap-3">
+              <View class={`flex-row items-center justify-between ${layoutSpace.cardGap}`}>
                 <Text class={captionClass} style={{...description(),flexShrink:0}}>API 剩余限额</Text>
                 <Text class={`${typeClass.label} text-muted-foreground`} style={{textAlign:'right'}}>暂无数据</Text>
               </View>
             }>{rl=><>
-              <View class="flex-row flex-wrap items-center justify-between gap-2">
+              <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
                 <Text class={captionClass} style={{...description(),flexShrink:0}}>API 剩余限额</Text>
-                <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
+                <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexShrink:1}}>
                   <If when={rl().resetText}>
                     {text=><Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:1,numberOfLines:1}}>
                       {text()}
@@ -544,8 +564,8 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
         </View>
       </View>}</If>
 
-      <View class={hasTopContent()?'gap-2 pt-3 border-t border-border/60':'gap-2'}>
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
+      <View class={hasTopContent()?`${layoutSpace.inlineGap} pt-3 border-t border-border/60`:layoutSpace.inlineGap}>
+        <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
           <Text class={`${typeClass.label} font-medium text-foreground`}>Personal Access Token (PAT)</Text>
           <If when={status()?.hasPat} else={
             <If when={!!status()}>
@@ -559,7 +579,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
         </View>
 
         <Text class={captionClass} style={description()}>
-          仅用于 github.com 只读查询（PR / Issue / CI），保存在目标机器本地且永不回显；留空时自动回退至本机 gh CLI。
+          仅用于 github.com 只读查询，保存在本地且不回显；未配置时回退至 gh CLI。
         </Text>
 
         <AppInput
@@ -571,7 +591,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
           spellCheck={false}
           disabled={isOffline() || !!mutating()}
           accessibilityLabel="GitHub Personal Access Token"
-          placeholder={status()?.hasPat?'输入新的 PAT 以替换已保存凭据':'粘贴 github.com 只读 PAT（ghp_ / github_pat_）'}
+          placeholder={status()?.hasPat?'输入新 PAT 以替换':'粘贴只读 PAT（ghp_ / github_pat_）'}
           value={patInput()}
           onChange={e=>{
             patInput.set(e.value);
@@ -589,7 +609,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
         </If>
 
         <View
-          class={compactLayout()?'flex-row flex-wrap items-center justify-end gap-2 pt-1':undefined}
+          class={compactLayout()?`flex-row flex-wrap items-center justify-end ${layoutSpace.inlineGap} pt-1`:undefined}
           style={compactLayout()?undefined:dialogStyles.actions}>
           <Action
             variant="danger"
@@ -601,7 +621,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
             busy={mutating()==='clear'}
             busyLabel="清除中"
             label="清除 PAT"
-            hint={status()?.hasPat?'清除目标机器上已保存的 GitHub PAT':'当前未保存 GitHub PAT'}
+            hint={status()?.hasPat?'清除已保存的 PAT':'未保存 PAT'}
             onPress={()=>void handleClearPat()}/>
           <Action
             variant="primary"
@@ -613,7 +633,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
             busy={mutating()==='save'}
             busyLabel="校验中"
             label="保存并校验"
-            hint="向目标机器保存 PAT 并调用 GitHub API 校验"
+            hint="保存 PAT 并校验"
             onPress={()=>void handleSavePat()}/>
         </View>
       </View>
