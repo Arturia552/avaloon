@@ -24,7 +24,7 @@ import {createCoordinatorActionsController} from './repo/coordinatorActions';
 import {createDirectOpsController} from './repo/directOps';
 import {
   createDraftsController,MAX_CODE_REFS,
-  type AddCodeRefResult,type CoordinatorRetry,type DraftTask
+  type AddCodeRefResult,type CoordinatorRetry,type DraftTask,type SentDraft
 } from './repo/drafts';
 import {createNavigationController} from './repo/navigation';
 import {
@@ -276,6 +276,16 @@ export function createRepoStore(options:{
   const discussionRetries=new Map<string,CoordinatorRetry>();
   const composerErrors=signal<Record<string,string>>({});
   const composerError=()=>composerErrors()[currentDraftKey()]??'';
+  type FailedDraft=SentDraft & {reason:string;restored:boolean};
+  const failedDrafts=signal<Record<string,FailedDraft>>({});
+  const failedDraft=computed<FailedDraft|undefined>(()=>failedDrafts()[currentDraftKey()]);
+  function setFailedDraft(key:string,sent?:SentDraft,restored=false){
+    if(closed || (!sent && !failedDrafts()[key]))return;
+    const next={...failedDrafts()};
+    if(sent)next[key]={...sent,restored,reason:composerErrors()[key]??''};
+    else delete next[key];
+    failedDrafts.set(next);
+  }
   function setComposerError(message:string,key=currentDraftKey()){
     if((composerErrors()[key]??'')===message)return;
     const next={...composerErrors()};
@@ -927,6 +937,7 @@ export function createRepoStore(options:{
     rollbackDirectTask:directOps.rollbackDirectTask,promoteDirectTasks:directOps.promoteDirectTasks,directRollbackConflict:directOps.directRollbackConflict,clearDirectRollbackConflict:directOps.clearDirectRollbackConflict,directPromoteError:directOps.directPromoteError,clearDirectPromoteError:directOps.clearDirectPromoteError,
     commitWorkspaceDialog:directOps.commitWorkspaceDialog,commitWorkspaceError:directOps.commitWorkspaceError,clearCommitWorkspaceError:directOps.clearCommitWorkspaceError,commitWorkspaceMode:directOps.commitWorkspaceMode,openCommitWorkspaceDialog:directOps.openCommitWorkspaceDialog,closeCommitWorkspaceDialog:directOps.closeCommitWorkspaceDialog,commitWorkspace:directOps.commitWorkspace,
     setSkipVerification:coordinatorActions.setSkipVerification,reviewerEnabled,setReviewerEnabled:coordinatorActions.setReviewerEnabled,reviewerConfig,setReviewerConfig:coordinatorActions.setReviewerConfig,manage:coordinatorActions.manage,diff:coordinatorActions.diff,reveal:coordinatorActions.reveal,removeWorktree:coordinatorActions.removeWorktree,pruneWorktrees:coordinatorActions.pruneWorktrees,
+    failedDraft,setFailedDraft,
     canAppendDraftText:draftsController.canAppendDraftText,appendDraftText:draftsController.appendDraftText,
     draftKey:draftsController.draftKey,draftValue:draftsController.draftValue,setDraftValue:draftsController.setDraftValue,fillDraft:draftsController.fillDraft,focusComposer:draftsController.focusComposer,blurComposer:draftsController.blurComposer,insertComposerNewline:draftsController.insertComposerNewline,bindComposer:draftsController.bindComposer,unbindComposer:draftsController.unbindComposer,
     composerEditing:draftsController.composerEditing,composerComposing:draftsController.composerComposing,newRequirementSeq:draftsController.newRequirementSeq,clearDraftFor:draftsController.clearDraftFor,restoreDraftFor:draftsController.restoreDraftFor,

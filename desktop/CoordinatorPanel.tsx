@@ -21,6 +21,7 @@ import {DiscussionSummary,discussionLabels,QuestionOptions} from './components/Q
 import {RepoComposer,type ComposerDragOver} from './components/RepoComposer';
 import type {OpenPreviewFn} from './components/AttachmentPreviewDialog';
 import {fileUriToPath} from './store/pasteImage';
+import {isLightweightSnapshot} from './store/repo/snapshotSync';
 import {sameAnalysisSteps,sameTaskDelivery} from './store/repoSnapshot';
 import {createThreadListSource,type ThreadListSource} from './store/threadListSource';
 import {
@@ -467,37 +468,37 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const commandKey=()=>JSON.stringify([rid(),req()?.question?.mergeCandidate,req()?.rev]);
   const commandDraft=signal({key:'',text:''});
   const testCommand=()=>commandDraft().key===commandKey()?commandDraft().text:'';
-  const {execution,skipModuleVerification,skipFullVerification}=createSessionSettingsState(r);
+  const {execution,isDelivered,skipModuleVerification,skipFullVerification}=createSessionSettingsState(r);
   let milestoneSeq=0,lastMountedMilestone='';
   const deliveredCheckScale=createAnimatedValue(1);
-  let lastDeliveryReq=untracked(()=>req()?.id??'');
-  let lastDeliveryExec=untracked(()=>execution()??'');
-  let lastDeliveryCand=untracked(()=>req()?.candidate??'');
-  type MilestoneEvent={scan:string;delivered:boolean;reset:boolean};
-  const milestoneEvent=computed<MilestoneEvent>((prev:MilestoneEvent|undefined)=>{
-    const current=prev??{scan:'',delivered:false,reset:false};
-    const id=req()?.id??'',ex=execution()??'',cand=req()?.candidate??'';
-    if(id!==lastDeliveryReq){
-      lastDeliveryReq=id;lastDeliveryExec=ex;lastDeliveryCand=cand;
-      return {scan:'',delivered:false,reset:true};
-    }
-    const prevExec=lastDeliveryExec,prevCand=lastDeliveryCand;
-    lastDeliveryExec=ex;lastDeliveryCand=cand;
-    if(!id)return current;
-    const becameDelivered=prevExec!=='merged' && prevExec!=='applied' && (ex==='merged' || ex==='applied');
-    const becameReady=!prevCand && !!cand && !untracked(()=>hasCandidateConflict(req()));
-    if(!becameDelivered && !becameReady)return current;
-    return {scan:'ms-'+(++milestoneSeq),delivered:becameDelivered,reset:false};
+  const readyCandidates=new Set<string>();
+  type MilestoneEvent={session:string;candidate:string;ready:boolean;delivered:boolean;reduced:boolean;scan:string};
+  const milestoneEvent=computed<MilestoneEvent|null>((prev:MilestoneEvent|null|undefined)=>{
+    const current=req(),snapshot=snap();
+    if(!current || !snapshot || snapshot.cached || isLightweightSnapshot(snapshot))return null;
+    const session=r.draftKey(),candidate=current.candidate??'';
+    const ready=!!candidate && execution()==='artifact_ready';
+    const delivered=isDelivered(),reduced=reduceMotion();
+    const sameSession=prev?.session===session;
+    if(sameSession && prev.candidate===candidate && prev.ready===ready
+      && prev.delivered===delivered && prev.reduced===reduced)return prev;
+
+    // A recheck keeps the SHA but starts a new candidate run.
+    const key=session+'\0'+candidate;
+    const becameReady=ready && !readyCandidates.has(key) && !current.error && !hasCandidateConflict(current);
+    if(ready || delivered)readyCandidates.add(key);
+    const becameDelivered=delivered && !prev?.delivered;
+    const scan=sameSession && (becameReady || becameDelivered)?'ms-'+(++milestoneSeq):'';
+    return {session,candidate,ready,delivered,reduced,scan};
   });
-  const milestoneScan=()=>milestoneEvent().scan;
+  const milestoneScan=()=>milestoneEvent()?.scan??'';
   let animDisposed=false;
   cleanup(()=>{animDisposed=true;});
-  let lastHandledMilestone='';
   let deliveredScaleDirty=false;
   effect(()=>{
     const ev=milestoneEvent();
-    if(ev.reset){
-      lastHandledMilestone='';
+    if(ev?.scan)hapticNotify('success');
+    if(!ev?.scan || !ev.delivered || ev.reduced){
       if(deliveredScaleDirty){
         let active=true;
         queueMicrotask(()=>{
@@ -509,21 +510,16 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       }
       return;
     }
-    if(!ev.scan || ev.scan===lastHandledMilestone)return;
-    lastHandledMilestone=ev.scan;
-    hapticNotify('success');
-    if(ev.delivered && !reduceMotion()){
-      let active=true;
-      let anim:CompositeAnimation|null=null;
-      queueMicrotask(()=>{
-        if(!active || animDisposed)return;
-        deliveredScaleDirty=true;
-        deliveredCheckScale.set(0.7);
-        anim=Animated.spring(deliveredCheckScale,{toValue:1,...spring.tactile});
-        void anim.start();
-      });
-      return ()=>{active=false;anim?.stop();};
-    }
+    let active=true;
+    let anim:CompositeAnimation|null=null;
+    queueMicrotask(()=>{
+      if(!active || animDisposed)return;
+      deliveredScaleDirty=true;
+      deliveredCheckScale.set(0.7);
+      anim=Animated.spring(deliveredCheckScale,{toValue:1,...spring.tactile});
+      void anim.start();
+    });
+    return ()=>{active=false;anim?.stop();};
   });
   const showScrollPill=()=>!atEnd();
   const pillOpacity=createAnimatedValue(0);
@@ -961,6 +957,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     }
     return result;
   });
+  const candidateRowKey=computed(()=>'candidate:'+(req()?.candidate || req()?.candidateRun || rid()));
   const workflowRows=computed(()=>{
     const result:ThreadRow[]=[];
     if(isEmpty())result.push({kind:'empty',key:'empty'});
@@ -977,8 +974,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       result.push({kind:'planActions',key:'plan-actions'});
     }
     if(req()?.error)result.push({kind:'error',key:'error'});
-    if(showCandidate())
-      result.push({kind:'candidate',key:'candidate:'+(req()?.candidate || req()?.candidateRun || rid())});
+    if(showCandidate())result.push({kind:'candidate',key:candidateRowKey()});
     return new Map(result.map(row=>[row.key,row]));
   });
   const keyOrder={equals:(a:string[],b:string[])=>!!a && a.length===b.length && a.every((key,i)=>key===b[i])};
@@ -1208,10 +1204,14 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     </View>;
   }
 
-  function renderCandidateCell(){
-    const seen=lastMountedMilestone;
-    effect(()=>{lastMountedMilestone=milestoneScan();});
-    const scan=()=>milestoneScan()===seen?'':milestoneScan();
+  function renderCandidateCell(key:()=>string){
+    const scan=computed(()=>{
+      if(key()!==candidateRowKey())return '';
+      const trigger=milestoneScan();
+      if(!trigger || trigger===lastMountedMilestone)return '';
+      lastMountedMilestone=trigger;
+      return trigger;
+    });
     return <If when={showCandidate()}>
       <CandidateCard
         repo={r}
@@ -1373,7 +1373,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           }}
         </If>
       </If>
-      <If when={kind()==='candidate'}>{renderCandidateCell()}</If>
+      <If when={kind()==='candidate'}>{renderCandidateCell(key)}</If>
     </>;
   }
 
@@ -1831,6 +1831,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             onPreview={p.onPreview} autoFocusBlocked={p.autoFocusBlocked}
             onAutoFocusHandled={handleAutoFocusHandled}
             selectedOptions={selectedOptions}
+            onRestoreOptions={selection=>picked.set(selection)}
             onRemoveOption={removeOption}
             onClearOptions={()=>picked.set({key:'',options:[]})}
             onSending={handleSending}/>

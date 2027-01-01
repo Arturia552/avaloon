@@ -6,13 +6,18 @@ import {
 import type {RequestFn} from '../../../shared/request';
 import type {CodeReference} from '../diffReference';
 import {getTaskSpec} from '../repoSelectors';
-import type {RepoMessageAttachment,Requirement,StoreNotifyFn,TaskRow} from '../repoTypes';
+import type {NativeDiscussMode,RepoMessageAttachment,Requirement,StoreNotifyFn,TaskRow} from '../repoTypes';
 import type {SnapshotCursor} from './snapshotSync';
 
 export type AddCodeRefResult={status:'added'|'duplicate'|'limit_reached';id:string};
 export const MAX_CODE_REFS=12;
 
 export type DraftTask={id:string;title:string};
+export type SentDraft={
+  text:string;files:string[];refs:CodeReference[];task?:DraftTask;
+  questionKey:string;options:{index:number;label:string}[];questionTaskId?:string|null;
+  mode?:NativeDiscussMode;
+};
 export type CoordinatorRetry={body:string;id:string;messageCount:number;cursor:SnapshotCursor;rev?:number};
 export type SavedDrafts={
   text:Record<string,string>;files:Record<string,string[]>;refs:Record<string,CodeReference[]>;
@@ -483,28 +488,34 @@ export function createDraftsController(deps:DraftsDeps){
     });
     if(changed)persistDrafts(true);
   }
-  function restoreDraftFor(key:string,sent:string,sentFiles:string[]=[],sentRefs:CodeReference[]=[]){
+  function restoreDraftFor(key:string,sent:SentDraft,append=false){
+    if(isClosed())return false;
+    const text=drafts()[key]??'',files=draftFiles()[key]??[],refs=draftCodeRefs()[key]??[];
+    if(!append && (text || files.length || refs.length || draftTasks()[key]))return false;
+    const nextFiles=append?[...new Set([...files,...sent.files])]:sent.files;
+    const nextRefs=append?[...refs,...sent.refs.filter(item=>!refs.some(ref=>ref.id===item.id))]:sent.refs;
+    if(nextFiles.length>16 || nextRefs.length>MAX_CODE_REFS){
+      notify('追加后最多可有 16 个附件和 12 处引用，请先移除部分内容','warning');
+      return false;
+    }
     batch(()=>{
-      if(sent && !drafts()[key])drafts.set({...drafts(),[key]:sent});
-      if(sentFiles.length){
-        const current=draftFiles()[key]??[];
-        const merged=[...sentFiles.filter(p=>!current.includes(p)),...current];
-        draftFiles.set({...draftFiles(),[key]:merged});
-        if(!mobile){
-          for(const filePath of sentFiles){
+      if(key===draftKey())fillDraftSeq++;
+      if(append)discussionRetries.delete(key);
+      if(sent.text)drafts.set({...drafts(),[key]:text?text+'\n\n'+sent.text:sent.text});
+      if(sent.task && !draftTasks()[key])draftTasks.set({...draftTasks(),[key]:sent.task});
+      if(sent.files.length){
+        draftFiles.set({...draftFiles(),[key]:nextFiles});
+        if(!mobile && key===draftKey()){
+          for(const filePath of sent.files){
             if(isDraftImageAttachment(filePath))deps.loadAttachmentPreview(filePath,false);
           }
         }
       }
-      if(sentRefs.length){
-        const current=draftCodeRefs()[key]??[];
-        const ids=new Set(current.map(item=>item.id));
-        const merged=[...sentRefs.filter(item=>!ids.has(item.id)),...current];
-        draftCodeRefs.set({...draftCodeRefs(),[key]:merged});
-      }
+      if(sent.refs.length)draftCodeRefs.set({...draftCodeRefs(),[key]:nextRefs});
       deps.pruneDraftPreviews();
     });
     persistDrafts(true);
+    return true;
   }
 
   function dispose(){

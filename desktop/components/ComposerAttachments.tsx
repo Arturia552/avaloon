@@ -31,6 +31,7 @@ export function ComposerUploadStatus(p:{
 
 export function ComposerAttachments(p:{
   files:()=>string[];
+  limit?:number;
   previews:()=>Record<string,string>;
   compact:()=>boolean;
   disabled:()=>boolean;
@@ -42,27 +43,16 @@ export function ComposerAttachments(p:{
     if(req)p.onPreview(req.images,req.initialIndex);
   }
   const thumbSize=()=>p.compact()?68:60;
-  const badgeSize=()=>p.compact()?22:20;
+  const touch=mobileTouchSize();
+  const badgeSize=()=>touch??(p.compact()?22:20);
   const badgeInset=()=>p.compact()?space.sm:space.xs;
-  const touchSlop=()=>{
-    const touch=mobileTouchSize();
-    if(touch){
-      const y=Math.max(6,Math.ceil((touch-badgeSize())/2));
-      return {top:y,bottom:y,left:4,right:y};
-    }
-    return p.compact()
-      ? {top:4,bottom:4,left:2,right:4}
-      : {top:3,bottom:3,left:2,right:3};
-  };
-  const mediaPreviewSlop=()=>{
-    const touch=mobileTouchSize();
-    if(!touch)return undefined;
-    const y=Math.max(4,Math.ceil((touch-32)/2));
-    return {top:y,bottom:y,left:4,right:0};
-  };
-  return <If when={p.files().length>0}>
-    <View testID="composer-attachments" class="flex-row flex-wrap items-center gap-2 px-1 py-1">
-      <Each of={p.files()} key={file=>file}>
+  const touchSlop=()=>touch?undefined:p.compact()
+    ? {top:4,bottom:4,left:2,right:4}
+    : {top:3,bottom:3,left:2,right:3};
+  const visibleFiles=()=>p.limit===undefined?p.files():p.files().slice(0,p.limit);
+  return <If when={visibleFiles().length>0}>
+    <View testID="composer-attachments" class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
+      <Each of={visibleFiles()} key={file=>file}>
         {(file,index)=>{
           const vm=()=>buildDraftAttachmentViewModel(file(),p.previews()[file()]);
           const isImg=()=>vm().kind==='image';
@@ -94,7 +84,7 @@ export function ComposerAttachments(p:{
                 style={{
                   maxWidth:'100%',
                   minHeight:p.compact()?28:26,
-                  paddingLeft:space.sm,paddingRight:space.xs,paddingVertical:space.xs,
+                  paddingLeft:space.sm,paddingRight:space.xs,paddingVertical:touch?0:space.xs,
                   borderRadius:radius.composerInner,
                   ...chipMotion()
                 }}>
@@ -116,9 +106,9 @@ export function ComposerAttachments(p:{
               <View testID={'composer-media-chip-'+index()}
                 class="flex-row items-center gap-1 bg-secondary border border-border/70"
                 style={{
-                  maxWidth:p.compact()?252:276,
+                  maxWidth:touch?'100%':p.compact()?252:276,
                   minHeight:p.compact()?40:36,
-                  paddingLeft:space.xs,paddingRight:space.xs,paddingVertical:space.xs,
+                  paddingLeft:space.xs,paddingRight:space.xs,paddingVertical:touch?0:space.xs,
                   borderRadius:radius.composerInner,
                   ...chipMotion()
                 }}>
@@ -126,11 +116,10 @@ export function ComposerAttachments(p:{
                   testID={'composer-media-preview-'+index()}
                   accessibilityLabel={vm().accessibilityLabel}
                   tooltip={tooltip(vm().accessibilityLabel)}
-                  hitSlop={mediaPreviewSlop()}
                   onPress={()=>openDraftPreview(file())}
                   class={'flex-1 flex-row items-center gap-2 px-1 py-1 rounded-lg hover:bg-accent/70 active:bg-accent '+focusRingClass}
                   activeStyle={pressScale()}
-                  style={{minWidth:0,...pressTransition()}}>
+                  style={{minWidth:touch??0,minHeight:touch,...pressTransition()}}>
                   <View class="items-center justify-center rounded-lg bg-action-soft"
                     style={{width:p.compact()?30:26,height:p.compact()?30:26,flexShrink:0}}>
                     <Glyph name={vm().icon} size={p.compact()?15:14} tone="action-soft"/>
@@ -162,7 +151,8 @@ export function ComposerAttachments(p:{
               </View>
             </If>
           }>
-            <View class="relative" style={{paddingTop:badgeInset(),paddingRight:badgeInset(),...chipMotion()}}>
+            <View class={touch?'flex-row items-center gap-1 rounded-xl bg-secondary':'relative'}
+              style={{...(touch?{}:{paddingTop:badgeInset(),paddingRight:badgeInset()}),...chipMotion()}}>
               <Button class={'rounded-[10px] bg-secondary overflow-hidden '+focusRingClass}
                 accessibilityLabel={vm().accessibilityLabel}
                 onPress={()=>openDraftPreview(file())} activeStyle={pressScale()}
@@ -182,15 +172,15 @@ export function ComposerAttachments(p:{
               <Button accessibilityLabel={vm().removeLabel} accessibilityHint={vm().removeHint}
                 tooltip={tooltip(vm().removeLabel)} disabled={p.disabled()} hitSlop={touchSlop()}
                 onPress={()=>{if(!p.disabled()){hapticImpact('light');p.onRemove(file());}}}
-                class={'items-center justify-center rounded-full bg-primary hover:bg-primary-hover active:bg-primary-active disabled:opacity-45 '+focusRingClass}
+                class={'items-center justify-center rounded-full disabled:opacity-45 '+focusRingClass}
+                classList={{'active:bg-accent':!!touch,'bg-primary hover:bg-primary-hover active:bg-primary-active':!touch}}
                 activeStyle={pressScale(true)}
                 style={{
-                  position:'absolute',top:0,right:0,
+                  ...(touch?{}:{position:'absolute' as const,top:0,right:0,boxShadow:softShadow()}),
                   width:badgeSize(),height:badgeSize(),
-                  boxShadow:softShadow(),
                   ...pressTransition(true)
                 }}>
-                <Glyph name="close" size={p.compact()?11:10} tone="primary"/>
+                <Glyph name="close" size={p.compact()?11:10} tone={touch?'muted':'primary'}/>
               </Button>
             </View>
           </If>;

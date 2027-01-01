@@ -1,8 +1,8 @@
 import {computed,platform,Text,View} from 'nsh';
 import {Action,color,hapticImpact,IconButton,layoutSpace,mobileMinimalCardSurface,StatusDot,tabular,typeClass,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
 import {
-  canResumeCandidate,canResumeRequirement,canReviewCandidate,canSimplifyCandidate,canWakeSleepingTask,
-  isControlAction,isRequirementHandedOff,isTaskActive,isTaskSleeping,shouldDemoteCandidateDelivery,skipFullVerificationOf,visibleCandidateReview,
+  canResumeCandidate,canResumeRequirement,canWakeSleepingTask,
+  isControlAction,isRequirementHandedOff,isTaskActive,isTaskSleeping,reviewBlocksMerge,shouldDemoteCandidateDelivery,skipFullVerificationOf,
   type RepoStore,type Requirement,type TaskRow
 } from '../store/repoStore';
 
@@ -108,128 +108,51 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
   </If>;
 }
 
-type CandidateAction='resume'|'verify'|'merge'|'simplify'|'review';
-type CandidateButton={action:CandidateAction;label:string;disabled:boolean};
-type CandidateLayout={lead:CandidateAction|null;leadItem:CandidateButton|null;secondary:CandidateButton[];items:CandidateButton[];demoteLead?:boolean};
+type CandidateButton={
+  action:'resume'|'verify'|'merge'|'resolve';
+  label:string;
+  disabled?:boolean;
+};
 
-export function CandidateActions(p:{repo:RepoStore;delivery:'merge'|null;touch:boolean;expanded?:boolean}){
-  const req=p.repo.selectedRequirement;
-  const running=computed<CandidateAction|null>(()=>{
+export function CandidateActions(p:{
+  repo:RepoStore;
+  delivery:'merge'|null;
+  conflict:boolean;
+  commitWorkspace:boolean;
+  expanded:boolean;
+  reviewSelected:boolean;
+}){
+  const r=p.repo;
+  const req=r.selectedRequirement;
+  const execution=()=>req()?.executionState??req()?.state;
+  const interrupted=()=>req()?.state==='delivery_interrupted' || execution()==='delivery_interrupted';
+  const ready=()=>req()?.state==='artifact_ready' && execution()==='artifact_ready' && !!req()?.candidate;
+  const lead=computed<CandidateButton|null>(()=>{
     const current=req();
-    if(!current || (current.executionState??current.state)!=='building')return null;
-    let stages:string[];
-    if(current.buildView!==undefined){
-      stages=(current.buildView?.steps??[]).filter(step=>step.kind==='stage').map(step=>step.text);
-      if(current.buildView?.stage)stages.push(current.buildView.stage);
-    }else{
-      const rows=(p.repo.snapshot()?.timeline??[]).filter(row=>row.requirement===current.id && !row.task && row.attempt?.startsWith('build:'));
-      const attempt=current.candidateRun?'build:'+current.candidateRun:rows.at(-1)?.attempt;
-      stages=rows.filter(row=>row.attempt===attempt && (row.event.kind==='stage' || row.event.kind==='delivery_reason')).map(row=>row.event.text??'');
+    if(!current)return null;
+    if(p.conflict)return {action:'resolve',label:'重试解决冲突'};
+    if(interrupted())return {action:'resume',label:'核对并恢复',disabled:!current.candidate || r.disconnected() || r.discussing()};
+    if(execution()==='stopped' && canResumeCandidate(current,r.enabledSessionTasks())){
+      return {action:'resume',label:current.candidate?'继续处理候选':'继续生成候选',
+        disabled:!!current.stopping || r.disconnected() || r.discussing()};
     }
-    if(stages.includes('正在简化候选'))return 'simplify';
-    if(stages.includes('恢复候选') || stages.includes('恢复候选处理'))return 'resume';
-    if(stages.includes('手动重验') || stages.includes('重新验证候选'))return 'verify';
-    if(stages.includes('等待目标分支交付') || stages.includes('开始交付'))return 'merge';
-    return null;
+    if(current.state==='failed' && current.candidate)return {action:'verify',label:'重试验证'};
+    if(!ready() || (p.delivery!=='merge' && !reviewBlocksMerge(current)))return null;
+    return {action:'merge',label:skipFullVerificationOf(current)?'跳过全量测试并合并':'合并到分支',disabled:p.delivery!=='merge'};
   });
-  const layout=computed(():CandidateLayout=>{
-    const current=req();
-    if(!current)return {lead:null,leadItem:null,secondary:[],items:[]};
-    const exec=current.executionState??current.state;
-    const active=running();
-    const skipMergeLabel=platform.os==='android'?'免验证并合并':'跳过验证并合并';
-    const mergeLabel=skipFullVerificationOf(current)?skipMergeLabel:'合并到分支';
-    if(exec==='building'){
-      if(!active)return {lead:null,leadItem:null,secondary:[],items:[]};
-      const label=active==='resume'
-        ? (current.candidate?'继续处理候选':'继续生成候选')
-        : active==='verify'?'重试验证':active==='simplify'?'简化改动':mergeLabel;
-      const item:CandidateButton={action:active,label,disabled:true};
-      return {lead:active,leadItem:item,secondary:[],items:[item]};
-    }
-    if(exec==='stopped' && canResumeCandidate(current,p.repo.enabledSessionTasks())){
-      const item:CandidateButton={
-        action:'resume',label:current.candidate?'继续处理候选':'继续生成候选',
-        disabled:!!current.stopping || p.repo.disconnected() || p.repo.discussing()
-      };
-      return {lead:'resume',leadItem:item,secondary:[],items:[item]};
-    }
-    if(current.state==='delivery_interrupted' || exec==='delivery_interrupted'){
-      const canRecover=!!current.candidate;
-      const disabled=!canRecover || p.repo.disconnected() || p.repo.discussing();
-      const resumeItem:CandidateButton={action:'resume',label:'核对并恢复',disabled};
-      const verifyItem:CandidateButton={action:'verify',label:'重试验证',disabled};
-      const items=[resumeItem,verifyItem];
-      const lead:CandidateAction|null=canRecover?'resume':null;
-      return {lead,leadItem:lead?resumeItem:null,secondary:lead?[verifyItem]:items,items};
-    }
-    if(current.state==='failed' && !!current.candidate){
-      const item:CandidateButton={action:'verify',label:'重试验证',disabled:false};
-      return {lead:'verify',leadItem:item,secondary:[],items:[item]};
-    }
-    if(current.state!=='artifact_ready' || exec!=='artifact_ready' || !current.candidate){
-      return {lead:null,leadItem:null,secondary:[],items:[]};
-    }
-    const canSimplify=canSimplifyCandidate(current);
-    const items:CandidateButton[]=[
-      {action:'merge',label:mergeLabel,disabled:p.delivery!=='merge'},
-      {action:'simplify',label:'简化改动',disabled:!canSimplify}
-    ];
-    if(!visibleCandidateReview(current)){
-      const canReview=canReviewCandidate(current);
-      items.push({action:'review',label:'AI 审查',disabled:!canReview});
-    }
-    const lead:CandidateAction|null=current.candidateReview?.status==='running'?'merge':p.delivery??(canSimplify?'simplify':null);
-    const rank=(item:CandidateButton)=>item.action===lead?0:item.disabled?2:1;
-    items.sort((a,b)=>rank(a)-rank(b));
-    const leadItem=lead?items.find(item=>item.action===lead)??null:null;
-    const secondary=leadItem?items.filter(item=>item.action!==lead):items;
-    return {lead,leadItem,secondary,items,demoteLead:shouldDemoteCandidateDelivery(current,!!p.expanded)};
-  });
-  const isExpanded=()=>!!p.expanded;
-  const demoteLead=()=>!!layout().demoteLead;
-  const leadItems=computed(()=>{
-    const item=layout().leadItem;
-    return item?[item]:[];
-  });
-  const visibleItems=computed(()=>isExpanded()?layout().items:leadItems());
-  const secondaryRows=computed(()=>{
-    if(!isExpanded())return [] as CandidateButton[][];
-    const rest=layout().secondary;
-    const rows:CandidateButton[][]=[];
-    for(let i=0;i<rest.length;i+=2)rows.push(rest.slice(i,i+2));
-    return rows;
-  });
-  return <If when={visibleItems().length>0}>
-    <If when={p.touch} else={
-      <View class={cardActionRow} style={{minWidth:0}}>
-        <Each of={visibleItems()} key={item=>item.action}>{item=>{
-          const isLead=()=>item().action===layout().lead;
-          return <CoordinatorAction repo={p.repo} action={item().action} label={item().label}
-            disabled={!!running() || item().disabled} running={item().action===running()}
-            variant={isLead() && !demoteLead()?'primary':'secondary'} size="md" touch={p.repo.mobile}/>;
-        }}</Each>
-      </View>
-    }>
-      <View class="gap-2 pt-1" style={{minWidth:0,width:'100%'}}>
-        <Each of={leadItems()} key={item=>item.action}>{item=>
-          <CoordinatorAction repo={p.repo} action={item().action} label={item().label}
-            disabled={!!running() || item().disabled} running={item().action===running()}
-            variant={demoteLead()?'secondary':'primary'} size={demoteLead() || !p.repo.mobile?'md':'lg'} centered touch={p.repo.mobile} fullWidth/>
-        }</Each>
-        <Each of={secondaryRows()} key={row=>row.map(item=>item.action).join(',')}>{row=>
-          <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,width:'100%'}}>
-            <Each of={row()} key={item=>item.action}>{item=>
-              <View class="flex-1" style={{minWidth:120}}>
-                <CoordinatorAction repo={p.repo} action={item().action} label={item().label}
-                  disabled={!!running() || item().disabled} running={item().action===running()}
-                  variant="secondary" size="md" centered touch={p.repo.mobile} fullWidth/>
-              </View>
-            }</Each>
-          </View>
-        }</Each>
-      </View>
-    </If>
+  const demoteMerge=()=>shouldDemoteCandidateDelivery(req(),p.expanded && p.reviewSelected);
+  return <If when={p.commitWorkspace} else={
+    <If when={lead()}>{item=>
+      <CoordinatorAction repo={r} action={item().action} label={item().label}
+        disabled={item().disabled} size={r.mobile?'lg':'md'} centered
+        variant={item().action==='merge' && demoteMerge()?'secondary':'primary'}/>
+    }</If>
+  }>
+    <Action testID={p.expanded?'candidate-commit-workspace':'candidate-collapsed-commit-workspace'}
+      variant="primary" size={r.mobile?'lg':'md'} touch={r.mobile} centered
+      leadingIcon="check" label="提交本地改动" disabled={r.busy()}
+      busy={r.actionBusy('commit-workspace')} busyLabel="正在提交改动"
+      onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:true})}/>
   </If>;
 }
 

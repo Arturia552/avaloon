@@ -1,19 +1,20 @@
-import {computed,effect,Image,linkedSignal,Text,untracked,View,type ViewStyle} from 'nsh';
+import {computed,effect,Image,linkedSignal,Text,untracked,View} from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  Action,Glyph,Spinner,captionClass,color,createDelayedReveal,focusRingClass,hapticSelection,layoutSpace,
-  mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,space,tabular,typeClass,typeScale
+  Action,Glyph,Spinner,captionClass,color,createDelayedReveal,focusRingClass,hapticSelection,
+  mobileTouchSize,pressScale,pressTransition,space,tabular,typeClass,typeScale
 } from '../../shared/ui';
 import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
 import {mediaTileBorderColor} from './MessageAttachments';
 import {
-  boardAuthorLabel,canonicalAttachmentPath,extractCandidateVisualEvidence,
+  boardAuthorLabel,canonicalAttachmentPath,type CandidateVisualEvidenceGroup,
   type RepoStore,type VisualEvidenceItem
 } from '../store/repoStore';
 
 export type CandidateVisualEvidenceProps={
   repo:RepoStore;
   compact:boolean;
+  evidence:CandidateVisualEvidenceGroup;
   onPreview?:OpenPreviewFn;
   allowRework?:boolean;
 };
@@ -107,20 +108,13 @@ function EvidenceThumbTile(p:{
 export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
   const r=p.repo;
   const boardAtt=r.boardAttachments;
-  const evidence=computed(()=>extractCandidateVisualEvidence(r.selectedRequirement(),r.boardPosts()));
-  const items=()=>evidence().items;
-  const posts=()=>evidence().posts;
+  const items=()=>p.evidence.items;
+  const posts=()=>p.evidence.posts;
   const latestPost=computed(()=>posts()[0]??null);
   const tasks=r.sessionTasks;
   const compactThumb=()=>p.compact || r.mobile;
   const thumbSize=()=>compactThumb()?60:56;
   const maxVisible=()=>compactThumb()?4:6;
-  const captionHitSlop=()=>{
-    const target=mobileTouchSize();
-    if(!target)return undefined;
-    const y=Math.max(8,Math.ceil((target-24)/2));
-    return {top:y,bottom:y,left:4,right:4};
-  };
   const visibleItems=computed(()=>items().slice(0,maxVisible()));
   const overflowCount=computed(()=>Math.max(0,items().length-maxVisible()));
   const canRework=computed(()=>
@@ -143,9 +137,6 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
     return !!post && boardAtt.quotingPostId()===post.id;
   });
   const reworkDisabled=computed(()=>boardAtt.quotingPostId()!==null && !reworkBusy());
-  const containerStyle=():ViewStyle=>r.mobile
-    ? mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false})
-    : {};
   const countSummary=()=>posts().length>1
     ? `${items().length} 张 · ${posts().length} 帖`
     : `${items().length} 张`;
@@ -181,11 +172,9 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
   }
 
   return <If when={items().length>0}>
-    <View testID="candidate-visual-evidence"
-      class={`${r.mobile?'':'rounded-lg bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad} gap-2`}
-      style={{minWidth:0,...containerStyle()}}>
+    <View testID="candidate-visual-evidence" class="gap-2" style={{minWidth:0}}>
       <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-        <View class="flex-row items-center gap-1" style={{minWidth:0}}>
+        <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
           <View style={{flexShrink:0}}><Glyph name="image" size={13} tone="muted"/></View>
           <Text class={`${typeClass.caption} font-semibold text-foreground`} style={{flexShrink:0}}>
             视觉证据
@@ -194,16 +183,16 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
             {'· '+countSummary()}
           </Text>
         </View>
-        <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+        <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,maxWidth:'100%'}}>
           <View testID="candidate-visual-jump-post">
-            <Action variant="ghost" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile}
+            <Action variant="ghost" size={r.mobile?'lg':'sm'} compact={!r.mobile} centered touch={r.mobile}
               label={posts().length===1 && latestPost()?`查看 #${latestPost()!.id}`:'查看原帖'}
               hint="在公告板定位视觉证据原帖"
               onPress={jumpToLatestPost}/>
           </View>
           <If when={canRework()}>
             <View testID="candidate-visual-rework">
-              <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile}
+              <Action variant="tonal" size={r.mobile?'lg':'sm'} compact={!r.mobile} centered touch={r.mobile}
                 leadingIcon="quote" label="带图返修"
                 hint="带原帖说明与视觉截图填入对话输入栏"
                 busy={reworkBusy()} busyLabel="准备中"
@@ -231,11 +220,10 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
       <If when={latestPost()}>{post=>
         <Button testID="candidate-visual-caption"
           accessibilityLabel={`查看原帖 #${post().id} ${latestAuthor()}`}
-          hitSlop={captionHitSlop()}
           onPress={jumpToLatestPost}
           class={'flex-row items-center gap-1 rounded-md hover:bg-muted/60 active:bg-muted px-1 py-1 '+focusRingClass}
           activeStyle={pressScale()}
-          style={{minWidth:0,alignSelf:'flex-start',maxWidth:'100%',...pressTransition()}}>
+          style={{minWidth:mobileTouchSize()??0,minHeight:mobileTouchSize(),alignSelf:'flex-start',maxWidth:'100%',...pressTransition()}}>
           <Text class={captionClass}
             style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',paddingRight:space.xs}}>
             {`#${post().id} ${latestAuthor()}${latestExcerpt()?'：'+latestExcerpt():''}`}

@@ -1,5 +1,5 @@
 import {cleanup,computed,effect,linkedSignal,untracked,View,type Signal} from 'nsh';
-import {space} from '../../shared/ui';
+import {mobileTouchSize,space} from '../../shared/ui';
 import type {RepoStore} from '../store/repoStore';
 import {SessionAgentFields} from './SessionAgentFields';
 import {
@@ -72,13 +72,14 @@ export function createComposerSettingsBarState(r:RepoStore):ComposerSettingsBarS
 
 export function ComposerSettingsBar(p:{
   repo:RepoStore;
+  state?:ComposerSettingsBarState;
   hidden?:()=>boolean;
   agentSheetOpen?:Signal<boolean>;
   optionsSheetOpen?:Signal<boolean>;
   onPopupOpenChange?:(open:boolean)=>void;
 }){
   const r=p.repo;
-  const state=createComposerSettingsBarState(r);
+  const state=p.state??createComposerSettingsBarState(r);
 
   const localAgentOpen=linkedSignal(()=>{
     void r.draftKey();
@@ -163,7 +164,7 @@ export function ComposerSettingsBar(p:{
         display:p.hidden?.()?'none':'flex'
       }}>
       <If when={state.showAgent()}>
-        <View style={{flexShrink:1,minWidth:0}}>
+        <View style={{flexShrink:1,minWidth:r.mobile?mobileTouchSize():0}}>
           <SessionAgentFields
             quietBar
             embedded={r.mobile}
@@ -183,7 +184,10 @@ export function ComposerSettingsBar(p:{
       </If>
       <If when={r.mobile}><View class="flex-1"/></If>
       <If when={state.showExecutionOptions()}>
-        <View class="flex-row items-center shrink-0" style={{maxWidth:r.mobile && state.showAgent()?'55%':undefined,flexShrink:0}}>
+        <View class="flex-row items-center" style={{
+          maxWidth:r.mobile && state.showAgent()?'55%':undefined,
+          minWidth:r.mobile?mobileTouchSize():undefined,flexShrink:0
+        }}>
           <ExecutionOptionsTrigger
             repo={r}
             embedded={r.mobile}

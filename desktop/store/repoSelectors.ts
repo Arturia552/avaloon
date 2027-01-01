@@ -397,11 +397,11 @@ export function visibleCandidateReview(req:Requirement|undefined){
   return review;
 }
 
-export function shouldDemoteCandidateDelivery(req:Requirement|undefined,detailsExpanded:boolean):boolean{
+export function shouldDemoteCandidateDelivery(req:Requirement|undefined,selectionVisible:boolean):boolean{
   const review=req?.candidateReview;
   if(!review)return false;
-  if(review.status==='running')return true;
-  return detailsExpanded && review.status==='succeeded' && review.findings.length>0 && !review.submission;
+  if(reviewBlocksMerge(req) || review.submission?.status==='failed')return true;
+  return selectionVisible && review.status==='succeeded' && review.findings.length>0 && !review.submission;
 }
 
 export function candidateReviewLabel(review:NonNullable<Requirement['candidateReview']>){

@@ -30,19 +30,13 @@ export function ComposerSkillTags(p:{
   onRemove:(name:string)=>void;
 }){
   const isCompact=()=>!!p.compact?.() || !platform.desktop;
-  const closeSize=()=>isCompact()?20:18;
-  const closeSlop=()=>{
-    const touch=mobileTouchSize();
-    if(touch){
-      const y=Math.max(6,Math.ceil((touch-closeSize())/2));
-      return {top:y,bottom:y,left:4,right:8};
-    }
-    return isCompact()
-      ? {top:4,bottom:4,left:2,right:4}
-      : {top:3,bottom:3,left:2,right:2};
-  };
+  const touch=mobileTouchSize();
+  const closeSize=()=>touch??(isCompact()?20:18);
+  const closeSlop=()=>touch?undefined:isCompact()
+    ? {top:4,bottom:4,left:2,right:4}
+    : {top:3,bottom:3,left:2,right:2};
   return <If when={p.skills().length>0}>
-    <View testID="composer-skill-tags" class="flex-row flex-wrap items-center gap-2 px-1 py-1">
+    <View testID="composer-skill-tags" class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
       <Each of={p.skills()} key={s=>s.name}>
         {skill=><View class="flex-row items-center rounded-full"
           style={{

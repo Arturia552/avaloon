@@ -815,6 +815,7 @@ export function RepositoryWorkbench(p:{
           onPreview={openPreview}
           dragOver={drop.dragOver}
           selectedOptions={stageSelectedOptions}
+          onRestoreOptions={selection=>stagePicked.set(selection)}
           onRemoveOption={removeStageOption}
           onClearOptions={clearStageOptions}
           autoFocusBlocked={()=>!!previewRequest() || !!p.autoFocusBlocked?.()}/>
