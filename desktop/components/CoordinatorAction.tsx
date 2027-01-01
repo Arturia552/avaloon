@@ -2,7 +2,7 @@ import {computed,platform,Text,View} from 'nsh';
 import {Action,color,hapticImpact,IconButton,layoutSpace,StatusDot,typeClass,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
 import {
   canResumeCandidate,canResumeRequirement,canReviewCandidate,canSimplifyCandidate,canWakeSleepingTask,
-  isControlAction,isRequirementHandedOff,isTaskActive,isTaskSleeping,shouldDemoteCandidateDelivery,skipFullVerificationOf,
+  isControlAction,isRequirementHandedOff,isTaskActive,isTaskSleeping,shouldDemoteCandidateDelivery,skipFullVerificationOf,visibleCandidateReview,
   type RepoStore,type Requirement,type TaskRow
 } from '../store/repoStore';
 
@@ -175,7 +175,7 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'merge'|null;touch:b
       {action:'merge',label:mergeLabel,disabled:p.delivery!=='merge'},
       {action:'simplify',label:'简化改动',disabled:!canSimplify}
     ];
-    if(!current.candidateReview){
+    if(!visibleCandidateReview(current)){
       const canReview=canReviewCandidate(current);
       items.push({action:'review',label:'AI 审查',disabled:!canReview});
     }

@@ -379,6 +379,19 @@ export function canReviewCandidate(req:Requirement|undefined){
     && req.candidateReview?.submission?.status!=='pending';
 }
 
+export function visibleCandidateReview(req:Requirement|undefined){
+  if(!req?.candidateReview)return null;
+  const review=req.candidateReview;
+  const exec=req.executionState??req.state;
+  if(review.status==='running' && exec==='building')return null;
+  if(review.status==='failed'){
+    if(exec==='building' || exec==='delivering')return null;
+    const error=review.error?.trim();
+    if(error==='候选审查已停止' || error==='候选审查已取消')return null;
+  }
+  return review;
+}
+
 export function shouldDemoteCandidateDelivery(req:Requirement|undefined,detailsExpanded:boolean):boolean{
   const review=req?.candidateReview;
   if(!review)return false;

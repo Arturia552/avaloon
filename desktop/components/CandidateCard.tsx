@@ -7,7 +7,7 @@ import {
   space,spring,tabular,typeClass,withAlpha,type SemanticTone
 } from '../../shared/ui';
 import {
-  candidateReviewLabel,deliveryGuidance,hasCandidateConflict,parseDeliveryError,parseWorkspaceChanges,reqStateLabels,
+  candidateReviewLabel,deliveryGuidance,hasCandidateConflict,parseDeliveryError,parseWorkspaceChanges,reqStateLabels,visibleCandidateReview,
   type AutoResolvedConflicts,type DiffSide,type RepoStore
 } from '../store/repoStore';
 import {CandidateActions,cardActionRow,CoordinatorAction} from './CoordinatorAction';
@@ -103,7 +103,7 @@ export function CandidateCard(p:CandidateCardProps){
   const setShowDeliveryDetail=(open:boolean)=>r.setCandidateCardState(cardKey(),{deliveryDetailError:open?r.deliveryError():null});
 
   const work=r.enabledSessionTasks;
-  const {execution,isDelivered,skipModuleVerification,skipFullVerification,skipBusy}=createSessionSettingsState(r);
+  const {execution,isDelivered,skipBusy}=createSessionSettingsState(r);
   const review=()=>req()?.candidateReview??null;
   const isStopped=computed(()=>execution()==='stopped');
   const isProcessing=computed(()=>!isDelivered() && !isStopped() && (execution()==='building' || execution()==='delivering'));
@@ -150,10 +150,7 @@ export function CandidateCard(p:CandidateCardProps){
     const rev=review();
     return rev?.status==='running' && rev.startedAt?rev.startedAt:0;
   });
-  const hasVisibleReview=computed(()=>{
-    const rev=review();
-    return !!rev && !(rev.status==='running' && execution()==='building');
-  });
+  const visibleReview=computed(()=>visibleCandidateReview(req()));
   const settledReqError=computed(()=>{
     const err=req()?.error?.trim()||'';
     if(!err)return '';
@@ -169,7 +166,7 @@ export function CandidateCard(p:CandidateCardProps){
   const hasHandoffActions=computed(()=>!hasConflict() && !r.mobile && r.canHandoff() && !r.sessionHandedOff());
   const canExpandSettled=computed(()=>
     !!settledReqError()
-    || hasVisibleReview()
+    || !!visibleReview()
     || !!autoResolved()
     || !!guidance().reason
     || isCleanReadyRefresh()
@@ -177,7 +174,7 @@ export function CandidateCard(p:CandidateCardProps){
     || hasSecondaryActions()
     || hasHandoffActions()
   );
-  const canExpandProcessing=computed(()=>hasVisibleReview());
+  const canExpandProcessing=computed(()=>!!visibleReview());
   const expanded=computed(()=>detailsExpanded() && (isProcessing()?canExpandProcessing():!isDelivered() && canExpandSettled()));
 
   const collapsedNotice=computed<CollapsedNotice|null>(():CollapsedNotice|null=>{
@@ -205,7 +202,7 @@ export function CandidateCard(p:CandidateCardProps){
         expandLabel:'展开处理'
       };
     }
-    const rev=review();
+    const rev=visibleReview();
     if(rev?.status==='running'){
       const dur=reviewStartedAt()>0?formatDuration(Math.max(0,p.now()-reviewStartedAt()),true):'';
       return {tone:'primary',pulse:true,text:candidateReviewLabel(rev)+(dur?' · '+dur:''),stopReview:true};
@@ -252,7 +249,7 @@ export function CandidateCard(p:CandidateCardProps){
   const skipBadge=computed(()=>{
     if(skipBusy())return '正在更新验证设置';
     if(execution()==='building' && (stoppingCheck() || skippedCheck()))return '';
-    return skippedResult() || skipSettingLabel(skipModuleVerification(),skipFullVerification());
+    return skippedResult();
   });
   const buildStartedAt=computed(()=>{
     if(execution()!=='building')return 0;
@@ -467,7 +464,7 @@ export function CandidateCard(p:CandidateCardProps){
               {err=><Text class={captionClass} style={{numberOfLines:3,textOverflow:'ellipsis',userSelect:'text'}}>{err()}</Text>}
             </If>
 
-            <If when={hasVisibleReview()}>
+            <If when={!!visibleReview()}>
               <ReviewCard now={p.now} compact={p.compact} canMerge={guidance().primary==='merge' && !r.busy()} openDiff={p.openDiff}/>
             </If>
 
@@ -662,7 +659,7 @@ export function CandidateCard(p:CandidateCardProps){
 
           <CandidateVisualEvidence repo={r} compact={p.compact} onPreview={p.onPreview} allowRework={false}/>
 
-          <If when={expanded() && hasVisibleReview()}>
+          <If when={expanded() && !!visibleReview()}>
             <ReviewCard now={p.now} compact={p.compact} canMerge={false} openDiff={p.openDiff}/>
           </If>
 
