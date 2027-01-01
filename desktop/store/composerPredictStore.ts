@@ -51,7 +51,7 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
   const config=signal<ComposerPredictConfig>({...DEFAULT_COMPOSER_PREDICT_CONFIG});
   const loading=signal(false);
   const saving=signal(false);
-  const error=signal('');
+  const failure=signal<{kind:'load'|'save';message:string}|null>(null);
   const loadedState=signal(false);
 
   let confirmedConfig:ComposerPredictConfig={...DEFAULT_COMPOSER_PREDICT_CONFIG};
@@ -95,14 +95,14 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
       dirty=true;
       return untracked(config);
     }
-    const silent=Boolean(loadOptions?.silent);
+    const silent=Boolean(loadOptions?.silent) && (!activeLoad || activeLoadSilent);
     if(!force && untracked(loadedState) && !dirty){
       return untracked(config);
     }
     if(!force && activeLoad){
       if(!silent){
         activeLoadSilent=false;
-        error.set('');
+        failure.set(null);
       }
       return activeLoad;
     }
@@ -114,7 +114,7 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
     loadController=controller;
     activeLoadSilent=silent;
     loading.set(true);
-    if(!silent)error.set('');
+    if(!silent)failure.set(null);
 
     let task:Promise<ComposerPredictConfig>|null=null;
     const runLoad=async():Promise<ComposerPredictConfig>=>{
@@ -124,14 +124,11 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
           {},
           {signal:controller.signal}
         );
-        if(closed || myVersion!==version || controller.signal.aborted){
+        if(closed || myVersion!==version || controller.signal.aborted || untracked(isOffline)){
           return untracked(config);
         }
         const parsed=normalizeComposerPredictConfig(raw);
-        if(!parsed){
-          if(!activeLoadSilent)error.set('预测配置响应无效');
-          return untracked(config);
-        }
+        if(!parsed)throw Error('预测配置响应无效');
         confirmedConfig=parsed;
         dirty=false;
         batch(()=>{
@@ -139,19 +136,16 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
             config.set(parsed);
           }
           loadedState.set(true);
-          error.set('');
+          failure.set(null);
         });
         return parsed;
       }catch(err){
-        if(closed || myVersion!==version || controller.signal.aborted || isAbortError(err)){
+        if(closed || myVersion!==version || controller.signal.aborted){
           return untracked(config);
         }
-        if(isTransientOfflineError(err,untracked(isOffline))){
-          dirty=true;
-          return untracked(config);
-        }
+        if(isTransientOfflineError(err,untracked(isOffline)))dirty=true;
         if(!activeLoadSilent){
-          error.set(formatAccessError(err,'读取预测配置失败') || '读取预测配置失败');
+          failure.set({kind:'load',message:formatAccessError(err,'无法获取配置')});
         }
         return untracked(config);
       }finally{
@@ -171,6 +165,15 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
     return task;
   }
 
+  function rollbackSave(message:string){
+    batch(()=>{
+      if(!sameComposerPredictConfig(untracked(config),confirmedConfig)){
+        config.set(confirmedConfig);
+      }
+      failure.set({kind:'save',message});
+    });
+  }
+
   async function save(patch:ComposerPredictConfigPatch):Promise<boolean>{
     if(closed)return false;
 
@@ -187,7 +190,7 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
     if(!hasField)return false;
 
     if(untracked(isOffline)){
-      error.set(OFFLINE_SAVE_ERROR);
+      failure.set({kind:'save',message:OFFLINE_SAVE_ERROR});
       return false;
     }
 
@@ -212,7 +215,7 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
         config.set(next);
       }
       saving.set(true);
-      error.set('');
+      failure.set(null);
     });
 
     try{
@@ -224,7 +227,13 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
       if(closed || mySaveSeq!==saveSeq || controller.signal.aborted){
         return false;
       }
-      const resolved=normalizeComposerPredictConfig(raw)??next;
+      if(untracked(isOffline)){
+        dirty=true;
+        rollbackSave(OFFLINE_SAVE_ERROR);
+        return false;
+      }
+      const resolved=normalizeComposerPredictConfig(raw);
+      if(!resolved)throw Error('预测配置响应无效');
       confirmedConfig=resolved;
       dirty=false;
       batch(()=>{
@@ -232,22 +241,17 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
           config.set(resolved);
         }
         loadedState.set(true);
-        error.set('');
+        failure.set(null);
       });
       return true;
     }catch(err){
-      if(closed || mySaveSeq!==saveSeq || controller.signal.aborted || isAbortError(err)){
+      if(closed || mySaveSeq!==saveSeq || controller.signal.aborted){
         return false;
       }
       const msg=isTransientOfflineError(err,untracked(isOffline))
         ? OFFLINE_SAVE_ERROR
-        : (formatAccessError(err,'保存预测配置失败') || '保存预测配置失败');
-      batch(()=>{
-        if(!sameComposerPredictConfig(untracked(config),confirmedConfig)){
-          config.set(confirmedConfig);
-        }
-        error.set(msg);
-      });
+        : formatAccessError(err,'未收到保存确认');
+      rollbackSave(msg);
       return false;
     }finally{
       if(saveController===controller)saveController=null;
@@ -275,6 +279,16 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
       if(off){
         dirty=true;
         abortLoad(false);
+        if(saveController){
+          const seq=++saveSeq;
+          saveController.abort();
+          saveController=null;
+          queueMicrotask(()=>{
+            if(closed || seq!==saveSeq)return;
+            rollbackSave(OFFLINE_SAVE_ERROR);
+            saving.set(false);
+          });
+        }
       }else if(wasOffline && dirty){
         queueMicrotask(()=>{
           if(!closed && dirty && !untracked(isOffline) && !saveController){
@@ -313,7 +327,8 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
     config:()=>config(),
     loading:()=>loading(),
     saving:()=>saving(),
-    error:()=>error(),
+    error:()=>failure()?.message??'',
+    errorKind:()=>failure()?.kind,
     loaded:()=>loadedState(),
     load,
     save,

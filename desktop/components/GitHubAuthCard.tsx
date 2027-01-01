@@ -1,4 +1,4 @@
-import {batch,cleanup,computed,effect,openUrl,platform,reduceMotion,signal,Text,untracked,View} from 'nsh';
+import {batch,cleanup,computed,effect,linkedSignal,openUrl,platform,reduceMotion,signal,Text,untracked,View} from 'nsh';
 import {
   GITHUB_ROUTES,
   type GitHubAuthConfigRequest,
@@ -27,12 +27,11 @@ export type GitHubAuthCardProps={
 };
 
 const sectionClass=`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`;
-const titleClass=`${typeClass.label} font-semibold text-muted-foreground`;
 
 function authSourceLabel(source:GitHubAuthSource):string{
   switch(source){
-    case 'pat':return '显式 PAT';
-    case 'gh_cli':return '本机 gh CLI';
+    case 'pat':return '个人访问令牌 (PAT)';
+    case 'gh_cli':return 'gh CLI';
     default:return '匿名公开访问';
   }
 }
@@ -43,12 +42,17 @@ function ghCliStatusText(st:GitHubAuthStatus):string{
   return '已安装，未登录';
 }
 
-function formatGitHubError(err:unknown,fallback:string):string{
+function safeMessage(message:string,pat?:string):string{
+  const text=pat?message.replaceAll(pat,'[已隐藏]'):message;
+  return text.replace(/(?:github_pat_|gh[pousr]_)[a-z0-9_]+/gi,'[已隐藏]');
+}
+
+function formatGitHubError(err:unknown,fallback:string,pat?:string):string{
   const code=errorCode(err);
   if(code==='ERR_OFFLINE_UNCACHED' || code==='ERR_SESSION_CLOSED'){
     return '目标机器已离线，重连后可管理 GitHub 凭据';
   }
-  return formatAccessError(err,fallback);
+  return safeMessage(formatAccessError(err,fallback),pat);
 }
 
 function isHttpUrl(raw?:string):boolean{
@@ -79,145 +83,81 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
   const minimal=()=>Boolean(p.remote || isMobilePlatform());
   const touch=()=>Boolean(p.remote || !platform.desktop);
   const machineName=()=>p.remoteMachineName?.trim() || '';
-  const targetScopeText=()=>machineName() || (p.remote?'该 PC':'本机');
+  const targetScopeText=()=>machineName() || (p.remote || resolvedTargetKey()!=='local'?'该 PC':'本机');
 
-  const status=signal<GitHubAuthStatus|null>(null);
-  const loading=signal(false);
-  const loadError=signal('');
-  const actionError=signal('');
-  const mutating=signal<''|'save'|'clear'>('');
-  const confirming=signal(false);
-  const patInput=signal('');
-  const patEditorOpen=signal(false);
+  // 换机时重置凭据和展示内容，断线时仅使进行中的请求和确认失效。
+  const target=computed(()=>({key:resolvedTargetKey(),request:p.request}));
+  const connection=computed(()=>({target:target(),offline:isOffline()}));
+  const status=linkedSignal<GitHubAuthStatus|null>(()=>{void target();return null;});
+  const loadError=linkedSignal(()=>{void target();return '';});
+  const actionError=linkedSignal(()=>{void target();return '';});
+  const patInput=linkedSignal(()=>{void target();return '';});
+  const patEditorOpen=linkedSignal(()=>{void target();return false;});
+  const detailsOpen=linkedSignal(()=>{void target();return false;});
+  const loading=linkedSignal(()=>{void connection();return false;});
+  const mutating=linkedSignal<''|'save'|'clear'>(()=>{void connection();return '';});
+  const confirming=linkedSignal(()=>{void connection();return false;});
   const nowMs=signal(Date.now());
+  const controlsDisabled=()=>isOffline() || !!mutating() || confirming();
+  const canSave=()=>!controlsDisabled() && patEditorOpen() && !!patInput().trim();
+  const canClear=()=>!controlsDisabled() && !loading() && patEditorOpen() && !!status()?.hasPat;
 
   let closed=false;
-  let fetchSeq=0;
-  let mutationSeq=0;
   let fetchAbort:AbortController|null=null;
-  let initialized=false;
-  let lastScopeKey='';
-  let lastScopeRequest:RequestFn|null=null;
-  let wasOffline=false;
   let lastRefreshSeq=untracked(()=>p.refreshSeq?.()??0);
 
   cleanup(()=>{
     closed=true;
     fetchAbort?.abort();
-    fetchAbort=null;
     patInput.set('');
   });
 
+  function isCurrent(scope:ReturnType<typeof connection>){
+    return !closed && !scope.offline && scope===untracked(connection);
+  }
+
   async function loadStatus(forceRefresh:boolean){
-    if(closed || untracked(isOffline))return;
-    const req=untracked(()=>p.request);
-    const key=untracked(resolvedTargetKey);
+    if(closed || untracked(controlsDisabled))return;
+    const scope=untracked(connection);
     fetchAbort?.abort();
     const controller=new AbortController();
     fetchAbort=controller;
-    const seq=++fetchSeq;
-    batch(()=>{
-      loading.set(true);
-      loadError.set('');
-      if(forceRefresh)actionError.set('');
-    });
+    loading.set(true);
     try{
       const body:GitHubAuthStatusRequest=forceRefresh?{forceRefresh:true}:{};
-      const next=await req<GitHubAuthStatus>(GITHUB_ROUTES.authStatus,body,{signal:controller.signal});
-      if(closed || seq!==fetchSeq || untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req)return;
+      const next=await scope.target.request<GitHubAuthStatus>(GITHUB_ROUTES.authStatus,body,{signal:controller.signal});
+      if(!isCurrent(scope) || fetchAbort!==controller)return;
       batch(()=>{
         status.set(next);
         loadError.set('');
         nowMs.set(Date.now());
       });
     }catch(e){
-      if(closed || seq!==fetchSeq || isAbortError(e))return;
-      if(untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req)return;
-      loadError.set(formatGitHubError(e,'无法获取 GitHub 凭据状态'));
+      if(!isCurrent(scope) || fetchAbort!==controller || isAbortError(e))return;
+      loadError.set(formatGitHubError(e,'请重试'));
     }finally{
-      if(fetchAbort===controller)fetchAbort=null;
-      if(!closed && seq===fetchSeq){
-        loading.set(false);
+      if(fetchAbort===controller){
+        fetchAbort=null;
+        if(isCurrent(scope))loading.set(false);
       }
     }
   }
 
   effect(()=>{
-    const req=p.request;
-    const key=resolvedTargetKey();
-    const offline=isOffline();
+    const scope=connection();
     const refSeq=p.refreshSeq?.()??0;
-
-    if(!initialized){
-      initialized=true;
-      lastScopeKey=key;
-      lastScopeRequest=req;
-      wasOffline=offline;
-      lastRefreshSeq=refSeq;
-      if(!offline){
-        queueMicrotask(()=>{
-          if(closed || untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req || untracked(isOffline))return;
-          void loadStatus(false);
-        });
-      }
-      return;
-    }
-
-    const scopeChanged=key!==lastScopeKey || req!==lastScopeRequest;
-    const reconnected=wasOffline && !offline;
-    const wentOffline=!wasOffline && offline;
     const refreshChanged=refSeq!==lastRefreshSeq;
-
-    lastScopeKey=key;
-    lastScopeRequest=req;
-    wasOffline=offline;
     lastRefreshSeq=refSeq;
-
-    if(scopeChanged){
+    if(scope.offline)return;
+    let cancelled=false;
+    queueMicrotask(()=>{
+      if(!cancelled && isCurrent(scope))void loadStatus(refreshChanged);
+    });
+    return ()=>{
+      cancelled=true;
       fetchAbort?.abort();
       fetchAbort=null;
-      fetchSeq++;
-      mutationSeq++;
-      queueMicrotask(()=>{
-        if(closed || untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req)return;
-        batch(()=>{
-          status.set(null);
-          loadError.set('');
-          actionError.set('');
-          patInput.set('');
-          patEditorOpen.set(false);
-          mutating.set('');
-          loading.set(false);
-        });
-        if(!untracked(isOffline))void loadStatus(false);
-      });
-      return;
-    }
-
-    if(wentOffline){
-      fetchAbort?.abort();
-      fetchAbort=null;
-      fetchSeq++;
-      queueMicrotask(()=>{
-        if(!closed)loading.set(false);
-      });
-      return;
-    }
-
-    if(reconnected){
-      queueMicrotask(()=>{
-        if(closed || untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req || untracked(isOffline))return;
-        void loadStatus(false);
-      });
-      return;
-    }
-
-    if(refreshChanged && !offline){
-      queueMicrotask(()=>{
-        if(closed || untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req || untracked(isOffline) || untracked(mutating))return;
-        void loadStatus(true);
-      });
-    }
+    };
   });
 
   effect(()=>{
@@ -229,65 +169,62 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
     return ()=>clearInterval(timer);
   });
 
-  async function handleSavePat(){
-    if(closed || untracked(isOffline) || untracked(mutating))return;
-    const pat=untracked(patInput).trim();
-    if(!pat)return;
-    const req=untracked(()=>p.request);
-    const key=untracked(resolvedTargetKey);
+  async function updatePat(pat:string|null){
+    const scope=untracked(connection);
+    const saving=pat!==null;
     fetchAbort?.abort();
     fetchAbort=null;
-    fetchSeq++;
-    const op=++mutationSeq;
     batch(()=>{
       loading.set(false);
-      mutating.set('save');
+      mutating.set(saving?'save':'clear');
       actionError.set('');
     });
     try{
       const body:GitHubAuthConfigRequest={pat};
-      const next=await req<GitHubAuthStatus>(GITHUB_ROUTES.authConfig,body);
-      if(closed || op!==mutationSeq || untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req)return;
+      const next=await scope.target.request<GitHubAuthStatus>(GITHUB_ROUTES.authConfig,body);
+      if(!isCurrent(scope))return;
+      if(saving && next.error){
+        actionError.set(safeMessage(next.error,pat));
+        hapticNotify('warning');
+        return;
+      }
       batch(()=>{
         status.set(next);
         patInput.set('');
-        if(!next.error)patEditorOpen.set(false);
+        patEditorOpen.set(false);
         loadError.set('');
-        actionError.set('');
         nowMs.set(Date.now());
       });
-      if(next.error){
-        hapticNotify('warning');
-      }else{
-        hapticNotify('success');
-        const login=next.user?.login?.trim();
-        pushToast(login?`已保存并校验 GitHub PAT（@${login}）`:'已保存并校验 GitHub PAT','success');
-      }
+      hapticNotify('success');
+      const login=next.user?.login?.trim();
+      pushToast(saving
+        ? '已保存并校验 GitHub PAT'+(login?` (@${login})`:'')
+        : '已清除 GitHub PAT','success');
     }catch(e){
-      if(closed || op!==mutationSeq || isAbortError(e))return;
-      if(untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req)return;
+      if(!isCurrent(scope) || isAbortError(e))return;
       hapticNotify('error');
-      actionError.set(formatGitHubError(e,'保存并校验 GitHub PAT 失败'));
+      const fallback=saving?'保存并校验 GitHub PAT 失败':'清除 GitHub PAT 失败';
+      actionError.set(formatGitHubError(e,fallback,pat??undefined));
     }finally{
-      if(!closed && op===mutationSeq){
-        mutating.set('');
-      }
+      if(isCurrent(scope))mutating.set('');
     }
   }
 
+  async function handleSavePat(){
+    if(closed || !untracked(canSave))return;
+    await updatePat(untracked(patInput).trim());
+  }
+
   async function handleClearPat(){
-    if(closed || untracked(isOffline) || untracked(mutating) || untracked(confirming))return;
-    const cur=untracked(status);
-    if(!cur?.hasPat)return;
-    const req=untracked(()=>p.request);
-    const key=untracked(resolvedTargetKey);
-    const fallbackText=cur.ghLoggedIn?'并改用本机 gh CLI 凭据。':'并改用匿名公开访问。';
+    if(closed || !untracked(canClear))return;
+    const scope=untracked(connection);
+    const fallbackText=untracked(status)?.ghLoggedIn?'改用该机器的 gh CLI 凭据。':'改用匿名访问，仅可查询公开仓库。';
     confirming.set(true);
     let answer:Awaited<ReturnType<typeof confirmAlert>>|undefined;
     try{
       answer=await confirmAlert({
         title:'清除 GitHub PAT？',
-        description:`将移除${targetScopeText()}已保存的 PAT，${fallbackText}`,
+        description:`将移除 ${targetScopeText()} 上保存的 PAT，${fallbackText}`,
         closeOnEscape:true,
         closeOnBackdropPress:true,
         actions:[
@@ -296,60 +233,19 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
         ]
       });
     }catch(e){
-      if(!closed)actionError.set(formatGitHubError(e,'清除 GitHub PAT 失败'));
+      if(isCurrent(scope))actionError.set(formatGitHubError(e,'清除 GitHub PAT 失败'));
       return;
     }finally{
-      if(!closed)confirming.set(false);
+      if(isCurrent(scope))confirming.set(false);
     }
-    if(closed || answer?.action!=='clear')return;
-    if(untracked(isOffline) || untracked(mutating))return;
-    if(untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req)return;
-
-    fetchAbort?.abort();
-    fetchAbort=null;
-    fetchSeq++;
-    const op=++mutationSeq;
-    batch(()=>{
-      loading.set(false);
-      mutating.set('clear');
-      actionError.set('');
-    });
-    try{
-      const body:GitHubAuthConfigRequest={pat:null};
-      const next=await req<GitHubAuthStatus>(GITHUB_ROUTES.authConfig,body);
-      if(closed || op!==mutationSeq || untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req)return;
-      batch(()=>{
-        status.set(next);
-        patInput.set('');
-        patEditorOpen.set(false);
-        loadError.set('');
-        actionError.set('');
-        nowMs.set(Date.now());
-      });
-      hapticNotify('success');
-      pushToast('已清除 GitHub PAT','success');
-    }catch(e){
-      if(closed || op!==mutationSeq || isAbortError(e))return;
-      if(untracked(resolvedTargetKey)!==key || untracked(()=>p.request)!==req)return;
-      hapticNotify('error');
-      actionError.set(formatGitHubError(e,'清除 GitHub PAT 失败'));
-    }finally{
-      if(!closed && op===mutationSeq){
-        mutating.set('');
-      }
-    }
+    if(answer?.action!=='clear' || !isCurrent(scope) || !untracked(canClear))return;
+    await updatePat(null);
   }
 
-  const description=()=>minimal()?undefined:dialogStyles.description;
-  const offlineHintText=()=>{
-    const name=machineName();
-    if(!p.remote && name)return `与 ${name} 连接已断开，重连后可管理凭据`;
-    return '当前离线，重连后可管理 GitHub 凭据';
-  };
-
+  const stale=()=>isOffline() || !!loadError();
   const statusTone=computed<SemanticTone>(()=>{
     const st=status();
-    if(!st)return 'muted';
+    if(!st || stale())return 'muted';
     if(st.error)return 'danger';
     if(st.authenticated)return 'success';
     return 'muted';
@@ -358,9 +254,8 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
   const statusBadgeText=computed(()=>{
     const st=status();
     if(!st)return '';
-    if(st.error)return '状态异常';
-    if(st.authenticated)return '已认证';
-    return '公开访问';
+    const label=st.error?'认证异常':st.authenticated?'已认证':'匿名访问';
+    return stale()?`上次状态：${label}`:label;
   });
 
   const userDisplayText=computed(()=>{
@@ -371,7 +266,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
       const name=st.user?.name?.trim();
       return name && name.toLowerCase()!==login.toLowerCase()?`${name} (@${login})`:`@${login}`;
     }
-    return st.authenticated?'已认证':'未登录';
+    return '';
   });
 
   const rateLimitView=computed(()=>{
@@ -385,10 +280,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
     return {limit,remaining,percent,severity,resetText};
   });
 
-  const canSave=()=>!isOffline() && !mutating() && !!patInput().trim();
-  const canClear=()=>!isOffline() && !mutating() && !confirming() && !!status()?.hasPat;
   const showInitialSkeleton=createDelayedReveal(()=>!isOffline() && !status() && loading() && !loadError());
-  const hasTopContent=()=>isOffline() || !!status() || showInitialSkeleton() || !!loadError();
   const linkHitSlop=()=>{
     if(!touch())return {top:6,bottom:6,left:4,right:4};
     const target=mobileTouchSize()??44;
@@ -396,35 +288,21 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
     return {top:y,bottom:y,left:4,right:4};
   };
 
-  function renderDangerBanner(testID:string,message:()=>string,onRetry?:()=>void){
+  function renderDangerBanner(testID:string,message:()=>string){
     return <View testID={testID}
-      class={minimal()
-        ? `${layoutSpace.rowPad} flex-row items-center justify-between ${layoutSpace.inlineGap}`
-        : `rounded-lg bg-destructive/10 ${layoutSpace.rowPad} flex-row items-center justify-between ${layoutSpace.inlineGap}`}
+      class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} ${minimal()?'':'rounded-lg bg-destructive/10'}`}
       style={minimal()
-        ? mobileMinimalCardSurface({tone:'danger',radius:14})
+        ? mobileMinimalCardSurface({tone:'danger',radius:16})
         : {borderWidth:1,borderColor:color.tintDangerBorder}}>
-      <View class={`flex-1 flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
-        <View class="shrink-0"><StatusDot tone="danger"/></View>
-        <Text accessibilityLiveRegion="polite"
-          class={`flex-1 ${minimal()?typeClass.label:typeClass.caption} text-destructive`}
-          style={{minWidth:0}}>
-          {message()}
-        </Text>
-      </View>
-      <If when={!!onRetry && !isOffline()}>
-        <View class="shrink-0">
-          <Action size={touch()?'md':'sm'} variant="ghost" centered touch={touch()} label="重试"
-            busy={loading()} busyLabel="刷新中"
-            disabled={isOffline() || !!mutating()}
-            onPress={()=>onRetry?.()}/>
-        </View>
-      </If>
+      <View class="shrink-0"><StatusDot tone="danger"/></View>
+      <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
+        {message()}
+      </Text>
     </View>;
   }
 
   function closePatEditor(){
-    if(untracked(mutating))return;
+    if(untracked(mutating) || untracked(confirming))return;
     batch(()=>{
       patEditorOpen.set(false);
       patInput.set('');
@@ -434,221 +312,152 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
 
   return <View testID="github-auth-card" class={layoutSpace.inlineGap}>
     <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap} px-1`}>
-      <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexShrink:1}}>
-        <Text role="header" accessibilityLevel={3} class={titleClass}>GitHub 凭据</Text>
-        <If when={!p.hideMachineBadge && !!machineName()}>
-          <View class="px-2 py-1 rounded-md bg-muted/75 shrink-0" style={{maxWidth:160}}>
-            <Text class={`${typeClass.micro} font-medium text-muted-foreground`}
-              style={{numberOfLines:1,textOverflow:'ellipsis'}}>
-              {machineName()}
-            </Text>
-          </View>
-        </If>
-      </View>
-      <If when={!!status() || !!loadError()}>
-        <Action variant="ghost" size={touch()?'md':'sm'} centered touch={touch()} leadingIcon="refresh"
-          busy={loading() && !mutating()} busyLabel="刷新中"
-          disabled={isOffline() || !!mutating()}
-          label="刷新状态"
-          hint="刷新认证状态与 API 限额"
-          onPress={()=>void loadStatus(true)}/>
-      </If>
+      <Text role="header" accessibilityLevel={3} class={headingClass}>GitHub 凭据</Text>
+      <Action variant="ghost" size={touch()?'md':'sm'} centered touch={touch()} leadingIcon="refresh"
+        busy={loading() && (!!status() || !!loadError())} busyLabel="刷新中"
+        disabled={controlsDisabled() || loading()}
+        label={loadError()?'重试刷新':'刷新状态'}
+        hint="刷新认证状态与 API 限额"
+        onPress={()=>void loadStatus(true)}/>
     </View>
 
     <View class={minimal()?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:sectionClass}
       style={minimal()?mobileMinimalCardSurface():undefined}>
+      <View class={layoutSpace.tightGap}>
+        <View class="flex-row" style={{minWidth:0}}>
+          <Text class={`${typeClass.label} text-muted-foreground ${p.hideMachineBadge?'':'px-2 py-1 rounded-md bg-muted/75'}`}
+            style={{minWidth:0,flexShrink:1}}>
+            {`目标机器：${targetScopeText()}`}
+          </Text>
+        </View>
+        <If when={showInitialSkeleton()}>
+          <View testID="github-auth-loading" accessibilityLabel="正在读取 GitHub 凭据状态"
+            accessibilityLiveRegion="polite" class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+            <SkeletonBlock width={60} height={18}/>
+            <SkeletonBlock width={104} height={18}/>
+          </View>
+        </If>
+        <If when={status()}>
+          <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
+            <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexShrink:1}}>
+              <View class="shrink-0"><StatusDot tone={statusTone()}/></View>
+              <Text class={`${typeClass.label} text-foreground`} style={{flexShrink:1}}>{statusBadgeText()}</Text>
+            </View>
+            <If when={userDisplayText()}>
+              <If when={isHttpUrl(status()?.user?.htmlUrl)} else={
+                <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0,flexShrink:1}}>{userDisplayText()}</Text>
+              }>
+                <Link href={status()?.user?.htmlUrl} openWith="app"
+                  accessibilityLabel={'在浏览器中打开 '+userDisplayText()}
+                  hitSlop={linkHitSlop()}
+                  class={`group rounded-md px-1 -mx-1 hover:bg-hit/75 active:bg-hit ${focusRingClass}`}
+                  activeStyle={pressScale()}
+                  style={{minWidth:0,flexShrink:1,...pressTransition()}}
+                  onOpen={e=>{void openExternalProfile(e.href);}}>
+                  <Text class={`${typeClass.label} text-link group-hover:text-link-hover`} style={{minWidth:0}}>
+                    {userDisplayText()}
+                  </Text>
+                </Link>
+              </If>
+            </If>
+          </View>
+        </If>
+      </View>
+
       <If when={isOffline()}>
         <View testID="github-auth-offline"
-          class={minimal()
-            ? `flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad}`
-            : `flex-row items-center ${layoutSpace.inlineGap} rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}
+          class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} ${minimal()?'':'rounded-lg bg-sidebar/55 border border-border/70'}`}
           style={minimal()?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
-          <View class="shrink-0"><StatusDot tone="muted"/></View>
-          <Text accessibilityLiveRegion="polite" class={`flex-1 ${captionClass}`} style={{minWidth:0}}>{offlineHintText()}</Text>
+          <View class="shrink-0"><StatusDot tone="warning"/></View>
+          <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-warning`} style={{minWidth:0}}>
+            目标机器已离线，重连后可刷新状态和管理凭据。
+          </Text>
         </View>
       </If>
-
-      <If when={showInitialSkeleton()}>
-        <View testID="github-auth-loading" accessibilityLabel="正在读取 GitHub 凭据状态" accessibilityLiveRegion="polite" class={layoutSpace.cardGap}>
-          <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
-            <SkeletonBlock width={104} height={18}/>
-            <SkeletonBlock width={52} height={14}/>
-          </View>
-          <View class={`${layoutSpace.cardGap} pt-3 border-t border-border/60`}>
-            <View class={`flex-row items-center justify-between ${layoutSpace.cardGap}`}>
-              <SkeletonBlock width={72} height={14}/>
-              <SkeletonBlock width={112} height={16}/>
-            </View>
-            <View class={`flex-row items-center justify-between ${layoutSpace.cardGap} pt-3 border-t border-border/60`}>
-              <SkeletonBlock width={52} height={14}/>
-              <SkeletonBlock width={84} height={16}/>
-            </View>
-            <View class={`${layoutSpace.inlineGap} pt-3 border-t border-border/60`}>
-              <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
-                <SkeletonBlock width={80} height={14}/>
-                <SkeletonBlock width={74} height={14}/>
-              </View>
-              <SkeletonBlock height={4} radius={2}/>
-            </View>
-          </View>
-        </View>
-      </If>
-
       <If when={isOffline()?'':loadError()}>
-        {err=>renderDangerBanner('github-auth-load-error',err,()=>void loadStatus(true))}
+        {err=>renderDangerBanner('github-auth-load-error',()=>`${status()?'刷新失败':'读取状态失败'}：${err()}`)}
       </If>
+      <If when={status()?.error}>
+        {err=>renderDangerBanner('github-auth-status-error',()=>safeMessage(err()))}
+      </If>
+      <If when={status()?.source==='anonymous'}>
+        <Text class={`${typeClass.label} text-warning`}>仅可访问公开仓库，API 限额较低。可配置只读 PAT 或登录 gh CLI。</Text>
+      </If>
+      <If when={rateLimitView()}>{rl=>
+        <If when={rl().limit>0 && rl().severity!=='success'}>
+          <Text class={`${typeClass.label} ${rl().severity==='danger'?'text-destructive':'text-warning'}`} style={tabular}>
+            {rl().remaining?`API 限额仅剩 ${rl().remaining} 次`:'API 限额已用尽'}
+            {rl().resetText?`，${rl().resetText}`:''}
+          </Text>
+        </If>
+      }</If>
 
-      <If when={status()}>{st=><View class={layoutSpace.cardGap}>
-        <View class={layoutSpace.tightGap}>
-          <View class={`flex-row items-center justify-between ${layoutSpace.inlineGap}`}>
-            <View class={`flex-row items-center ${layoutSpace.inlineGap} flex-1`} style={{minWidth:0}}>
-              <View class="shrink-0"><StatusDot tone={statusTone()}/></View>
-              <Text role="header" accessibilityLevel={4} class={headingClass}
-                style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                {authSourceLabel(st().source)}
-              </Text>
-            </View>
-            <If when={st().error} else={
-              <Text class={`${typeClass.caption} font-medium text-muted-foreground shrink-0`}>
-                {statusBadgeText()}
-              </Text>
-            }>
-              <View class="px-2 py-1 rounded-full bg-destructive/10 shrink-0">
-                <Text class={`${typeClass.caption} font-medium text-destructive`}>{statusBadgeText()}</Text>
-              </View>
-            </If>
-          </View>
-          <If when={!st().error && st().source==='anonymous'}>
-            <Text class={captionClass} style={description()}>
-              仅支持公开仓库且限额较低，建议配置只读 PAT 或登录 gh CLI。
-            </Text>
-          </If>
+      <View>
+        <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+          <Action variant="ghost" size={touch()?'md':'sm'} touch={touch()} centered
+            disabled={!status()} expanded={detailsOpen()} label="认证与限额"
+            trailingIcon={detailsOpen()?'chevronUp':'chevronDown'}
+            onPress={()=>detailsOpen.set(!detailsOpen())}/>
+          <Action variant={status()?.authenticated===false?'tonal':'secondary'}
+            size={touch()?'md':'sm'} touch={touch()} centered
+            disabled={controlsDisabled()} expanded={patEditorOpen()}
+            label={status()?.hasPat?'管理 PAT':'配置 PAT'}
+            trailingIcon={patEditorOpen()?'chevronUp':'chevronDown'}
+            onPress={()=>{
+              if(patEditorOpen())closePatEditor();
+              else if(!controlsDisabled())patEditorOpen.set(true);
+            }}/>
         </View>
 
-        <If when={st().error}>
-          {err=>renderDangerBanner('github-auth-status-error',err)}
-        </If>
-
-        <View class={`${layoutSpace.cardGap} pt-3 border-t border-border/60`}>
-          <View class={`flex-row items-center justify-between ${layoutSpace.cardGap}`}>
-            <Text class={captionClass} style={{...description(),flexShrink:0}}>GitHub 账号</Text>
-            <If when={st().user?.login && isHttpUrl(st().user?.htmlUrl)} else={
-              <Text class={`${typeClass.label} ${st().user?.login || st().authenticated?'text-foreground':'text-muted-foreground'}`}
-                style={{minWidth:0,flexShrink:1,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
-                {userDisplayText()}
-              </Text>
-            }>
-              <Link href={st().user!.htmlUrl!} openWith="app"
-                accessibilityLabel={'在浏览器中打开 '+userDisplayText()}
-                hitSlop={linkHitSlop()}
-                class={`group rounded-md px-1 -mx-1 hover:bg-hit/75 active:bg-hit ${focusRingClass}`}
-                activeStyle={pressScale()}
-                style={{minWidth:0,flexShrink:1,...pressTransition()}}
-                onOpen={e=>{void openExternalProfile(e.href);}}>
-                <Text class={`${typeClass.label} text-link group-hover:text-link-hover`}
-                  style={{minWidth:0,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
-                  {userDisplayText()}
-                </Text>
-              </Link>
-            </If>
-          </View>
-
-          <View class={`flex-row items-center justify-between ${layoutSpace.cardGap} pt-3 border-t border-border/60`}>
-            <Text class={captionClass} style={{...description(),flexShrink:0}}>gh CLI</Text>
-            <Text class={`${typeClass.label} ${st().ghLoggedIn?'text-foreground':'text-muted-foreground'}`}
-              style={{minWidth:0,flexShrink:1,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
-              {ghCliStatusText(st())}
-            </Text>
-          </View>
-
-          <View class={`${layoutSpace.inlineGap} pt-3 border-t border-border/60`}>
-            <If when={rateLimitView()} else={
-              <View class={`flex-row items-center justify-between ${layoutSpace.cardGap}`}>
-                <Text class={captionClass} style={{...description(),flexShrink:0}}>API 剩余限额</Text>
-                <Text class={`${typeClass.label} text-muted-foreground`} style={{textAlign:'right'}}>暂无数据</Text>
-              </View>
-            }>{rl=><>
+        <Collapsible open={detailsOpen()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
+          <View class={`mt-3 ${layoutSpace.rowPad} ${layoutSpace.inlineGap} ${minimal()?'':'rounded-lg bg-sidebar/55 border border-border/70'}`}
+            style={minimal()?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
+            <If when={status()}>{st=><>
               <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
-                <Text class={captionClass} style={{...description(),flexShrink:0}}>API 剩余限额</Text>
-                <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexShrink:1}}>
-                  <If when={rl().resetText}>
-                    {text=><Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                      {text()}
-                    </Text>}
-                  </If>
-                  <Text
-                    class={`${typeClass.caption} font-semibold ${rl().severity==='danger'?'text-destructive':rl().severity==='warning'?'text-warning':'text-foreground'}`}
-                    style={{...tabular,flexShrink:0}}>
-                    {`${rl().remaining} / ${rl().limit}`}
-                  </Text>
-                </View>
+                <Text class={captionClass}>认证来源</Text>
+                <Text class={`${typeClass.label} text-foreground`}>{authSourceLabel(st().source)}</Text>
               </View>
-              <If when={rl().limit>0}>
-                <AppProgress class="w-full" value={rl().percent} tone={rl().severity}
-                  accessibilityLabel={`GitHub API 剩余限额 ${rl().remaining} / ${rl().limit}`}/>
-              </If>
+              <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+                <Text class={captionClass}>gh CLI</Text>
+                <Text class={`${typeClass.label} text-foreground`}>{ghCliStatusText(st())}</Text>
+              </View>
+              <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+                <Text class={captionClass}>API 剩余限额</Text>
+                <If when={rateLimitView()} else={<Text class={captionClass}>暂无数据</Text>}>
+                  {rl=><Text class={`${typeClass.label} text-foreground`} style={tabular}>
+                    {`${rl().remaining} / ${rl().limit}`}
+                  </Text>}
+                </If>
+              </View>
+              <If when={rateLimitView()}>{rl=><>
+                <If when={rl().limit>0}>
+                  <AppProgress class="w-full" value={rl().percent} tone={rl().severity}
+                    accessibilityLabel={`GitHub API 剩余限额 ${rl().remaining} / ${rl().limit}`}/>
+                </If>
+                <If when={rl().resetText && rl().severity==='success'}>
+                  <Text class={captionClass} style={tabular}>{rl().resetText}</Text>
+                </If>
+              </>}</If>
             </>}</If>
           </View>
-        </View>
-      </View>}</If>
-
-      <View class={hasTopContent()?`${layoutSpace.inlineGap} pt-3 border-t border-border/60`:layoutSpace.inlineGap}>
-        <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
-          <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,flexShrink:1}}>
-            <Text class={`${typeClass.label} font-medium text-foreground`}>Personal Access Token</Text>
-            <If when={status()?.hasPat} else={
-              <If when={!!status()}>
-                <Text class={`${typeClass.micro} text-muted-foreground`}>未配置</Text>
-              </If>
-            }>
-              <View class="px-2 py-1 rounded-md bg-muted/75 shrink-0">
-                <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>已保存</Text>
-              </View>
-            </If>
-          </View>
-
-          <If when={!patEditorOpen()}>
-            <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{flexShrink:0}}>
-              <If when={status()?.hasPat}>
-                <Action
-                  variant="danger-text"
-                  size={touch()?'md':'sm'}
-                  compact={!minimal()}
-                  centered
-                  touch={touch()}
-                  disabled={!canClear()}
-                  busy={mutating()==='clear'}
-                  busyLabel="清除中"
-                  label="清除 PAT"
-                  hint="清除已保存的 PAT"
-                  onPress={()=>void handleClearPat()}/>
-              </If>
-              <Action
-                variant={status() && !status()!.authenticated?'tonal':'secondary'}
-                size={touch()?'md':'sm'}
-                compact={!minimal()}
-                centered
-                touch={touch()}
-                disabled={isOffline() || !!mutating()}
-                label={status()?.hasPat?'更换 PAT':'配置 PAT'}
-                onPress={()=>{
-                  actionError.set('');
-                  patEditorOpen.set(true);
-                }}/>
-            </View>
-          </If>
-        </View>
-
-        <If when={!patEditorOpen() && !!actionError()}>
-          {renderDangerBanner('github-auth-action-error',()=>actionError())}
-        </If>
+        }/>
 
         <Collapsible open={patEditorOpen()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
-          <View class={`${layoutSpace.inlineGap} pt-1`}>
-            <Text class={captionClass} style={description()}>
-              仅用于 github.com 只读查询，保存在本地且不回显；未配置时回退至 gh CLI。
+          <View class={`${layoutSpace.inlineGap} mt-3 pt-3 border-t border-border/60`}>
+            <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
+              <Text class={`${typeClass.label} text-foreground`}>
+                {status()?.hasPat?'更换个人访问令牌 (PAT)':'个人访问令牌 (PAT)'}
+              </Text>
+              <If when={status()?.hasPat}>
+                <Action variant="danger-text" size={touch()?'md':'sm'} touch={touch()} centered
+                  disabled={!canClear()} busy={mutating()==='clear'} busyLabel="清除中"
+                  label="清除 PAT" hint="清除已保存的 PAT"
+                  onPress={()=>void handleClearPat()}/>
+              </If>
+            </View>
+            <Text class={captionClass}>
+              {`仅用于 github.com 只读查询。保存在 ${targetScopeText()} 上，优先于 gh CLI，不回显。`}
             </Text>
-
             <AppInput
               testID="github-pat-input"
               masked
@@ -656,11 +465,12 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
               autoCapitalize="none"
               autoCorrect={false}
               spellCheck={false}
-              disabled={isOffline() || !!mutating()}
+              disabled={controlsDisabled()}
               accessibilityLabel="GitHub Personal Access Token"
               placeholder={status()?.hasPat?'输入新 PAT 以替换':'粘贴只读 PAT（ghp_ / github_pat_）'}
               value={patInput()}
               onChange={e=>{
+                if(!patEditorOpen() || controlsDisabled())return;
                 patInput.set(e.value);
                 if(untracked(actionError))actionError.set('');
               }}
@@ -682,7 +492,7 @@ export function GitHubAuthCard(p:GitHubAuthCardProps){
                 compact={!!p.compact && !minimal()}
                 centered
                 touch={touch()}
-                disabled={!!mutating()}
+                disabled={!!mutating() || confirming()}
                 label="取消"
                 onPress={closePatEditor}/>
               <Action

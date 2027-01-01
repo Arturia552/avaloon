@@ -3,9 +3,9 @@ import {Button,type AlertDialogOptions} from 'nsh/base';
 import {getNativeTextEngine} from '../shared/nativeEngines';
 import {formatAccessError,type RequestFn} from '../shared/request';
 import {
-  Action,AppPopover,AppProgress,AppScroll,Glyph,Spinner,StatusDot,TextView,
+  Action,AppPopover,AppProgress,AppScroll,Collapsible,Glyph,Spinner,StatusDot,TextView,
   captionClass,chatType,color,confirmAlert,easeOutCurve,focusRingClass,headingClass,
-  layoutSpace,mono,motion,pressScale,pressTransition,pushToast,radius,scaledLineHeight,space,tabular,typeClass,typeScale,
+  layoutSpace,mono,motion,pressScale,pressTransition,pushToast,radius,scaledLineHeight,space,spring,tabular,typeClass,typeScale,
   type SemanticTone,type TextViewStyles
 } from '../shared/ui';
 import {openExternalLink} from './WorkbenchUI';
@@ -623,6 +623,7 @@ const cardClass=`rounded-[10px] border border-border bg-card ${layoutSpace.cardP
 export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean}){
   const u=p.update;
   const compact=()=>!!p.compact;
+  const notesOpen=linkedSignal(()=>{void u.release();return false;});
   const isChecking=()=>u.manual();
   const isPreparing=()=>u.preparing();
   const isInstalling=()=>u.installing();
@@ -690,11 +691,10 @@ export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean})
           </If>
         </View>
         <Action
-          size={u.release()?'sm':'md'}
-          variant={u.release()?'ghost':'secondary'}
+          size="sm"
+          variant="ghost"
           leadingIcon="refresh"
           centered
-          fullWidth={compact() && !u.release()}
           label="检查更新"
           busy={isChecking()}
           busyLabel="检查中"
@@ -719,7 +719,7 @@ export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean})
           </View>
           <If when={!u.release()}>
             <View style={{flexShrink:0}}>
-              <Action size="sm" variant="ghost" centered label="重试"
+              <Action size="sm" variant="ghost" leadingIcon="refresh" centered label="重试"
                 disabled={actionDisabled()}
                 onPress={()=>void u.check(true)}/>
             </View>
@@ -737,10 +737,16 @@ export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean})
               accessibilityLabel={isInstalling()?'正在启动更新':'后台下载并校验安装包'}/>
           </If>
 
-          <View testID="windows-update-notes" class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad} ${layoutSpace.tightGap}`}>
-            <Text class={captionClass} style={tabular}>{'v'+rel().version+' 更新说明'}</Text>
-            <UpdateNotesMarkdown markdown={rel().notes}/>
-          </View>
+          <If when={rel().notes?.trim()}>
+            <Collapsible open={notesOpen()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
+              <View testID="windows-update-notes" class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}>
+                <UpdateNotesMarkdown markdown={rel().notes}/>
+              </View>
+            }>
+              <Action variant="ghost" size="sm" label="更新说明" expanded={notesOpen()}
+                trailingIcon={notesOpen()?'chevronUp':'chevronDown'} onPress={()=>notesOpen.update(v=>!v)}/>
+            </Collapsible>
+          </If>
 
           <If when={compact()} else={
             <View class="flex-row flex-wrap items-center justify-between gap-2 pt-1">

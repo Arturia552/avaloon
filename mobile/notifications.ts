@@ -49,14 +49,19 @@ export function createNotificationController(options:NotificationControllerOptio
   const icon:NotificationIcon=options.icon??appIcon;
 
   const enabled=signal(true);
+  const preferenceReady=signal(false);
+  const saving=signal(false);
   const permission=signal<NotificationPermission|null>(null);
   const settingsAvailable=signal(false);
   const requesting=signal(false);
   const accessError=signal('');
+  const requestError=signal('');
 
   let closed=false;
   let asked=false;
-  let enabledTouched=false;
+  let confirmedEnabled=true;
+  let pendingSave:Promise<void>|undefined;
+  let permissionRevision=0;
   let autoPrompted=false;
   let inFlightRequest:Promise<NotificationPermission>|undefined;
   let inFlightAuto:Promise<NotificationPermission|null>|undefined;
@@ -66,17 +71,29 @@ export function createNotificationController(options:NotificationControllerOptio
   let resolveReady!:()=>void;
   const ready=new Promise<void>(resolve=>{resolveReady=resolve;});
 
-  async function refreshPermission():Promise<NotificationPermission>{
+  function refreshPermission(){
+    return inFlightRequest??readPermission();
+  }
+
+  async function readPermission():Promise<NotificationPermission>{
+    const revision=++permissionRevision;
     try{
       const next=await api.permission();
-      if(!closed)batch(()=>{permission.set(next);accessError.set('');});
+      if(!closed && revision===permissionRevision)batch(()=>{
+        permission.set(next);
+        accessError.set('');
+        if(next==='granted')requestError.set('');
+      });
       return next;
     }catch(err){
       if(isAccessDeniedError(err)){
-        if(!closed)batch(()=>{permission.set('denied');accessError.set(formatAccessError(err));});
+        if(!closed && revision===permissionRevision)batch(()=>{permission.set('denied');accessError.set(formatAccessError(err));});
         throw err;
       }
-      if(!closed)permission.set('unavailable');
+      if(!closed && revision===permissionRevision)batch(()=>{
+        permission.set('unavailable');
+        accessError.set('检查通知权限失败。'+formatAccessError(err));
+      });
       return 'unavailable';
     }
   }
@@ -94,16 +111,20 @@ export function createNotificationController(options:NotificationControllerOptio
       }
       const loadStorage=(async()=>{
         try{
-          const [rawEnabled,rawAsked]=await Promise.all([
+          const [rawEnabled,rawAsked]=await Promise.allSettled([
             storage.getItem(NOTIFICATIONS_ENABLED_KEY),
             storage.getItem(NOTIFICATIONS_ASKED_KEY)
           ]);
           if(closed)return;
-          if(!enabledTouched && rawEnabled!==null)enabled.set(rawEnabled!=='0');
-          if(rawAsked==='1')asked=true;
+          if(rawEnabled.status==='fulfilled'){
+            confirmedEnabled=rawEnabled.value!=='0';
+            if(!pendingSave)enabled.set(confirmedEnabled);
+          }
+          if(rawAsked.status==='fulfilled' && rawAsked.value==='1')asked=true;
         }catch{
           // Keep default settings if local storage read fails.
         }finally{
+          if(!closed)preferenceReady.set(true);
           resolveStorageReady();
         }
       })();
@@ -128,16 +149,28 @@ export function createNotificationController(options:NotificationControllerOptio
     try{await storage.setItem(NOTIFICATIONS_ASKED_KEY,'1');}catch{}
   }
 
-  async function setEnabled(next:boolean):Promise<void>{
-    enabledTouched=true;
-    enabled.set(next);
-    await storage.setItem(NOTIFICATIONS_ENABLED_KEY,next?'1':'0');
+  function setEnabled(next:boolean):Promise<void>{
+    if(closed)return Promise.resolve();
+    if(pendingSave && next===untracked(enabled))return pendingSave;
+    const save=(pendingSave?.catch(()=>{})??storageReady).then(async()=>{
+      if(closed)return;
+      await storage.setItem(NOTIFICATIONS_ENABLED_KEY,next?'1':'0');
+      confirmedEnabled=next;
+    }).finally(()=>{
+      if(pendingSave!==save)return;
+      pendingSave=undefined;
+      if(!closed)batch(()=>{enabled.set(confirmedEnabled);saving.set(false);});
+    });
+    pendingSave=save;
+    batch(()=>{enabled.set(next);saving.set(true);});
+    return save;
   }
 
   async function requestPermission():Promise<NotificationPermission>{
     if(inFlightRequest)return inFlightRequest;
+    permissionRevision++;
     const run=(async()=>{
-      if(!closed)requesting.set(true);
+      if(!closed)batch(()=>{requesting.set(true);requestError.set('');});
       try{
         await markAsked();
         const next=await api.requestPermission();
@@ -145,10 +178,11 @@ export function createNotificationController(options:NotificationControllerOptio
         return next;
       }catch(err){
         if(isAccessDeniedError(err)){
-          if(!closed)batch(()=>{permission.set('denied');accessError.set(formatAccessError(err));});
+          if(!closed)batch(()=>{permission.set('denied');accessError.set('请求通知权限失败。'+formatAccessError(err));});
           throw err;
         }
-        return await refreshPermission();
+        if(!closed)requestError.set('请求通知权限失败。'+formatAccessError(err));
+        return await readPermission();
       }finally{
         inFlightRequest=undefined;
         if(!closed)requesting.set(false);
@@ -166,7 +200,7 @@ export function createNotificationController(options:NotificationControllerOptio
         if(closed || asked || autoPrompted || !enabled())return null;
         autoPrompted=true;
         const current=await refreshPermission();
-        if(closed)return null;
+        if(closed || asked || !enabled())return null;
         if(current==='default')return await requestPermission();
         if(current==='granted' || current==='denied')await markAsked();
         return current;
@@ -247,10 +281,13 @@ export function createNotificationController(options:NotificationControllerOptio
 
   return {
     enabled:()=>enabled(),
+    preferenceReady:()=>preferenceReady(),
+    saving:()=>saving(),
     permission:()=>permission(),
     settingsAvailable:()=>settingsAvailable(),
     requesting:()=>requesting(),
     accessError:()=>accessError(),
+    requestError:()=>requestError(),
     ready,
     setEnabled,
     refreshPermission,

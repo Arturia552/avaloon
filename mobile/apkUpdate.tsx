@@ -1,9 +1,9 @@
-import {appInfo,batch,cleanup,computed,effect,openUrl,signal,Storage,Text,View} from 'nsh';
+import {appInfo,batch,cleanup,computed,effect,linkedSignal,openUrl,reduceMotion,signal,Storage,Text,View} from 'nsh';
 import {MobileNative,TextEngine,type ApkRelease} from 'avaloon-mobile-native';
 import {
-  APP_SHEET_DETENTS,Action,AppProgress,AppScroll,AppSheet,AppSheetHeader,StatusDot,StatusHint,TextView,
+  APP_SHEET_DETENTS,Action,AppProgress,AppScroll,AppSheet,AppSheetHeader,Collapsible,StatusDot,StatusHint,TextView,
   captionClass,chatType,codeFont,color,createDelayedReveal,createRetainedValue,hapticNotify,hapticSelection,headingClass,
-  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,tabular,typeClass,typeScale,
+  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,spring,tabular,typeClass,typeScale,
   type SemanticTone,type TextViewStyles
 } from '../shared/ui';
 import {formatAccessError,isAbortError} from '../shared/request';
@@ -147,18 +147,25 @@ function releaseNotesMarkdownStyles():TextViewStyles{
   return built;
 }
 
-function ReleaseNotes(p:{notes?:string|null}){
+function ReleaseNotes(p:{notes?:string|null;embedded?:boolean}){
   const text=computed(()=>(p.notes??'').trim());
-  return <If when={text()}>{body=>
-    <View testID="apk-update-notes" class={`p-3 ${layoutSpace.inlineGap}`}
-      style={mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false})}>
-      <Text class={captionClass}>更新说明</Text>
-      <TextView selectable markdown={body()} options={markdownOptions}
-        styles={releaseNotesMarkdownStyles()}
-        codeBlockScrollbar={false} tableScrollbar={false}
-        onLinkPress={e=>{void openReleaseLink(e.url);}}/>
-    </View>
-  }</If>;
+  const open=linkedSignal(()=>{void text();return false;});
+  const notes=()=><View testID="apk-update-notes" class={`p-3 ${layoutSpace.inlineGap}`}
+    style={mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false})}>
+    <If when={!p.embedded}><Text class={captionClass}>更新说明</Text></If>
+    <TextView selectable markdown={text()} options={markdownOptions}
+      styles={releaseNotesMarkdownStyles()}
+      codeBlockScrollbar={false} tableScrollbar={false}
+      onLinkPress={e=>{void openReleaseLink(e.url);}}/>
+  </View>;
+  return <If when={text()}>
+    <If when={p.embedded} else={notes()}>
+      <Collapsible open={open()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={notes()}>
+        <Action variant="ghost" size="md" touch label="更新说明" expanded={open()}
+          trailingIcon={open()?'chevronUp':'chevronDown'} onPress={()=>open.update(v=>!v)}/>
+      </Collapsible>
+    </If>
+  </If>;
 }
 
 export function createApkUpdate(options?:ApkUpdateOptions){
@@ -331,7 +338,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
     return release()?{tone:'success',activity:'static'}:undefined;
   };
 
-  const renderFeedback=(showChecking=true)=><>
+  const renderFeedback=(showChecking=true,embedded=false)=><>
     <If when={showChecking && showCheckingProgress()}>
       <View class={layoutSpace.inlineGap}>
         <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
@@ -364,7 +371,7 @@ export function createApkUpdate(options?:ApkUpdateOptions){
     <If when={error()}>{reason=>
       <View testID="apk-update-error"
         class={`${layoutSpace.rowPad} flex-row items-center ${layoutSpace.inlineGap}`}
-        style={mobileMinimalCardSurface({tone:'danger',radius:14})}>
+        style={mobileMinimalCardSurface({tone:'danger',radius:embedded?radius.bubble:radius.dialog})}>
         <View style={{flexShrink:0}}><StatusDot tone="danger"/></View>
         <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
           {reason()}
@@ -384,11 +391,11 @@ export function createApkUpdate(options?:ApkUpdateOptions){
     </If>
   </>;
 
-  const render=()=><View testID="apk-update-card"
+  const render=(embedded=false)=><View testID="apk-update-card"
     class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}
     style={mobileMinimalCardSurface()}>
     <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
-      <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
+      <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0,flexBasis:embedded?144:undefined}}>
         <Text role="header" accessibilityLevel={3} class={headingClass}>Android 更新包</Text>
         <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`}>
           <Text class={captionClass} style={tabular}>{'当前版本 '+(current??'未知')}</Text>
@@ -400,8 +407,8 @@ export function createApkUpdate(options?:ApkUpdateOptions){
           size="md"
           touch
           centered
-          variant={release()?'ghost':'secondary'}
-          shape={release()?'default':'card'}
+          variant={embedded || release()?'ghost':'secondary'}
+          shape={embedded || release()?'default':'card'}
           leadingIcon="refresh"
           label="检查更新"
           disabled={busy()}
@@ -410,8 +417,8 @@ export function createApkUpdate(options?:ApkUpdateOptions){
           onPress={()=>void check('settings')}/>
       </View>
     </View>
-    <ReleaseNotes notes={release()?.notes}/>
-    {renderFeedback(false)}
+    <ReleaseNotes notes={release()?.notes} embedded={embedded}/>
+    {renderFeedback(false,embedded)}
     <If when={release()}>{next=>
       <If when={phase()==='downloading'} else={
         <Action size="md" touch fullWidth centered variant="primary"

@@ -78,11 +78,10 @@ export function QuotaProviderDetail(p:{provider:ProviderQuota;nowMs:number;compa
                   const countdown=()=>formatResetCountdown(win().resetsAt,p.nowMs);
                   if(p.compact){
                     return <View class={layoutSpace.tightGap}>
-                      <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
+                      <View class={`flex-row flex-wrap items-center justify-between ${layoutSpace.inlineGap}`}>
                         <Text class={`${typeClass.label} text-foreground`}
-                          style={{minWidth:0,flexShrink:1,maxWidth:'40%',numberOfLines:1,textOverflow:'ellipsis'}}>{win().label}</Text>
-                        <Text class={`flex-1 ${captionClass}`}
-                          style={{...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{countdown()}</Text>
+                          style={{minWidth:0,flexShrink:1}}>{win().label}</Text>
+                        <Text class={captionClass} style={tabular}>{countdown()}</Text>
                         <Text class={`${typeClass.label} font-semibold ${textToneClass(sev())}`}
                           accessibilityLabel={`剩余额度 ${win().remainingPercent}%`}
                           style={{...tabular,flexShrink:0}}>{win().remainingPercent+'%'}</Text>
@@ -271,28 +270,28 @@ function QuotaLoadingSkeleton(p:{touch:boolean}){
 export function QuotaDetailBody(p:{
   quota:QuotaStore;
   touch:boolean;
+  embedded?:boolean;
   titleVisible?:boolean;
   showRefresh?:boolean;
   canLogin?:boolean;
   onLogin?:(provider:QuotaProviderId)=>void;
   onRemoteSettings?:()=>void;
 }){
-  const q=p.quota;
   const showTitle=()=>p.titleVisible!==false;
   const showRefresh=()=>p.showRefresh!==false;
-  const showLoadingSkeleton=createDelayedReveal(()=>q.loading());
-  const snap=()=>q.snapshot();
+  const showLoadingSkeleton=createDelayedReveal(()=>p.quota.loading());
+  const snap=()=>p.quota.snapshot();
   const providers=computed(()=>snap()?.providers??[]);
   const updatedText=computed(()=>{
     const at=snap()?.updatedAt;
-    return at?formatRelativeAge(at,q.clockNow())+'更新':'';
+    return at?formatRelativeAge(at,p.quota.clockNow())+'更新':'';
   });
   const showQuickLogin=(item:ProviderQuota)=>
-    item.status==='unauthenticated' && !q.offline() && p.canLogin!==false && !!p.onLogin;
+    item.status==='unauthenticated' && !p.quota.offline() && p.canLogin!==false && !!p.onLogin;
 
   if(p.touch){
-    const showHeaderRefresh=()=>showRefresh() && !q.offline() && (providers().length>0 || !q.loading());
-    const showHeaderRow=()=>showTitle() || !!q.machineName() || !!updatedText() || showHeaderRefresh();
+    const showHeaderRefresh=()=>showRefresh() && !p.quota.offline() && (providers().length>0 || !p.quota.loading());
+    const showHeaderRow=()=>!p.embedded && (showTitle() || !!p.quota.machineName() || !!updatedText() || showHeaderRefresh());
     return <View class={showTitle()?layoutSpace.cardGap:`${layoutSpace.sheetPad} pt-1 ${layoutSpace.cardGap}`}>
       <If when={showHeaderRow()}>
         <View class="flex-row items-center justify-between gap-2 px-1">
@@ -302,7 +301,7 @@ export function QuotaDetailBody(p:{
                 引擎额度
               </Text>
             </If>
-            <If when={q.machineName()}>
+            <If when={p.quota.machineName()}>
               {name=><Text class={`${typeClass.caption} font-medium text-muted-foreground`}
                 style={{flexShrink:1,maxWidth:160,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {name()}
@@ -315,9 +314,9 @@ export function QuotaDetailBody(p:{
             </If>
             <If when={showHeaderRefresh()}>
               <Action variant="ghost" size="sm" centered touch icon="refresh"
-                busy={q.refreshing()} busyLabel="刷新中" label="刷新"
+                busy={p.quota.refreshing()} busyLabel="刷新中" label="刷新"
                 hint="查询 Codex 和 Antigravity 额度"
-                onPress={()=>void q.refresh(true)}/>
+                onPress={()=>void p.quota.refresh(true)}/>
             </If>
           </View>
         </View>
@@ -327,7 +326,7 @@ export function QuotaDetailBody(p:{
         <QuotaLoadingSkeleton touch/>
       </If>
 
-      <If when={!q.loading() && !providers().length && q.offline()}>
+      <If when={!p.quota.loading() && !providers().length && p.quota.offline()}>
         <View style={mobileMinimalCardSurface()}>
           <EmptyState testID="quota-empty-offline" compact icon="remote"
             title="离线时暂无额度缓存"
@@ -337,25 +336,25 @@ export function QuotaDetailBody(p:{
             onAction={p.onRemoteSettings}/>
         </View>
       </If>
-      <If when={!q.loading() && !providers().length && !q.offline() && !q.error()}>
+      <If when={!p.quota.loading() && !providers().length && !p.quota.offline() && !p.quota.error()}>
         <View style={mobileMinimalCardSurface()}>
           <EmptyState testID="quota-empty-uncached" compact icon="retro"
             title="暂无额度数据"
             description="刷新后可查看各引擎剩余额度。"
-            actionLabel="刷新额度"
+            actionLabel={p.embedded?undefined:'刷新额度'}
             actionVariant="tonal"
-            actionBusy={q.refreshing()}
-            onAction={()=>void q.refresh(true)}/>
+            actionBusy={p.quota.refreshing()}
+            onAction={()=>void p.quota.refresh(true)}/>
         </View>
       </If>
-      <If when={!q.loading() && !q.offline() && !!q.error()}>
-        <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={mobileMinimalCardSurface({tone:'danger'})}>
+      <If when={!p.quota.loading() && !p.quota.offline() && !!p.quota.error()}>
+        <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`} style={mobileMinimalCardSurface({tone:'danger',radius:p.embedded?radius.bubble:undefined})}>
           <View class="flex-row items-center gap-2">
             <View class="shrink-0"><StatusDot tone="danger"/></View>
-            <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{q.error()}</Text>
+            <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{p.quota.error()}</Text>
           </View>
-          <If when={!providers().length}>
-            <Action size="md" touch centered label="重试" onPress={()=>void q.refresh(true)}/>
+          <If when={!p.embedded && !providers().length}>
+            <Action size="md" touch centered label="重试" onPress={()=>void p.quota.refresh(true)}/>
           </If>
         </View>
       </If>
@@ -380,11 +379,11 @@ export function QuotaDetailBody(p:{
                 <MobileProviderStatusHint provider={item()}/>
               </View>
               <If when={showQuickLogin(item())} else={
-                <QuotaProviderDetail provider={item()} nowMs={q.clockNow()} mobile/>
+                <QuotaProviderDetail provider={item()} nowMs={p.quota.clockNow()} mobile compact={p.embedded}/>
               }>
                 <View testID={'quota-login-row-'+item().provider} class="flex-row items-center justify-between gap-2">
                   <View class="flex-1" style={{minWidth:0}}>
-                    <QuotaProviderDetail provider={item()} nowMs={q.clockNow()} mobile/>
+                    <QuotaProviderDetail provider={item()} nowMs={p.quota.clockNow()} mobile compact={p.embedded}/>
                   </View>
                   <View style={{flexShrink:0}}>
                     <Action variant="tonal" size="md" touch centered
@@ -401,42 +400,42 @@ export function QuotaDetailBody(p:{
     </View>;
   }
 
-  return <View class={`${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}>
-    <View class="flex-row items-center justify-between gap-2 px-1">
+  return <View class={p.embedded?layoutSpace.cardGap:`${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}>
+    <If when={!p.embedded}><View class="flex-row items-center justify-between gap-2 px-1">
       <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
         <If when={showTitle()}>
           <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>
             引擎额度
           </Text>
         </If>
-        <If when={q.machineName()}>
+        <If when={p.quota.machineName()}>
           {name=><Text class={`${typeClass.micro} font-medium text-muted-foreground`}
             style={{flexShrink:1,maxWidth:140,numberOfLines:1,textOverflow:'ellipsis'}}>
             {name()}
           </Text>}
         </If>
-        <If when={!showTitle() && !q.machineName() && updatedText()}>
+        <If when={!showTitle() && !p.quota.machineName() && updatedText()}>
           {text=><Text class={captionClass} style={tabular}>{text()}</Text>}
         </If>
       </View>
       <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
-        <If when={(showTitle() || !!q.machineName()) && updatedText()}>
+        <If when={(showTitle() || !!p.quota.machineName()) && updatedText()}>
           {text=><Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>{text()}</Text>}
         </If>
-        <If when={showRefresh() && !q.offline() && (providers().length>0 || !q.loading())}>
+        <If when={showRefresh() && !p.quota.offline() && (providers().length>0 || !p.quota.loading())}>
           <Action variant="ghost" size="sm" centered touch={false} icon="refresh"
-            busy={q.refreshing()} busyLabel="刷新中" label="刷新"
+            busy={p.quota.refreshing()} busyLabel="刷新中" label="刷新"
             hint="查询 Codex 和 Antigravity 额度"
-            onPress={()=>void q.refresh(true)}/>
+            onPress={()=>void p.quota.refresh(true)}/>
         </If>
       </View>
-    </View>
+    </View></If>
 
     <If when={showLoadingSkeleton()}>
       <QuotaLoadingSkeleton touch={false}/>
     </If>
 
-    <If when={!q.loading() && !providers().length && q.offline()}>
+    <If when={!p.quota.loading() && !providers().length && p.quota.offline()}>
       <View class="rounded-[10px] bg-card border border-border">
         <EmptyState testID="quota-empty-offline" compact icon="remote"
           title="离线时暂无额度缓存"
@@ -446,26 +445,26 @@ export function QuotaDetailBody(p:{
           onAction={p.onRemoteSettings}/>
       </View>
     </If>
-    <If when={!q.loading() && !providers().length && !q.offline() && !q.error()}>
+    <If when={!p.quota.loading() && !providers().length && !p.quota.offline() && !p.quota.error()}>
       <View class="rounded-[10px] bg-card border border-border">
         <EmptyState testID="quota-empty-uncached" compact icon="retro"
           title="暂无额度数据"
           description="刷新后可查看各引擎剩余额度。"
-          actionLabel="刷新额度"
+          actionLabel={p.embedded?undefined:'刷新额度'}
           actionVariant="secondary"
-          actionBusy={q.refreshing()}
-          onAction={()=>void q.refresh(true)}/>
+          actionBusy={p.quota.refreshing()}
+          onAction={()=>void p.quota.refresh(true)}/>
       </View>
     </If>
-    <If when={!q.loading() && !q.offline() && !!q.error()}>
+    <If when={!p.quota.loading() && !p.quota.offline() && !!p.quota.error()}>
       <View class={`rounded-[10px] bg-destructive/10 ${layoutSpace.rowPad} gap-2`}
         style={{borderWidth:1,borderColor:color.tintDangerBorder}}>
         <View class="flex-row items-center gap-2">
           <View class="shrink-0"><StatusDot tone="danger"/></View>
-          <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:0}}>{q.error()}</Text>
+          <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:0}}>{p.quota.error()}</Text>
         </View>
-        <If when={!providers().length}>
-          <Action size="sm" touch={false} label="重试" onPress={()=>void q.refresh(true)}/>
+        <If when={!p.embedded && !providers().length}>
+          <Action size="sm" touch={false} label="重试" onPress={()=>void p.quota.refresh(true)}/>
         </If>
       </View>
     </If>
@@ -489,11 +488,11 @@ export function QuotaDetailBody(p:{
               <ProviderStatusPill provider={item()}/>
             </View>
             <If when={showQuickLogin(item())} else={
-              <QuotaProviderDetail provider={item()} nowMs={q.clockNow()} compact/>
+              <QuotaProviderDetail provider={item()} nowMs={p.quota.clockNow()} compact/>
             }>
               <View testID={'quota-login-row-'+item().provider} class="flex-row items-center justify-between gap-2">
                 <View class="flex-1" style={{minWidth:0}}>
-                  <QuotaProviderDetail provider={item()} nowMs={q.clockNow()} compact/>
+                  <QuotaProviderDetail provider={item()} nowMs={p.quota.clockNow()} compact/>
                 </View>
                 <View style={{flexShrink:0}}>
                   <Action variant="tonal" size="sm" compact touch={false} centered

@@ -971,7 +971,7 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
   });
 
   return <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column',position:'relative'}}>
-    <WorkbenchApp request={request} repo={repo} apkSettings={p.apk?.render} apkStatusDot={p.apk?.statusDot} remoteSettings={p.remoteSettings} remoteStatus={p.remoteStatus}
+    <WorkbenchApp request={request} repo={repo} mobileMachineId={pc()} apkSettings={p.apk?.render} apkStatusDot={p.apk?.statusDot} remoteSettings={p.remoteSettings} remoteStatus={p.remoteStatus}
       mobileSessionActions={{
         canHandoff:activeSessionHeaderVisible,
         openHandoff:()=>openHandoff(currentHandoffError()?.mode??'handoff'),

@@ -6,7 +6,7 @@ import type {RequestFn} from '../shared/request';
 import {
   APP_SHEET_DETENTS,AppDialog,AppScroll,AppSheet,AppSheetHeader,AppTab,AppTabs,AppToaster,ConfirmDialogHost,FontScaleSettings,IconButton,MobileEdgeDrawer,ResizablePanel,SplitGroup,
   chatLayout,chatType,confirmAlert,confirmAlertOpen,createMobileEdgeOpenResponder,createMobileStageDepth,createRetainedValue,dialogStyles,
-  hapticSelection,layoutSpace,pushToast,space,textScale,typeClass,type SemanticTone
+  hapticSelection,layoutSpace,pushToast,space,textScale,type SemanticTone
 } from '../shared/ui';
 import {SystemPanel,type RuntimeMachineOption} from './SystemPanel';
 import {WindowsUpdateSettings,type UpdateStatusDot,type WindowsUpdate} from './windowsUpdate';
@@ -322,7 +322,7 @@ export function WorkbenchApp(p:{
   request:RequestFn;
   repo?:RepoStore;
   peerStore?:PeerStore;
-  apkSettings?:()=>JSX.Element;
+  apkSettings?:(embedded?:boolean)=>JSX.Element;
   windowsUpdate?:WindowsUpdate;
   apkStatusDot?:()=>UpdateStatusDot|undefined;
   remoteSettings?:(close:()=>void)=>JSX.Element;
@@ -336,6 +336,7 @@ export function WorkbenchApp(p:{
   onTerminalOpenChange?:(open:boolean)=>void;
   layoutStorage?:LayoutStorage;
   mobileOnline?:()=>boolean;
+  mobileMachineId?:string;
 }){
   const mobile=!!p.readOnly;
   const initialWidth=mobile?untracked(windowSize).width:0;
@@ -348,7 +349,7 @@ export function WorkbenchApp(p:{
   const mobileSidebarView=signal<MobileSidebarView>('repos');
   const searchOpen=signal(false);
   const settingsTab=signal<SettingsTab|null>(null);
-  const runtimeMachinePref=signal<string|null>(null);
+  const runtimeMachinePref=signal<RuntimeMachineOption|null>(null);
   const systemRefreshSeq=signal(0);
   const authModal=signal<{
     provider:AuthProviderId;
@@ -506,100 +507,61 @@ export function WorkbenchApp(p:{
 
   const quotaActiveCount=computed(()=>storeActiveCount(activeStore()));
 
-  const runtimeMachines=computed<RuntimeMachineOption[]>(()=>{
-    if(mobile || !peerStore)return [];
-    const owners=peerStore.onlineOwnerPeers();
-    if(!owners.length)return [];
-    return [
-      {id:'local',name:'本机',remote:false},
-      ...owners.map(peer=>({id:peer.pcId,name:peer.name,remote:true}))
-    ];
-  });
+  const activeQuotaKey=computed(()=>mobile?(p.mobileMachineId || 'mobile'):(peerStore?.selectedMachine()??'local'));
+  const runtimeMachineId=computed(()=>displayTab()?runtimeMachinePref()?.id??activeQuotaKey():activeQuotaKey());
+  const unavailableRequest:RequestFn=async ()=>{throw new Error('目标机器不可用');};
 
-  const runtimeMachineId=computed<string>(()=>{
-    if(mobile || !peerStore)return 'local';
-    const owners=peerStore.onlineOwnerPeers();
-    const pref=runtimeMachinePref();
-    if(pref==='local')return 'local';
-    if(pref && owners.some(peer=>peer.pcId===pref))return pref;
-    const cur=activeStore();
-    if(cur.isRemotePeer && owners.some(peer=>peer.pcId===cur.peerId))return cur.peerId;
-    return 'local';
-  });
-
-  const runtimeMachineName=computed<string>(()=>{
-    const id=runtimeMachineId();
-    return id==='local'?'':(peerStore?.resolvePeerName(id)??'');
-  });
-
-  const runtimeRequest=computed<RequestFn>(()=>{
-    const id=runtimeMachineId();
-    return id==='local'?p.request:(peerStore?.getStore(id).request??p.request);
-  });
-
-  const runtimeStore=computed<RepoStore>(()=>{
-    const id=runtimeMachineId();
-    return !mobile && peerStore && id!=='local'?peerStore.getStore(id):localRepo;
-  });
-
-  const runtimeOffline=computed<boolean>(()=>{
-    const id=runtimeMachineId();
-    return resolveQuotaTarget(id).offline || runtimeStore().disconnected();
-  });
-
-  const runtimeTargetName=computed<string>(()=>
-    mobile?(p.remoteStatus?.()?.name??''):runtimeMachineName()
-  );
-
-  const runtimeActiveTasks=computed<number>(()=>{
-    const id=runtimeMachineId();
-    if(!mobile && peerStore){
-      return Math.max(storeActiveCount(peerStore.getStore(id)),peerStore.machineRunningCount(id));
-    }
-    return storeActiveCount(localRepo);
-  });
-
-  const activeQuotaKey=computed<string>(()=>activeStore().isRemotePeer?activeStore().peerId:'local');
-
-  function resolveQuotaTarget(machineId:string):QuotaTarget{
-    if(!mobile && machineId && machineId!=='local' && peerStore){
-      const peer=peerStore.peers().find(item=>item.pcId===machineId);
-      const store=peerStore.getStore(machineId);
-      const peerOffline=peer?(!peer.online || peer.linkMode==='offline'):store.disconnected();
+  function resolveQuotaTarget(id:string):QuotaTarget & {store?:RepoStore}{
+    if(mobile || id==='local'){
+      const store=!mobile || id===activeQuotaKey()?localRepo:undefined;
       return {
-        key:machineId,
-        request:store.request,
-        enabled:true,
-        offline:peerOffline,
-        machineName:peer?.name || peerStore.resolvePeerName(machineId)
+        key:id,store,request:store?.request??unavailableRequest,enabled:!!store,
+        offline:!store || !!p.readOnly?.() || store.disconnected(),
+        machineName:mobile?(p.remoteStatus?.()?.name || id):''
       };
     }
+    const peer=peerStore?.peers().find(item=>item.pcId===id);
+    const store=peer && !peer.revoked?peerStore?.peerStoreFor(id):undefined;
+    const offline=!peer?.online || peer.linkMode==='offline' || !store || store.disconnected();
+    const pref=runtimeMachinePref();
     return {
-      key:'local',
-      request:localRepo.request,
-      enabled:true,
-      offline:!!p.readOnly?.(),
-      machineName:mobile?(p.remoteStatus?.()?.name??''):''
+      key:id,store,request:offline?unavailableRequest:store.request,enabled:!!store,offline,
+      machineName:peer?.name || (pref?.id===id?pref.name:id)
     };
   }
 
   function resolveAuthTarget(machineId:string):AuthTarget{
-    if(mobile){
-      return {...resolveQuotaTarget('local'),remote:true,kind:'mobile'};
-    }
-    if(machineId && machineId!=='local' && peerStore){
-      return {...resolveQuotaTarget(machineId),remote:true,kind:'remote_peer'};
-    }
-    return {
-      key:'local',
-      request:p.request,
-      enabled:true,
-      offline:false,
-      remote:false,
-      kind:'local',
-      machineName:''
-    };
+    const target=resolveQuotaTarget(machineId);
+    if(mobile)return {...target,remote:true,kind:'mobile'};
+    return machineId==='local'
+      ? {...target,remote:false,kind:'local'}
+      : {...target,remote:true,kind:'remote_peer'};
   }
+
+  const runtimeTarget=computed(()=>resolveQuotaTarget(runtimeMachineId()));
+  const runtimeStore=computed(()=>runtimeTarget().store);
+  const runtimeOffline=computed(()=>!!runtimeTarget().offline);
+  const runtimeRequest=computed(()=>runtimeOffline()?unavailableRequest:runtimeTarget().request);
+  const runtimeTargetName=computed(()=>runtimeTarget().machineName || '本机');
+  const runtimeMachines=computed<RuntimeMachineOption[]>(()=>{
+    if(mobile || !peerStore)return [];
+    const machines=[
+      {id:'local',name:'本机',remote:false},
+      ...peerStore.onlineOwnerPeers().filter(peer=>!!peerStore.peerStoreFor(peer.pcId))
+        .map(peer=>({id:peer.pcId,name:peer.name,remote:true}))
+    ];
+    const id=runtimeMachineId();
+    if(!machines.some(m=>m.id===id)){
+      machines.push({id,name:runtimeTargetName(),remote:true});
+    }
+    return machines;
+  });
+
+  const runtimeActiveTasks=computed<number>(()=>{
+    const store=runtimeStore();
+    if(!store)return 0;
+    return Math.max(storeActiveCount(store),peerStore?.machineRunningCount(runtimeMachineId())??0);
+  });
 
   const mobileRailQuotaReady=linkedSignal(()=>{
     if(!mobile || !showRail())return false;
@@ -736,7 +698,7 @@ export function WorkbenchApp(p:{
   function openAuthLogin(options:OpenAuthLoginOptions){
     const machineId=options.machineId || runtimeMachineId();
     const target=resolveAuthTarget(machineId);
-    if(!target.enabled)return;
+    if(!target.enabled || target.offline)return;
     if(!mobile && compact() && drawer())drawer.set(false);
     authModal.set({
       provider:options.provider,
@@ -763,8 +725,7 @@ export function WorkbenchApp(p:{
 
   function handleAuthLoginSuccess(status:ProviderAuthStatus){
     const modal=untracked(authModal);
-    const key=modal?.machineId || untracked(runtimeMachineId);
-    notifyAuthTransition(key,status);
+    if(modal)notifyAuthTransition(modal.machineId,status);
   }
 
   function handleSystemAuthMutated(providerId:AuthProviderId){
@@ -772,18 +733,21 @@ export function WorkbenchApp(p:{
     notifyAuthTransition(key,untracked(()=>authStore.provider(providerId)));
   }
 
-  function openSettings(tab:SettingsTab='runtime'){
-    batch(()=>{drawer.set(false);settingsTab.set(tab);});
+  function openSettings(tab:SettingsTab='runtime',keepDrawer=false){
+    batch(()=>{
+      if(!settingsOpen()){
+        const id=activeQuotaKey();
+        runtimeMachinePref.set({id,name:resolveQuotaTarget(id).machineName || '本机',remote:mobile || id!=='local'});
+      }
+      if(!keepDrawer)drawer.set(false);
+      settingsTab.set(tab);
+    });
   }
   function openSidebarSettings(tab:SettingsTab){
-    if(mobile && compact())settingsTab.set(tab);
-    else openSettings(tab);
+    openSettings(tab,mobile && compact());
   }
   function closeSettings(){
-    batch(()=>{
-      settingsTab.set(null);
-      runtimeMachinePref.set(null);
-    });
+    settingsTab.set(null);
   }
 
   const openRemote=p.remoteSettings?()=>openSettings('remote'):undefined;
@@ -1096,8 +1060,6 @@ export function WorkbenchApp(p:{
 
   const settingsContent=(dialog=false,inSheet=false)=>{
     const mobileSheet=inSheet && mobile;
-    const hasAppSection=()=>platform.os!=='web' || !!p.windowsUpdate || !!p.apkSettings;
-    const sectionTitleClass=`${typeClass.label} font-semibold text-muted-foreground`;
     return <>
       <View class="border-b border-border/60" style={{flexShrink:0}}>
         <If when={inSheet} else={
@@ -1107,7 +1069,7 @@ export function WorkbenchApp(p:{
             <IconButton size="md" touch={mobile} icon="close" label={'关闭'+settingsTitle()} onPress={closeSettings}/>
           </View>
         }>
-          <AppSheetHeader title={settingsTitle()} closeLabel={'关闭'+settingsTitle()} onClose={closeSettings}/>
+          <AppSheetHeader showClose title={settingsTitle()} closeLabel={'关闭'+settingsTitle()} onClose={closeSettings}/>
         </If>
         <If when={multiTab()}>
           <View class={dialog?'pb-3':'px-4 pb-3'} style={dialog?dialogStyles.body:undefined}>
@@ -1126,47 +1088,42 @@ export function WorkbenchApp(p:{
         </If>
       </View>
       <AppScroll style={{flexGrow:1,flexShrink:1,minHeight:0}}>
-        <View class={dialog?'pt-4 pb-5':'px-4 pt-3 pb-5'}
+        <View class={dialog?'pt-3 pb-5':`${layoutSpace.sheetPad} ${mobile?'pt-4':'pt-3'}`}
           style={dialog?dialogStyles.body:undefined}>
           <If when={displayTab()!==null}>
             <>
               <If when={displayTab()==='runtime'}>
-                <View class="gap-4">
-                  <If when={hasAppSection()}>
-                    <View class="gap-2">
-                      <View class="px-1">
-                        <Text role="header" accessibilityLevel={3} class={sectionTitleClass}>应用</Text>
-                      </View>
-                      <View class={mobile?layoutSpace.sectionGapMobile:layoutSpace.sectionGapDesktop}>
-                        <If when={platform.os!=='web'}><FontScaleSettings/></If>
-                        <If when={p.windowsUpdate}>{update=><WindowsUpdateSettings update={update()} compact={compact()}/>}</If>
-                        {p.apkSettings?.()}
-                      </View>
-                    </View>
-                  </If>
+                <View class={layoutSpace.sectionGap}>
+                  <If when={platform.os!=='web'}><FontScaleSettings/></If>
+                  <If when={p.windowsUpdate}>{update=><WindowsUpdateSettings update={update()} compact={compact()}/>}</If>
+                  {p.apkSettings?.(true)}
                   <SystemPanel
-                    root={()=>runtimeMachineId()==='local'?localRepo.activeRepo():(peerStore?.getStore(runtimeMachineId()).activeRepo()??'')}
+                    root={()=>runtimeStore()?.activeRepo()??''}
                     targetKey={runtimeMachineId}
                     request={runtimeRequest()}
                     remote={mobile}
-                    remoteMachineName={runtimeMachineName()}
+                    remoteMachineName={runtimeTargetName()}
+                    offline={runtimeOffline()}
                     compact={compact()}
                     hideAppVersion={!!p.windowsUpdate}
                     quota={systemPanelQuota()}
-                    auth={authStore}
+                    auth={authTargetMachineId()===runtimeMachineId()?authStore:undefined}
                     activeTasks={runtimeActiveTasks}
                     refreshSeq={systemRefreshSeq}
                     machines={runtimeMachines()}
                     selectedMachine={runtimeMachineId()}
-                    onSelectMachine={id=>runtimeMachinePref.set(id)}
+                    onSelectMachine={id=>{
+                      const machine=runtimeMachines().find(m=>m.id===id);
+                      if(machine)runtimeMachinePref.set(machine);
+                    }}
                     loginModalOpenFor={id=>{
                       const modal=authModal();
                       return !!modal && modal.provider===id && modal.machineId===runtimeMachineId();
                     }}
                     onOpenLogin={(id,opts)=>openAuthLogin({provider:id,machineId:runtimeMachineId(),switchAccount:opts?.switchAccount})}
                     onAuthMutated={handleSystemAuthMutated}
-                    afterEngines={()=><ComposerPredictSettings
-                      repo={runtimeStore()}
+                    afterEngines={()=><If when={runtimeStore()}>{store=><ComposerPredictSettings
+                      repo={store()}
                       open={settingsOpen() && activeTab()==='runtime'}
                       inSheet={mobileSheet}
                       remote={mobile}
@@ -1174,7 +1131,7 @@ export function WorkbenchApp(p:{
                       offline={runtimeOffline()}
                       machineName={runtimeTargetName()}
                       hideMachineBadge
-                      refreshSeq={systemRefreshSeq}/>}/>
+                      refreshSeq={systemRefreshSeq}/>}</If>}/>
                 </View>
               </If>
               <If when={displayTab()==='remote'}>

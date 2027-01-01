@@ -382,6 +382,7 @@ export interface AgentModelPickerProps{
   cascadeMaxHeight?:number;
   stackedModelMaxHeight?:number;
   refreshIcon?:boolean;
+  refreshSize?:'sm'|'md';
   refreshBusy?:boolean;
   refreshDisabled?:boolean;
   refreshHint?:string;
@@ -645,7 +646,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
   function refreshAction(){
     return <If when={!!p.onRefresh || !!p.catalog.entry()}>
       <Action
-        size="sm"
+        size={p.refreshSize??'sm'}
         variant="ghost"
         touch={p.touch}
         leadingIcon={p.refreshIcon?'refresh':undefined}

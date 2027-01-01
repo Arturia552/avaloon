@@ -227,7 +227,7 @@ export function createQuotaStore(options:{
     if(sig===lastTargetSig)return;
     lastTargetSig=sig;
     if(inFlight){
-      const abortSeq=++seq;
+      seq++;
       inFlight.abort();
       inFlight=null;
       const abortedKey=inFlightKey;
@@ -235,7 +235,7 @@ export function createQuotaStore(options:{
       inFlightForce=false;
       if(abortedKey){
         queueMicrotask(()=>{
-          if(!closed && seq===abortSeq){
+          if(!closed && inFlightKey!==abortedKey){
             loadingKeys.update(map=>map[abortedKey]?{...map,[abortedKey]:false}:map);
           }
         });

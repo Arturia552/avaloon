@@ -1,8 +1,8 @@
-import {cleanup,computed,effect,platform,Text,untracked,View} from 'nsh';
+import {cleanup,computed,effect,linkedSignal,platform,reduceMotion,Text,untracked,View} from 'nsh';
 import {
-  Action,AppSwitch,Radio,RadioGroup,Spinner,StatusDot,
-  captionClass,color,createDelayedReveal,dialogStyles,focusRingClass,hapticSelection,headingClass,isMobilePlatform,layoutSpace,
-  mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,typeClass,typeScale
+  Action,AppSwitch,Collapsible,RadioGroup,RadioOption,Spinner,StatusDot,
+  captionClass,color,createDelayedReveal,dialogStyles,hapticSelection,headingClass,layoutSpace,
+  mobileMinimalCardSurface,spring,typeClass
 } from '../../shared/ui';
 import type {AgentConfig,Provider} from '../../shared/agents';
 import type {RepoStore} from '../store/repoStore';
@@ -23,7 +23,6 @@ export type ComposerPredictSettingsProps={
 };
 
 const sectionClass=`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`;
-const titleClass=`${typeClass.label} font-semibold text-muted-foreground`;
 
 export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
   let closed=false;
@@ -32,11 +31,11 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
   const lastCustomByMachine=new Map<string,AgentConfig>();
 
   const isOpen=()=>p.open!==false;
-  const minimalCard=()=>Boolean(p.inSheet || p.remote || isMobilePlatform());
-  const touch=()=>Boolean(p.inSheet || p.remote || !platform.desktop);
-  const stackedPicker=()=>minimalCard() || !!p.compact;
+  const mobile=!platform.desktop;
+  const actionSize=mobile?'md':'sm';
+  const stackedPicker=()=>mobile || !!p.inSheet || !!p.compact;
   const machineKey=()=>p.repo.peerId || 'local';
-  const machineLabel=()=>p.machineName?.trim() || '';
+  const machineLabel=()=>p.machineName?.trim() || p.repo.peerId || (p.remote?'已配对 PC':'本机');
   const predict=()=>p.repo.predictConfig;
   const config=()=>predict().config();
   const customModel=()=>config().model;
@@ -44,9 +43,13 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
   const isOffline=()=>Boolean(p.offline) || p.repo.disconnected();
   const saving=()=>predict().saving();
   const loading=()=>predict().loading();
-  const showSaving=createDelayedReveal(()=>saving());
-  const showInitialLoading=createDelayedReveal(()=>loading() && !saving() && !predict().loaded() && !predict().error());
-  const controlsDisabled=()=>isOffline() || saving() || !predict().loaded();
+  const reloadDisabled=()=>!isOpen() || isOffline() || saving() || loading();
+  const controlsDisabled=()=>reloadDisabled() || !predict().loaded();
+  const expanded=linkedSignal(()=>{
+    void p.repo;
+    void isOpen();
+    return false;
+  });
   const catalogRoot=computed(()=>p.repo.activeRepo() || p.repo.repos()[0] || '');
 
   effect(()=>{
@@ -75,9 +78,13 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
     includeFallbackSelectedEffort:true
   });
 
-  const customSummary=computed(()=>{
+  const refreshDisabled=()=>controlsDisabled() || !config().enabled || !customMode() || catalog.loading();
+  const showSaving=createDelayedReveal(saving);
+  const showLoading=createDelayedReveal(()=>!saving() && (loading() || (!expanded() && catalog.loading())));
+
+  const modelSummary=computed(()=>{
     const custom=customModel();
-    if(!custom)return '';
+    if(!custom)return '沿用主代理模型，使用最低推理强度';
     const providerName=providerLabels[custom.provider];
     const {defaultModel:defaultId}=catalog.modelListSource();
     const modelName=custom.model
@@ -89,20 +96,13 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
     return [providerName,modelName,effortName].filter(Boolean).join(' · ');
   });
 
-  const offlineHintText=()=>{
-    const name=machineLabel();
-    if(!p.remote && name)return `当前与 ${name} 处于离线状态，重新连接后可修改输入栏预测配置`;
-    if(p.remote && name)return `当前与 ${name} 断开连接，联网后可修改输入栏预测配置`;
-    return '当前处于离线状态，联网后可修改输入栏预测配置';
-  };
-
   function handleToggleEnabled(checked:boolean){
     if(controlsDisabled() || checked===config().enabled)return;
     void predict().save({enabled:checked});
   }
 
   function handleSelectMode(mode:'inherit'|'custom'){
-    if(controlsDisabled())return;
+    if(controlsDisabled() || !config().enabled)return;
     const cur=customModel();
     if(mode==='inherit'){
       if(cur===null)return;
@@ -116,215 +116,172 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
     const next:AgentConfig=remembered
       ? {...remembered}
       : {provider:fallbackProvider,model:null,effort:null};
-    lastCustomByMachine.set(machineKey(),next);
     void predict().save({model:next});
   }
 
   function handleChangeCustomModel(next:AgentConfig){
-    if(controlsDisabled())return;
-    lastCustomByMachine.set(machineKey(),next);
+    if(controlsDisabled() || !config().enabled || !customMode())return;
     void predict().save({model:next});
   }
 
   function handleRefresh(){
-    if(isOffline())return;
+    if(refreshDisabled())return;
     hapticSelection();
     catalog.refresh(true);
+  }
+
+  function reloadConfig(){
+    if(reloadDisabled())return;
     void predict().load(true);
   }
 
-  const description=()=>minimalCard()?undefined:dialogStyles.description;
-  const subLabelClass=()=>minimalCard()?`${typeClass.label} font-semibold text-foreground`:`${typeClass.caption} font-medium text-muted-foreground`;
-
-  function alertBanner(testID:string,message:()=>string,onRetry?:()=>void){
+  function alertBanner(testID:string,message:()=>string,recovery?:'config'|'models'){
     return <View testID={testID}
-      class={minimalCard()
-        ? `${layoutSpace.rowPad} flex-row items-center justify-between ${layoutSpace.inlineGap}`
-        : `rounded-lg bg-destructive/10 ${layoutSpace.rowPad} flex-row items-center justify-between ${layoutSpace.inlineGap}`}
-      style={minimalCard()
-        ? mobileMinimalCardSurface({tone:'danger',radius:14})
+      class={`${layoutSpace.rowPad} ${layoutSpace.inlineGap} ${mobile?'':'rounded-lg bg-destructive/10'}`}
+      style={mobile
+        ? mobileMinimalCardSurface({tone:'danger',radius:16})
         : {borderWidth:1,borderColor:color.tintDangerBorder}}>
-      <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+      <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
         <View class="shrink-0"><StatusDot tone="danger"/></View>
-        <Text accessibilityLiveRegion="polite"
-          class={`flex-1 ${minimalCard()?typeClass.label:typeClass.caption} text-destructive`}
-          style={{minWidth:0}}>
+        <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
           {message()}
         </Text>
       </View>
-      <If when={!!onRetry && !isOffline()}>
-        <View class="shrink-0">
-          <Action size={touch()?'md':'sm'} variant="ghost" centered touch={touch()} label="重试"
-            busy={loading()} busyLabel="重试中"
-            disabled={isOffline() || saving()}
-            onPress={()=>onRetry?.()}/>
+      <If when={recovery && (recovery==='config' || !expanded())}>
+        <View class="flex-row justify-end">
+          <Action size={actionSize} variant="ghost" leadingIcon="refresh" touch={mobile}
+            label={recovery==='config'?'重新加载':'刷新模型'}
+            disabled={recovery==='config'?reloadDisabled():refreshDisabled()}
+            onPress={recovery==='config'?reloadConfig:handleRefresh}/>
         </View>
       </If>
     </View>;
   }
 
-  function modeOption(opt:{mode:'inherit'|'custom';label:string;detail:()=>string}){
-    const checked=()=>opt.mode==='custom'?customMode():!customMode();
-    const radioSurface=()=>minimalCard()
-      ? (checked()
-        ? `${layoutSpace.rowPad} rounded-[14px] border bg-action-soft border-action-soft-foreground/45 `
-        : `${layoutSpace.rowPad} active:bg-muted `)
-      : (checked()
-        ? `${layoutSpace.rowPad} rounded-lg border bg-accent/75 border-primary/45 `
-        : `${layoutSpace.rowPad} rounded-lg border bg-sidebar/55 border-border/70 hover:bg-muted/70 `);
-    return <Radio
-      checked={checked()}
-      disabled={controlsDisabled()}
-      accessibilityLabel={opt.label}
-      accessibilityDescription={opt.detail()}
-      onChange={e=>{if(e.checked){hapticSelection();handleSelectMode(opt.mode);}}}
-      activeStyle={controlsDisabled()?undefined:pressScale()}
-      class={`flex-row items-start ${layoutSpace.inlineGap} `+radioSurface()+'disabled:opacity-50 '+focusRingClass}
-      style={{
-        minHeight:minimalCard()?(mobileTouchSize()??44):40,
-        ...(minimalCard() && !checked()?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):{}),
-        ...pressTransition()
-      }}>
-      <View class="mt-0.5 w-4 h-4 rounded-full items-center justify-center shrink-0"
-        classList={minimalCard()
-          ? {'border-action-soft-foreground':checked(),'border-muted-foreground':!checked()}
-          : {'border-primary':checked(),'border-muted-foreground':!checked()}}
-        style={{borderWidth:1.5}}>
-        <If when={checked()}>
-          <View class={'w-2 h-2 rounded-full '+(minimalCard()?'bg-action-soft-foreground':'bg-primary')}/>
-        </If>
-      </View>
-      <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
-        <Text
-          classList={minimalCard()
-            ? {'text-action-soft-foreground':checked(),'text-foreground':!checked()}
-            : {'text-foreground':true}}
-          style={{...typeScale.label,fontWeight:checked()?600:500,minWidth:0}}>
-          {opt.label}
-        </Text>
-        <Text
-          class={minimalCard() && checked()?`${typeClass.caption} text-action-soft-foreground/80`:captionClass}
-          style={{minWidth:0}}>
-          {opt.detail()}
-        </Text>
-      </View>
-    </Radio>;
-  }
-
-  return <View testID="composer-predict-settings" class="gap-2">
-    <View class="flex-row flex-wrap items-center justify-between gap-2 px-1">
-      <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
-        <Text role="header" accessibilityLevel={3} class={titleClass}>输入栏预测</Text>
-        <If when={!p.hideMachineBadge && !!machineLabel()}>
-          <View class="px-2 py-1 rounded-md bg-muted/75 shrink-0" style={{maxWidth:160}}>
-            <Text class={`${typeClass.micro} font-medium text-muted-foreground`}
-              style={{numberOfLines:1,textOverflow:'ellipsis'}}>
-              {machineLabel()}
-            </Text>
-          </View>
-        </If>
-      </View>
-      <If when={showSaving() || showInitialLoading()}>
+  return <View testID="composer-predict-settings" class={layoutSpace.inlineGap}>
+    <View class={`flex-row flex-wrap items-center ${layoutSpace.inlineGap} px-1`}>
+      <Text role="header" accessibilityLevel={3} class={headingClass}>输入栏预测</Text>
+      <If when={!p.hideMachineBadge}>
+        <View class="px-2 py-1 rounded-md bg-muted/75" style={{minWidth:0,flexShrink:1}}>
+          <Text class={captionClass}>{machineLabel()}</Text>
+        </View>
+      </If>
+      <If when={showSaving() || showLoading()}>
         <View accessibilityLiveRegion="polite" class={`flex-row items-center ${layoutSpace.inlineGap} shrink-0`}>
           <Spinner size={12} tone="muted"/>
-          <Text class={captionClass}>{saving()?'正在保存':'读取中'}</Text>
+          <Text class={captionClass}>{saving()?'正在保存':loading()?'正在读取设置':'正在读取模型'}</Text>
         </View>
       </If>
     </View>
 
     <View testID="composer-predict-card"
-      class={minimalCard()?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:sectionClass}
-      style={minimalCard()?mobileMinimalCardSurface():undefined}>
+      class={mobile?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:sectionClass}
+      style={mobile?mobileMinimalCardSurface():undefined}>
       <View class="flex-row items-center justify-between gap-3">
         <View class="flex-1 gap-1" style={{minWidth:0}}>
-          <Text class={headingClass}>
-            开启输入栏预测
-          </Text>
-          <Text class={captionClass} style={description()}>
-            {minimalCard()
-              ? '会话空闲且输入框为空时，自动预测下一句并支持一键采纳'
-              : '会话空闲且输入框为空时，自动预测下一句并按 Tab 采纳'}
+          <Text class={`${typeClass.label} text-foreground`}>自动预测下一句</Text>
+          <If when={p.hideMachineBadge}>
+            <Text class={captionClass}>目标机器 {machineLabel()}</Text>
+          </If>
+          <Text class={captionClass} style={mobile?undefined:dialogStyles.description}>
+            {mobile?'会话空闲且输入框为空时，轻点建议即可填入':'会话空闲且输入框为空时，按 Tab 填入建议'}
           </Text>
         </View>
         <View class="shrink-0">
           <AppSwitch
-            checked={config().enabled}
+            checked={predict().loaded() && config().enabled}
             disabled={controlsDisabled()}
-            accessibilityLabel="输入栏预测"
+            accessibilityLabel={`${machineLabel()} 输入栏预测`}
             onChange={e=>handleToggleEnabled(e.checked)}/>
         </View>
       </View>
 
       <If when={isOffline()}>
         <View testID="composer-predict-offline-hint"
-          class={minimalCard()
-            ? `flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad}`
-            : `flex-row items-center ${layoutSpace.inlineGap} rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}
-          style={minimalCard()?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
+          class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} ${mobile?'':'rounded-lg bg-sidebar/55 border border-border/70'}`}
+          style={mobile?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
           <View class="shrink-0"><StatusDot tone="muted"/></View>
-          <Text accessibilityLiveRegion="polite" class={`flex-1 ${captionClass}`} style={{minWidth:0}}>{offlineHintText()}</Text>
+          <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0}}>
+            {predict().loaded()?'已离线，重新连接后可修改预测设置':'已离线，重新连接后才能读取预测设置'}
+          </Text>
         </View>
       </If>
 
-      <If when={isOffline()?'':predict().error()}>
-        {message=>alertBanner('composer-predict-error',message,()=>void predict().load(true))}
+      <If when={predict().error()}>
+        {message=>alertBanner('composer-predict-error',()=>predict().errorKind()==='save'
+          ? `保存失败，界面已恢复上次确认的设置。\n${message()}`
+          : `读取预测设置失败。\n${message()}`,'config')}
       </If>
 
-      <If when={config().enabled}>
-        <View class="gap-3 pt-3 border-t border-border/60">
-          <View class="gap-2">
-            <Text class={subLabelClass()}>预测模型</Text>
-            <RadioGroup axis="vertical" accessibilityLabel="预测模型设置" class="gap-2">
-              {modeOption({
-                mode:'inherit',
-                label:'沿用主代理',
-                detail:()=>'使用当前会话主代理模型，以最低推理强度快速预测'
-              })}
-              {modeOption({
-                mode:'custom',
-                label:'指定预测模型',
-                detail:()=>customMode() && customSummary()
-                  ? customSummary()
-                  : '固定使用指定的引擎、模型与推理强度'
-              })}
-            </RadioGroup>
+      <If when={predict().loaded()}>
+        <View class="pt-3 border-t border-border/60">
+          <View class="flex-row items-center gap-2">
+            <View class="flex-1 gap-1" style={{minWidth:0}}>
+              <Text class={`${typeClass.label} text-foreground`}>预测模型</Text>
+              <Text class={captionClass}>{modelSummary()}</Text>
+            </View>
+            <If when={config().enabled}>
+              <Action variant="ghost" size={actionSize} touch={mobile} expanded={expanded()}
+                trailingIcon={expanded()?'chevronUp':'chevronDown'}
+                label={expanded()?'收起':'配置模型'}
+                accessibilityLabel={expanded()?'收起预测模型配置':'展开预测模型配置'}
+                onPress={()=>expanded.set(!expanded())}/>
+            </If>
           </View>
+          <If when={config().enabled}>
+            <If when={catalog.error()}>
+              {message=><View class="pt-3">
+                {alertBanner('composer-predict-catalog-error',()=>`读取模型列表失败。\n${message()}`,'models')}
+              </View>}
+            </If>
+            <If when={catalog.warning()}>
+              {message=><View class="pt-3">{alertBanner('composer-predict-unavailable',message)}</View>}
+            </If>
+            <Collapsible open={expanded()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
+              <View class="pt-3 gap-3">
+                <RadioGroup axis="vertical" accessibilityLabel="预测模型设置" class={layoutSpace.inlineGap}>
+                  <RadioOption checked={!customMode()} disabled={controlsDisabled()} label="沿用主代理模型（最低推理强度）"
+                    onSelect={()=>handleSelectMode('inherit')}/>
+                  <RadioOption checked={customMode()} disabled={controlsDisabled()} label="指定预测模型"
+                    onSelect={()=>handleSelectMode('custom')}/>
+                </RadioGroup>
 
-          <If when={customModel()}>{custom=>
-            <AgentModelPicker
-              testID="composer-predict-custom-model"
-              class="gap-3 pt-2 border-t border-border/50"
-              config={custom()}
-              catalog={catalog}
-              disabled={controlsDisabled()}
-              layout={stackedPicker()?'stacked':'cascade'}
-              softSurface={minimalCard()}
-              touch={touch()}
-              compactRowText
-              dimWhenDisabled
-              providerAccessibilityLabel="预测代理引擎"
-              showModelsLoadingAndEmpty
-              fallbackModelShortName
-              cascadeMinHeight={124}
-              cascadeModelFlex={1.3}
-              cascadeMaxHeight={180}
-              refreshIcon
-              refreshBusy={catalog.loading() || loading()}
-              refreshDisabled={isOffline() || saving()}
-              refreshHint={isOffline()?'离线时无法刷新模型列表':'刷新预测配置与可用模型列表'}
-              onRefresh={handleRefresh}
-              renderAlert={(id,message)=>alertBanner(id,message)}
-              testIDs={{
-                cascadePanel:'composer-predict-cascade-panel',
-                cascadeModels:'composer-predict-models',
-                cascadeEfforts:'composer-predict-efforts',
-                mobileModels:'composer-predict-mobile-models',
-                mobileEfforts:'composer-predict-mobile-efforts',
-                catalogError:'composer-predict-catalog-error',
-                unavailable:'composer-predict-unavailable'
-              }}
-              onChange={handleChangeCustomModel}/>
-          }</If>
+                <If when={customModel()}>{custom=>
+                  <AgentModelPicker
+                    testID="composer-predict-custom-model"
+                    class="gap-3 pt-2 border-t border-border/50"
+                    config={custom()}
+                    catalog={catalog}
+                    disabled={controlsDisabled()}
+                    layout={stackedPicker()?'stacked':'cascade'}
+                    softSurface={mobile}
+                    touch={mobile}
+                    compactRowText
+                    dimWhenDisabled
+                    providerAccessibilityLabel="预测代理引擎"
+                    showModelsLoadingAndEmpty
+                    fallbackModelShortName
+                    cascadeMinHeight={124}
+                    cascadeModelFlex={1.3}
+                    cascadeMaxHeight={180}
+                    refreshIcon
+                    refreshSize={actionSize}
+                    refreshDisabled={refreshDisabled()}
+                    refreshHint={isOffline()?'离线时无法刷新模型列表':'刷新可用模型列表'}
+                    onRefresh={handleRefresh}
+                    renderAlert={()=>null}
+                    testIDs={{
+                      cascadePanel:'composer-predict-cascade-panel',
+                      cascadeModels:'composer-predict-models',
+                      cascadeEfforts:'composer-predict-efforts',
+                      mobileModels:'composer-predict-mobile-models',
+                      mobileEfforts:'composer-predict-mobile-efforts'
+                    }}
+                    onChange={handleChangeCustomModel}/>
+                }</If>
+              </View>
+            }/>
+          </If>
         </View>
       </If>
     </View>

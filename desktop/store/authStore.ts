@@ -454,16 +454,21 @@ export function createAuthStore(options:CreateAuthStoreOptions){
       setBusyAction(key,id,kind);
       setActionError(key,id,'');
     });
+    function stale(){
+      if(closed || controller.signal.aborted)return true;
+      const current=untracked(currentTarget);
+      return current?.key!==key || current.request!==target.request || !current.enabled || current.offline;
+    }
     try{
       const raw=await target.request<unknown>(route,payload,{signal:controller.signal});
-      if(closed || controller.signal.aborted){
+      if(stale()){
         return {ok:false,error:'操作已取消',code:'ABORT_ERR'};
       }
       abortInFlightRefresh(true);
       seq++;
       return await onSuccess(raw,key);
     }catch(err){
-      if(closed || controller.signal.aborted || isAbortError(err)){
+      if(stale() || isAbortError(err)){
         return {ok:false,error:'操作已取消',code:'ABORT_ERR'};
       }
       if(isAuthRouteUnsupportedError(err)){
