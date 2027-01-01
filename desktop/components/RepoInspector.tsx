@@ -144,10 +144,10 @@ export function RepoInspector(p:{
   const floatingBottomInset=computed(()=>mobileGlass() && !keyboardOpen()?bottomMaskHeight():0);
 
   const tabWidth=signal(0);
-  const tabTitle=()=>tab()==='tasks'?'任务记录':tab()==='board'?'公告板':tab()==='diff'?'代码改动':tab()==='canvas'?'画布':'Git';
 
-  function InspectorTabs(opt:{align?:'center';glass?:boolean}){
-    const iconOnly=()=>!!opt.glass || tabWidth()<visibleTabCount()*64*textScale();
+  function InspectorTabs(opt:{align?:'center';glass?:boolean;reserveExpand?:boolean}){
+    const stableWidth=()=>opt.reserveExpand && tab()!=='diff'?tabWidth()-controlMetrics.md.iconSize-space.xs:tabWidth();
+    const iconOnly=()=>!!opt.glass || stableWidth()<visibleTabCount()*64*textScale();
     const denseGlass=()=>!!opt.glass && visibleTabCount()>=5;
     const tabIconSize=()=>denseGlass()?16:undefined;
     const tabClass=()=>iconOnly()?'px-1':undefined;
@@ -230,22 +230,26 @@ export function RepoInspector(p:{
           <InspectorTabs align="center" glass={opt.glass}/>
         </View>
       }>
-        <View class="flex-1 items-center justify-center" style={{minWidth:0,...(opt.glass?{pointerEvents:'none'}:{})}}>
-          <If when={opt.glass} else={
-            <Text role="header" accessibilityLevel={2} class="text-foreground"
-              style={{...chatType.title,textAlign:'center',numberOfLines:1,textOverflow:'ellipsis'}}>
-              任务详情
-            </Text>
-          }>
-            <View testID="mobile-inspector-title-island" class="items-center justify-center rounded-full overflow-hidden px-4"
-              style={{minHeight:touchSlot(),maxWidth:'100%',...mobileGlassIslandSurface()}}>
-              <Text role="header" accessibilityLevel={2} class={`${typeClass.title} text-foreground`}
-                style={{textAlign:'center',numberOfLines:1,textOverflow:'ellipsis'}}>
-                {inMobileTaskDetail()?'任务详情':tabTitle()}
+        <If when={inMobileTaskDetail()} else={
+          <View accessible={false} class="flex-1" style={{minWidth:0,pointerEvents:'box-none'}}/>
+        }>
+          <View class="flex-1 items-center justify-center" style={{minWidth:0,...(opt.glass?{pointerEvents:'none'}:{})}}>
+            <If when={opt.glass} else={
+              <Text role="header" accessibilityLevel={2} class="text-foreground"
+                style={{...chatType.title,textAlign:'center',numberOfLines:1,textOverflow:'ellipsis'}}>
+                任务详情
               </Text>
-            </View>
-          </If>
-        </View>
+            }>
+              <View testID="mobile-inspector-title-island" class="items-center justify-center rounded-full overflow-hidden px-4"
+                style={{minHeight:touchSlot(),maxWidth:'100%',...mobileGlassIslandSurface()}}>
+                <Text role="header" accessibilityLevel={2} class={`${typeClass.title} text-foreground`}
+                  style={{textAlign:'center',numberOfLines:1,textOverflow:'ellipsis'}}>
+                  任务详情
+                </Text>
+              </View>
+            </If>
+          </View>
+        </If>
       </If>
       <If when={!inMobileTaskDetail() && showMobileTasksRetro()} else={
         <If when={hasPrev()} else={
@@ -289,7 +293,7 @@ export function RepoInspector(p:{
             <IconButton size="md" icon="back" label={backLabel()} onPress={r.stepBackInspector}/>
           </If>
           <View class="flex-1" style={{minWidth:0}} onLayout={e=>tabWidth.set(e.bounds.size.width)}>
-            <InspectorTabs/>
+            <InspectorTabs reserveExpand/>
           </View>
           <Toolbar axis="horizontal" accessibilityLabel="检查器操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
             <If when={tab()==='diff'}>

@@ -391,22 +391,16 @@ export function RepoComposer(p:{
   });
   const showSkillPicker=computed(()=>!!skillToken() && (editing() || composerFocused()));
   const pickerOpen=computed(()=>!!workflowSkill() || showSkillPicker());
-  const mobileCollapsed=computed(()=>r.mobile && !editing() && !composerFocused() && !composing()
-    && !addMenuOpen() && !settingsPopupOpen() && !pickerOpen());
-  const mobilePadding=()=>mobileCollapsed()?space.xs:space.sm;
   const separateMobileSend=computed(()=>{
     if(!r.mobile || !nativeDualSend() || !composerWidth())return false;
     const scale=textScale();
-    const middle=mobileCollapsed()
-      ? space.sm+typeScale.caption.fontSize*scale*(trayTarget() && trayCounts().length?11:7)
-      : (settings.showAgent()?touchSize+space.gutter*scale:0)
-        +(settings.showExecutionOptions()?touchSize+(settings.executionOptionsSummary().active?space.lg*scale:0):0);
+    const middle=(settings.showAgent()?touchSize+space.gutter*scale:0)
+      +(settings.showExecutionOptions()?touchSize+(settings.executionOptionsSummary().active?space.lg*scale:0):0);
     // Action 为常态和忙态中较宽的标签占位，打断发送和入队中共 7 字。
     const actions=controlMetrics.md.padX*4+controlMetrics.md.fontSize*scale*7+space.xs;
-    return composerWidth()-2*mobilePadding()-touchSize-middle<actions;
+    return composerWidth()-2*space.sm-touchSize-middle<actions;
   });
   const mobilePlaceholder=()=>nativeLive()?'输入消息（默认排队）':inactive()?'输入消息或问题':'继续补充或调整';
-  const mobileDraftSummary=computed(()=>parsedLeading().body.trim().replace(/\s+/g,' '));
 
   function TrayContext(){
     return <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
@@ -416,7 +410,7 @@ export function RepoComposer(p:{
       </If>
       <If when={trayCounts().length>0}>
         <Text class={`${typeClass.caption} text-lead-ink`} style={{...tabular,maxWidth:'100%'}}>
-          {(mobileCollapsed()?trayCounts().slice(0,2):trayCounts()).join('  ')}
+          {trayCounts().join('  ')}
         </Text>
       </If>
     </View>;
@@ -773,7 +767,7 @@ export function RepoComposer(p:{
     return <ComposerSettingsBar
       repo={r}
       state={settings}
-      hidden={r.mobile?mobileCollapsed:reviewIdle}
+      hidden={r.mobile?undefined:reviewIdle}
       agentSheetOpen={p.agentSheetOpen}
       optionsSheetOpen={p.optionsSheetOpen}
       onPopupOpenChange={open=>settingsPopupOpen.set(open)}/>;
@@ -851,7 +845,7 @@ export function RepoComposer(p:{
     </If>;
   }
 
-  return <View onFocusIn={()=>{if(!mobileCollapsed())focusWithin.set(true);}} onFocusOut={()=>focusWithin.set(false)} style={{
+  return <View onFocusIn={()=>focusWithin.set(true)} onFocusOut={()=>focusWithin.set(false)} style={{
     alignSelf:'center',width:'100%',
     maxWidth:isCentered()?chatLayout.column:undefined,
     paddingHorizontal:r.mobile || p.compact()?space.md:p.gutter(),
@@ -951,7 +945,7 @@ export function RepoComposer(p:{
         }}
         style={{
           borderRadius:r.mobile?radius.composerPill:radius.composer,
-          ...(r.mobile?{paddingHorizontal:mobilePadding(),paddingVertical:mobileCollapsed()?0:space.xs}:{}),
+          ...(r.mobile?{paddingHorizontal:space.sm,paddingVertical:space.xs}:{}),
           ...(useGlass()
             ? floatingComposerSurface({active:editing(),busy:composerBusy(),dragOver:isDragOver(),mobile:r.mobile})
             : (!reduceMotion()?{transitionProperty:'border-color, background-color',transitionDuration:motion.fast,transitionTimingFunction:easeOutCurve}:{}))
@@ -959,7 +953,7 @@ export function RepoComposer(p:{
         <If when={isDragOver()}>
           <Text class={`${typeClass.label} text-ring px-2`}>{dragOverLabel()}</Text>
         </If>
-        <If when={!mobileCollapsed() && trayCount()>0}>
+        <If when={trayCount()>0}>
           <View class="flex-row items-center gap-1" style={{minWidth:0}}>
             <If when={trayPreview()>0}>
               <AppScroll testID={r.mobile?'mobile-composer-tray-scroll':'composer-tray-scroll'}
@@ -1145,11 +1139,7 @@ export function RepoComposer(p:{
           </View>
         </>}>
           <View focusable={false} onPress={()=>{if(!editing())composerInput?.focus();}}
-            accessibilityElementsHidden={mobileCollapsed()}
-            importantForAccessibility={mobileCollapsed()?'no-hide-descendants':'auto'}
-            style={mobileCollapsed()
-              ? {position:'absolute',left:space.xs,right:space.xs,top:0,opacity:0,pointerEvents:'none'}
-              : {paddingHorizontal:space.xs,paddingVertical:space.sm,minHeight:touchSize,justifyContent:'center'}}>
+            style={{paddingHorizontal:space.xs,paddingVertical:space.sm,minHeight:touchSize,justifyContent:'center'}}>
             <Input/>
           </View>
           <View class="flex-row items-center" classList={{'flex-wrap':separateMobileSend()}}>
@@ -1160,16 +1150,10 @@ export function RepoComposer(p:{
             }}
               placement="top" align="start" minWidth={200} trigger={
                 <Button accessibilityLabel="添加内容" expanded={addMenuOpen()} hasPopup disabled={!canOpenAddMenu()}
-                  class={'relative items-center justify-center rounded-full active:bg-accent disabled:opacity-45 '+focusRingClass}
+                  class={'items-center justify-center rounded-full active:bg-accent disabled:opacity-45 '+focusRingClass}
                   activeStyle={pressScale(true)}
                   style={{width:touchSize,height:touchSize,flexShrink:0,...pressTransition(true)}}>
                   <Glyph name="plus" size={22} tone="muted"/>
-                  <If when={mobileCollapsed() && trayCount()>0}>
-                    <View accessible={false} class="absolute top-0 right-0 items-center rounded-full bg-lead-avatar px-1"
-                      style={{minWidth:space.lg,pointerEvents:'none'}}>
-                      <Text class={`${typeClass.micro} text-lead-ink`} style={tabular}>{trayCount()}</Text>
-                    </View>
-                  </If>
                 </Button>
               }>
               <>
@@ -1181,20 +1165,6 @@ export function RepoComposer(p:{
               </>
             </AppMenu>
             <View class="flex-1" style={{minWidth:0}}>
-              <If when={mobileCollapsed()}>
-                <Button testID="mobile-composer-summary" focusable expanded={false}
-                  accessibilityLabel={['输入消息',traySummary(),mobileDraftSummary()].filter(Boolean).join('，')}
-                  accessibilityHint="展开并编辑消息"
-                  onPress={()=>composerInput?.focus()}
-                  class={'justify-center px-1 py-1 rounded-lg active:bg-accent '+focusRingClass}
-                  style={{minHeight:touchSize,minWidth:0}}>
-                  <If when={trayCount()>0}><TrayContext/></If>
-                  <Text class={mobileDraftSummary()?'text-foreground':'text-muted-foreground'}
-                    style={{...inputMetric,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-                    {mobileDraftSummary() || mobilePlaceholder()}
-                  </Text>
-                </Button>
-              </If>
               <SettingsBar/>
             </View>
             <View class={separateMobileSend()?'w-full flex-row items-center justify-end pt-1':'shrink-0'}>
