@@ -485,8 +485,16 @@ struct BuildLastEvent {
 #[serde(rename_all = "camelCase")]
 struct BuildStep {
     id: i64,
+    at: i64,
     text: String,
     kind: &'static str,
+    event_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit: Option<Option<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration: Option<i64>,
 }
@@ -1004,65 +1012,78 @@ impl BuildViewAcc {
             self.has_events = true;
             self.started_at = at;
         }
-        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
-        let text = ev
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let command = ev
-            .get("command")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let exit = ev.get("exit").and_then(json_i64);
-        let duration = ev.get("duration").and_then(json_i64);
-        let error = ev
-            .get("error")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
+        let field = |key: &str| {
+            ev.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        };
+        let kind = field("kind").unwrap_or("");
+        let text = field("text");
+        let mut command = field("command");
+        let mut exit = ev.get("exit");
 
         self.last_event = Some(BuildLastEvent {
             at,
             kind: kind.to_owned(),
             text: text.map(str::to_owned),
             command: command.map(str::to_owned),
-            exit,
+            exit: exit.and_then(json_i64),
         });
 
-        if matches!(kind, "stage" | "delivery_reason") {
-            if let Some(t) = text {
+        let status = field("status");
+        let (step_kind, step_text) = match (kind, text) {
+            ("stage" | "delivery_reason", Some(t)) => {
                 self.stage = Some(t.to_owned());
                 if self
                     .steps
                     .last()
-                    .is_none_or(|prev| prev.duration.is_some() || prev.text != t)
+                    .is_some_and(|prev| prev.duration.is_none() && prev.text == t)
                 {
-                    self.steps.push(BuildStep {
-                        id: row_id,
-                        text: t.to_owned(),
-                        kind: "stage",
-                        duration: None,
-                    });
+                    return;
+                }
+                ("stage", t)
+            }
+            ("verification_phase", Some(t)) => ("note", t),
+            ("verification", _) => {
+                let (label, completion) = match status {
+                    Some("passed") => ("候选验证通过", Some("候选合成完成")),
+                    Some("unverified") => ("候选尚未验证", Some("候选合成完成，尚未验证")),
+                    Some("failed") => {
+                        command = field("failedCommand").or(command);
+                        exit = ev.get("exitCode").or(exit);
+                        ("候选验证失败", None)
+                    }
+                    _ => return,
+                };
+                if let Some(completion) = completion
+                    && self
+                        .steps
+                        .last()
+                        .is_some_and(|prev| prev.event_kind == "stage" && prev.text == completion)
+                {
+                    self.steps.pop();
+                    ("note", completion)
+                } else {
+                    ("note", label)
                 }
             }
-        } else if kind == "verification_phase" {
-            if let (Some(t), Some(dur)) = (text, duration) {
-                self.steps.push(BuildStep {
-                    id: row_id,
-                    text: t.to_owned(),
-                    kind: "note",
-                    duration: Some(dur),
-                });
+            ("error", _) => {
+                let Some(error) = field("error") else { return };
+                ("note", error)
             }
-        } else if kind == "error"
-            && let Some(err) = error
-        {
-            self.steps.push(BuildStep {
-                id: row_id,
-                text: err.to_owned(),
-                kind: "note",
-                duration: None,
-            });
-        }
+            _ => return,
+        };
+        self.steps.push(BuildStep {
+            id: row_id,
+            at,
+            text: step_text.to_owned(),
+            kind: step_kind,
+            event_kind: kind.to_owned(),
+            status: status.map(str::to_owned),
+            command: command.map(str::to_owned),
+            exit: exit.map(json_i64),
+            duration: ev.get("duration").and_then(json_i64),
+        });
     }
 
     fn finish(self) -> Option<BuildView> {
@@ -1152,9 +1173,10 @@ impl ReqAcc {
         if self.candidate.is_none()
             && self.target_build_attempt.is_none()
             && execution_state(req) == Some("failed")
-            && !build.steps.last().is_some_and(|step| {
-                step.kind == "note" && step.duration.is_none() && req["error"] == step.text
-            })
+            && !build
+                .steps
+                .last()
+                .is_some_and(|step| step.event_kind == "error" && req["error"] == step.text)
         {
             return None;
         }

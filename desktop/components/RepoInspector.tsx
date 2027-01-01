@@ -54,7 +54,11 @@ export function RepoInspector(p:{
     return 'tasks';
   };
   const boardAttentionDot=computed(()=>r.sessionAttention().tone??undefined);
-  const hasRunning=computed(()=>r.enabledSessionTasks().some(t=>t.state==='running'));
+  const hasRunning=computed(()=>{
+    const req=r.selectedRequirement();
+    const state=req?.executionState??req?.state;
+    return state==='building' || state==='delivering' || r.enabledSessionTasks().some(t=>t.state==='running');
+  });
   const detailTask=computed(()=>selectedInspectorTask(r));
   const inMobileTaskDetail=()=>!p.docked && tab()==='tasks' && !!detailTask();
   const prevItem=r.previousInspector;

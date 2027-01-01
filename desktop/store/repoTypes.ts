@@ -140,7 +140,10 @@ export type AnalysisGroup={
   key:string;index:number;kind:string;summary:string;running:boolean;error?:string;details:AnalysisDetail[];
 };
 export type BuildLastEvent={at:number;kind:string;text?:string;command?:string;exit?:number|null};
-export type BuildStep={id:number;text:string;kind:'stage'|'note';duration?:number};
+export type BuildStep={
+  id:number;text:string;kind:'stage'|'note';duration?:number;
+  at?:number;eventKind?:string;status?:string;command?:string;exit?:number|null;
+};
 export type BuildView={startedAt:number;stage:string|null;lastEvent:BuildLastEvent|null;steps:BuildStep[]};
 export type AutoResolvedConflicts={source:'synthesis'|'delivery'|'rebase';paths:string[]};
 
@@ -204,6 +207,7 @@ export type RepoSnapshot={
   pendingMemoryCount?:number;activeMemoryCount?:number;
   timeline:{id:number;requirement:string;task:string|null;attempt:string|null;at:number;event:{
     kind:string;text?:string;op?:string;command?:string;exit?:number|null;duration?:number|null;error?:string;
+    failedCommand?:string;exitCode?:number|null;
     outcome?:CommandOutcome;rawStatus?:string;rawExitCode?:number;output?:number|string;
     thread?:string;turnId?:string;status?:string;input?:number;cached?:number;used?:number;size?:number;
     autoReview?:TaskAutoReview;files?:{path:string;kind:string}[];replace?:boolean;

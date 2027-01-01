@@ -1,4 +1,4 @@
-import {Animated,batch,cleanup,Clipboard,computed,createAnimatedValue,effect,linkedSignal,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
+import {Animated,batch,cleanup,Clipboard,computed,createAnimatedValue,effect,linkedSignal,localeSettings,reduceMotion,signal,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {Button,type TextViewBlock,type TextViewDocument,type TextViewInline,type TextViewTable} from 'nsh/base';
 import {formatAccessError} from '../../shared/request';
 import {activityTitle,isAgentOperation,shouldShowWorkspaceBadge,taskWorkspace,type TaskActivity} from '../../shared/tasks';
@@ -11,13 +11,13 @@ import {
 } from './inspectorShared';
 import {
   Action,AppScroll,Collapsible,Glyph,IconButton,StatusDot,TextView,actionRef,captionClass,chatType,codeFont,color,easeOutCurve,focusRingClass,
-  formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileGlassCardSurface,mobileTouchSize,motion,pressScale,pressTransition,pushToast,space,spring,tabular,typeClass,typeScale,
+  formatDuration,formatMessageTime,hapticImpact,hapticSelection,layoutSpace,mobileGlassCardSurface,mobileTouchSize,motion,pressScale,pressTransition,pushToast,space,spring,tabular,toneTextClass,typeClass,typeScale,
   type SemanticTone,type SymbolName,type TextViewStyles
 } from '../../shared/ui';
 import {
   canPromoteDirectTask,canRollbackDirectTask,canWakeSleepingTask,formatBoardMentionKey,getTaskSpec,
   isTaskActive,isTaskComplete,isTaskSleeping,matchWorkspacePaths,parseWorkspaceChanges,taskSummary,
-  type RepoStore,type TaskChangedFile,type TaskCommand,type TaskContextUsage,type TaskRow
+  type BuildStep,type RepoStore,type TaskChangedFile,type TaskCommand,type TaskContextUsage,type TaskRow
 } from '../store/repoStore';
 import {
   operationStateMeta,sliceOperationEntries,summarizeTaskOperations,
@@ -821,19 +821,151 @@ function taskChangedFiles(rows:TimelineRow[]):TaskChangedFile[]{
   return [...map.values()];
 }
 
-function buildStepLines(rows:TimelineRow[]):{id:number;text:string;kind:'stage'|'note'}[]{
-  const out:{id:number;text:string;kind:'stage'|'note'}[]=[];
-  for(const row of rows){
-    const ev=row.event;
+function buildStepLines(rows:TimelineRow[]):BuildStep[]{
+  const out:BuildStep[]=[];
+  for(const {id,at,event:ev} of rows){
+    const last=out.at(-1);
+    const step={id,at,eventKind:ev.kind,status:ev.status,command:ev.command,exit:ev.exit,duration:ev.duration??undefined};
     if((ev.kind==='stage' || ev.kind==='delivery_reason') && ev.text){
-      if(out[out.length-1]?.text!==ev.text)out.push({id:row.id,text:ev.text,kind:'stage'});
-    }else if(ev.kind==='verification_phase' && ev.text && ev.duration!=null){
-      out.push({id:row.id,text:ev.text+' '+formatDuration(ev.duration),kind:'note'});
+      if(!last || last.text!==ev.text || last.duration!=null)out.push({...step,text:ev.text,kind:'stage'});
+    }else if(ev.kind==='verification_phase' && ev.text){
+      out.push({...step,text:ev.text,kind:'note'});
+    }else if(ev.kind==='verification'){
+      const failed=ev.status==='failed';
+      let text=failed?'候选验证失败':ev.status==='passed'?'候选验证通过':ev.status==='unverified'?'候选尚未验证':'';
+      if(!text)continue;
+      if(last?.kind==='stage' && ((ev.status==='passed' && last.text==='候选合成完成')
+        || (ev.status==='unverified' && last.text==='候选合成完成，尚未验证'))){
+        text=last.text;
+        out.pop();
+      }
+      out.push({...step,text,kind:'note',command:failed?ev.failedCommand || ev.command:ev.command,
+        exit:failed && ev.exitCode!==undefined?ev.exitCode:ev.exit});
     }else if(ev.kind==='error' && ev.error){
-      out.push({id:row.id,text:ev.error,kind:'note'});
+      out.push({...step,text:ev.error,kind:'note'});
     }
   }
   return out;
+}
+
+type BuildStatus={label:string;tone:SemanticTone};
+
+function buildStepStatus(step:BuildStep,active:boolean):BuildStatus{
+  // 旧版 buildView 只有错误是无耗时的 note。
+  if(step.eventKind==='error' || (!step.eventKind && step.kind==='note' && step.duration==null && !step.status && step.exit==null)){
+    return {label:'异常',tone:'danger'};
+  }
+  if(step.status==='cancelled')return {label:'已取消',tone:'muted'};
+  if(step.status==='failed' || (step.exit!=null && step.exit!==0))return {label:'验证失败',tone:'danger'};
+  if(step.status==='unverified')return {label:'未验证',tone:'warning'};
+  if(step.status==='passed')return {label:'验证通过',tone:'success'};
+  if(step.kind==='stage'){
+    if(step.text.startsWith('已跳过'))return {label:'已跳过',tone:'warning'};
+    if(step.text==='候选合成完成，尚未验证')return {label:'未验证',tone:'warning'};
+    if(active && (!step.status || step.status==='running') && step.duration==null && step.text!=='候选合成完成'){
+      return {label:'执行中',tone:'primary'};
+    }
+    return {label:'',tone:'muted'};
+  }
+  return {label:'验证记录',tone:'muted'};
+}
+
+function buildSummary(state:string|undefined,steps:BuildStep[]):BuildStatus{
+  if(state==='integration_conflict')return {label:'整合冲突',tone:'danger'};
+  if(state==='delivery_interrupted')return {label:'交付中断',tone:'danger'};
+  if(state==='failed')return {label:'失败',tone:'danger'};
+  if(state==='building' || state==='delivering')return {label:state==='building'?'处理中':'交付中',tone:'primary'};
+  if(state==='stopped')return {label:'已停止',tone:'muted'};
+  if(state==='merged')return {label:'已合并',tone:'muted'};
+  if(state==='applied')return {label:'已应用',tone:'muted'};
+  const last=steps.at(-1);
+  if(last){
+    const result=buildStepStatus(last,false);
+    if(result.tone==='danger' || result.tone==='warning' || last.eventKind==='verification')return result;
+  }
+  if(state==='artifact_ready')return {label:'已就绪',tone:'success'};
+  return {label:steps.length+' 条',tone:'muted'};
+}
+
+function BuildStepRow(p:{step:()=>BuildStep;last:boolean;running:boolean;now:()=>number}){
+  const step=p.step;
+  const expanded=signal(false);
+  const status=computed(()=>buildStepStatus(step(),p.running && p.last));
+  const active=()=>status().tone==='primary';
+  const timestamp=computed(()=>{
+    const at=step().at;
+    if(!at || at<0)return '';
+    const time=formatMessageTime(at,undefined,localeSettings().timeZone);
+    return time?time+':'+String(new Date(at).getSeconds()).padStart(2,'0'):'';
+  });
+  const duration=computed(()=>{
+    const {duration,at}=step();
+    if(duration!=null)return formatDuration(duration);
+    return active() && at && at>0?formatDuration(p.now()-at,true):'';
+  });
+  const title=computed(()=>{
+    const {text,command,kind}=step();
+    return kind==='stage' && command && text==='正在验证候选：'+command?'正在验证候选':text;
+  });
+  const longText=computed(()=>title().length>48 || title().includes('\n'));
+  const detailLabel=()=>longText()?'详情':step().command?'命令':'';
+  const showLabel=()=>!!status().label && !title().includes(status().label);
+  const titleClass=()=>{
+    const tone=status().tone;
+    if(tone==='primary' || tone==='danger')return 'font-semibold '+toneTextClass(tone);
+    if(tone!=='muted' && !showLabel())return 'font-medium '+toneTextClass(tone);
+    return step().kind==='stage'?'font-medium text-foreground':'text-foreground/85';
+  };
+  return <View class="flex-row gap-2" style={{minWidth:0}}>
+    <View class="shrink-0 items-center pt-1 gap-1">
+      <StatusDot tone={status().tone} pulse={active()}/>
+      <If when={!p.last}><View class="flex-1 w-px bg-border"/></If>
+    </View>
+    <View class={'flex-1 '+(p.last?'':'pb-2')} style={{minWidth:0}}>
+      <View class="flex-row flex-wrap items-start gap-x-2" style={{minWidth:0}}>
+        <Text class={`${typeClass.caption} `+titleClass()}
+          style={{flexGrow:1,flexShrink:1,flexBasis:112,minWidth:0,userSelect:'text',...(longText()?{numberOfLines:2,textOverflow:'ellipsis' as const}:{})}}>
+          {longText()?title().trim().split('\n',1)[0]:title()}
+        </Text>
+        <If when={!!timestamp()}>
+          <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={tabular}>{timestamp()}</Text>
+        </If>
+      </View>
+      <If when={showLabel() || !!duration() || step().exit!=null || !!detailLabel()}>
+        <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1" style={{minWidth:0}}>
+          <If when={showLabel()}>
+            <Text class={`${typeClass.micro} font-medium `+toneTextClass(status().tone)}>{status().label}</Text>
+          </If>
+          <If when={!!duration()}>
+            <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>{duration()}</Text>
+          </If>
+          <If when={step().exit!=null}>
+            <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>{'退出码 '+step().exit}</Text>
+          </If>
+          <If when={!!detailLabel()}>
+            <Button expanded={expanded()} selected={expanded()} hitSlop={operationRowHitSlop(24,4)}
+              accessibilityLabel={(expanded()?'收起':'查看')+detailLabel()+' '+title().slice(0,48)}
+              class={'flex-row items-center gap-1 rounded-md px-1 hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
+              style={{minHeight:24,...pressTransition()}} activeStyle={pressScale()}
+              onPress={()=>{hapticImpact('light');expanded.set(!expanded());}}>
+              <Text class={`${typeClass.caption} text-lead-ink`}>{expanded()?'收起':detailLabel()}</Text>
+              <Glyph name={expanded()?'chevronDown':'chevronRight'} size={11} tone="muted"/>
+            </Button>
+          </If>
+        </View>
+      </If>
+      <If when={expanded()}>
+        <View class="rounded-md bg-sidebar/55 px-2 py-1 gap-1" style={{minWidth:0}}>
+          <If when={longText()}>
+            <Text class={`${typeClass.caption} text-foreground`} style={{minWidth:0,userSelect:'text'}}>{title()}</Text>
+          </If>
+          <If when={step().command}>{command=>
+            <Text class={`${typeClass.caption} text-foreground`} style={{...codeFont,minWidth:0,userSelect:'text'}}>{command()}</Text>
+          }</If>
+        </View>
+      </If>
+    </View>
+  </View>;
 }
 
 function ProgressLine(p:{text:string;active?:boolean;failed?:boolean;note?:boolean}){
@@ -1742,6 +1874,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
   const req=r.selectedRequirement;
   const compact=()=>!p.docked;
   const execution=computed(()=>req()?.executionState??req()?.state);
+  const building=()=>execution()==='building' || execution()==='delivering';
   const failedWithoutCandidate=()=>execution()==='failed' && !req()?.candidate;
   const stepsExpanded=linkedSignal<boolean|undefined>(()=>{void r.requirement();return undefined;});
   const showSteps=()=>stepsExpanded()??(failedWithoutCandidate() || execution()==='integration_conflict');
@@ -1754,28 +1887,26 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
   const mixedWorkspace=computed(()=>tasks().some(t=>taskWorkspace(getTaskSpec(t).workspace)!=='worktree'));
   const selectedTask=computed(()=>selectedInspectorTask(r));
 
-  const steps=computed(()=>{
+  const steps=computed<BuildStep[]>(()=>{
     const current=req();
     const cand=current?.candidate;
-    if(execution()!=='building' && !cand && !failedWithoutCandidate())return [];
-    if(current?.buildView){
-      return current.buildView.steps.map(step=>({
-        id:step.id,
-        kind:step.kind,
-        text:step.duration!=null?step.text+' '+formatDuration(step.duration):step.text
-      }));
-    }
-    const all=(r.snapshot()?.timeline??[]).filter(e=>e.requirement===r.requirement() && !e.task);
-    const builds=all.filter(e=>!!e.attempt?.startsWith('build:') || (!!cand && e.attempt===cand));
-    const latest=current?.candidateRun?'build:'+current?.candidateRun:builds.at(-1)?.attempt;
+    if(!current || (!building() && !cand && !failedWithoutCandidate() && execution()!=='integration_conflict'))return [];
+    if(current.buildView)return current.buildView.steps;
+    const builds=(r.snapshot()?.timeline??[]).filter(e=>e.requirement===current.id && !e.task
+      && (e.attempt?.startsWith('build:') || (!!cand && e.attempt===cand))).sort((a,b)=>a.id-b.id);
+    const latest=current.candidateRun?'build:'+current.candidateRun:builds.at(-1)?.attempt;
     if(!latest)return [];
-    const rows=builds.filter(e=>e.attempt===latest);
-    const lines=buildStepLines(rows);
-    if(failedWithoutCandidate() && !current?.candidateRun){
+    const lines=buildStepLines(builds.filter(e=>e.attempt===latest));
+    if(failedWithoutCandidate() && !current.candidateRun){
       const last=lines.at(-1);
-      if(last?.kind!=='note' || last.text!==current?.error)return [];
+      if(last?.eventKind!=='error' || last.text!==current.error)return [];
     }
     return lines;
+  });
+  const summary=computed(()=>buildSummary(execution(),steps()));
+  const summaryText=computed(()=>{
+    const start=req()?.buildView?.startedAt || steps()[0]?.at;
+    return building() && start && start>0?summary().label+' '+formatDuration(p.now()-start,true):summary().label;
   });
 
   const readyCount=computed(()=>activeTasks().filter(t=>isTaskComplete(t.state)).length);
@@ -1829,22 +1960,23 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
           <View class="gap-2 pt-1">
             <If when={steps().length>0}>
               <View class="gap-1">
-                <Button accessibilityLabel={(showSteps()?'收起':'展开')+'候选合成记录'} expanded={showSteps()} selected={showSteps()}
-                  onPress={()=>{batch(()=>{listUserToggled.set(true);stepsExpanded.set(!showSteps());});}}
+                <Button accessibilityLabel={(showSteps()?'收起':'展开')+'候选合成记录 '+summaryText()} expanded={showSteps()} selected={showSteps()}
+                  onPress={()=>{hapticImpact('light');batch(()=>{listUserToggled.set(true);stepsExpanded.set(!showSteps());});}}
                   class={`flex-row items-center justify-between gap-2 ${layoutSpace.rowPad} rounded-lg hover:bg-muted/55 active:bg-accent/65 `+focusRingClass}
                   style={{minHeight:compact()?(mobileTouchSize()??44):32,...pressTransition()}}>
-                  <Text class={`${typeClass.caption} font-medium text-muted-foreground`}>候选合成记录</Text>
+                  <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`} style={{minWidth:0}}>候选合成记录</Text>
+                  <Text class={`${typeClass.caption} font-medium `+toneTextClass(summary().tone)} style={tabular}>{summaryText()}</Text>
                   <View style={{transform:[{rotate:showSteps()?'180deg':'0deg'}],transitionProperty:'transform',
                     transitionDuration:reduceMotion()?0:motion.reveal,transitionTimingFunction:easeOutCurve}}>
                     <Glyph name="chevronDown" size={13} tone="muted"/>
                   </View>
                 </Button>
                 <Collapsible open={showSteps()} reveal={!reduceMotion() && listUserToggled()} revealSpring={spring.fluid} content={
-                  <View class={`mx-1 rounded-[10px] ${layoutSpace.rowPad} gap-2`+(p.mobileGlass?'':' bg-sidebar/45 border border-border/70')}
+                  <View class={`mx-1 rounded-[10px] ${layoutSpace.rowPad}`+(p.mobileGlass?'':' bg-sidebar/45 border border-border/70')}
                     style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
-                    <Each of={steps()} key={e=>e.id}>{(row,idx)=><ProgressLine text={row().text}
-                      note={row().kind==='note'} failed={row().kind==='note' && row().text===req()?.error}
-                      active={execution()==='building' && row().kind==='stage' && idx()===steps().length-1}/>}</Each>
+                    <Each of={steps()} key={e=>e.id}>{(row,idx)=>
+                      <BuildStepRow step={row} last={idx()===steps().length-1} running={building()} now={p.now}/>
+                    }</Each>
                   </View>
                 }/>
               </View>
