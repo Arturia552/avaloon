@@ -532,6 +532,7 @@ export function RepositoryWorkbench(p:{
   const mobileIslandSize=()=>mobileTouchSize()??44;
   const mobileHeaderOffset=()=>mobileFloatingHeaderOffset(safeArea().top);
   const mobileHeaderTitle=()=>req()?.goal || (repo()?'新会话':r.activeRepo()?repoBasename(r.activeRepo()):'仓库开发');
+  const showMobileMainViewSwitch=computed(()=>!isWideDiff() && topbar.showMainViewSwitch());
   const sessionStatus=computed(()=>requirementStatusLabel(req(),currentDiscussion()));
   const waitingOnUserPrompt=computed(()=>{
     const state=req()?.state;
@@ -639,7 +640,7 @@ export function RepositoryWorkbench(p:{
         dot={mobileMoreDot()} dotTestID="mobile-header-more-dot"/>}>
       <AppScroll style={{minHeight:0,maxHeight:maxHeight(),flexShrink:1}}>
         <View testID="mobile-more-menu" class="p-2">
-          <If when={inCanvasStage()}>
+          <If when={showMobileMainViewSwitch()}>
             <View class="px-3 py-2 gap-1">
               <Text class={`${typeClass.label} font-semibold text-foreground`}
                 style={{numberOfLines:2,textOverflow:'ellipsis'}}>{mobileHeaderTitle()}</Text>
@@ -725,7 +726,7 @@ export function RepositoryWorkbench(p:{
   }
 
   function MainViewSwitcher(opt:{glass?:boolean}){
-    const tabStyle=()=>opt.glass && inCanvasStage()?{minWidth:mobileIslandSize(),paddingHorizontal:space.sm}:undefined;
+    const tabStyle=()=>opt.glass?{minWidth:mobileIslandSize(),paddingHorizontal:space.sm}:undefined;
     return <AppTabs
       testID={opt.glass?'mobile-main-view-switcher':'desktop-main-view-switcher'}
       variant="segmented"
@@ -937,8 +938,8 @@ export function RepositoryWorkbench(p:{
               </View>
             </If>
 
-            <View class="flex-1 justify-center" style={{minWidth:0,paddingLeft:inCanvasStage()?0:space.xs,pointerEvents:'box-none'}}>
-              <If when={!inCanvasStage()} else={<MainViewSwitcher glass/>}>
+            <View class="flex-1 justify-center" style={{minWidth:0,paddingLeft:showMobileMainViewSwitch()?0:space.xs,pointerEvents:'box-none'}}>
+              <If when={!showMobileMainViewSwitch()} else={<MainViewSwitcher glass/>}>
                 <Text testID="mobile-header-title" role="header" accessibilityLevel={1} class={`${typeClass.heading} text-foreground`}
                   style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                   {mobileHeaderTitle()}
@@ -977,7 +978,7 @@ export function RepositoryWorkbench(p:{
 
             <If when={isWideDiff()} else={
               <Toolbar axis="horizontal" accessibilityLabel="仓库操作" class="flex-row items-center gap-2" style={{flexShrink:0,pointerEvents:'box-none'}}>
-                <If when={!inCanvasStage() && !hasMobileSessionMeta()}>
+                <If when={!showMobileMainViewSwitch() && !hasMobileSessionMeta()}>
                   <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
                 </If>
                 <If when={topbar.showMobileActionsIsland()}>
@@ -1007,18 +1008,6 @@ export function RepositoryWorkbench(p:{
               </View>
             </If>
           </View>
-          <If when={!inCanvasStage() && !isWideDiff() && topbar.showMainViewSwitch()}>
-            <View class="items-center justify-center"
-              style={{
-                paddingBottom:mobileFloatingHeaderPadBottom,
-                paddingLeft:space.md,
-                paddingRight:space.md,
-                pointerEvents:'box-none',
-                ...(reduceMotion()?{}:{opacity:headerOpacity,transform:[{translateY:headerTranslateY},{scale:headerScale}]})
-              }}>
-              <MainViewSwitcher glass/>
-            </View>
-          </If>
           </View>
           </MotionScope>
         </If>
