@@ -2,15 +2,15 @@ import {cardActionRow,CoordinatorAction,TaskActions} from './components/Coordina
 import {CoordinatorThinking} from './components/CoordinatorThinking';
 import {sameAnalysisGroups} from './components/coordinatorThinkingModel';
 import {TaskStatusHint,TaskWorkspaceBadge,createImageListPrefetcher,diffTaskId,formatTaskSleepSummary,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
-import {CandidateCard,SkipVerificationBadge} from './components/CandidateCard';
+import {CandidateCard} from './components/CandidateCard';
 import {createSessionSettingsState} from './components/SessionSettingsPopover';
 import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef,type Signal,type ViewRef} from 'nsh';
 import {activityTitle,hasNonWorktreeWorkspace,isAgentOperation,taskWorkspace,type TaskSpec} from '../shared/tasks';
 import {Button,type TextViewCodeBlock} from 'nsh/base';
 import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skills';
 import {
-  Action,AgentStatus,AgentWelcome,AppInput,AppProgress,AppScroll,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,isMotionLifecycleActive,PillButton,
-  StatusDot,Toolbar,type AgentState,type ControlSize,
+  Action,AgentStatus,AgentWelcome,AppProgress,AppScroll,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,isMotionLifecycleActive,PillButton,
+  StatusDot,Toolbar,type AgentState,
   captionClass,chatType,codeFont,color,controlMetrics,easeOutCurve,floatingBottomBackdropSurface,floatingBottomFadeTail,focusRingClass,formatDuration,formatMessageTime,hapticImpact,hapticNotify,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,motion,pressTransition,
   radius,scaledLineHeight,softShadow,space,spring,syncLayoutHeight,tabular,textScale,tooltip,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
@@ -25,8 +25,8 @@ import {isLightweightSnapshot} from './store/repo/snapshotSync';
 import {sameAnalysisSteps,sameTaskDelivery} from './store/repoSnapshot';
 import {createThreadListSource,type ThreadListSource} from './store/threadListSource';
 import {
-  getMessageAttachments,getPlanTasks,getTaskSpec,hasCandidateConflict,hasDiscussionPlan,
-  isRequirementActive,isTaskActive,isTaskComplete,isTaskSleeping,requirementStateLabel,reviewBlocksMerge,shouldShowCandidate,uncommittedChangesHint,
+  candidateOwnsSessionError,getMessageAttachments,getPlanTasks,getTaskSpec,hasCandidateConflict,hasDiscussionPlan,
+  isRequirementActive,isTaskActive,isTaskComplete,isTaskSleeping,requirementStateLabel,shouldShowCandidate,
   type AnalysisGroup,type AnalysisStep,type CanvasSummary,type DiffSide,type DiscussionRound,type RepoMessage,type RepoMessageAttachment,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow
 } from './store/repoStore';
 
@@ -276,15 +276,6 @@ function DiscussionActions(p:{repo:RepoStore;message:RepoMessage;start:boolean;c
   }}</Each>;
 }
 
-function SkipVerificationAndMerge(p:{repo:RepoStore;candidate?:string|null;label:string;size?:ControlSize;fullWidth?:boolean;disabled?:boolean;touch?:boolean}){
-  // Key the button by SHA so an old press handler keeps its displayed candidate.
-  return <Each of={p.candidate?[p.candidate]:[]}>{item=>{
-    const candidate=item();
-    return <Action shape="card" variant="secondary" size={p.size??'md'} fullWidth={p.fullWidth} centered touch={p.touch} label={p.label} busy={p.repo.actionBusy('skip-test-and-merge')} busyLabel="正在合并到分支" disabled={p.repo.busy() || p.disabled}
-      onPress={()=>void p.repo.sendCoordinator('skip-test-and-merge','',undefined,undefined,candidate)}/>;
-  }}</Each>;
-}
-
 export function requirementStateTone(state:string|undefined):SemanticTone{
   if(!state)return 'muted';
   if(state==='artifact_ready' || state==='completed')return 'success';
@@ -449,14 +440,18 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   });
   const picked=signal({key:'',options:[] as number[]});
   const {activeQuestion,questionKey}=r;
+  const choiceQuestion=computed(()=>{
+    const q=activeQuestion();
+    return q && !q.mergeCandidate?q:null;
+  });
   effect(()=>{
-    if(!activeQuestion() && untracked(picked).options.length){
+    if(!choiceQuestion() && untracked(picked).options.length){
       picked.set({key:'',options:[]});
     }
   });
-  const selected=()=>activeQuestion() && picked().key===questionKey()?picked().options:[];
+  const selected=()=>choiceQuestion() && picked().key===questionKey()?picked().options:[];
   const selectedOptions=()=>{
-    const opts=activeQuestion()?.options;
+    const opts=choiceQuestion()?.options;
     if(!opts)return [] as {index:number;label:string}[];
     return selected().filter(i=>i>=0 && i<opts.length).map(index=>({index,label:opts[index]}));
   };
@@ -464,10 +459,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     const next=selected().filter(v=>v!==index);
     picked.set(next.length?{key:questionKey(),options:next}:{key:'',options:[]});
   };
-  const commandKey=()=>JSON.stringify([rid(),req()?.question?.mergeCandidate,req()?.rev]);
-  const commandDraft=signal({key:'',text:''});
-  const testCommand=()=>commandDraft().key===commandKey()?commandDraft().text:'';
-  const {execution,isDelivered,skipModuleVerification,skipFullVerification}=createSessionSettingsState(r);
+  const {execution,isDelivered}=createSessionSettingsState(r);
   let milestoneSeq=0,lastMountedMilestone='';
   const deliveredCheckScale=createAnimatedValue(1);
   const readyCandidates=new Set<string>();
@@ -565,11 +557,11 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const questionLift=createAnimatedValue(0);
   const questionScale=createAnimatedValue(1);
   let lastQuestionSession=untracked(()=>r.draftKey());
-  let lastAnimatedQuestion=untracked(()=>activeQuestion()?questionKey():'');
+  let lastAnimatedQuestion=untracked(()=>choiceQuestion()?questionKey():'');
   let questionAnimDirty=false;
   effect(()=>{
     const session=r.draftKey();
-    const q=activeQuestion();
+    const q=choiceQuestion();
     const key=q?questionKey():'';
     if(session!==lastQuestionSession){
       lastQuestionSession=session;
@@ -717,8 +709,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       autoFocusRequest.set(0);
     }
   };
-  const mergeQuestionHint=computed(()=>uncommittedChangesHint(r.repo()));
-  const mergeQuestionDisabled=()=>req()?.state==='planning' || reviewBlocksMerge(req()) || !!mergeQuestionHint();
   const openCandidateDiff=(file?:string,line?:number,side?:DiffSide)=>p.compact()
     ? r.openInspector({kind:'diff',...(file?{file}:{}),...(line!==undefined?{line}:{}),...(side!==undefined?{side}:{})})
     : r.openWideDiff(file,undefined,line!==undefined || side!==undefined?{line,side}:undefined);
@@ -985,7 +975,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     if(isEmpty())result.push({kind:'empty',key:'empty'});
     if(showLiveStatus())result.push({kind:'live',key:'live'});
     if(showLiveStream())result.push({kind:'stream',key:'stream'});
-    if(activeQuestion())result.push({kind:'question',key:'question'});
+    if(choiceQuestion())result.push({kind:'question',key:'question'});
     if(req()?.plan && (!discussionPlan() || currentDiscussion())){
       result.push({kind:'plan',key:'plan'});
       for(const [index,plan] of planned().entries()){
@@ -995,7 +985,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       }
       result.push({kind:'planActions',key:'plan-actions'});
     }
-    if(req()?.error)result.push({kind:'error',key:'error'});
+    if(req()?.error && !candidateOwnsSessionError(req(),work()))result.push({kind:'error',key:'error'});
     if(showCandidate())result.push({kind:'candidate',key:candidateRowKey()});
     return new Map(result.map(row=>[row.key,row]));
   });
@@ -1079,7 +1069,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     });
     const hasDiscussion=computed(()=>!!m().discussion);
     const renderDiscussion=()=><If when={m().discussion}>
-      {round=><DiscussionSummary id={key()} round={round()} current={row().current} showQuestion={!row().current || !activeQuestion()}
+      {round=><DiscussionSummary id={key()} round={round()} current={row().current} showQuestion={!row().current || !choiceQuestion()}
         compact={p.compact()} onOpenDetail={detail=>viewedDiscussion.set(detail)}/>}
     </If>;
     const historyGroups=computed(()=>!outgoing() && m().analysisGroups?.length?m().analysisGroups:undefined,{equals:sameAnalysisGroups});
@@ -1283,63 +1273,22 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         }</If>
       </If>
       <If when={kind()==='question'}>
-        <If when={activeQuestion()}>{q=><View testID="repo-question-card" style={{minWidth:0,...(reduceMotion()?{}:{opacity:questionOpacity,transform:[{translateY:questionLift},{scale:questionScale}]})}}>
+        <If when={choiceQuestion()}>{q=><View testID="repo-question-card" style={{minWidth:0,...(reduceMotion()?{}:{opacity:questionOpacity,transform:[{translateY:questionLift},{scale:questionScale}]})}}>
           <View class={r.mobile?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:`${layoutSpace.cardPad} ${layoutSpace.cardGap} rounded-[10px] bg-card border border-border`}
             style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({radius:20}):{boxShadow:softShadow()})}}>
             <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
               <AgentStatus state="waiting" size={16}/>
               <Text class={headingClass} style={{minWidth:0,maxWidth:'100%',flexShrink:1,userSelect:'text'}}>{q().prompt}</Text>
-              <If when={!q().mergeCandidate}><Text class={`shrink-0 px-2 rounded-md bg-muted/80 ${typeClass.caption} font-medium text-muted-foreground`}>
+              <Text class={`shrink-0 px-2 rounded-md bg-muted/80 ${typeClass.caption} font-medium text-muted-foreground`}>
                 {q().mode==='multiple'?'多选':'单选'}
-              </Text></If>
-              <If when={!!q().mergeCandidate && skipFullVerification()}>
-                <SkipVerificationBadge module={skipModuleVerification()} full={skipFullVerification()}/>
-              </If>
+              </Text>
             </View>
-            <If when={q().mergeCandidate} else={
-              <QuestionOptions compact={p.compact()} question={q} disabled={r.busy} selected={selected}
-                toggle={index=>{
-                  const old=selected();
-                  const options=q().mode==='single'?[index]:old.includes(index)?old.filter(v=>v!==index):[...old,index].sort((a,b)=>a-b);
-                  picked.set({key:questionKey(),options});
-                }}/>
-            }>
-              <If when={mergeQuestionHint()}>
-                <View class="flex-row flex-wrap items-center gap-2">
-                  <Text class={`${typeClass.caption} text-warning`} style={{flexGrow:1,flexShrink:1,flexBasis:180,minWidth:0}}>{mergeQuestionHint()}</Text>
-                  <View class={cardActionRow} style={{maxWidth:'100%'}}>
-                    <If when={!r.readOnly() && !r.disconnected() && !!r.repo()?.branch}>
-                      <View testID="merge-question-commit-workspace" style={{maxWidth:'100%'}}>
-                        <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile}
-                          leadingIcon="check" label="提交本地改动"
-                          disabled={r.busy()} busy={r.actionBusy('commit-workspace')} busyLabel="正在提交改动"
-                          onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:false})}/>
-                      </View>
-                    </If>
-                    <Action variant="secondary" size={r.mobile?'md':'sm'} compact={!r.mobile} centered touch={r.mobile} leadingIcon="refresh" label="刷新工作区"
-                      disabled={r.busy()} busy={r.actionBusy('refresh-workspace')} busyLabel="正在刷新工作区"
-                      onPress={()=>void r.refreshWorkspace()}/>
-                  </View>
-                </View>
-              </If>
-              <If when={!skipFullVerification()} else={
-                <View class={cardActionRow}>
-                  <CoordinatorAction repo={r} action="merge" variant="primary" size="md" fullWidth={p.compact()} centered touch={r.mobile}
-                    label={platform.os==='android'?'免验证并合并':'跳过验证并合并'} disabled={mergeQuestionDisabled()}/>
-                </View>
-              }>
-                <AppInput keyboardType="ascii-capable" autoCorrect={false} spellCheck={false} accessibilityLabel="候选验证命令" placeholder="验证命令" value={testCommand()}
-                  style={codeFont}
-                  onChange={e=>commandDraft.set({key:commandKey(),text:e.value})}/>
-                <View class={cardActionRow}>
-                  <Action shape="card" variant="primary" size="md" fullWidth={p.compact()} centered touch={r.mobile} label="验证通过后合并"
-                    busy={r.actionBusy('test-and-merge')} busyLabel="正在验证并合并" disabled={r.busy() || mergeQuestionDisabled() || !testCommand().trim()}
-                    onPress={()=>void r.sendCoordinator('test-and-merge',testCommand())}/>
-                  <SkipVerificationAndMerge repo={r} candidate={q().mergeCandidate} size="md" fullWidth={p.compact()} touch={r.mobile}
-                    label={platform.os==='android'?'免验证并合并':'跳过验证并合并'} disabled={mergeQuestionDisabled()}/>
-                </View>
-              </If>
-            </If>
+            <QuestionOptions compact={p.compact()} question={q} disabled={r.busy} selected={selected}
+              toggle={index=>{
+                const old=selected();
+                const options=q().mode==='single'?[index]:old.includes(index)?old.filter(v=>v!==index):[...old,index].sort((a,b)=>a-b);
+                picked.set({key:questionKey(),options});
+              }}/>
           </View>
         </View>}</If>
       </If>

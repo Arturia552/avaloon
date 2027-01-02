@@ -36,11 +36,11 @@
 | `success` | 完成、候选就绪、明确的成功结果 |
 | `danger` | 失败、冲突、交付中断或破坏性操作 |
 
-侧栏按 `reqStatusTone` 显示会话状态。候选卡把主结论与局部提示分开。普通就绪保持松绿，AI 审查进行中可单独用黛青，建议数用次要文字。若已保留候选但交付出错，卡片的 `settledTone` 可用琥珀提示重试。不要只按一个状态枚举给整个页面套色。
+侧栏按 `reqStatusTone` 显示会话状态。候选卡把主结论与局部提示分开。普通就绪保持松绿；AI 审查进行中顶栏仍维持静态松绿，仅中区进度条用黛青，建议数用次要文字；若已保留候选但存在交付出错、本地改动或分支不匹配，卡片的 `headerTone` 用琥珀提示处理，工作区冲突 `U`、整合冲突、验证/合成失败或交付中断用红褐，已交付终态改低饱和静默面配绿色 `Glyph name="check"`。不要只按一个状态枚举给整个页面套色。
 
 ## Typography
 
-**设计目标** 按 [HIG 排版](https://developer.apple.com/design/human-interface-guidelines/typography) 先区分阅读任务。长文用 `body`，标题比正文更醒目，字段名和元信息逐级减弱。同组优先用字重区分主次，少用大号粗体。关键结论、风险说明和恢复操作不能只用 `micro` 或低对比度文字。字号放大时优先让说明换行、操作组换排，避免压缩正文或裁掉唯一能区分两项的文字。
+**设计目标** 按 [HIG 排版](https://developer.apple.com/design/human-interface-guidelines/typography) 先区分阅读任务。长文用 `body`，标题比正文更醒目，字段名和元信息逐级减弱。同组优先用字重区分主次，少用大号粗体。关键结论、风险说明和恢复操作不能只用 `micro` 或低对比度文字。字号放大或窄屏下按[文本控行三档边界](./writing.md#文本控行三档边界)与容器重排协同处理：短标题、按钮标签与紧凑摘要按 1 档单行截断并由 `accessibilityLabel` / 桌面 `tooltip` 保留完整信息，卡片副说明与错误摘要标题按 2 档限 2 行截断，正文与展开详情按 3 档自由换行，避免压缩正文或让短控件无上限折行撑塌卡片。
 
 中文界面沿用平台无衬线字体。从 [shared/ui/tokens.ts](../../shared/ui/tokens.ts) 的 `typeScale`（对象样式）与 `typeClass`（Tailwind 工具类，不含颜色类以便组合 `text-foreground` / `text-muted-foreground`）读取 7 档字阶，并按 `platform.desktop` 自动区分桌面与移动端尺寸。以下数值均为 NSH 逻辑单位。
 

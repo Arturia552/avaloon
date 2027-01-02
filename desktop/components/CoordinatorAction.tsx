@@ -1,9 +1,10 @@
 import {batch,computed,linkedSignal,platform,Text,View} from 'nsh';
 import {Action,color,hapticImpact,IconButton,layoutSpace,mobileMinimalCardSurface,StatusDot,tabular,typeClass,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
 import {
-  canResumeCandidate,canResumeRequirement,canWakeSleepingTask,getTaskSpec,
-  isControlAction,isRequirementHandedOff,isTaskAction,isTaskActive,isTaskSleeping,reviewBlocksMerge,shouldDemoteCandidateDelivery,skipFullVerificationOf,
-  type RepoStore,type Requirement,type TaskRow
+  canResumeCandidate,canResumeRequirement,canVerifyCandidate,canWakeSleepingTask,deliveryGuidance,getTaskSpec,
+  hasCandidateConflict,hasCandidateSynthesisFailure,isAwaitingMergeCommand,isControlAction,isRequirementHandedOff,
+  isTaskAction,isTaskActive,isTaskSleeping,reviewBlocksMerge,shouldDemoteCandidateDelivery,skipFullVerificationOf,
+  type DeliveryBlocker,type RepoStore,type Requirement,type TaskRow
 } from '../store/repoStore';
 
 const waits={
@@ -13,7 +14,7 @@ const waits={
   merge:'正在合并到分支',rebase:'正在重建候选',resolve:'正在重试解决冲突'
 };
 
-export function CoordinatorAction(p:{repo:RepoStore;action:keyof typeof waits;task?:TaskRow;label:string;hint?:string;variant?:ActionVariant;size?:ControlSize;icon?:SymbolName;leadingIcon?:SymbolName;iconOnly?:boolean;disabled?:boolean;running?:boolean;centered?:boolean;touch?:boolean;compact?:boolean;fullWidth?:boolean}){
+export function CoordinatorAction(p:{repo:RepoStore;action:keyof typeof waits;task?:TaskRow;label:string;busyLabel?:string;hint?:string;variant?:ActionVariant;size?:ControlSize;icon?:SymbolName;leadingIcon?:SymbolName;iconOnly?:boolean;disabled?:boolean;running?:boolean;centered?:boolean;touch?:boolean;compact?:boolean;fullWidth?:boolean}){
   const stopping=()=>p.action==='stop' && !!p.repo.selectedRequirement()?.stopping;
   const control=()=>isControlAction(p.action);
   const chip=()=>p.variant==='chip' || p.variant==='danger-chip';
@@ -22,6 +23,7 @@ export function CoordinatorAction(p:{repo:RepoStore;action:keyof typeof waits;ta
     : control()?p.repo.readOnly():p.repo.busy());
   const isBusy=()=>p.running || stopping() || p.repo.actionBusy(p.action,p.repo.activeRepo(),p.repo.requirement(),p.task?.id);
   const busyLabel=()=>{
+    if(p.busyLabel)return p.busyLabel;
     if(p.action==='retry' && p.task?.state==='resume_failed')return '正在恢复任务';
     if(p.action==='new-task-session' && p.task){
       const mode=getTaskSpec(p.task).workspace;
@@ -160,52 +162,179 @@ function TaskActionFeedback(p:{repo:RepoStore;task:TaskRow}){
   </>;
 }
 
+export type SkipVerificationAndMergeProps={
+  repo:RepoStore;
+  candidate?:string|null;
+  label:string;
+  variant?:ActionVariant;
+  size?:ControlSize;
+  fullWidth?:boolean;
+  disabled?:boolean;
+  touch?:boolean;
+};
+
+export function SkipVerificationAndMerge(p:SkipVerificationAndMergeProps){
+  // Key the button by SHA so an old press handler keeps its displayed candidate.
+  return <Each of={p.candidate?[p.candidate]:[]} key={sha=>sha}>{item=>{
+    const candidate=item();
+    return <Action
+      shape="card"
+      variant={p.variant??'secondary'}
+      size={p.size??'md'}
+      fullWidth={p.fullWidth}
+      centered
+      touch={p.touch??p.repo.mobile}
+      label={p.label}
+      busy={p.repo.actionBusy('skip-test-and-merge')}
+      busyLabel="正在合并到分支"
+      disabled={p.repo.busy() || p.disabled}
+      onPress={()=>{
+        hapticImpact('light');
+        void p.repo.sendCoordinator('skip-test-and-merge','',undefined,undefined,candidate);
+      }}/>;
+  }}</Each>;
+}
+
 type CandidateButton={
   action:'resume'|'verify'|'merge'|'resolve';
   label:string;
+  busyLabel?:string;
   disabled?:boolean;
 };
 
-export function CandidateActions(p:{
+type CandidateRecovery='workspace_dirty'|'branch_mismatch'|'workspace_conflict';
+
+export type CandidateActionsProps={
   repo:RepoStore;
-  delivery:'merge'|null;
-  conflict:boolean;
-  commitWorkspace:boolean;
-  expanded:boolean;
-  reviewSelected:boolean;
-}){
+  delivery?:'merge'|null;
+  blocker?:DeliveryBlocker;
+  conflict?:boolean;
+  commitWorkspace?:boolean;
+  expanded?:boolean;
+  reviewSelected?:boolean;
+  fullWidth?:boolean;
+  onOpenGitSection?:(section:'branches'|'changes')=>void;
+};
+
+export function CandidateActions(p:CandidateActionsProps){
   const r=p.repo;
   const req=r.selectedRequirement;
-  const execution=()=>req()?.executionState??req()?.state;
+  const tasks=r.enabledSessionTasks;
+  const execution=computed(()=>req()?.executionState??req()?.state);
+  const guidance=computed(()=>deliveryGuidance(req(),r.repo()));
+  const delivery=()=>p.delivery!==undefined?p.delivery:guidance().primary;
+  const blocker=():DeliveryBlocker=>p.blocker!==undefined?p.blocker:guidance().blocker;
+  const conflict=()=>p.conflict!==undefined?p.conflict:hasCandidateConflict(req(),tasks());
+  const synthesisFailure=computed(()=>!conflict() && hasCandidateSynthesisFailure(req(),tasks()));
   const interrupted=()=>req()?.state==='delivery_interrupted' || execution()==='delivery_interrupted';
-  const ready=()=>req()?.state==='artifact_ready' && execution()==='artifact_ready' && !!req()?.candidate;
+  const locked=()=>!req()
+    || isRequirementHandedOff(req())
+    || isAwaitingMergeCommand(req())
+    || req()?.state==='planning'
+    || req()?.state==='ready'
+    || req()?.state==='deleting'
+    || execution()==='deleting'
+    || execution()==='building'
+    || execution()==='delivering'
+    || execution()==='merged'
+    || execution()==='applied'
+    || req()?.state==='merged'
+    || req()?.state==='applied';
+  const ready=()=>!locked() && req()?.state==='artifact_ready' && execution()==='artifact_ready' && !!req()?.candidate;
+  const recovery=computed<CandidateRecovery|null>(()=>{
+    if(locked() || conflict() || synthesisFailure() || interrupted() || !ready())return null;
+    const activeBlocker=blocker();
+    if(activeBlocker==='workspace_conflict')return 'workspace_conflict';
+    if(activeBlocker==='branch_mismatch')return 'branch_mismatch';
+    if(activeBlocker==='workspace_dirty' || p.commitWorkspace)return 'workspace_dirty';
+    return null;
+  });
   const lead=computed<CandidateButton|null>(()=>{
     const current=req();
-    if(!current)return null;
-    if(p.conflict)return {action:'resolve',label:'重试解决冲突'};
-    if(interrupted())return {action:'resume',label:'核对并恢复',disabled:!current.candidate || r.disconnected() || r.discussing()};
-    if(execution()==='stopped' && canResumeCandidate(current,r.enabledSessionTasks())){
-      return {action:'resume',label:current.candidate?'继续处理候选':'继续生成候选',
-        disabled:!!current.stopping || r.disconnected() || r.discussing()};
+    if(!current || locked() || recovery())return null;
+    if(conflict())return {action:'resolve',label:'重试解决冲突'};
+    if(synthesisFailure())return {action:'resolve',label:'重新合成候选',busyLabel:'正在重新合成'};
+    if(interrupted()){
+      return {
+        action:'resume',
+        label:'核对并恢复',
+        busyLabel:'正在核对恢复',
+        disabled:!current.candidate || r.disconnected() || r.discussing()
+      };
     }
-    if(current.state==='failed' && current.candidate)return {action:'verify',label:'重试验证'};
-    if(!ready() || (p.delivery!=='merge' && !reviewBlocksMerge(current)))return null;
-    return {action:'merge',label:skipFullVerificationOf(current)?'跳过全量测试并合并':'合并到分支',disabled:p.delivery!=='merge'};
+    if(canResumeCandidate(current,tasks())){
+      return {
+        action:'resume',
+        label:current.candidate?'继续处理候选':'继续生成候选',
+        disabled:!!current.stopping || r.disconnected() || r.discussing()
+      };
+    }
+    if(current.state==='failed' && execution()==='failed' && current.candidate){
+      return {action:'verify',label:'重试验证',disabled:!canVerifyCandidate(current)};
+    }
+    if(!ready())return null;
+    const activeBlocker=blocker();
+    const reviewBlocked=activeBlocker==='review_running'
+      || activeBlocker==='review_submitting'
+      || (activeBlocker===null && reviewBlocksMerge(current));
+    if(delivery()!=='merge' && !reviewBlocked)return null;
+    return {
+      action:'merge',
+      label:skipFullVerificationOf(current)?'跳过全量测试并合并':'合并到分支',
+      disabled:delivery()!=='merge' || reviewBlocked
+    };
   });
-  const demoteMerge=()=>shouldDemoteCandidateDelivery(req(),p.expanded && p.reviewSelected);
-  return <If when={p.commitWorkspace} else={
+  const demoteMerge=()=>shouldDemoteCandidateDelivery(req(),!!p.expanded && !!p.reviewSelected);
+  const openGit=(section:'branches'|'changes')=>{
+    if(r.readOnly() || r.disconnected())return;
+    hapticImpact('light');
+    if(p.onOpenGitSection)p.onOpenGitSection(section);
+    else r.openGitInspector({section});
+  };
+  return <If when={recovery()} else={
     <If when={lead()}>{item=>
-      <CoordinatorAction repo={r} action={item().action} label={item().label}
-        disabled={item().disabled} size="md" centered
+      <CoordinatorAction repo={r} action={item().action} label={item().label} busyLabel={item().busyLabel}
+        disabled={item().disabled} size="md" centered fullWidth={p.fullWidth}
         variant={item().action==='merge' && demoteMerge()?'secondary':'primary'}/>
     }</If>
-  }>
-    <Action testID={p.expanded?'candidate-commit-workspace':'candidate-collapsed-commit-workspace'}
-      variant="primary" shape="card" size="md" touch={r.mobile} centered
-      leadingIcon="check" label="提交本地改动" disabled={r.busy()}
-      busy={r.actionBusy('commit-workspace')} busyLabel="正在提交改动"
-      onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:true})}/>
-  </If>;
+  }>{kind=>
+    <View class={`flex-row items-center ${layoutSpace.inlineGap}`}
+      classList={{'w-full':!!p.fullWidth,'self-stretch':!!p.fullWidth}}
+      style={{minWidth:0,maxWidth:'100%'}}>
+      <View class="shrink-0" style={p.fullWidth?{minWidth:0,maxWidth:'48%' as const}:undefined}>
+        <Action testID="candidate-promoted-refresh-workspace"
+          variant="secondary" shape="card" size="md" touch={r.mobile} centered
+          leadingIcon="refresh" label="刷新工作区"
+          disabled={r.busy() || r.disconnected()}
+          busy={r.actionBusy('refresh-workspace')} busyLabel="刷新中"
+          onPress={()=>void r.refreshWorkspace()}/>
+      </View>
+      <View classList={{'flex-1':!!p.fullWidth}} style={{minWidth:0}}>
+        <If when={kind()==='workspace_dirty'} else={
+          <If when={kind()==='branch_mismatch'} else={
+            <Action testID="candidate-open-git-changes"
+              variant="primary" shape="card" size="md" touch={r.mobile} centered fullWidth={p.fullWidth}
+              leadingIcon="fileDiff" label="去处理冲突"
+              disabled={r.readOnly() || r.disconnected()}
+              onPress={()=>openGit('changes')}/>
+          }>
+            <Action testID="candidate-open-git-branches"
+              variant="primary" shape="card" size="md" touch={r.mobile} centered fullWidth={p.fullWidth}
+              leadingIcon="branch" label="去切换分支"
+              disabled={r.readOnly() || r.disconnected()}
+              onPress={()=>openGit('branches')}/>
+          </If>
+        }>
+          <Action testID={p.expanded?'candidate-commit-workspace':'candidate-collapsed-commit-workspace'}
+            variant="primary" shape="card" size="md" touch={r.mobile} centered fullWidth={p.fullWidth}
+            leadingIcon="check" label="提交本地改动"
+            disabled={r.busy() || r.readOnly() || r.disconnected()}
+            busy={r.actionBusy('commit-workspace')} busyLabel="正在提交改动"
+            onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:true})}/>
+        </If>
+      </View>
+    </View>
+  }</If>;
 }
 
 export type RestartSleepingRecoveryState={

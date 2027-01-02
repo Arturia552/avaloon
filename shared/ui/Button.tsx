@@ -56,6 +56,8 @@ export interface ActionProps{
   tabular?:boolean;
   /** Applies monospace code font family on label text. */
   mono?:boolean;
+  /** Allows the label to wrap across multiple lines instead of single-line truncation. */
+  multiline?:boolean;
   /** Stable identifier used to restore focus after closing a detail view. */
   focusId?:string;
   onBind?:(view:ViewRef)=>void;
@@ -260,6 +262,7 @@ export function Action(p:ActionProps){
   const labelStyle=():TextStyle=>({
     minWidth:0,flexShrink:1,fontSize:metric().fontSize,lineHeight:metric().lineHeight,
     fontWeight:p.selected?textAction.selectedWeight:isText() || isGhost() || isChip()?textAction.fontWeight:600,
+    ...(p.multiline?{}:{numberOfLines:1,textOverflow:'ellipsis' as const}),
     ...(p.mono?{fontFamily:codeFontFamily}:{}),
     ...(p.tabular?tabular:{})
   });

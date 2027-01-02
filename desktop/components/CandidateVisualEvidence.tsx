@@ -2,10 +2,9 @@ import {computed,effect,Image,linkedSignal,Text,untracked,View} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   Action,Glyph,Spinner,captionClass,color,controlMetrics,createDelayedReveal,focusRingClass,hapticSelection,
-  mobileControlMetrics,pressScale,pressTransition,space,tabular,typeClass,typeScale
+  mobileControlMetrics,pressScale,pressTransition,space,tabular,tooltip,typeClass,typeScale,withAlpha
 } from '../../shared/ui';
 import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
-import {mediaTileBorderColor} from './MessageAttachments';
 import {
   boardAuthorLabel,canonicalAttachmentPath,type CandidateVisualEvidenceGroup,
   type RepoStore,type VisualEvidenceItem
@@ -53,8 +52,10 @@ function EvidenceThumbTile(p:{
     testID={'candidate-visual-thumb-'+p.index()}
     accessibilityLabel={label()}
     accessibilityHint={p.overflow()>0?`另有 ${p.overflow()} 张视觉证据，点击查看全部`:'点击打开大图灯箱'}
+    tooltip={tooltip(label())}
     onPress={()=>p.onPress(p.index())}
     class={'items-center justify-center rounded-lg overflow-hidden '+focusRingClass}
+    hoverStyle={p.repo.mobile?undefined:{borderColor:color.focus}}
     activeStyle={pressScale()}
     style={{
       position:'relative',
@@ -62,15 +63,15 @@ function EvidenceThumbTile(p:{
       height:p.size(),
       flexShrink:0,
       borderWidth:1,
-      borderColor:mediaTileBorderColor(),
+      borderColor:color.surfaceHairlineStrong,
       backgroundColor:color.source,
       ...pressTransition()
     }}>
     <If when={usableSrc()} else={
       <View class="w-full h-full items-center justify-center p-1">
-        <If when={loading()} else={<Glyph name="image" size={16} tone="muted"/>}>
+        <If when={loading()} else={<Glyph name="image" size={16} tone="default" animate={false}/>}>
           <If when={showSpinner()}>
-            <Spinner size={14} intensity="subtle" tone="muted"/>
+            <Spinner size={14} intensity="subtle" tone="default"/>
           </If>
         </If>
       </View>
@@ -82,9 +83,17 @@ function EvidenceThumbTile(p:{
       />}
     </If>
     <If when={p.showPostTag() && p.overflow()===0}>
-      <View class="px-1 rounded bg-background/85"
-        style={{position:'absolute',left:space.xs,bottom:space.xs,pointerEvents:'none'}}>
-        <Text class={`${typeClass.micro} font-medium text-foreground`} style={tabular}>
+      <View class="px-1 rounded"
+        style={{
+          position:'absolute',
+          left:space.xs,
+          bottom:space.xs,
+          pointerEvents:'none',
+          backgroundColor:withAlpha(color.paper,0.92),
+          borderWidth:1,
+          borderColor:color.surfaceHairlineStrong
+        }}>
+        <Text class={`${typeClass.micro} font-medium`} style={{color:color.ink,...tabular}}>
           {'#'+p.item().post.id}
         </Text>
       </View>
@@ -117,8 +126,14 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
   const maxVisible=()=>compactThumb()?4:6;
   const visibleItems=computed(()=>items().slice(0,maxVisible()));
   const overflowCount=computed(()=>Math.max(0,items().length-maxVisible()));
+  const isTerminal=computed(()=>{
+    const current=r.selectedRequirement();
+    const exec=current?.executionState??current?.state;
+    return exec==='merged' || exec==='applied' || current?.state==='merged' || current?.state==='applied';
+  });
   const canRework=computed(()=>
     (p.allowRework??true)
+    && !isTerminal()
     && !r.readOnly()
     && !r.disconnected()
     && !!latestPost()
@@ -131,6 +146,11 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
     const post=latestPost();
     if(!post)return '';
     return post.body.replace(/\s+/g,' ').trim();
+  });
+  const captionText=computed(()=>{
+    const post=latestPost();
+    if(!post)return '';
+    return `#${post.id} ${latestAuthor()}${latestExcerpt()?'：'+latestExcerpt():''}`;
   });
   const reworkBusy=computed(()=>{
     const post=latestPost();
@@ -172,26 +192,27 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
   }
 
   return <If when={items().length>0}>
-    <View testID="candidate-visual-evidence" class="gap-2" style={{minWidth:0}}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-        <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
-          <View style={{flexShrink:0}}><Glyph name="image" size={13} tone="muted"/></View>
-          <Text class={`${typeClass.caption} font-semibold text-foreground`} style={{flexShrink:0}}>
+    <View testID="candidate-visual-evidence" class="gap-1.5" style={{minWidth:0}}>
+      <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+        <View class="flex-row items-center gap-1 flex-1" style={{minWidth:0}}>
+          <View style={{flexShrink:0}}><Glyph name="image" size={13} tone="muted" animate={false}/></View>
+          <Text class={`${typeClass.caption} font-semibold text-foreground`}
+            style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
             视觉证据
           </Text>
-          <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:0}}>
+          <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:0,numberOfLines:1}}>
             {'· '+countSummary()}
           </Text>
         </View>
-        <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,maxWidth:'100%'}}>
-          <View testID="candidate-visual-jump-post" style={{maxWidth:'100%'}}>
+        <View class="flex-row items-center gap-1 shrink-0">
+          <View testID="candidate-visual-jump-post">
             <Action variant="ghost" size="sm" compact={!r.mobile} centered touch={r.mobile}
               label={posts().length===1 && latestPost()?`查看 #${latestPost()!.id}`:'查看原帖'}
               hint="在公告板定位视觉证据原帖"
               onPress={jumpToLatestPost}/>
           </View>
           <If when={canRework()}>
-            <View testID="candidate-visual-rework" style={{maxWidth:'100%'}}>
+            <View testID="candidate-visual-rework">
               <Action variant="tonal" size="sm" compact={!r.mobile} centered touch={r.mobile}
                 leadingIcon="quote" label="带图返修"
                 hint="带原帖说明与视觉截图填入对话输入栏"
@@ -220,14 +241,15 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
       <If when={latestPost()}>{post=>
         <Button testID="candidate-visual-caption"
           accessibilityLabel={`查看原帖 #${post().id} ${latestAuthor()}`}
+          tooltip={tooltip(captionText())}
           onPress={jumpToLatestPost}
           class={'flex-row items-center gap-1 rounded-md hover:bg-muted/60 active:bg-muted px-1 py-1 '+focusRingClass}
           style={{minWidth:0,minHeight:r.mobile?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight,alignSelf:'flex-start',maxWidth:'100%',...pressTransition()}}>
           <Text class={captionClass}
             style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',paddingRight:space.xs}}>
-            {`#${post().id} ${latestAuthor()}${latestExcerpt()?'：'+latestExcerpt():''}`}
+            {captionText()}
           </Text>
-          <View style={{flexShrink:0}}><Glyph name="chevronRight" size={11} tone="muted"/></View>
+          <View style={{flexShrink:0}}><Glyph name="chevronRight" size={11} tone="muted" animate={false}/></View>
         </Button>
       }</If>
     </View>

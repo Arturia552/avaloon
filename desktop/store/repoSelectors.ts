@@ -165,12 +165,16 @@ export function canCommitDirectTask(task:TaskRow|null|undefined){
     && !!safety && !safety.rolledBack && safety.changedCount>0;
 }
 
-function allEnabledTasksComplete(req:Requirement,tasks:TaskRow[]){
-  const enabled=tasks.filter(t=>t.requirement===req.id && t.enabled);
+function enabledTasksForRequirement(req:Requirement,tasks:readonly TaskRow[]):TaskRow[]{
+  return tasks.filter(t=>t.requirement===req.id && !!t.enabled);
+}
+
+function allEnabledTasksComplete(req:Requirement,tasks:readonly TaskRow[]){
+  const enabled=enabledTasksForRequirement(req,tasks);
   return enabled.length>0 && enabled.every(t=>isTaskComplete(t.state));
 }
 
-export function canResumeRequirement(req:Requirement|undefined,tasks:TaskRow[]){
+export function canResumeRequirement(req:Requirement|undefined,tasks:readonly TaskRow[]=[]){
   if(!req || req.question?.mergeCandidate || req.canResume===false)return false;
   if(req.state!=='paused' && req.state!=='stopped')return false;
   return req.canResume??!tasks.some(t=>t.requirement===req.id && t.enabled && t.state==='resume_failed');
@@ -393,15 +397,23 @@ export function reviewBlocksMerge(req:Requirement|undefined){
 }
 
 export function canSimplifyCandidate(req:Requirement|undefined){
-  return !!req?.candidate && req.state==='artifact_ready' && !req.question;
-}
-
-export function canReviewCandidate(req:Requirement|undefined){
   return !!req?.candidate
+    && !isRequirementHandedOff(req)
     && req.state==='artifact_ready'
     && (req.executionState??req.state)==='artifact_ready'
     && !req.plan
     && !req.question
+    && req.candidateReview?.submission?.status!=='pending';
+}
+
+export function canReviewCandidate(req:Requirement|undefined){
+  return !!req?.candidate
+    && !isRequirementHandedOff(req)
+    && req.state==='artifact_ready'
+    && (req.executionState??req.state)==='artifact_ready'
+    && !req.plan
+    && !req.question
+    && req.candidateReview?.status!=='running'
     && req.candidateReview?.submission?.status!=='pending';
 }
 
@@ -725,43 +737,155 @@ export function buildStepTitle(step:BuildStep){
   }
 }
 
-export function deliveryGuidance(req:Requirement|undefined,repo:RepoInfo|null):{primary:'merge'|null;reason:string}{
-  if(!req?.candidate || req.state!=='artifact_ready' || !repo)return {primary:null,reason:''};
-  if(!req.branch)return {primary:null,reason:'未关联目标分支，无法合并'};
-  if(repo.branch!==req.branch)return {primary:null,reason:'请切换到目标分支 '+req.branch};
-  const hint=uncommittedChangesHint(repo);
-  if(hint)return {primary:null,reason:hint};
-  if(reviewBlocksMerge(req))return {primary:null,reason:''};
-  if(repo.head===req.base)return {primary:'merge',reason:''};
-  const skipFull=skipFullVerificationOf(req);
-  const skipModule=skipModuleVerificationOf(req);
-  const reason=skipFull && skipModule
-    ? '目标分支已更新。合并时基于最新提交整合，跳过验证。'
-    : skipFull
-      ? '目标分支已更新。合并时基于最新提交整合，跳过完整验证。'
-      : skipModule
-        ? '目标分支已更新。合并时基于最新提交整合，仍会执行完整验证。'
-        : '目标分支已更新。合并时基于最新提交整合并重新验证。';
-  return {primary:'merge',reason};
+export type DeliveryBlocker=
+  |'no_branch'
+  |'branch_mismatch'
+  |'workspace_conflict'
+  |'workspace_dirty'
+  |'review_running'
+  |'review_submitting'
+  |null;
+
+export type DeliveryGuidance={
+  primary:'merge'|null;
+  reason:string;
+  blocker:DeliveryBlocker;
+  diverged:boolean;
+};
+
+export function deliveryGuidance(req:Requirement|undefined,repo:RepoInfo|null):DeliveryGuidance{
+  if(!req?.candidate || isRequirementHandedOff(req) || req.state!=='artifact_ready' || (req.executionState??req.state)!=='artifact_ready' || !repo){
+    return {primary:null,reason:'',blocker:null,diverged:false};
+  }
+  if(!req.branch){
+    return {primary:null,reason:'未关联目标分支，无法合并',blocker:'no_branch',diverged:false};
+  }
+  if(repo.branch!==req.branch){
+    const reason=repo.branch
+      ? `当前位于 ${repo.branch}，切换回 ${req.branch} 后可合并。`
+      : `请切换到目标分支 ${req.branch}。`;
+    return {primary:null,reason,blocker:'branch_mismatch',diverged:false};
+  }
+  const diverged=!!repo.head && !!req.base && repo.head!==req.base;
+  const changes=parseWorkspaceChanges(repo);
+  const conflictCount=changes.filter(entry=>entry.status==='U').length;
+  if(conflictCount>0){
+    return {
+      primary:null,
+      reason:`请先解决 ${conflictCount} 个未合并冲突文件，再刷新工作区。`,
+      blocker:'workspace_conflict',
+      diverged
+    };
+  }
+  if(changes.length>0){
+    return {
+      primary:null,
+      reason:'请先提交本地改动，或处理后刷新工作区。',
+      blocker:'workspace_dirty',
+      diverged
+    };
+  }
+  const review=req.candidateReview;
+  if(review?.submission?.status==='pending'){
+    return {primary:null,reason:'',blocker:'review_submitting',diverged};
+  }
+  if(review?.status==='running'){
+    return {primary:null,reason:'',blocker:'review_running',diverged};
+  }
+  return {
+    primary:'merge',
+    reason:diverged?'目标分支已更新，合并时自动整合。':'',
+    blocker:null,
+    diverged
+  };
+}
+
+export function isAwaitingMergeCommand(req:Requirement|undefined):boolean{
+  if(!req || isRequirementHandedOff(req))return false;
+  const exec=req.executionState??req.state;
+  const q=req.question;
+  return req.state==='paused'
+    && exec==='paused'
+    && !req.plan
+    && !!req.candidate
+    && !!q?.mergeCandidate
+    && q.mergeCandidate===req.candidate
+    && (q.rev==null || q.rev===req.rev);
 }
 
 const candidateConflictError=/^(?:候选合并(?:失败|冲突)|解决合并冲突失败|已达冲突解决上限|冲突(?:文件|解决)|请显式暂存已解决的冲突文件)|CONFLICT/i;
 
-export function hasCandidateConflict(req:Requirement|undefined,tasks?:TaskRow[]):boolean{
-  if(req?.state==='integration_conflict')return true;
-  if(req?.state!=='failed' || req.candidate)return false;
-  if(req.error)return candidateConflictError.test(req.error);
-  return !!tasks && tasks.length>0 && tasks.every(t=>isTaskComplete(t.state));
+export function hasCandidateConflict(req:Requirement|undefined,tasks?:readonly TaskRow[]):boolean{
+  void tasks;
+  if(!req || isRequirementHandedOff(req))return false;
+  const exec=req.executionState??req.state;
+  if(req.state==='integration_conflict' && exec==='integration_conflict')return true;
+  if(req.state!=='failed' || exec!=='failed' || req.candidate)return false;
+  return !!req.error && candidateConflictError.test(req.error);
 }
 
-export function canResumeCandidate(req:Requirement|undefined,tasks:TaskRow[]){
-  return req?.state==='stopped' && canResumeRequirement(req,tasks)
+export function hasCandidateSynthesisFailure(req:Requirement|undefined,tasks:readonly TaskRow[]=[]):boolean{
+  if(!req || isRequirementHandedOff(req) || !!req.candidate)return false;
+  const exec=req.executionState??req.state;
+  if(req.state!=='failed' || exec!=='failed')return false;
+  if(hasCandidateConflict(req,tasks))return false;
+  const enabled=enabledTasksForRequirement(req,tasks);
+  return enabled.length>0?enabled.every(t=>isTaskComplete(t.state)):!!req.buildView;
+}
+
+const verifyCandidateStates=new Set(['failed','stopped','paused','delivery_interrupted']);
+
+export function canRebaseCandidate(req:Requirement|undefined,repo:RepoInfo|null):boolean{
+  if(!req?.candidate || isRequirementHandedOff(req) || !repo)return false;
+  const exec=req.executionState??req.state;
+  if((req.state!=='artifact_ready' && req.state!=='failed') || exec!==req.state)return false;
+  if(req.plan || req.question || reviewBlocksMerge(req))return false;
+  return !!req.branch && repo.branch===req.branch && !!repo.head && !!req.base && repo.head!==req.base;
+}
+
+export function canVerifyCandidate(req:Requirement|undefined):boolean{
+  if(!req?.candidate || isRequirementHandedOff(req) || isAwaitingMergeCommand(req))return false;
+  const exec=req.executionState??req.state;
+  if(req.plan || !verifyCandidateStates.has(req.state) || !verifyCandidateStates.has(exec))return false;
+  return !reviewBlocksMerge(req);
+}
+
+export function candidateOwnsSessionError(req:Requirement|undefined,tasks:readonly TaskRow[]=[]):boolean{
+  if(!req || !req.error?.trim() || isRequirementHandedOff(req))return false;
+  const exec=req.executionState??req.state;
+  if(req.state==='planning' || req.state==='ready' || req.state==='deleting' || exec==='deleting')return false;
+  if(exec==='building' || exec==='delivering' || exec==='merged' || exec==='applied')return false;
+  return hasCandidateConflict(req,tasks)
+    || hasCandidateSynthesisFailure(req,tasks)
+    || (req.state==='failed' && exec==='failed' && !!req.candidate)
+    || req.state==='delivery_interrupted'
+    || exec==='delivery_interrupted'
+    || (req.state==='artifact_ready' && exec==='artifact_ready' && !!req.candidate);
+}
+
+export function canResumeCandidate(req:Requirement|undefined,tasks:readonly TaskRow[]=[]):boolean{
+  if(!req || isRequirementHandedOff(req) || isAwaitingMergeCommand(req))return false;
+  const exec=req.executionState??req.state;
+  if((req.state!=='stopped' && req.state!=='paused') || (exec!=='stopped' && exec!=='paused'))return false;
+  return canResumeRequirement(req,tasks)
     && (!!req.candidate || allEnabledTasksComplete(req,tasks));
 }
 
-export function shouldShowCandidate(req:Requirement|undefined,tasks:TaskRow[]){
-  return !!req && ((req.executionState??req.state)==='building' || !!req.candidate
-    || hasCandidateConflict(req,tasks) || canResumeCandidate(req,tasks));
+const candidateVisibleStates=new Set([
+  'building','delivering','delivery_interrupted','integration_conflict','merged','applied'
+]);
+
+export function shouldShowCandidate(req:Requirement|undefined,tasks:readonly TaskRow[]=[]):boolean{
+  if(!req)return false;
+  const exec=req.executionState??req.state;
+  if(req.state==='deleting' || exec==='deleting')return false;
+  return candidateVisibleStates.has(exec)
+    || candidateVisibleStates.has(req.state)
+    || !!req.candidate
+    || isAwaitingMergeCommand(req)
+    || hasCandidateConflict(req,tasks)
+    || hasCandidateSynthesisFailure(req,tasks)
+    || canResumeCandidate(req,tasks);
 }
 
 const inspectorAutoOpenStates=new Set([

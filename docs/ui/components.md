@@ -31,7 +31,7 @@
 
 | 需求 | 选用 | 用法与边界 |
 | --- | --- | --- |
-| 提交、确认、卡片命令 | `Action` | 必填 `label`，用 `variant` 和 `onPress`。图文并排用 `leadingIcon` 或 `trailingIcon`，`icon` 会只显示图标 |
+| 提交、确认、卡片命令 | `Action` | 必填 `label`，用 `variant` 和 `onPress`。图文并排用 `leadingIcon` 或 `trailingIcon`，`icon` 会只显示图标；`label` 默认 1 档单行截断，仅显式 `multiline: true` 时允许换行 |
 | 工具栏、关闭、复制 | `IconButton` | `icon` 配描述动作的 `label`，按需加 `hint`、`dot` 或 `badge`。消息行的紧凑工具可用 `CompactIconButton` |
 | 正文中的应用内引用、展开 | `InlineAction` | `id` 稳定且唯一，`label` 显示文字。链接色用 `tone="link"`，低强调用 `tone="quiet"`。保留行内基线。外部链接用 `Link` |
 | 非交互图标、提供方标识 | `Glyph`、`ProviderGlyph` | `Glyph name` 取 `SymbolName`，默认尺寸 18。提供方用 `provider`。沿用语义 `tone`，避免字符图标和另一套图标库 |
@@ -54,7 +54,7 @@
 | --- | --- | --- |
 | `Action` | 提交、重试等可独立理解的命令。手机跨机面板用全宽主提交，卡内动作保持次级 | 不给每个状态标签加按钮底，也不把危险操作做成默认实心主操作 |
 | `IconButton` | 顶栏或行尾的熟悉操作，如[复盘](../../desktop/components/RetrospectiveDialog.tsx)的复制、关闭。保留可访问名称和完整命中区 | 当用户只能靠悬停提示才能区分两个动作时，改用可见文字。手机尤其不能依赖悬停 |
-| `InlineAction` | 与正文同基线的短引用或展开入口，如[候选卡](../../desktop/components/CandidateCard.tsx)的错误详情 | 避免承载唯一的提交、删除入口。手机窄行放不下或与其他链接过近时，移至独立操作行 |
+| `InlineAction` | 与正文同基线的短引用或展开入口，如[会话面板](../../desktop/CoordinatorPanel.tsx)的非候选错误详情 | 避免承载唯一的提交、删除入口。手机窄行放不下或与其他链接过近时，移至独立操作行 |
 
 同一决策区最多一个实心 `variant="primary"`。次强调或列表内重复操作用 `tonal`。标准次操作用默认 `secondary`，卡内可加 `shape="card"` 取得低对比底和细边。取消、关闭或工具用 `ghost`。纯文字用 `text`，链接色文字用 `subtle`，行尾紧凑操作用 `chip`。危险操作按相同位置选 `danger`、`danger-text` 或 `danger-chip`，保留红褐文字和图标。`Action` 统一使用 `variant` 与 `onPress`，已移除历史布尔别名与 `run`。
 
@@ -76,7 +76,7 @@
 - **底色跟随内容和控件内边距。** 常态、按下、选中和展开时保持相同的外框。行内命令只在自身范围内反馈，整行执行同一动作时才允许整行反馈。额外点击范围不参与绘制。去掉底色时一并检查残留的最小高度和空白。
 - **密集列表按内容排版。** 折叠标题、操作记录和辅助工具沿用所在行的字阶与内边距。展开时只增加详情所需空间。任务详情里的筛选分段、记录行和“展开输出”各自按内容定高，不能套用页面主按钮的高度。
 - 先核对共享组件自带的点击范围。紧凑控件默认沿用自身范围，真机验证确实难以点中且周围有空白时，才按需使用 `hitSlop`。扩展范围不得覆盖相邻操作或超出父容器。空间不足时优先重排或收起低频命令。
-- 文字按钮以表中高度为下限。字号放大时先收紧垂直内边距，长文案允许换行增长。固定工具栏空间不足时先重排操作组，避免裁切文字或焦点轮廓。
+- `Action` 文字按钮以表中高度为下限，按[文本控行三档边界](./writing.md#文本控行三档边界)默认执行 1 档强制单行截断：[Button.tsx](../../shared/ui/Button.tsx) 在 `labelStyle` 默认应用 `numberOfLines: 1, textOverflow: 'ellipsis'`，仅当业务确实无法精简文案且容器允许增高时显式传 `multiline: true` 放开。按钮文案优先 2-7 字动词+对象短句，经完整 `accessibilityLabel` 供读屏播报（仅图标按钮与自定义路径芯片同步附桌面 `tooltip`）。`fontScale > 1` 或空间不足时先收紧垂直内边距、重排操作组并以单行省略保住卡片结构稳定，避免裁切焦点轮廓（`focusRingClass`）。
 - 保留共享焦点样式。自定义按钮沿用 `focusRingClass` (2px 轮廓、偏移 1px)，行内 `InlineAction` 自带较细轮廓。
 
 按钮忙态的占位稳定性见[加载状态与视觉稳定性](./feedback.md#加载状态与视觉稳定性)，手机投递面板按钮位置与层级正反例见[浮层正反例](./overlays.md#正反例)，分段与单选控件的阈值选型正反例见[表单正反例](./forms.md#正反例)。
@@ -89,8 +89,37 @@
 
 `Collapsible` 由页面控制 `open`，没有 `onOpenChange`。例如 [RemotePanel](../../desktop/RemotePanel.tsx) 的 `showAdvanced()` 同时考虑手动展开和待处理连接。启用 `reveal` 后，框架保留内容直到收起动画结束，减少动态效果时直接切换。避免再用相同条件提前移除 `content`。
 
-[CandidateCard](../../desktop/components/CandidateCard.tsx) 把用户的展开意愿和当前能否展开分开判断。[repoStore.ts](../../desktop/store/repoStore.ts) 的 `EMPTY_CANDIDATE_CARD_UI` 默认收起，`cardKey` 组合会话 ID 和候选标识，缺少候选时依次回退到运行标识、审查版本或空串。不要用全局布尔值让新候选继承旧详情。
+[CandidateCard](../../desktop/components/CandidateCard.tsx) 把用户的展开意愿和当前可读内容分开判断。[repoStore.ts](../../desktop/store/repoStore.ts) 的 `EMPTY_CANDIDATE_CARD_UI` 默认收起，`cardKey` 组合会话 ID 和候选标识（缺省依次回退运行标识、审查版本或空串），外层通过 `<Each of={[cardKey()]}>` + `<Collapsible open={expanded()} reveal={!reduceMotion()} revealSpring={spring.fluid}>` 隔离动画且不提前卸载 `content`，避免新候选继承旧详情或截断收起动画。
 
-- **构建或交付中**。保留进度和可用的停止操作。`canExpandProcessing` 只在有可见审查记录时允许展开 "审查"。
-- **其他未交付状态**。`canExpandSettled` 判断是否有错误、审查、处理说明或次要动作等内容，有内容才提供 "详情"。`collapsedNotice` 优先展示交付错误等摘要，冲突时直接显示 "重试解决冲突"。展开后可查看审查清单、工作区操作和错误原文。折叠时仍可按处理建议直接 "提交改动"。交付错误的二次展开还要匹配当前错误对象。
-- **已交付**。改为结果摘要，有候选时保留 "查看改动"。即使先前展开，也不再渲染处理表单。不要为非阻塞审查建议自动弹窗或要求用户先处理才能继续。展开/收起的过渡、搜索降级和状态记忆见[组件微交互状态转换矩阵](./micro-interactions.md#组件微交互状态转换矩阵)的展开收起。
+- **仅可读内容进入折叠抽屉**：`hasReadable()` 仅涵盖冲突文件（`ConflictFiles`）、限高 `136` 的 `AppScroll` 错误日志、自动解冲突文件、`CandidateReview` 审查建议/记录与 `CandidateVisualEvidence` 视觉证据，不把操作按钮或内联补测塞进抽屉。`disclosureLabel()` 按优先级显示 `收起`、`冲突文件 (N)`、`查看记录`、`审查建议 (N)`、`视觉证据 (N)`、`自动解冲突 (N)`、`查看日志`、`审查记录` 或 `查看详情`。
+- **处理中（`building` / `delivering`）**：不渲染折叠抽屉与底部维护条，展示全宽 4px 不定 `AppProgress` 与单排底部行（左单行阶段 + 唯一读秒计时器，无 `aria-live`；`building` 右侧提供 `停止整合`，`delivering` 明确提示不可中断且无停止按钮）。
+- **内联补测收口（`isAwaitingMergeCommand`）**：[CoordinatorPanel.tsx](../../desktop/CoordinatorPanel.tsx) 通过 `choiceQuestion` 过滤 `question.mergeCandidate` 后收口到 `CandidateCard` 内联渲染。工作区存在本地未提交改动时顶部紧凑警告条直接提供 `提交本地改动`（存在 `U` 冲突时为 `去处理冲突`）与 `刷新工作区` 并禁用两项合并，同时自动隐藏底部重复 `刷新工作区`；开启 `skipFullVerification` 时仅展示免验证合并按钮（不再在卡内重复渲染跳检胶囊），否则展示显式可见标签 `候选验证命令` + 等宽 `AppInput` + 按候选 SHA 隔离的 `SkipVerificationAndMerge`（`跳过验证并合并` / Android `免验证并合并`）与 `验证通过后合并`。
+- **会话错误单源收口**：[CoordinatorPanel.tsx](../../desktop/CoordinatorPanel.tsx) 在 `candidateOwnsSessionError(req, work)` 为真时不再渲染重复的 `kind: 'error'` 行，由 `CandidateCard` 以单块紧凑危险条（`bg-destructive/10` + `tintDangerBorder`）统一承载。
+- **终态只读回看（`merged` / `applied`）**：切低饱和无阴影表面与绿色 `Glyph name="check"`，保留 7 位短 SHA 与 `查看改动`，单行摘要与 `查看记录` 收在同一行。抽屉进入只读模式：`CandidateReview` 隐藏复选框、`重审` 与 `提交所选问题`，`CandidateVisualEvidence` 隐藏 `带图返修`，仅保留 Diff 跳转、灯箱大图与跳原帖。不要为非阻塞审查建议自动弹窗或要求用户先处理才能继续。
+
+### 候选卡片 18 态状态矩阵
+
+状态判定与操作前置条件统一收敛在 [repoSelectors.ts](../../desktop/store/repoSelectors.ts)（经 [repoStore.ts](../../desktop/store/repoStore.ts) 转出），主决策与阻塞恢复由 [CoordinatorAction.tsx](../../desktop/components/CoordinatorAction.tsx) 的 `CandidateActions` 与 `SkipVerificationAndMerge` 承载，双端零死白布局见 [layout.md](./layout.md#工作台专用布局)，展开过渡与验收见 [micro-interactions.md](./micro-interactions.md#微交互场景验收清单) 与 [accessibility.md](./accessibility.md#候选卡片双端视觉与无障碍验收清单)。
+
+| # | 业务状态与判定条件 | 顶栏色点与单行标题 | 中区说明与主决策 | 折叠抽屉与底部工具条 (`visibleTools`) |
+| --- | --- | --- | --- | --- |
+| 1 | 纯净就绪 (`artifact_ready`，无阻塞/分叉/可读内容/错误) | `success` 静态点 + `候选已就绪` | 宽屏桌面 `合并到分支` 并入顶栏右侧（全卡 2 行）；移动 `fullWidth` 铺满 | 无抽屉；工具 `simplify` / `review` / `refresh`（桌面右附跨机） |
+| 2 | 就绪 + 分支已更新 (`artifact_ready`，`diverged` 为真；含 `skipFullVerification`) | `success` + `候选已就绪` | 左 2 行 `warning` 提示 `目标分支已更新，合并时自动整合。`，右 `合并到分支`（免全量开启时为 `跳过全量测试并合并`） | 有可读内容可展开；工具 `rebase` / `simplify` / `review` / `refresh`（桌面右附跨机） |
+| 3 | 就绪 + 审查/视觉证据/自动解冲突 (`artifact_ready`，`hasReadable()`) | `success` + `候选已就绪`（移动同行保留 7 位短 SHA） | 桌面左列展开开关 + 单行 `collapsedSummary`，右列 `合并到分支`（展开且勾选建议时经 `shouldDemoteCandidateDelivery` 降级 `secondary`）；移动左展开 + 右主按钮双栏铺满 | 抽屉平铺 `ConflictFiles (resolved)`、`ReviewDetails`、`CandidateVisualEvidence`；工具 `simplify` / `refresh`（可重建加 `rebase`，已有可见审查隐藏 `review`） |
+| 4 | AI 审查运行中 / 提交中 / 提交失败 (`blocker` 为 `review_running` / `review_submitting` 或 `reviewSubmissionFailed`) | 保持静态 `success` 松绿 `候选已就绪` | 蓝色条单 `Spinner` + `AI 审查中 · N s`（无 `aria-live`）+ `停止审查`，或 `正在处理 N 个审查问题`，或红色条 `审查问题提交失败` + `重新提交`；并列降级禁用 `合并到分支` | 有可读内容可展开；工具仅 `refresh`（桌面右附跨机） |
+| 5 | 处理中：构建与整合 (`execution === 'building'`) | `primary` 脉冲点（跳过检查切 `warning` 静态）+ 实时阶段标题 | 全宽 4px 不定 `AppProgress` + 单排底部行（左单行阶段 + 唯一读秒，右 `停止整合`） | 无抽屉；无维护工具条 |
+| 6 | 处理中：正在合并到分支 (`execution === 'delivering'`) | `primary` 脉冲点 + `正在合并到分支` | 全宽 4px 不定 `AppProgress` + 单行 `正在写入 <branch>，合并期间不可中断` + 唯一读秒，无停止按钮 | 无抽屉；无维护工具条 |
+| 7 | 待确认合并验证 (`isAwaitingMergeCommand`) | `warning` + `待确认合并验证` | 脏工作区顶部警告条提供 `提交本地改动`（或 `去处理冲突`）+ `刷新工作区` 并禁合并；显式标签 `候选验证命令` + `AppInput` + `跳过验证并合并`（Android `免验证并合并`）+ `验证通过后合并`（`skipFullVerification` 仅显免验证合并） | 有可读内容可展开；干净工作区工具仅 `refresh`，脏工作区自动去重为空 |
+| 8 | 阻塞：工作区有未提交改动 (`blocker === 'workspace_dirty'`) | `warning` + `有 N 项未提交改动` | 2 行 `warning` 提示 `请先提交本地改动，或处理后刷新工作区。` + 并列上提 `刷新工作区` 与 `提交本地改动` | 有可读内容可展开；工具 `simplify` / `review`（可重建加 `rebase`，自动去重 `refresh`） |
+| 9 | 阻塞：目标分支不匹配 (`blocker === 'branch_mismatch'`) | `warning` + `目标分支不匹配` | 2 行 `warning` 提示分支差异 + 并列上提 `刷新工作区` 与 `去切换分支` (`onOpenGitSection('branches')`) | 有可读内容可展开；工具 `simplify` / `review`（自动去重 `refresh`） |
+| 10 | 阻塞：工作区存在冲突 U (`blocker === 'workspace_conflict'`) | `danger` + `工作区存在冲突` | 2 行 `danger` 提示 `请先解决 N 个未合并冲突文件，再刷新工作区。` + 并列上提 `刷新工作区` 与 `去处理冲突` (`onOpenGitSection('changes')`) | 有可读内容可展开；工具 `simplify` / `review`（可重建加 `rebase`，自动去重 `refresh`） |
+| 11 | 候选整合冲突 (`hasCandidateConflict`) | `danger` + `候选整合冲突` | 紧凑危险块（2 行标题 + 单行提示），宽屏右列同行放 `冲突文件 (N)` / `查看日志` + `重试解决冲突` (`resolve`)；移动下方双按钮铺满 | 抽屉含 `ConflictFiles` 与限高 `136` 日志；无维护工具条 |
+| 12 | 候选验证失败 - 有候选 (`failed` + 有 `candidate`) | `danger` + `候选验证失败` | 紧凑危险块，宽屏右列同行放 `查看日志` + `重试验证` (`verify`)；移动下方双按钮铺满 | 抽屉含错误日志与可读记录；可重建时工具仅 `rebase`（不重复 `verify`） |
+| 13 | 候选合成失败 - 无候选 (`hasCandidateSynthesisFailure`) | `danger` + `候选合成失败`（隐藏 `查看改动`） | 紧凑危险块，宽屏右列同行放 `查看日志` + `重新合成候选` (`resolve`)；移动下方双按钮铺满 | 抽屉含错误日志；无维护工具条 |
+| 14 | 交付已中断 (`delivery_interrupted`) | `danger` + `交付已中断` | 紧凑危险块（默认 `合并未能确认完成，需核对主分支状态`），宽屏右列同行放 `查看日志` + `核对并恢复` (`resume`)；移动下方双按钮铺满 | 抽屉含错误日志与可读记录；可验证时工具含 `verify` |
+| 15 | 已暂停 / 已停止 + 候选待继续 (`canResumeCandidate`) | `warning` / `muted` + `候选处理已暂停` / `候选生成已暂停` / `候选处理已停止` / `候选生成已停止` | 宽屏无说明/错误/抽屉时 `继续处理候选` / `继续生成候选` 并入顶栏右侧；移动满足 `mobilePromotedVerify` 时双按钮铺满（左 `重试验证` + 右 `继续处理候选`） | 有可读内容可展开；有候选且未触发 `mobilePromotedVerify` 时工具含 `verify` |
+| 16 | 状态分叉锁定保留 (`planning` / `ready` + 有 `candidate`) | `muted` + `候选已保留` | 2 行 `muted` 说明（`会话更新中，当前候选暂锁定。` / `待确认新执行计划，当前候选暂锁定。`），禁用写操作 | 抽屉仅只读回看（`allowRework={false}`）；无维护工具条 |
+| 17 | 会话迁移中 / 已迁移只读 (`isRequirementHandedOff`) | `muted` + `会话迁移中` / `会话已迁移` | 2 行 `muted` 说明（`正在迁移至 <设备>` / `已迁至 <设备>，当前设备仅只读。`），保留 `查看改动`，禁用写操作 | 有可读记录可只读展开；无维护工具条 |
+| 18 | 已合并 / 已应用终态只读回看 (`merged` / `applied`) | 低饱和无阴影 + 绿色 `Glyph name="check"` + `已合并到分支` / `已应用到工作区` + 7 位短 SHA | 双端将单行摘要与 `查看记录` 收在同一行，保留 `查看改动`，无主操作 | 抽屉全量只读，隐藏复选框、`重审`、`提交所选问题` 与 `带图返修`；无维护工具条 |
+
+边界补充：桌面端在非终态、非迁移、非锁定、非处理中且无整合冲突/合成失败且 `r.canHandoff() && !r.sessionHandedOff()` 时，底栏右侧按条件附加 `迁移会话` 与 `投递补丁`（`投递补丁` 需已有候选）；`artifact_ready` 遇 `blocker === 'no_branch'` 时顶栏示 `warning` `候选暂不可合并` 并提示 `未关联目标分支，无法合并`（无主合并按钮）；就绪态附带可关闭交付错误（`activeDeliveryErr` / `settledReqError`）时顶栏切 `warning` `候选已保留` 并由紧凑危险块承载；`deleting` 态由 `shouldShowCandidate` 隐藏卡片。

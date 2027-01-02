@@ -2,12 +2,11 @@ import {computed,Text,View} from 'nsh';
 import {Button} from 'nsh/base';
 import type {CandidateReviewTarget} from '../../shared/request';
 import {
-  Action,AppCheckbox,Glyph,captionClass,codeFont,controlMetrics,
-  focusRingClass,formatDuration,hapticImpact,mobileControlMetrics,
-  pressTransition,space,tabular,typeClass,typeScale
+  Action,AppCheckbox,Glyph,captionClass,codeFont,focusRingClass,formatDuration,hapticImpact,
+  mobileControlMetrics,pressTransition,tabular,tooltip,typeClass
 } from '../../shared/ui';
-import {cardActionRow,CoordinatorAction} from './CoordinatorAction';
-import {canReviewCandidate,candidateReviewLabel,visibleCandidateReview,type DiffSide,type RepoStore,type Requirement} from '../store/repoStore';
+import {CoordinatorAction} from './CoordinatorAction';
+import {canReviewCandidate,visibleCandidateReview,type DiffSide,type RepoStore,type Requirement} from '../store/repoStore';
 
 export type CandidateReviewRecord=NonNullable<Requirement['candidateReview']>;
 
@@ -31,6 +30,11 @@ function findingTarget(item:{path:string;startLine:number}):{path:string;line:nu
 export function createCandidateReviewCard(r:RepoStore){
   const req=r.selectedRequirement;
   const review=computed(()=>visibleCandidateReview(req()));
+  const delivered=computed(()=>{
+    const current=req();
+    const exec=current?.executionState??current?.state;
+    return exec==='merged' || exec==='applied' || current?.state==='merged' || current?.state==='applied';
+  });
   const target=computed<CandidateReviewTarget|null>(()=>{
     const current=req();
     const rev=review();
@@ -53,54 +57,24 @@ export function createCandidateReviewCard(r:RepoStore){
     if(rev?.status!=='succeeded')return [];
     return submission()?rev.findings.filter(item=>selectedFindingSet().has(item.id)):rev.findings;
   });
-  const canSelect=()=>req()?.state==='artifact_ready' && findings().length>0;
+  const canSelect=()=>!delivered() && req()?.state==='artifact_ready' && (req()?.executionState??req()?.state)==='artifact_ready' && findings().length>0;
   const unavailable=()=>r.busy() || !canSelect() || !!req()?.plan || r.disconnected();
-  const editable=()=>canSelect() && !submission() && !r.readOnly();
-  const hasSelection=()=>editable() && !req()?.plan && selectedFindings().length>0;
-  const failed=()=>submission()?.status==='failed';
+  const editable=()=>canSelect() && !submission() && !r.readOnly() && !req()?.plan;
+  const hasSelection=()=>editable() && selectedFindings().length>0;
+  const submissionFailed=()=>submission()?.status==='failed';
+  const submissionPending=()=>submission()?.status==='pending';
   const submitting=()=>r.actionBusy('submit-findings');
-  const summary=computed(()=>{
-    const rev=review();
-    if(!rev)return '';
-    const result=rev.submission;
-    if(result?.status==='pending')return '正在处理 '+result.findingIds.length+' 个审查问题，暂不可合并';
-    if(result?.status==='failed')return '审查问题提交失败';
-    if(result?.status==='submitted')return '已向协调员提交 '+result.findingIds.length+' 个问题';
-    if(rev.status==='running')return '候选审查中，暂不可合并';
-    if(rev.status==='succeeded' && rev.findings.length){
-      return state().lastSubmittedCount?'已向协调员提交 '+state().lastSubmittedCount+' 个问题':'';
-    }
-    return candidateReviewLabel(rev);
-  });
+  const canRetrySubmit=()=>!unavailable() && selectedFindings().length>0;
 
   async function submit(){
     const current=target();
     const ids=selectedFindings();
-    if(!current || unavailable() || !ids.length || (submission() && !failed()))return;
+    if(!current || unavailable() || !ids.length || (submission() && !submissionFailed()))return;
     const key=reviewKey();
     r.setCandidateReviewState(key,{lastSubmittedCount:0});
     const ok=await r.submitFindings(current,ids);
     if(!ok || current.root!==r.activeRepo() || key!==reviewKey())return;
     r.setCandidateReviewState(key,{lastSubmittedCount:ids.length,editedFindings:[]});
-  }
-
-  function ReviewSummary(p:{prioritizeRetry:boolean}){
-    return <If when={summary()}>{message=>
-      <View class={cardActionRow} style={{minWidth:0}}>
-        <Text accessibilityLiveRegion="polite"
-          class={failed() || review()?.status==='failed'?`${typeClass.caption} text-destructive`:captionClass}
-          style={{minWidth:0,flexShrink:1}}>{message()}</Text>
-        <If when={review()?.status==='running'}>
-          <CoordinatorAction repo={r} action="stop-review" label="停止审查"
-            variant="danger-text" size="sm" centered/>
-        </If>
-        <If when={failed()}>
-          <Action size="sm" variant={p.prioritizeRetry?'tonal':'secondary'} centered touch={r.mobile}
-            label="重新提交" accessibilityLabel="重新提交审查问题" disabled={unavailable() || !selectedFindings().length}
-            busy={submitting()} busyLabel="正在重新提交" onPress={()=>void submit()}/>
-        </If>
-      </View>
-    }</If>;
   }
 
   function ReviewDetails(p:{now:()=>number;canMerge:boolean;openDiff:(file?:string,line?:number,side?:DiffSide)=>void}){
@@ -112,75 +86,112 @@ export function createCandidateReviewCard(r:RepoStore){
       const rev=review();
       return rev?.status==='failed'?rev.error:rev?.status==='running'?rev.step:rev?.summary;
     };
+    const titleText=()=>findings().length
+      ? `${delivered()?'审查记录':'审查建议'} (${findings().length})`
+      : '审查记录';
+    const optionalHint=()=>{
+      const rev=review();
+      if(!rev || delivered() || !p.canMerge)return '';
+      if(rev.status==='failed')return '核对改动后仍可手动合并到目标分支';
+      if(!submission() && findings().length>0)return '可选，未勾选也可直接合并';
+      return '';
+    };
     return <If when={review()}>{rev=>
-      <View testID="unified-candidate-review" class="gap-2" style={{minWidth:0}}>
-        <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
-          <Text class={`${typeClass.label} font-semibold text-foreground`}>
-            {findings().length?'审查建议 ('+findings().length+')':'审查记录'}
-          </Text>
-          <If when={duration()}>{time=><Text class={captionClass} style={tabular}>{'用时 '+time()}</Text>}</If>
-          <If when={rev().status!=='running' && canReviewCandidate(req())}>
-            <CoordinatorAction repo={r} action="review" variant="ghost" size="sm" centered label="重审"/>
+      <View testID="unified-candidate-review" class="gap-1.5" style={{minWidth:0}}>
+        <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+          <View class="flex-row items-center gap-1.5 flex-1" style={{minWidth:0}}>
+            <Text class={`${typeClass.caption} font-semibold text-foreground`}
+              style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {titleText()}
+            </Text>
+            <If when={duration()}>{time=>
+              <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={{...tabular,numberOfLines:1}}>
+                {'· 用时 '+time()}
+              </Text>
+            }</If>
+          </View>
+          <If when={!delivered() && !r.readOnly() && rev().status!=='running' && canReviewCandidate(req())}>
+            <View class="shrink-0">
+              <CoordinatorAction repo={r} action="review" variant="ghost" size="sm" compact={!r.mobile} centered label="重审"/>
+            </View>
           </If>
         </View>
         <If when={detail()}>{message=>
           <Text class={captionClass} style={{userSelect:'text'}}>{message()}</Text>
         }</If>
-        <If when={p.canMerge && (rev().status==='failed' || (!submission() && findings().length>0))}>
-          <Text class={captionClass}>{rev().status==='failed'?'核对改动后仍可手动合并到目标分支':'审查建议可选，未采纳也可合并。'}</Text>
+        <If when={optionalHint()}>{hint=>
+          <Text class={`${typeClass.micro} text-muted-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{hint()}</Text>
+        }</If>
+        <If when={findings().length>0}>
+          <View style={{minWidth:0}}>
+            <Each of={findings()} key={f=>reviewKey()+'\0'+f.id}>{(item,idx)=>{
+              const location=computed(()=>findingLocation(item()));
+              const jumpTarget=computed(()=>target()?.candidate?findingTarget(item()):null);
+              function FindingContent(){
+                return <View class="gap-0.5" style={{minWidth:0,flexShrink:1}}>
+                  <Text class={`${typeClass.label} text-foreground`}
+                    style={{minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
+                    {item().title}
+                  </Text>
+                  <If when={!jumpTarget()}>
+                    <Text class={captionClass}
+                      style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                      {location()}
+                    </Text>
+                  </If>
+                  <Text class={`${typeClass.caption} text-muted-foreground`}
+                    style={{minWidth:0,userSelect:'text'}}>
+                    {item().body}
+                  </Text>
+                </View>;
+              }
+              return <View
+                class={idx()>0?'border-t border-border/70 py-1.5 gap-1':'pt-0.5 pb-1.5 gap-1'}
+                style={{minWidth:0}}>
+                <If when={editable()} else={<FindingContent/>}>
+                  <AppCheckbox align="start" compact touch={r.mobile} accessibilityLabel={item().title}
+                    accessibilityHint={location()+' '+item().body} checked={selectedFindingSet().has(item().id)}
+                    disabled={unavailable()}
+                    onChange={e=>{
+                      const id=item().id;
+                      const current=selectedFindings();
+                      r.setCandidateReviewState(reviewKey(),{
+                        editedFindings:e.checked?(selectedFindingSet().has(id)?current:[...current,id]):current.filter(v=>v!==id)
+                      });
+                    }}
+                    class="px-1 py-0.5">
+                    <FindingContent/>
+                  </AppCheckbox>
+                </If>
+                <If when={jumpTarget()}>{jump=>
+                  <View class="flex-row items-center" style={{paddingLeft:editable()?30:0,minWidth:0}}>
+                    <Button testID={'candidate-review-finding-jump-'+item().id}
+                      accessibilityLabel={'在代码改动中定位 '+location()}
+                      tooltip={tooltip(location())}
+                      onPress={()=>{
+                        hapticImpact('light');
+                        p.openDiff(jump().path,jump().line,'new');
+                      }}
+                      class={`flex-row items-center gap-1 px-1.5 py-0.5 rounded-[5px] hover:bg-hit active:bg-accent ${focusRingClass}`}
+                      style={{minHeight:r.mobile?mobileControlMetrics.sm.minHeight:24,maxWidth:'100%',minWidth:0,...pressTransition()}}>
+                      <View class="shrink-0"><Glyph name="fileDiff" size={12} tone="link" animate={false}/></View>
+                      <Text class={`${typeClass.caption} text-link font-medium`}
+                        style={{...codeFont,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                        {location()}
+                      </Text>
+                    </Button>
+                  </View>
+                }</If>
+              </View>;
+            }}</Each>
+          </View>
         </If>
-        <Each of={findings()} key={f=>reviewKey()+'\0'+f.id}>{item=>{
-          const location=computed(()=>findingLocation(item()));
-          const jumpTarget=computed(()=>target()?.candidate?findingTarget(item()):null);
-          function FindingContent(){
-            return <View class="gap-1" style={{minWidth:0,flexShrink:1}}>
-              <Text class={`${typeClass.label} text-foreground`}>{item().title}</Text>
-              <If when={!jumpTarget()}>
-                <Text class={captionClass} style={codeFont}>{location()}</Text>
-              </If>
-              <Text class="text-foreground" style={{...typeScale.label,fontWeight:400}}>{item().body}</Text>
-            </View>;
-          }
-          return <View class="gap-1" style={{minWidth:0}}>
-            <If when={editable()} else={<FindingContent/>}>
-              <AppCheckbox align="start" touch={r.mobile} accessibilityLabel={item().title}
-                accessibilityHint={location()+' '+item().body} checked={selectedFindingSet().has(item().id)}
-                disabled={unavailable()}
-                onChange={e=>{
-                  const id=item().id;
-                  const current=selectedFindings();
-                  r.setCandidateReviewState(reviewKey(),{
-                    editedFindings:e.checked?(selectedFindingSet().has(id)?current:[...current,id]):current.filter(v=>v!==id)
-                  });
-                }}
-                class={jumpTarget()?'pt-2 pb-1':'py-2'}
-                style={r.mobile?undefined:{minHeight:controlMetrics.lg.minHeight}}>
-                <FindingContent/>
-              </AppCheckbox>
-            </If>
-            <If when={jumpTarget()}>{jump=>
-              <View class="flex-row items-center" style={{paddingLeft:editable()?space.gutter:0,minWidth:0}}>
-                <Button testID={'candidate-review-finding-jump-'+item().id}
-                  accessibilityLabel={'在代码改动中定位 '+location()}
-                  onPress={()=>{
-                    hapticImpact('light');
-                    p.openDiff(jump().path,jump().line,'new');
-                  }}
-                  class={`flex-row items-center gap-1 px-2 py-1 rounded-md hover:bg-muted active:bg-accent ${focusRingClass}`}
-                  style={{minHeight:r.mobile?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight,maxWidth:'100%',minWidth:0,...pressTransition()}}>
-                  <Glyph name="fileDiff" size={12} tone="link"/>
-                  <Text class={`${typeClass.caption} text-link font-medium`}
-                    style={{...codeFont,flexShrink:1,minWidth:0}}>{location()}</Text>
-                </Button>
-              </View>
-            }</If>
-          </View>;
-        }}</Each>
         <If when={editable()}>
-          <View class={cardActionRow} style={{minWidth:0}}>
-            <Action size="md" shape="card" variant={hasSelection() && p.canMerge?'primary':'secondary'}
-              centered touch={r.mobile} label={'提交所选问题 ('+selectedFindings().length+')'} hint="提交给协调员"
-              disabled={unavailable() || !selectedFindings().length} busy={submitting()} busyLabel="正在提交问题"
+          <View class={r.mobile?'pt-1':'pt-1 flex-row items-center justify-end'} style={{minWidth:0}}>
+            <Action size="sm" shape="card" variant={hasSelection() && p.canMerge?'primary':'secondary'}
+              centered touch={r.mobile} fullWidth={r.mobile}
+              label={'提交所选问题 ('+selectedFindings().length+')'} hint="提交给协调员"
+              disabled={unavailable() || !selectedFindings().length} busy={submitting()} busyLabel="正在提交"
               onPress={()=>void submit()}/>
           </View>
         </If>
@@ -188,5 +199,15 @@ export function createCandidateReviewCard(r:RepoStore){
     }</If>;
   }
 
-  return {review,hasSelection,ReviewSummary,ReviewDetails};
+  return {
+    review,
+    findings,
+    hasSelection,
+    submissionFailed,
+    submissionPending,
+    submitting,
+    canRetrySubmit,
+    submit,
+    ReviewDetails
+  };
 }

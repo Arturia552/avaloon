@@ -13,7 +13,7 @@
 | 在原位置连续调整选项 | 桌面端用锚定的 `AppPopover`，移动端可用底部 `AppSheet`。开关立即提交，保持面板打开，入口摘要反映当前设置 | [SessionSettingsPopover.tsx](../../desktop/components/SessionSettingsPopover.tsx) 的 `ExecutionOptionsTrigger` |
 | 查阅长内容或填写多项表单 | 保留明确的标题、关闭入口和可滚动内容。复盘在常规布局用 `AppDialog`，紧凑布局用右侧全屏 `AppSheet`，共用内容和操作 | [RetrospectiveDialog.tsx](../../desktop/components/RetrospectiveDialog.tsx) 的 `RetrospectiveContent` |
 | 确认一次有后果的操作 | 用 `confirmAlert` 写明对象、后果和具体动作。仅在返回预期动作 ID 后执行 | [RemotePanel.tsx](../../desktop/RemotePanel.tsx) 的 `removePeer` |
-| 查阅补充说明或次要信息 | 短状态说明用 `StatusHint`，需要阅读、选择或处理的详情在原处展开 | [CandidateCard.tsx](../../desktop/components/CandidateCard.tsx) 的 `collapsedNotice` 和 `expanded` |
+| 查阅补充说明或次要信息 | 短状态说明用 `StatusHint`，需要阅读、选择或处理的详情在原处展开 | [CandidateCard.tsx](../../desktop/components/CandidateCard.tsx) 的 `collapsedSummary`、`errorBlock` 和 `expanded` |
 
 **同一处只保留一个活动面板。** 菜单中的 "添加文件" 先关闭菜单再选择文件。多项即时开关留在同一面板，不要每改一项就关闭再打开。需要填写、校验和显式保存的内容不要塞进点外部即消失的菜单，也不要在多个面板上逐层叠加确认框。
 
@@ -43,7 +43,7 @@
 
 **桌面弹窗上下文。** `AppDialog` 给后代提供 `DesktopDialogContext`。常规 `AppInput`、`AppSelect`、`AppNumberInput` 和 `RadioOption` 自动适配字段边框。普通中号 `Action` 用 `dialogStyles.control` (最小高 36、字号 13、圆角 8)。`AppSelect compact` 仍可收至 28，`AppInput` 随字阶和内边距排版。避免用固定高度批量覆盖。
 
-**底部面板。** `AppSheet` 默认从左侧出现，底部面板省略 `surface` 时为卡片底。多张内容卡并列时显式选画布底。底部顶角桌面 18、手机 24。动态内容按需要选 `APP_SHEET_DETENTS.compact`、`medium`、`tall` (62%、72%、78%)，无档位时默认最大高度 86%。`AppSheetHeader` 在桌面左对齐并默认显示关闭按钮，手机居中，默认不附关闭按钮。手机无辅助按钮时最小高 44，有按钮时 52。按需通过 `leading`、`titleLeading`、`trailing` 布置辅助内容。短标题保持单行，长标题允许换行。有多项操作时先保留操作所需宽度，标题占剩余空间。
+**底部面板。** `AppSheet` 默认从左侧出现，底部面板省略 `surface` 时为卡片底。多张内容卡并列时显式选画布底。底部顶角桌面 18、手机 24。动态内容按需要选 `APP_SHEET_DETENTS.compact`、`medium`、`tall` (62%、72%、78%)，无档位时默认最大高度 86%。`AppSheetHeader` 在桌面左对齐并默认显示关闭按钮，手机居中，默认不附关闭按钮。手机无辅助按钮时最小高 44，有按钮时 52。按需通过 `leading`、`titleLeading`、`trailing` 布置辅助内容。底部面板标题按[文本控行三档边界](writing.md#文本控行三档边界) 1 档短标题目标精简文案并保持单行展示（避免短标题无上限折行撑高顶栏，超出时按容器显式单行截断并由完整 `accessibilityLabel` 保障可读；当前 `AppSheetHeader` 标题列已设 `minWidth: 0, flexShrink: 1`，有多项操作时先保留操作所需宽度，标题占剩余空间）。
 
 ## 返回、关闭、取消与恢复
 
