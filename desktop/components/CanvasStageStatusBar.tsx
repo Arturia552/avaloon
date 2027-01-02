@@ -1,11 +1,15 @@
-import {computed,keyboardFrame,linkedSignal,Text,untracked,View} from 'nsh';
+import {computed,keyboardFrame,linkedSignal,reduceMotion,Text,untracked,View} from 'nsh';
+import {Button} from 'nsh/base';
 import {
-  Action,AppScroll,Glyph,IconButton,StatusDot,
-  color,hapticImpact,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,
-  radius,softShadow,space,tabular,typeClass,type SemanticTone
+  Action,AppProgress,AppScroll,Collapsible,Glyph,IconButton,StatusDot,
+  captionClass,codeFont,color,easeOutCurve,focusRingClass,hapticImpact,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,
+  motion,pressTransition,radius,softShadow,space,spring,tabular,toneTextClass,typeClass,type SemanticTone
 } from '../../shared/ui';
 import {
+  selectCanvasBuildView,
   shouldShowCandidate,
+  type CanvasBuildFileItem,
+  type CanvasBuildView,
   type CanvasStageStatusInput,
   type CanvasStageStatusModel,
   type RepoStore
@@ -16,10 +20,14 @@ export type CanvasStageStatusBarProps={
   repo:RepoStore;
   compact:()=>boolean;
   gutter:()=>number;
+  buildView?:()=>CanvasBuildView|null;
   selected?:()=>number[];
   onToggleOption?:(index:number)=>void;
+  onSelectFile?:(target:{canvasId:string;path:string})=>void;
   onBackToChat:()=>void;
 };
+
+const EMPTY_BUILD_ITEMS:CanvasBuildFileItem[]=[];
 
 function resolveStatusTone(tone:CanvasStageStatusModel['tone']):SemanticTone{
   switch(tone){
@@ -34,10 +42,51 @@ function resolveStatusTone(tone:CanvasStageStatusModel['tone']):SemanticTone{
   }
 }
 
+function buildItemStatusMeta(item:CanvasBuildFileItem):{tone:SemanticTone;activity:'static'|'running'|'waiting';label:string}{
+  switch(item.status){
+    case 'ready':
+      return {tone:'success',activity:'static',label:'已就绪'};
+    case 'writing':
+      return {tone:'primary',activity:'running',label:item.stage?.trim() || '编写中'};
+    case 'error':
+      return {tone:'danger',activity:'static',label:'出错'};
+    default:
+      return {tone:'muted',activity:'waiting',label:item.stage?.trim() || '等待中'};
+  }
+}
+
 export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
   const r=p.repo;
   const isCompact=()=>r.mobile || p.compact();
   const req=()=>r.selectedRequirement();
+
+  const activeStageCanvas=computed(()=>{
+    const list=r.canvases();
+    const explicit=r.stageCanvasId()??'';
+    if(explicit){
+      const matched=list.find(item=>item.id===explicit);
+      if(matched)return matched;
+    }
+    return list.find(item=>!item.archived)??list[0]??null;
+  });
+
+  const buildView=computed<CanvasBuildView|null>(()=>{
+    if(p.buildView)return p.buildView();
+    const active=activeStageCanvas();
+    return selectCanvasBuildView(req(),{
+      canvasId:active?.id??r.stageCanvasId(),
+      canvasSlug:active?.slug
+    });
+  });
+
+  const buildItems=computed<CanvasBuildFileItem[]>(()=>buildView()?.items??EMPTY_BUILD_ITEMS);
+  const buildCanvasId=computed(()=>buildView()?.canvasId || activeStageCanvas()?.id || r.stageCanvasId() || '');
+  const buildCanvasKey=computed(()=>`${buildView()?.canvasSlug??''}\0${buildView()?.canvasId??''}`);
+  const buildListOpen=linkedSignal<boolean>(()=>{
+    void r.draftKey();
+    void buildCanvasKey();
+    return false;
+  });
 
   const latestAssistant=computed(()=>{
     const list=r.messages();
@@ -106,6 +155,11 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
           : null;
     const reply=latestAssistant();
     const errorMessage=rawError() || null;
+    const build=buildView();
+    const execState=current?.executionState??current?.state??'';
+    const settledOrStopped=execState==='stopped' || execState==='paused'
+      || execState==='completed' || execState==='merged' || execState==='applied';
+    const activeBuild=build && (!!build.activeLabel || !settledOrStopped)?build:null;
     return {
       sessionState:current?.state??'',
       executionState:current?.executionState??null,
@@ -126,12 +180,25 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
       lastReplyId:reply?.id??null,
       lastReplyExcerpt:reply?.content??null,
       dismissedReplyId:dismissedReplyId(),
-      dismissedError:dismissedError()
+      dismissedError:dismissedError(),
+      canvasBuildTotal:activeBuild?activeBuild.totalModules:null,
+      canvasBuildDone:activeBuild?activeBuild.doneModules:null,
+      canvasBuildActiveLabel:activeBuild?activeBuild.activeLabel:null
     };
   });
 
   const model=computed<CanvasStageStatusModel>(()=>r.deriveCanvasStageStatus(statusInput()));
+  const canExpandBuildItems=computed(()=>
+    buildItems().length>0 && (model().kind==='running' || model().kind==='error')
+  );
+  const isBuildListOpen=()=>canExpandBuildItems() && buildListOpen();
+  const buildProgressPct=computed<number|null>(()=>{
+    const build=buildView();
+    if(!build || build.totalModules<=0)return null;
+    return Math.min(100,Math.max(0,Math.round((build.doneModules/build.totalModules)*100)));
+  });
   const mobileRunning=()=>r.mobile && model().kind==='running';
+  const slimMobileRunning=()=>mobileRunning() && !canExpandBuildItems();
   const showStop=computed(()=>{
     if(model().kind!=='running' || !model().canStop)return false;
     if(!r.mobile)return true;
@@ -168,6 +235,20 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
     p.onBackToChat();
   }
 
+  function handleToggleBuildList(){
+    if(!canExpandBuildItems())return;
+    hapticSelection();
+    buildListOpen.set(!buildListOpen());
+  }
+
+  function handleSelectBuildFile(path:string){
+    const canvasId=buildCanvasId();
+    if(!p.onSelectFile || !canvasId || !path)return;
+    hapticSelection();
+    buildListOpen.set(false);
+    p.onSelectFile({canvasId,path});
+  }
+
   const surfaceStyle=(kind:CanvasStageStatusModel['kind'])=>{
     if(r.mobile){
       return mobileMinimalCardSurface({
@@ -190,74 +271,197 @@ export function CanvasStageStatusBar(p:CanvasStageStatusBarProps){
     };
   };
 
+  function renderStatusActions(){
+    return <View class="shrink-0 flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
+      <If when={showStop()}>
+        <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
+          variant={r.mobile?'danger-text':'danger-chip'} leadingIcon="stop"
+          label="停止" busy={stopping()} busyLabel="停止中"
+          disabled={!stopAction() || stopping()}
+          onPress={handleStop}/>
+      </If>
+      <If when={!mobileRunning() && !!model().actionLabel}>
+        <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
+          variant={model().kind==='discussion' || model().kind==='candidate'?'tonal':model().kind==='running'?'ghost':'secondary'}
+          label={model().actionLabel!}
+          onPress={handleBackToChat}/>
+      </If>
+      <If when={model().dismissible}>
+        <IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} icon="close"
+          label={model().kind==='error'?'关闭错误提示':'关闭回复提示'}
+          onPress={handleDismiss}/>
+      </If>
+    </View>;
+  }
+
+  function renderBuildItem(item:()=>CanvasBuildFileItem){
+    const meta=computed(()=>buildItemStatusMeta(item()));
+    const canJump=()=>!!p.onSelectFile && !!buildCanvasId();
+    const showTaskTitle=()=>!isCompact() && !!item().taskTitle && item().taskTitle!==item().path;
+    return <Button
+      testID={'canvas-build-item-'+item().path}
+      disabled={!canJump()}
+      accessibilityLabel={`${item().path}，${meta().label}${item().taskTitle?'，'+item().taskTitle:''}${item().error?'，'+item().error:''}`}
+      accessibilityHint={canJump()?'跳转到对应文件源码':undefined}
+      onPress={()=>handleSelectBuildFile(item().path)}
+      class={'w-full rounded-md px-2 py-1 gap-1 bg-transparent hover:bg-muted/65 active:bg-accent/70 disabled:opacity-75 '+focusRingClass}
+      style={{minWidth:0,minHeight:r.mobile?36:30,...pressTransition()}}>
+      <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+        <View class="shrink-0">
+          <StatusDot tone={meta().tone} activity={meta().activity}/>
+        </View>
+        <Text class={`${typeClass.caption} font-medium text-foreground`}
+          style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+          {item().path}
+        </Text>
+        <If when={showTaskTitle()} else={<View class="flex-1" style={{minWidth:0}}/>}>
+          <Text class={`flex-1 ${captionClass}`}
+            style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+            {item().taskTitle}
+          </Text>
+        </If>
+        <View class="shrink-0 flex-row items-center gap-1">
+          <Text class={`${typeClass.micro} font-medium ${item().status==='waiting'?'text-muted-foreground':toneTextClass(meta().tone)}`}
+            style={{...tabular,numberOfLines:1}}>
+            {meta().label}
+          </Text>
+          <If when={canJump()}>
+            <Glyph name="chevronRight" size={12} tone="muted" animate={false}/>
+          </If>
+        </View>
+      </View>
+      <If when={item().status==='error' && !!item().error}>
+        <Text class={`pl-4 ${typeClass.micro} text-destructive`}
+          style={{minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
+          {item().error!}
+        </Text>
+      </If>
+    </Button>;
+  }
+
   return <If when={model().kind!=='hidden' && (!mobileRunning() || showStop() || keyboardFrame().height<=0)}>
     <View testID="canvas-stage-status-bar"
       accessibilityLiveRegion={model().kind==='running' || model().kind==='question'?undefined:'polite'}
       style={{
         paddingHorizontal:isCompact()?space.md:p.gutter(),
-        paddingTop:mobileRunning()?space.xs:space.sm,
+        paddingTop:slimMobileRunning()?space.xs:space.sm,
         minWidth:0
       }}>
       <If when={model().kind==='question' && !!activeChoiceQuestion() && !!p.selected && !!p.onToggleOption} else={
-        <View testID={'canvas-stage-status-'+model().kind}
-          class={mobileRunning()?'flex-row items-center gap-2 px-1'
-            :'flex-row flex-wrap items-center gap-2 '+(isCompact()?'px-3 py-2':'px-3 py-1')+(r.mobile || model().kind==='error'?'':' bg-card border border-border')}
-          style={mobileRunning()?{minWidth:0,minHeight:showStop()?mobileControlMetrics.md.minHeight:24}
-            :{minWidth:0,minHeight:isCompact()?40:36,...surfaceStyle(model().kind)}}>
-          <View class="shrink-0 flex-row items-center gap-2">
-            <If when={model().kind==='reply'} else={
-              <StatusDot
-                tone={resolveStatusTone(model().tone)}
-                activity={model().kind==='running'?'running':model().tone==='warning'?'waiting':'static'}/>
-            }>
-              <Glyph name="chat" size={14} tone="lead" animate={false}/>
-            </If>
-            <Text
-              class={`${typeClass.caption} font-semibold`}
-              classList={{
-                'text-destructive':model().kind==='error',
-                'text-foreground':model().kind!=='error'
-              }}
-              style={{...tabular,flexShrink:0,numberOfLines:1}}>
-              {model().label}
-            </Text>
-          </View>
+        <If when={canExpandBuildItems()} else={
+          <View testID={'canvas-stage-status-'+model().kind}
+            class={slimMobileRunning()?'flex-row items-center gap-2 px-1'
+              :'flex-row flex-wrap items-center gap-2 '+(isCompact()?'px-3 py-2':'px-3 py-1')+(r.mobile || model().kind==='error'?'':' bg-card border border-border')}
+            style={slimMobileRunning()?{minWidth:0,minHeight:showStop()?mobileControlMetrics.md.minHeight:24}
+              :{minWidth:0,minHeight:isCompact()?40:36,...surfaceStyle(model().kind)}}>
+            <View class="shrink-0 flex-row items-center gap-2">
+              <If when={model().kind==='reply'} else={
+                <StatusDot
+                  tone={resolveStatusTone(model().tone)}
+                  activity={model().kind==='running'?'running':model().tone==='warning'?'waiting':'static'}/>
+              }>
+                <Glyph name="chat" size={14} tone="lead" animate={false}/>
+              </If>
+              <Text
+                class={`${typeClass.caption} font-semibold`}
+                classList={{
+                  'text-destructive':model().kind==='error',
+                  'text-foreground':model().kind!=='error'
+                }}
+                style={{...tabular,flexShrink:0,numberOfLines:1}}>
+                {model().label}
+              </Text>
+            </View>
 
-          <If when={!!model().excerpt} else={<View class="flex-1" style={{minWidth:0}}/>}>
-            <Text
-              class={`flex-1 ${typeClass.caption}`}
-              classList={{
-                'text-destructive/90':model().kind==='error',
-                'text-muted-foreground':model().kind!=='error'
-              }}
-              style={model().kind==='error'
-                ? {...tabular,minWidth:0}
-                : {...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-              {model().excerpt!}
-            </Text>
-          </If>
+            <If when={!!model().excerpt} else={<View class="flex-1" style={{minWidth:0}}/>}>
+              <Text
+                class={`flex-1 ${typeClass.caption}`}
+                classList={{
+                  'text-destructive/90':model().kind==='error',
+                  'text-muted-foreground':model().kind!=='error'
+                }}
+                style={model().kind==='error'
+                  ? {...tabular,minWidth:0}
+                  : {...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                {model().excerpt!}
+              </Text>
+            </If>
 
-          <View class="shrink-0 flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
-            <If when={showStop()}>
-              <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
-                variant={r.mobile?'danger-text':'danger-chip'} leadingIcon="stop"
-                label="停止" busy={stopping()} busyLabel="停止中"
-                disabled={!stopAction() || stopping()}
-                onPress={handleStop}/>
-            </If>
-            <If when={!mobileRunning() && !!model().actionLabel}>
-              <Action size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile}
-                variant={model().kind==='discussion' || model().kind==='candidate'?'tonal':model().kind==='running'?'ghost':'secondary'}
-                label={model().actionLabel!}
-                onPress={handleBackToChat}/>
-            </If>
-            <If when={model().dismissible}>
-              <IconButton size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} icon="close"
-                label={model().kind==='error'?'关闭错误提示':'关闭回复提示'}
-                onPress={handleDismiss}/>
-            </If>
+            {renderStatusActions()}
           </View>
-        </View>
+        }>
+          <View testID={'canvas-stage-status-'+model().kind}
+            class={'overflow-hidden'+(r.mobile || model().kind==='error'?'':' bg-card border border-border')}
+            style={{minWidth:0,...surfaceStyle(model().kind)}}>
+            <View class="flex-row items-center gap-1 px-2 py-1"
+              style={{minWidth:0,minHeight:isCompact()?40:36}}>
+              <Button testID="canvas-stage-build-toggle"
+                expanded={isBuildListOpen()}
+                accessibilityLabel={`${isBuildListOpen()?'收起':'展开'}画布构建清单，${model().label}${model().excerpt?'，'+model().excerpt:''}`}
+                accessibilityHint="点击查看各模块状态并跳转文件源码"
+                onPress={handleToggleBuildList}
+                class={'flex-1 flex-row items-center gap-2 px-1 py-1 rounded-md bg-transparent hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
+                style={{minWidth:0,minHeight:r.mobile?32:28,...pressTransition()}}>
+                <View class="shrink-0">
+                  <StatusDot
+                    tone={resolveStatusTone(model().tone)}
+                    activity={model().kind==='running'?'running':model().tone==='warning'?'waiting':'static'}/>
+                </View>
+                <Text
+                  class={`${typeClass.caption} font-semibold`}
+                  classList={{
+                    'text-destructive':model().kind==='error',
+                    'text-foreground':model().kind!=='error'
+                  }}
+                  style={{...tabular,flexShrink:0,numberOfLines:1}}>
+                  {model().label}
+                </Text>
+                <If when={!!model().excerpt} else={<View class="flex-1" style={{minWidth:0}}/>}>
+                  <Text
+                    class={`flex-1 ${typeClass.caption}`}
+                    classList={{
+                      'text-destructive/90':model().kind==='error',
+                      'text-muted-foreground':model().kind!=='error'
+                    }}
+                    style={{...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                    {model().excerpt!}
+                  </Text>
+                </If>
+                <If when={!isCompact() && model().kind==='running' && buildProgressPct()!==null}>
+                  <AppProgress value={buildProgressPct()!} tone="primary"
+                    accessibilityLabel={model().label} class="w-12 shrink-0"/>
+                </If>
+                <View class="shrink-0" style={{
+                  transform:[{rotate:isBuildListOpen()?'180deg':'0deg'}],
+                  transitionProperty:'transform',
+                  transitionDuration:reduceMotion()?0:motion.reveal,
+                  transitionTimingFunction:easeOutCurve
+                }}>
+                  <Glyph name="chevronDown" size={13} tone="muted" animate={false}/>
+                </View>
+              </Button>
+              {renderStatusActions()}
+            </View>
+            <Collapsible open={isBuildListOpen()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
+              <View testID="canvas-stage-build-list" class="border-t border-border/60" style={{minWidth:0}}>
+                <If when={model().kind==='error' && !!model().excerpt && !buildItems().some(item=>!!item.error)}>
+                  <View class="px-3 pt-2 pb-1">
+                    <Text class={`${typeClass.caption} text-destructive`} style={{userSelect:'text'}}>
+                      {model().excerpt!}
+                    </Text>
+                  </View>
+                </If>
+                <AppScroll style={{maxHeight:isCompact()?168:216}} keyboardShouldPersistTaps="handled">
+                  <View class="p-1 gap-1" style={{minWidth:0}}>
+                    <Each of={buildItems()} key={item=>item.path}>
+                      {item=>renderBuildItem(item)}
+                    </Each>
+                  </View>
+                </AppScroll>
+              </View>
+            }/>
+          </View>
+        </If>
       }>
         <If when={activeChoiceQuestion()}>
           {q=><View testID="canvas-stage-status-question"

@@ -612,7 +612,7 @@ pub(crate) fn request_for(
                     Ok((t, direct_snapshot, direct_scope))
                 })?;
                 match t["workspace"].as_str() {
-                    Some("readonly") => return Ok(diff::empty_response(file)),
+                    Some("readonly" | "canvas") => return Ok(diff::empty_response(file)),
                     Some("direct") => {
                         let Some((_, snap)) = direct_snapshot else {
                             return Ok(diff::empty_response(file));

@@ -640,6 +640,9 @@ export type NativeCanvasStageStatusInput={
   lastReplyExcerpt?:string|null;
   dismissedReplyId?:number|null;
   dismissedError?:boolean;
+  canvasBuildTotal?:number|null;
+  canvasBuildDone?:number|null;
+  canvasBuildActiveLabel?:string|null;
 };
 
 export type NativeCanvasStageStatusModel={
@@ -726,12 +729,118 @@ export type NativeComposedInlineDiffReview={
   decorations:NativeInlineDiffDecorationRange[];
 };
 
+export type NativeCanvasVirtualFile={
+  path:string;
+  content:string;
+  isStub?:boolean;
+};
+
+export type NativeCanvasFileTreeInput={
+  path:string;
+  bytes?:number;
+  isStub?:boolean;
+  language?:string|null;
+};
+
+export type NativeCanvasFileTreeNode={
+  path:string;
+  name:string;
+  parentDir?:string|null;
+  depth:number;
+  isDir:boolean;
+  isEntry:boolean;
+  isStub:boolean;
+  language?:string|null;
+  bytes:number;
+  fileCount:number;
+};
+
+export type NativeCanvasFileDiffStatus='added'|'modified'|'deleted'|'unchanged';
+
+export type NativeCanvasMultiFileDiffEntry={
+  path:string;
+  status:NativeCanvasFileDiffStatus;
+  language:string;
+  addedLines:number;
+  removedLines:number;
+  baseLines:number;
+  targetLines:number;
+  hunkCount:number;
+};
+
+export type NativeCanvasMultiFileDiffSummary={
+  changed:boolean;
+  changedFiles:number;
+  addedFiles:number;
+  modifiedFiles:number;
+  deletedFiles:number;
+  unchangedFiles:number;
+  totalAddedLines:number;
+  totalRemovedLines:number;
+  entries:NativeCanvasMultiFileDiffEntry[];
+};
+
+export type NativeCanvasDiagnostic={
+  filePath?:string|null;
+  line?:number|null;
+  column?:number|null;
+  message:string;
+};
+
+export type NativeCanvasValidationResult={
+  ok:boolean;
+  error?:string|null;
+  diagnostics:NativeCanvasDiagnostic[];
+  warnings:string[];
+};
+
 export interface NativeCanvasEngine{
   sanitizeSvg(raw:string):NativeSanitizedSvg;
   wrapHtmlSandbox(raw:string,theme:NativeCanvasTheme,mobileStage?:boolean|null):NativeWrappedHtmlSandbox;
   wrapMermaidSandbox(source:string,theme:NativeCanvasTheme):NativeWrappedMermaidSandbox;
   wrapReactSandbox?(source:string,theme:NativeCanvasTheme):NativeWrappedAppSandbox;
   wrapVueSandbox?(source:string,theme:NativeCanvasTheme):NativeWrappedAppSandbox;
+  wrapReactSandboxFiles?(
+    files:NativeCanvasVirtualFile[],
+    entryFile:string|null|undefined,
+    theme:NativeCanvasTheme,
+    pendingPaths?:string[]|null
+  ):NativeWrappedAppSandbox;
+  wrapVueSandboxFiles?(
+    files:NativeCanvasVirtualFile[],
+    entryFile:string|null|undefined,
+    theme:NativeCanvasTheme,
+    pendingPaths?:string[]|null
+  ):NativeWrappedAppSandbox;
+  wrapHtmlSandboxFiles?(
+    files:NativeCanvasVirtualFile[],
+    entryFile:string|null|undefined,
+    theme:NativeCanvasTheme,
+    mobileStage?:boolean|null,
+    pendingPaths?:string[]|null
+  ):NativeWrappedAppSandbox;
+  validateCanvasSingleFile?(
+    kind:NativeCanvasKind,
+    path:string,
+    content:string,
+    entryFile?:string|null
+  ):NativeCanvasValidationResult;
+  validateCanvasBundle?(
+    kind:NativeCanvasKind,
+    files:NativeCanvasVirtualFile[],
+    entryFile?:string|null,
+    pendingPaths?:string[]|null
+  ):NativeCanvasValidationResult;
+  inferCanvasFileLanguage?(path:string):string;
+  buildCanvasFileTree?(
+    files:NativeCanvasFileTreeInput[],
+    entryFile?:string|null
+  ):NativeCanvasFileTreeNode[];
+  computeMultifileDiffSummary?(
+    baseFiles:NativeCanvasVirtualFile[],
+    targetFiles:NativeCanvasVirtualFile[],
+    entryFile?:string|null
+  ):NativeCanvasMultiFileDiffSummary;
   prepareChartSpec(rawJson:string):NativePreparedChartSpec;
   findUtf16Matches(content:string,query:string):NativeUtf16Range[];
   sha256Hex?(content:string):string;

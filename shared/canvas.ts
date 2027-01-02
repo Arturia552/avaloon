@@ -8,8 +8,14 @@ import {
   type NativeCanvasAutoPresentCanvas,
   type NativeCanvasAutoPresentDecision,
   type NativeCanvasAutoPresentInput,
+  type NativeCanvasDiagnostic,
   type NativeCanvasDiffHunk,
+  type NativeCanvasFileDiffStatus,
+  type NativeCanvasFileTreeInput,
+  type NativeCanvasFileTreeNode,
   type NativeCanvasMainView,
+  type NativeCanvasMultiFileDiffEntry,
+  type NativeCanvasMultiFileDiffSummary,
   type NativeCanvasStageEngine,
   type NativeCanvasStageStatusInput,
   type NativeCanvasStageStatusKind,
@@ -17,6 +23,8 @@ import {
   type NativeCanvasStageStatusTone,
   type NativeCanvasStageViewState,
   type NativeCanvasTheme,
+  type NativeCanvasValidationResult,
+  type NativeCanvasVirtualFile,
   type NativeComposedInlineDiffReview,
   type NativeInlineDiffBlockLayout,
   type NativeInlineDiffDecision,
@@ -55,8 +63,18 @@ export type BridgeDispatchPlan=NativeBridgeDispatchPlan;
 export type CanvasStageStatusInput=NativeCanvasStageStatusInput;
 export type CanvasStageStatusModel=NativeCanvasStageStatusModel;
 export type CanvasStageEngineHandle=NativeCanvasStageEngine;
+export type CanvasVirtualFile=NativeCanvasVirtualFile;
+export type CanvasFileTreeInput=NativeCanvasFileTreeInput;
+export type CanvasFileTreeNode=NativeCanvasFileTreeNode;
+export type CanvasFileDiffStatus=NativeCanvasFileDiffStatus;
+export type CanvasMultiFileDiffEntry=NativeCanvasMultiFileDiffEntry;
+export type CanvasMultiFileDiffSummary=NativeCanvasMultiFileDiffSummary;
+export type CanvasDiagnostic=NativeCanvasDiagnostic;
+export type CanvasValidationResult=NativeCanvasValidationResult;
 
 export const CANVAS_MAX_CONTENT_BYTES=512*1024;
+export const CANVAS_MAX_BUNDLE_BYTES=2*1024*1024;
+export const CANVAS_MAX_FILES_PER_CANVAS=32;
 export const CANVAS_MAX_ACTIVE_PER_SESSION=32;
 export const CANVAS_MAX_VERSIONS_PER_CANVAS=32;
 export const CANVAS_MAX_WRITES_PER_TURN=6;
@@ -86,6 +104,22 @@ export const CANVAS_ROUTES={
   inlineEditCancel:'/canvas/inline-edit/cancel'
 } as const;
 
+export type CanvasFileSummary={
+  path:string;
+  language:string;
+  bytes:number;
+  contentSha256:string;
+  fileVersion:number;
+  isStub?:boolean;
+  authorKind:CanvasAuthorKind;
+  authorKey:string;
+  updatedAt:number;
+};
+
+export type CanvasFileDetail=CanvasFileSummary & {
+  content:string;
+};
+
 export type CanvasSummary={
   id:string;
   requirement:string;
@@ -93,6 +127,8 @@ export type CanvasSummary={
   title:string;
   kind:CanvasKind;
   language?:string|null;
+  entryFile?:string|null;
+  fileCount?:number;
   currentVersion:number;
   pinned:boolean;
   archived:boolean;
@@ -116,6 +152,7 @@ export type CanvasVersionMeta={
 export type CanvasDetail=CanvasSummary & {
   version:number;
   content:string;
+  files?:CanvasFileDetail[];
   renderedSvg?:string|null;
   uiState?:Record<string,unknown>|null;
   versions:CanvasVersionMeta[];
@@ -199,7 +236,12 @@ export type CanvasSaveRequest={
   title:string;
   kind:CanvasKind;
   language?:string|null;
-  content:string;
+  entryFile?:string|null;
+  content?:string;
+  files?:CanvasVirtualFile[];
+  filePath?:string|null;
+  expectedFileVersion?:number;
+  deleteFile?:boolean;
   changeNote?:string|null;
   expectedVersion?:number;
   sourceMessageId?:number|null;
@@ -237,7 +279,9 @@ export type CanvasPatchRequest={
   requirement:string;
   canvasId?:string;
   slug?:string;
-  expectedVersion:number;
+  expectedVersion?:number;
+  filePath?:string|null;
+  expectedFileVersion?:number;
   edits:CanvasPatchEdit[];
   title?:string|null;
   language?:string|null;
@@ -258,6 +302,7 @@ export type CanvasInlineEditRequest={
   root:string;
   requirement:string;
   canvasId:string;
+  filePath?:string|null;
   startLine:number;
   endLine:number;
   instruction:string;
@@ -319,6 +364,8 @@ export type CanvasExportRepoRequest={
   requirement:string;
   canvasId:string;
   version?:number;
+  filePath?:string|null;
+  exportAll?:boolean;
   relativePath:string;
   overwrite?:boolean;
 };
@@ -330,6 +377,8 @@ export type CanvasExportRepoResponse={
   relativePath:string;
   path:string;
   bytes:number;
+  fileCount?:number;
+  exportedFiles?:string[];
 };
 
 export type SanitizedSvg=NativeSanitizedSvg;
@@ -402,6 +451,9 @@ export type SandboxCanvasProps={
   title:string;
   version:number;
   content:string;
+  entryFile?:string|null;
+  files?:CanvasVirtualFile[]|null;
+  pendingPaths?:string[]|null;
   renderedSvg?:string|null;
   uiState?:Record<string,unknown>|null;
   theme:CanvasTheme;
@@ -431,6 +483,10 @@ export function isWebSandboxKind(kind:CanvasKind):kind is 'html'|'mermaid'|'reac
 }
 
 export function supportsViewportSwitch(kind:CanvasKind):kind is 'html'|'react'|'vue'{
+  return kind==='html' || kind==='react' || kind==='vue';
+}
+
+export function supportsMultiFileCanvas(kind:CanvasKind):kind is 'html'|'react'|'vue'{
   return kind==='html' || kind==='react' || kind==='vue';
 }
 
@@ -1489,6 +1545,208 @@ export function wrapReactSandbox(source:string,theme:CanvasTheme='light'):Wrappe
 
 export function wrapVueSandbox(source:string,theme:CanvasTheme='light'):WrappedAppSandbox{
   return wrapAppSandbox('vue',source,theme);
+}
+
+const MULTI_FILE_SANDBOX_CACHE_LIMIT=16;
+const multiFileSandboxCache=new Map<string,WrappedAppSandbox>();
+
+function buildBundleCacheKey(
+  kind:'react'|'vue'|'html',
+  files:readonly CanvasVirtualFile[],
+  entryFile:string|null|undefined,
+  theme:CanvasTheme,
+  mobileStage:boolean,
+  pendingPaths:readonly string[]|null|undefined,
+  sha256?:(content:string)=>string
+):string{
+  const payload=JSON.stringify({
+    kind,
+    theme,
+    mobileStage,
+    entryFile:entryFile??null,
+    pendingPaths:pendingPaths??[],
+    files:files.map(f=>[f.path,f.isStub?1:0,sha256?`${f.content.length}:${sha256(f.content)}`:f.content])
+  });
+  return sha256?`${kind}\0${theme}\0${mobileStage?1:0}\0${sha256(payload)}`:payload;
+}
+
+function normalizeWrappedAppResult(raw:NativeWrappedAppSandbox):WrappedAppSandbox{
+  return {
+    ok:!!raw.ok,
+    html:typeof raw.html==='string'?raw.html:'',
+    ...(raw.error?{error:raw.error}:{}),
+    warnings:Array.isArray(raw.warnings)?raw.warnings:[]
+  };
+}
+
+function wrapMultiFileSandbox(
+  kind:'react'|'vue'|'html',
+  files:readonly CanvasVirtualFile[],
+  entryFile:string|null|undefined,
+  theme:CanvasTheme,
+  mobileStage:boolean,
+  pendingPaths?:readonly string[]|null
+):WrappedAppSandbox{
+  const native=getNativeCanvasEngine();
+  if(!native){
+    return {ok:false,html:'',error:'原生画布编译引擎未就绪',warnings:[]};
+  }
+  const cacheKey=buildBundleCacheKey(
+    kind,
+    files,
+    entryFile,
+    theme,
+    mobileStage,
+    pendingPaths,
+    typeof native.sha256Hex==='function'?content=>native.sha256Hex!(content):undefined
+  );
+  const cached=multiFileSandboxCache.get(cacheKey);
+  if(cached){
+    multiFileSandboxCache.delete(cacheKey);
+    multiFileSandboxCache.set(cacheKey,cached);
+    return cached;
+  }
+  const fileList=files.map(f=>({path:f.path,content:f.content,isStub:!!f.isStub}));
+  const pending=pendingPaths?[...pendingPaths]:null;
+  let raw:NativeWrappedAppSandbox;
+  if(kind==='react'){
+    if(typeof native.wrapReactSandboxFiles!=='function'){
+      return {ok:false,html:'',error:'原生 React 多文件编译引擎未就绪',warnings:[]};
+    }
+    raw=native.wrapReactSandboxFiles(fileList,entryFile??null,theme,pending);
+  }else if(kind==='vue'){
+    if(typeof native.wrapVueSandboxFiles!=='function'){
+      return {ok:false,html:'',error:'原生 Vue 多文件编译引擎未就绪',warnings:[]};
+    }
+    raw=native.wrapVueSandboxFiles(fileList,entryFile??null,theme,pending);
+  }else{
+    if(typeof native.wrapHtmlSandboxFiles!=='function'){
+      return {ok:false,html:'',error:'原生 HTML 多文件编译引擎未就绪',warnings:[]};
+    }
+    raw=native.wrapHtmlSandboxFiles(fileList,entryFile??null,theme,mobileStage,pending);
+  }
+  const result=normalizeWrappedAppResult(raw);
+  multiFileSandboxCache.set(cacheKey,result);
+  if(multiFileSandboxCache.size>MULTI_FILE_SANDBOX_CACHE_LIMIT){
+    const oldest=multiFileSandboxCache.keys().next().value;
+    if(oldest!==undefined)multiFileSandboxCache.delete(oldest);
+  }
+  return result;
+}
+
+export function wrapReactSandboxFiles(
+  files:readonly CanvasVirtualFile[],
+  entryFile?:string|null,
+  theme:CanvasTheme='light',
+  pendingPaths?:readonly string[]|null
+):WrappedAppSandbox{
+  return wrapMultiFileSandbox('react',files,entryFile,theme,false,pendingPaths);
+}
+
+export function wrapVueSandboxFiles(
+  files:readonly CanvasVirtualFile[],
+  entryFile?:string|null,
+  theme:CanvasTheme='light',
+  pendingPaths?:readonly string[]|null
+):WrappedAppSandbox{
+  return wrapMultiFileSandbox('vue',files,entryFile,theme,false,pendingPaths);
+}
+
+export function wrapHtmlSandboxFiles(
+  files:readonly CanvasVirtualFile[],
+  entryFile?:string|null,
+  theme:CanvasTheme='light',
+  mobileStage=false,
+  pendingPaths?:readonly string[]|null
+):WrappedAppSandbox{
+  return wrapMultiFileSandbox('html',files,entryFile,theme,mobileStage,pendingPaths);
+}
+
+export function validateCanvasSingleFile(
+  kind:CanvasKind,
+  path:string,
+  content:string,
+  entryFile?:string|null
+):CanvasValidationResult{
+  const native=getNativeCanvasEngine();
+  if(!native || typeof native.validateCanvasSingleFile!=='function'){
+    return {
+      ok:false,
+      error:'原生画布校验引擎未就绪',
+      diagnostics:[{filePath:path,message:'原生画布校验引擎未就绪'}],
+      warnings:[]
+    };
+  }
+  return native.validateCanvasSingleFile(kind,path,content,entryFile??null);
+}
+
+export function validateCanvasBundle(
+  kind:CanvasKind,
+  files:readonly CanvasVirtualFile[],
+  entryFile?:string|null,
+  pendingPaths?:readonly string[]|null
+):CanvasValidationResult{
+  const native=getNativeCanvasEngine();
+  if(!native || typeof native.validateCanvasBundle!=='function'){
+    return {
+      ok:false,
+      error:'原生画布校验引擎未就绪',
+      diagnostics:[{message:'原生画布校验引擎未就绪'}],
+      warnings:[]
+    };
+  }
+  const fileList=files.map(f=>({path:f.path,content:f.content,isStub:!!f.isStub}));
+  return native.validateCanvasBundle(kind,fileList,entryFile??null,pendingPaths?[...pendingPaths]:null);
+}
+
+export function inferCanvasFileLanguage(path:string):string{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.inferCanvasFileLanguage==='function'){
+    return native.inferCanvasFileLanguage(path);
+  }
+  return 'text';
+}
+
+export function buildCanvasFileTree(
+  files:readonly CanvasFileTreeInput[],
+  entryFile?:string|null
+):CanvasFileTreeNode[]{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.buildCanvasFileTree==='function'){
+    const list=files.map(f=>({
+      path:f.path,
+      bytes:f.bytes??0,
+      isStub:!!f.isStub,
+      ...(f.language!==undefined?{language:f.language}:{})
+    }));
+    const res=native.buildCanvasFileTree(list,entryFile??null);
+    return Array.isArray(res)?res:[];
+  }
+  return [];
+}
+
+export function computeMultifileDiffSummary(
+  baseFiles:readonly CanvasVirtualFile[],
+  targetFiles:readonly CanvasVirtualFile[],
+  entryFile?:string|null
+):CanvasMultiFileDiffSummary{
+  const native=getNativeCanvasEngine();
+  if(native && typeof native.computeMultifileDiffSummary==='function'){
+    const base=baseFiles.map(f=>({path:f.path,content:f.content,isStub:!!f.isStub}));
+    const target=targetFiles.map(f=>({path:f.path,content:f.content,isStub:!!f.isStub}));
+    return native.computeMultifileDiffSummary(base,target,entryFile??null);
+  }
+  return {
+    changed:false,
+    changedFiles:0,
+    addedFiles:0,
+    modifiedFiles:0,
+    deletedFiles:0,
+    unchangedFiles:0,
+    totalAddedLines:0,
+    totalRemovedLines:0,
+    entries:[]
+  };
 }
 
 export function prepareChartSpec(rawJson:string):PreparedChartSpec{

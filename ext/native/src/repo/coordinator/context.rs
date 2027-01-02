@@ -1594,6 +1594,19 @@ fn project_canvases(
         }
         for item in items.iter_mut() {
             cap_field(item, "title", 120);
+            if let Some(Value::Array(files)) = item.get_mut("files") {
+                if files.len() > 16 {
+                    files.truncate(16);
+                }
+                for entry in files.iter_mut() {
+                    if let Value::String(path) = entry {
+                        let (clipped, _) = super::truncate_chars_counted(path, 120);
+                        if let std::borrow::Cow::Owned(clipped) = clipped {
+                            *path = clipped;
+                        }
+                    }
+                }
+            }
             if let Some(id) = item["id"]
                 .as_str()
                 .or_else(|| item["slug"].as_str())

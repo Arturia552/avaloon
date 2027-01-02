@@ -16,7 +16,7 @@ import {
 } from '../../shared/ui';
 import {
   buildStepTitle,canPromoteDirectTask,canRollbackDirectTask,canWakeSleepingTask,formatBoardMentionKey,getTaskSpec,
-  canCommitDirectTask,directTaskPaths,isTaskActive,isTaskComplete,isTaskSleeping,parseWorkspaceChanges,taskSummary,taskWorkspaceEntries,
+  canCommitDirectTask,directTaskPaths,isTaskActive,isTaskComplete,isTaskSleeping,parseWorkspaceChanges,selectCanvasBuildView,taskSummary,taskWorkspaceEntries,
   type BuildStep,type RepoInspectorItem,type RepoStore,type TaskChangedFile,type TaskCommand,type TaskContextUsage,type TaskRow
 } from '../store/repoStore';
 import {
@@ -123,6 +123,7 @@ function taskRedoLabel(task:TaskRow):string{
   const mode=getTaskSpec(task).workspace;
   if(mode==='direct')return '新建执行会话重做';
   if(mode==='readonly')return '在当前目录只读重做';
+  if(mode==='canvas')return '新建画布会话重做';
   return '新建工作区重做';
 }
 
@@ -1157,10 +1158,15 @@ function TaskListRow(p:{
     return taskDurationMs(events(),isLive(),p.now);
   });
   const fileSummary=computed(()=>taskFileSummary(t(),events(),view()?.changedFiles.length??taskChangedFiles(events()).length));
+  const canvasFileSummary=computed(()=>{
+    if(taskWorkspace(spec().workspace)!=='canvas' || fileSummary())return '';
+    const count=spec().paths.filter(Boolean).length;
+    return count>0?count+' 个画布文件':'';
+  });
   const selected=()=>!p.muted && r.draftTask()?.id===t().id;
   const hasMeta=()=>shouldShowWorkspaceBadge(spec().workspace,p.mixedWorkspace()) || selected()
     || directSafety()?.rolledBack || directSafety()?.promoted || directPending()
-    || duration()>0 || isLive() || !!fileSummary() || unreadMentions()>0 || !!directBusy();
+    || duration()>0 || isLive() || !!fileSummary() || !!canvasFileSummary() || unreadMentions()>0 || !!directBusy();
   const mobileRow=()=>!!p.mobileGlass || !platform.desktop;
 
   const followUpTask=()=>{
@@ -1263,6 +1269,9 @@ function TaskListRow(p:{
           </If>
           <If when={!!fileSummary()}>
             <Text class={captionClass} style={tabular}>{fileSummary()}</Text>
+          </If>
+          <If when={!!canvasFileSummary()}>
+            <Text class={captionClass} style={tabular}>{canvasFileSummary()}</Text>
           </If>
           <If when={unreadMentions()>0}>
             <Text testID={'inspector-task-unread-'+t().id} class={`${typeClass.caption} font-semibold text-primary`} style={tabular}>
@@ -1784,10 +1793,34 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   const actionWrapStyle=():ViewStyle|undefined=>r.mobile?{flexGrow:1,flexShrink:1,flexBasis:120,minWidth:0}:undefined;
 
   const showReadonly=()=>workspaceMode()==='readonly';
+  const showCanvas=()=>workspaceMode()==='canvas';
+  const canvasPaths=computed(()=>showCanvas()?spec().paths.filter(Boolean):[]);
+  const canvasSlug=computed(()=>showCanvas()?(spec().canvasSlug?.trim() || ''):'');
+  const targetCanvasId=computed(()=>{
+    if(!showCanvas())return '';
+    const slug=canvasSlug();
+    const build=selectCanvasBuildView(r.selectedRequirement(),slug?{canvasSlug:slug}:undefined);
+    const list=r.canvases().filter(c=>!c.archived);
+    if(build?.canvasId && list.some(c=>c.id===build.canvasId))return build.canvasId;
+    if(slug){
+      const bySlug=list.find(c=>c.slug===slug);
+      if(bySlug)return bySlug.id;
+    }
+    return list[0]?.id??'';
+  });
+  const openTargetCanvas=()=>{
+    const id=targetCanvasId();
+    if(!id)return;
+    hapticSelection();
+    batch(()=>{
+      r.enterCanvasStage(id);
+      if(compact())r.closeInspector();
+    });
+  };
   const showProgressOrSummary=()=>!!currentProgress() || !!summary();
   const showFiles=()=>changedFiles().length>0;
   const showGoal=()=>!!goal();
-  const hasResultCard=()=>showReadonly() || showProgressOrSummary() || showFiles() || showGoal();
+  const hasResultCard=()=>showReadonly() || showCanvas() || showProgressOrSummary() || showFiles() || showGoal();
   const hasOverviewAlerts=()=>blockers().length>0 || !!failure() || sleeping() || (!sleeping() && unreadMentions()>0) || workspaceMode()==='direct';
   const hasStagesOrHistory=()=>stages().length>0 || history().length>0;
 
@@ -1827,6 +1860,9 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
               </If>
               <If when={!!fileSummary()}>
                 <Text class={captionClass} style={tabular}>{fileSummary()}</Text>
+              </If>
+              <If when={showCanvas() && !fileSummary() && canvasPaths().length>0}>
+                <Text class={captionClass} style={tabular}>{canvasPaths().length+' 个画布文件'}</Text>
               </If>
               <If when={contextUsage()}>
                 {usage=>{
@@ -2216,7 +2252,40 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                   </View>
                 </If>
 
-                <If when={showReadonly() && showProgressOrSummary()}>
+                <If when={showCanvas()}>
+                  <View testID="task-workspace-hint"
+                    class={taskInsetClass(mobileSurface())}
+                    style={taskInsetStyle(mobileSurface())}>
+                    <View class="flex-row items-start justify-between gap-2" style={{minWidth:0}}>
+                      <View class="flex-1 flex-row items-start gap-2" style={{minWidth:0}}>
+                        <View class="shrink-0 mt-0.5"><Glyph name="files" size={14} tone="link" animate={false}/></View>
+                        <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0,userSelect:'text'}}>
+                          {active()?'画布任务并发编写会话画布虚拟文件，不修改仓库代码。':'画布任务仅编辑会话画布虚拟文件，不产生仓库改动或候选提交。'}
+                        </Text>
+                      </View>
+                      <If when={!!targetCanvasId()}>
+                        <Action variant="subtle" size="sm" compact={!r.mobile} touch={r.mobile}
+                          label="查看画布" onPress={openTargetCanvas}/>
+                      </If>
+                    </View>
+                    <If when={!!canvasSlug() || canvasPaths().length>0}>
+                      <View class="gap-1 pl-5" style={{minWidth:0}}>
+                        <If when={!!canvasSlug()}>
+                          <Text class={`${typeClass.micro} font-medium text-link`} style={{...codeFont,userSelect:'text'}}>
+                            {'画布 '+canvasSlug()}
+                          </Text>
+                        </If>
+                        <If when={canvasPaths().length>0}>
+                          <Text class={`${typeClass.caption} text-foreground`} style={{...codeFont,userSelect:'text'}}>
+                            {canvasPaths().join('、')}
+                          </Text>
+                        </If>
+                      </View>
+                    </If>
+                  </View>
+                </If>
+
+                <If when={(showReadonly() || showCanvas()) && showProgressOrSummary()}>
                   <View accessible={false} class="border-t border-border/50"/>
                 </If>
 
@@ -2239,7 +2308,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                   <TaskDeliverySummary repo={r} onPreview={p.onOpenPreview} raw={summary} reading={state()} streaming={isLive()} compact={compact()} title="交付说明"/>
                 </If>
 
-                <If when={(showReadonly() || showProgressOrSummary()) && showFiles()}>
+                <If when={(showReadonly() || showCanvas() || showProgressOrSummary()) && showFiles()}>
                   <View accessible={false} class="border-t border-border/50"/>
                 </If>
 
@@ -2287,7 +2356,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                   </View>
                 </If>
 
-                <If when={(showReadonly() || showProgressOrSummary() || showFiles()) && showGoal()}>
+                <If when={(showReadonly() || showCanvas() || showProgressOrSummary() || showFiles()) && showGoal()}>
                   <View accessible={false} class="border-t border-border/50"/>
                 </If>
 
@@ -2391,6 +2460,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
   const waitingCount=computed(()=>activeTasks().filter(t=>t.state==='waiting').length);
   const failedCount=computed(()=>activeTasks().filter(t=>['failed','inspect','resume_failed'].includes(t.state)).length);
   const sleepingCount=computed(()=>activeTasks().filter(t=>isTaskSleeping(t.state)).length);
+  const canvasTaskCount=computed(()=>activeTasks().filter(t=>taskWorkspace(getTaskSpec(t).workspace)==='canvas').length);
   const progressPct=computed(()=>{
     const total=activeTasks().length;
     return total>0?Math.round((readyCount()/total)*100):0;
@@ -2401,7 +2471,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
     if(sleepingCount()>0)return 'warning';
     return 'success';
   });
-  const hasOverviewStats=()=>runningCount()>0 || waitingCount()>0 || failedCount()>0 || sleepingCount()>0;
+  const hasOverviewStats=()=>runningCount()>0 || waitingCount()>0 || failedCount()>0 || sleepingCount()>0 || canvasTaskCount()>0;
   const promotableDirectTasks=computed(()=>
     !r.readOnly()
       ? activeTasks().filter(t=>canPromoteDirectTask(t,req()))
@@ -2522,6 +2592,14 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
                         <StatusDot tone="warning" activity="waiting"/>
                         <Text class={`${typeClass.caption} font-medium text-warning`} style={tabular}>
                           {'待回应 '+sleepingCount()}
+                        </Text>
+                      </View>
+                    </If>
+                    <If when={canvasTaskCount()>0}>
+                      <View class="flex-row items-center gap-1">
+                        <Glyph name="files" size={12} tone="link" animate={false}/>
+                        <Text class={`${typeClass.caption} font-medium text-link`} style={tabular}>
+                          {'画布 '+canvasTaskCount()}
                         </Text>
                       </View>
                     </If>

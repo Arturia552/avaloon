@@ -1,10 +1,14 @@
 //! HTML and CDN-backed Mermaid WebView sandbox document builders.
 
+use crate::app_sandbox::{
+    build_virtual_bootstrap_script, compile_error_html_for_kind, escape_style_closing_tags,
+};
 use crate::types::{
     CANVAS_APP_SANDBOX_CSP, CANVAS_BRIDGE_GESTURE_WINDOW_MS, CANVAS_BRIDGE_PROMPT_MAX_BYTES,
-    CANVAS_POST_MESSAGE_MAX_BYTES, CANVAS_SANDBOX_CSP, CANVAS_UI_STATE_MAX_BYTES, CanvasTheme,
-    ParsedTag, WrappedHtmlSandbox, WrappedMermaidSandbox, decode_html_entities,
-    find_raw_close_tag, json_for_script_tag, parse_markup_tag, push_warning,
+    CANVAS_POST_MESSAGE_MAX_BYTES, CANVAS_SANDBOX_CSP, CANVAS_UI_STATE_MAX_BYTES, CanvasKind,
+    CanvasTheme, CanvasValidationResult, CanvasVirtualFile, ParsedTag, WrappedAppSandbox,
+    WrappedHtmlSandbox, WrappedMermaidSandbox, decode_html_entities, find_raw_close_tag,
+    json_for_script_tag, parse_markup_tag, push_warning,
 };
 use serde_json::json;
 
@@ -134,14 +138,16 @@ fn is_blocked_meta_http_equiv(tag: &ParsedTag<'_>) -> bool {
     })
 }
 
-fn assemble_wrapped_html(
+fn assemble_wrapped_html_with_extra(
     cleaned: &str,
     theme: CanvasTheme,
     mobile_stage: bool,
+    extra_head: &str,
     head_insert_at: Option<usize>,
     html_insert_at: Option<usize>,
 ) -> String {
-    let preamble = html_sandbox_preamble(theme, mobile_stage);
+    let mut preamble = html_sandbox_preamble(theme, mobile_stage);
+    preamble.push_str(extra_head);
     if let Some(pos) = head_insert_at {
         let mut out = String::with_capacity(cleaned.len() + preamble.len());
         out.push_str(&cleaned[..pos]);
@@ -166,6 +172,23 @@ fn assemble_wrapped_html(
             "<!doctype html><html lang=\"zh-CN\"{dark_class} data-avaloon-theme=\"{theme_attr}\"><head>{preamble}</head><body>{cleaned}</body></html>"
         )
     }
+}
+
+fn assemble_wrapped_html(
+    cleaned: &str,
+    theme: CanvasTheme,
+    mobile_stage: bool,
+    head_insert_at: Option<usize>,
+    html_insert_at: Option<usize>,
+) -> String {
+    assemble_wrapped_html_with_extra(
+        cleaned,
+        theme,
+        mobile_stage,
+        "",
+        head_insert_at,
+        html_insert_at,
+    )
 }
 
 /// Strips dangerous `<meta>`/`<base>` directives from `raw` HTML and wraps it with the
@@ -252,6 +275,81 @@ pub fn wrap_html_sandbox_for_view(
     WrappedHtmlSandbox {
         html: assemble_wrapped_html(&cleaned, theme, mobile_stage, head_insert_at, html_insert_at),
         warnings,
+    }
+}
+
+/// Compiles and wraps a multi-file HTML virtual bundle, inlining local `<link rel="stylesheet">`
+/// stylesheets, rewriting local `<script type="module">` and inline module imports onto Blob URLs
+/// + importmap, sanitizing local SVG `<img src>`, and synthesizing safe placeholders for
+/// `pending_paths`.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn wrap_html_sandbox_files(
+    files: &[CanvasVirtualFile],
+    entry_file: Option<&str>,
+    theme: CanvasTheme,
+    mobile_stage: bool,
+    pending_paths: &[String],
+) -> WrappedAppSandbox {
+    match crate::app_sandbox::compile_html_bundle(files, entry_file, pending_paths, false, true) {
+        Ok(compiled) => {
+            let mut extra_head = String::new();
+            if !compiled.extra_css.trim().is_empty() {
+                extra_head.push_str("<style>");
+                extra_head.push_str(&escape_style_closing_tags(&compiled.extra_css));
+                extra_head.push_str("</style>");
+            }
+            if !compiled.virtual_modules.is_empty() || !compiled.base_imports.is_empty() {
+                extra_head.push_str(&build_virtual_bootstrap_script(
+                    &compiled.base_imports,
+                    &compiled.virtual_modules,
+                ));
+            }
+            WrappedAppSandbox {
+                ok: true,
+                html: assemble_wrapped_html_with_extra(
+                    &compiled.cleaned_html,
+                    theme,
+                    mobile_stage,
+                    &extra_head,
+                    compiled.head_insert_at,
+                    compiled.html_insert_at,
+                ),
+                error: None,
+                warnings: compiled.warnings,
+            }
+        }
+        Err((diags, warnings)) => {
+            let validation = CanvasValidationResult::from_diagnostics(diags, warnings);
+            let msg = validation
+                .error
+                .unwrap_or_else(|| "ERR_CANVAS_COMPILE: HTML 多文件编译失败".to_owned());
+            WrappedAppSandbox {
+                ok: false,
+                html: compile_error_html_for_kind(CanvasKind::Html, theme, &msg),
+                error: Some(msg),
+                warnings: validation.warnings,
+            }
+        }
+    }
+}
+
+/// Stub for `wasm32` targets where OXC is excluded from compilation.
+#[cfg(target_arch = "wasm32")]
+#[must_use]
+pub fn wrap_html_sandbox_files(
+    _files: &[CanvasVirtualFile],
+    _entry_file: Option<&str>,
+    theme: CanvasTheme,
+    _mobile_stage: bool,
+    _pending_paths: &[String],
+) -> WrappedAppSandbox {
+    let msg = "ERR_CANVAS_COMPILE: wasm32 目标未启用原生 OXC 编译引擎".to_owned();
+    WrappedAppSandbox {
+        ok: false,
+        html: compile_error_html_for_kind(CanvasKind::Html, theme, &msg),
+        error: Some(msg),
+        warnings: Vec::new(),
     }
 }
 

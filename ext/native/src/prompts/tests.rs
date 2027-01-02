@@ -100,7 +100,8 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
     assert!(rules.contains("readonly"));
     assert!(rules.contains("direct"));
     assert!(rules.contains("worktree"));
-    assert!(rules.contains("readonly 与 direct 均不得指定非空 reusePaths"));
+    assert!(rules.contains("canvas"));
+    assert!(rules.contains("readonly、direct 与 canvas 均不得指定非空 reusePaths"));
     assert!(rules.contains("reuseAttempt 仅用于续跑或派生具备 canResume=1 的原会话"));
     assert!(rules.contains("forkFrom"));
     assert!(rules.contains("每项 forkFrom 默认填 null（新开线程）"));

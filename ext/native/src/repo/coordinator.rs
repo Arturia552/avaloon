@@ -330,6 +330,7 @@ fn compact_repo_memory_item(item: &memory::ContextMemoryItem) -> Value {
 }
 
 const COORDINATOR_CANVAS_INDEX_MAX_ITEMS: usize = 16;
+const COORDINATOR_CANVAS_FILES_PREVIEW_LIMIT: usize = 16;
 
 fn compact_canvas_index_item(item: &canvas::CanvasSummary) -> Value {
     let mut map = serde_json::Map::new();
@@ -339,6 +340,12 @@ fn compact_canvas_index_item(item: &canvas::CanvasSummary) -> Value {
     map.insert("kind".into(), json!(item.kind));
     if let Some(language) = item.language.as_deref() {
         map.insert("language".into(), json!(language));
+    }
+    if let Some(entry_file) = item.entry_file.as_deref() {
+        map.insert("entryFile".into(), json!(entry_file));
+    }
+    if let Some(file_count) = item.file_count.filter(|&n| n > 0) {
+        map.insert("fileCount".into(), json!(file_count));
     }
     map.insert("currentVersion".into(), json!(item.current_version));
     if item.pinned {
@@ -356,9 +363,53 @@ fn build_coordinator_canvases_context(
     if items.is_empty() {
         return Ok(None);
     }
-    Ok(Some(Value::Array(
-        items.iter().map(compact_canvas_index_item).collect(),
-    )))
+    let mut file_stmt = db.prepare_cached(
+        "SELECT path, is_stub FROM session_canvas_version_files
+         WHERE canvas_id = ?1 AND version = ?2",
+    )?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        let mut entry = compact_canvas_index_item(item);
+        if item.file_count.is_some_and(|n| n > 1)
+            && let Some(obj) = entry.as_object_mut()
+        {
+            let mut files: Vec<(String, bool)> = file_stmt
+                .query_map(params![&item.id, item.current_version], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            files.sort_by(|(a, _), (b, _)| {
+                avaloon_canvas::compare_canvas_file_paths(a, b, item.entry_file.as_deref())
+            });
+            let stub_count = files.iter().filter(|(_, is_stub)| *is_stub).count();
+            if stub_count > 0 {
+                obj.insert("stubCount".into(), json!(stub_count));
+            }
+            let total_files = files.len();
+            if total_files > 0 {
+                let preview: Vec<Value> = files
+                    .into_iter()
+                    .take(COORDINATOR_CANVAS_FILES_PREVIEW_LIMIT)
+                    .map(|(path, is_stub)| {
+                        if is_stub {
+                            Value::String(format!("{path} (stub)"))
+                        } else {
+                            Value::String(path)
+                        }
+                    })
+                    .collect();
+                obj.insert("files".into(), Value::Array(preview));
+                if total_files > COORDINATOR_CANVAS_FILES_PREVIEW_LIMIT {
+                    obj.insert(
+                        "omittedFileCount".into(),
+                        json!(total_files - COORDINATOR_CANVAS_FILES_PREVIEW_LIMIT),
+                    );
+                }
+            }
+        }
+        out.push(entry);
+    }
+    Ok(Some(Value::Array(out)))
 }
 
 fn is_completed_or_inactive_task(task: &Value) -> bool {

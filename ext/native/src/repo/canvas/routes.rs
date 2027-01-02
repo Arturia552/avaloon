@@ -6,13 +6,13 @@ use super::{
         handle_inline_edit_cancel,
     },
     store::{
-        apply_canvas_action, cache_rendered_svg, export_canvas_detail_to_repo, get_canvas,
-        get_canvas_ui_state, list_canvases, normalize_export_relative_path, patch_canvas,
-        set_canvas_ui_state, upsert_canvas,
+        apply_canvas_action, cache_rendered_svg, export_canvas_detail_to_repo_with_options,
+        get_canvas, get_canvas_ui_state, list_canvases, normalize_export_dir_relative_path,
+        normalize_export_relative_path, patch_canvas, set_canvas_ui_state, upsert_canvas,
     },
     types::{
         CanvasAction, CanvasAuthorKind, CanvasKind, CanvasPatchEdit, CanvasTheme,
-        PatchCanvasInput, UpsertCanvasInput,
+        CanvasVirtualFile, PatchCanvasInput, UpsertCanvasInput,
     },
 };
 use crate::state::{State, field};
@@ -111,19 +111,35 @@ pub(crate) fn handle_route(st: &Arc<State>, route: &str, body: &Value) -> Result
         }
         SAVE_ROUTE => {
             let slug = required_nonempty(body, "slug")?.to_owned();
-            let title = required_nonempty(body, "title")?.to_owned();
-            let kind = CanvasKind::from_str(required_nonempty(body, "kind")?)?;
-            let content = body
-                .get("content")
-                .and_then(Value::as_str)
-                .context("缺少字段 content")?
-                .to_owned();
+            let title = optional_str(body, "title")?.filter(|s| !s.trim().is_empty());
+            let kind = optional_str(body, "kind")?
+                .filter(|s| !s.trim().is_empty())
+                .map(|raw| CanvasKind::from_str(&raw))
+                .transpose()?;
+            let entry_file = optional_str(body, "entryFile")?.filter(|s| !s.trim().is_empty());
+            let content = optional_str(body, "content")?;
+            let files: Option<Vec<CanvasVirtualFile>> = match body.get("files") {
+                None | Some(Value::Null) => None,
+                Some(raw) => Some(
+                    serde_json::from_value(raw.clone()).context("字段 files 格式无效")?,
+                ),
+            };
+            let file_path = optional_str(body, "filePath")?.filter(|s| !s.trim().is_empty());
+            let expected_file_version = optional_i64(body, "expectedFileVersion")?;
+            let delete_file = optional_bool(body, "deleteFile")?.unwrap_or(false);
+            let is_stub = optional_bool(body, "isStub")?.unwrap_or(false);
             let input = UpsertCanvasInput {
                 slug,
                 title,
                 kind,
                 language: optional_str(body, "language")?,
+                entry_file,
                 content,
+                files,
+                file_path,
+                expected_file_version,
+                delete_file,
+                is_stub,
                 change_note: optional_str(body, "changeNote")?,
                 expected_version: optional_i64(body, "expectedVersion")?,
                 author_kind: CanvasAuthorKind::User,
@@ -139,14 +155,20 @@ pub(crate) fn handle_route(st: &Arc<State>, route: &str, body: &Value) -> Result
                 .filter(|s| !s.trim().is_empty())
                 .or(optional_str(body, "slug")?.filter(|s| !s.trim().is_empty()))
                 .context("缺少字段 canvasId 或 slug")?;
-            let expected_version = optional_i64(body, "expectedVersion")?
-                .context("缺少字段 expectedVersion")?;
+            let file_path = optional_str(body, "filePath")?.filter(|s| !s.trim().is_empty());
+            let expected_version = optional_i64(body, "expectedVersion")?;
+            let expected_file_version = optional_i64(body, "expectedFileVersion")?;
+            if file_path.is_none() {
+                ensure!(expected_version.is_some(), "缺少字段 expectedVersion");
+            }
             let edits_value = body.get("edits").context("缺少字段 edits")?.clone();
             let edits: Vec<CanvasPatchEdit> =
                 serde_json::from_value(edits_value).context("字段 edits 格式无效")?;
             let input = PatchCanvasInput {
                 id_or_slug,
                 expected_version,
+                file_path,
+                expected_file_version,
                 edits,
                 title: optional_str(body, "title")?,
                 language: optional_str(body, "language")?,
@@ -196,14 +218,30 @@ pub(crate) fn handle_route(st: &Arc<State>, route: &str, body: &Value) -> Result
             if let Some(ver) = version {
                 ensure!(ver >= 1, "版本号无效");
             }
+            let file_path = optional_str(body, "filePath")?.filter(|s| !s.trim().is_empty());
+            let export_all = optional_bool(body, "exportAll")?.unwrap_or(false);
+            ensure!(
+                !(export_all && file_path.is_some()),
+                "exportAll 与 filePath 不能同时指定"
+            );
             let relative_path = field(body, "relativePath")?;
             let overwrite = optional_bool(body, "overwrite")?.unwrap_or(false);
-            let normalized_path = normalize_export_relative_path(relative_path)?;
+            let normalized_path = if export_all {
+                normalize_export_dir_relative_path(relative_path)?
+            } else {
+                normalize_export_relative_path(relative_path)?
+            };
             let detail = st
                 .read_snapshot(|db| get_canvas(db, root, requirement, canvas_id, version, None))?
                 .context("画布或指定版本不存在")?;
-            let exported =
-                export_canvas_detail_to_repo(root, &detail, &normalized_path, overwrite)?;
+            let exported = export_canvas_detail_to_repo_with_options(
+                root,
+                &detail,
+                &normalized_path,
+                file_path.as_deref(),
+                export_all,
+                overwrite,
+            )?;
             Ok(serde_json::to_value(exported)?)
         }
         INLINE_EDIT_ROUTE => handle_inline_edit(st, body),

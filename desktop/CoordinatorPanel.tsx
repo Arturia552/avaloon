@@ -145,7 +145,7 @@ function sameTaskRow(a:TaskRow,b:TaskRow):boolean{
     || a.enabled!==b.enabled || a.ordinal!==b.ordinal || a.state!==b.state || a.stage!==b.stage
     || a.current_attempt!==b.current_attempt || a.artifact!==b.artifact || a.dir!==b.dir || a.error!==b.error)return false;
   const sx=a.spec,sy=b.spec;
-  if(sx!==sy && (!sx || !sy || sx.key!==sy.key || sx.title!==sy.title || sx.delivery!==sy.delivery || sx.workspace!==sy.workspace))return false;
+  if(sx!==sy && (!sx || !sy || sx.key!==sy.key || sx.title!==sy.title || sx.delivery!==sy.delivery || sx.workspace!==sy.workspace || (sx.canvasSlug??null)!==(sy.canvasSlug??null)))return false;
   const vx=a.view,vy=b.view;
   if(vx!==vy && (
     !vx || !vy || vx.summary!==vy.summary || vx.durationSum!==vy.durationSum
@@ -172,7 +172,7 @@ export function sameThreadRow(a:ThreadRow,b:ThreadRow):boolean{
       sameTaskDelivery(x,y) &&
       sameAttachments(x.parsedAttachments,y.parsedAttachments) && sameDiscussion(x.discussion,y.discussion));
   }
-  if('plan' in a && 'plan' in b)return a.index===b.index && a.open===b.open && a.plan.title===b.plan.title && a.plan.delivery===b.plan.delivery && a.plan.workspace===b.plan.workspace;
+  if('plan' in a && 'plan' in b)return a.index===b.index && a.open===b.open && a.plan.title===b.plan.title && a.plan.delivery===b.plan.delivery && a.plan.workspace===b.plan.workspace && (a.plan.canvasSlug??null)===(b.plan.canvasSlug??null) && a.plan.paths.length===b.plan.paths.length && a.plan.paths.every((path,i)=>path===b.plan.paths[i]);
   return true;
 }
 
@@ -1142,9 +1142,26 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     });
     const t=computed(()=>row().plan);
     const delivery=()=>t().delivery??'';
-    return <View class={r.mobile?layoutSpace.rowPad:`${layoutSpace.rowPad} rounded-lg bg-sidebar/55 border border-border/60`}
+    const isCanvas=()=>taskWorkspace(t().workspace)==='canvas';
+    const canvasSlug=()=>t().canvasSlug?.trim() || '';
+    const canvasPaths=()=>isCanvas()?t().paths.filter(Boolean):[];
+    return <View class={r.mobile?`${layoutSpace.rowPad} gap-1`:`${layoutSpace.rowPad} rounded-lg bg-sidebar/55 border border-border/60 gap-1`}
       style={r.mobile?mobileMinimalCardSurface({level:'inset'}):undefined}>
-      <Text testID={'plan-task-delivery-'+t().key} class={captionClass}>{delivery()}</Text>
+      <If when={isCanvas() && (!!canvasSlug() || canvasPaths().length>0)}>
+        <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1" style={{minWidth:0}}>
+          <If when={!!canvasSlug()}>
+            <Text class={`${typeClass.micro} font-medium text-link`} style={codeFont}>{'画布 '+canvasSlug()}</Text>
+          </If>
+          <If when={canvasPaths().length>0}>
+            <Text class={`${typeClass.micro} text-muted-foreground`} style={{...codeFont,minWidth:0,flexShrink:1}}>
+              {canvasPaths().join('、')}
+            </Text>
+          </If>
+        </View>
+      </If>
+      <If when={!!delivery()}>
+        <Text testID={'plan-task-delivery-'+t().key} class={captionClass}>{delivery()}</Text>
+      </If>
     </View>;
   }
 
@@ -1157,9 +1174,11 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     const idx=()=>row().index;
     const open=()=>row().open;
     const preview=computed(()=>(t().delivery??'').trimStart().split(/[\r\n]/,1)[0]?.trimEnd());
+    const hasCanvasMeta=computed(()=>taskWorkspace(t().workspace)==='canvas' && (!!t().canvasSlug?.trim() || t().paths.length>0));
+    const hasDetail=()=>!!preview() || hasCanvasMeta();
     return <View class={r.mobile?'':'rounded-[10px] bg-card border border-border'}
       style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({level:'row'}):{})}}>
-      <If when={!!preview()} else={
+      <If when={hasDetail()} else={
         <View class={`flex-row items-start ${layoutSpace.inlineGap} ${r.mobile?'':'rounded-[9px] '}${layoutSpace.rowPad}`} style={{minWidth:0}}>
           <Text class="shrink-0 text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16}}>
             {(idx()+1)+'.'}
@@ -1196,7 +1215,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
               </Text>
               <TaskWorkspaceBadge workspace={t().workspace} mixed={planHasMixedWorkspace()} testID={'plan-task-workspace-'+t().key}/>
             </View>
-            <If when={!open()}>
+            <If when={!open() && !!preview()}>
               <Text testID={'plan-task-delivery-'+t().key} class={captionClass}
                 style={{numberOfLines:2}}>{preview()}</Text>
             </If>

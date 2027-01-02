@@ -1349,6 +1349,9 @@ impl State {
         if !tx.column_exists(None, "session_canvases", "ui_state")? {
             tx.execute_batch("ALTER TABLE session_canvases ADD COLUMN ui_state TEXT")?;
         }
+        if !tx.column_exists(None, "session_canvases", "entry_file")? {
+            tx.execute_batch("ALTER TABLE session_canvases ADD COLUMN entry_file TEXT")?;
+        }
         tx.execute_batch(
             "DROP TABLE IF EXISTS design_assets; DROP TABLE IF EXISTS design_projects; DROP TABLE IF EXISTS retrospectives; DROP TABLE IF EXISTS pet_diary; DROP TABLE IF EXISTS pet_gifts; DROP TABLE IF EXISTS pet_repo_impressions; DROP TABLE IF EXISTS pet_profile; DROP TABLE IF EXISTS pet_config;",
         )?;
@@ -1402,6 +1405,24 @@ impl State {
             updated_at INTEGER NOT NULL
           ) STRICT;
           CREATE INDEX IF NOT EXISTS session_canvas_snapshot_cache_canvas ON session_canvas_snapshot_cache(canvas_id,version);
+          CREATE TABLE IF NOT EXISTS session_canvas_version_files(
+            canvas_id TEXT NOT NULL REFERENCES session_canvases(id) ON DELETE CASCADE,
+            version INTEGER NOT NULL CHECK(version>=1),
+            path TEXT NOT NULL CHECK(length(path)>0),
+            content TEXT NOT NULL,
+            content_encoding TEXT NOT NULL DEFAULT 'plain' CHECK(content_encoding IN ('plain','deflate_base64')),
+            content_sha256 TEXT NOT NULL CHECK(length(content_sha256)>0),
+            bytes INTEGER NOT NULL DEFAULT 0 CHECK(bytes>=0),
+            file_version INTEGER NOT NULL DEFAULT 1 CHECK(file_version>=1),
+            is_stub INTEGER NOT NULL DEFAULT 0 CHECK(is_stub IN (0,1)),
+            author_kind TEXT NOT NULL CHECK(author_kind IN ('coordinator','native','worker','user')),
+            author_key TEXT NOT NULL CHECK(length(author_key)>0),
+            author_attempt TEXT,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(canvas_id,version,path),
+            FOREIGN KEY(canvas_id,version) REFERENCES session_canvas_versions(canvas_id,version) ON DELETE CASCADE
+          ) STRICT;
+          CREATE INDEX IF NOT EXISTS session_canvas_version_files_canvas_ver ON session_canvas_version_files(canvas_id,version);
           DELETE FROM integration_results WHERE worktree IS NULL;
           UPDATE coordinator_threads SET valid=0 WHERE session_id IN (SELECT id FROM sessions WHERE analyzing=1);
           UPDATE messages SET analysis_state='queued' WHERE analysis_state='running';

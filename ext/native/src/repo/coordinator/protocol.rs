@@ -170,7 +170,7 @@ impl DecisionProtocol {
         {
             object.entry("targetTaskId").or_insert(Value::Null);
         }
-        // Older decisions may omit fanOut, task workspace, or task forkFrom; fill defaults before validation.
+        // Older decisions may omit fanOut, task workspace, task forkFrom, or canvasSlug; fill defaults before validation.
         if self.allows_tasks {
             if let Some(object) = value.as_object_mut() {
                 object.entry("fanOut").or_insert_with(|| json!([]));
@@ -182,6 +182,14 @@ impl DecisionProtocol {
                             .entry("workspace")
                             .or_insert_with(|| json!("worktree"));
                         object.entry("forkFrom").or_insert(Value::Null);
+                        object.entry("canvasSlug").or_insert(Value::Null);
+                    }
+                }
+            }
+            if let Some(groups) = value.get_mut("fanOut").and_then(Value::as_array_mut) {
+                for group in groups {
+                    if let Some(object) = group.as_object_mut() {
+                        object.entry("canvasSlug").or_insert(Value::Null);
                     }
                 }
             }
@@ -244,7 +252,7 @@ mod tests {
         let schema: Value = serde_json::from_str(&planning.schema)?;
         assert_eq!(
             schema["$defs"]["TaskWorkspace"],
-            json!({"type":"string","enum":["readonly","direct","worktree"]})
+            json!({"type":"string","enum":["readonly","direct","worktree","canvas"]})
         );
         assert_eq!(
             schema["$defs"]["TaskSpec"]["properties"]["workspace"],

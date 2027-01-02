@@ -12,14 +12,14 @@ import {RepoComposer} from './components/RepoComposer';
 import {AttachmentPreviewDialog} from './components/AttachmentPreviewDialog';
 import {createWorkbenchPreviewState} from './store/mediaPlayback';
 import {RepoInspector} from './components/RepoInspector';
-import {RepoInspectorCanvas} from './components/RepoInspectorCanvas';
+import {RepoInspectorCanvas,type CanvasRequestedFile} from './components/RepoInspectorCanvas';
 import {requirementActivity} from './components/inspectorShared';
 import {RepoTerminal} from './components/RepoTerminal';
 import {ToolbarTitle} from './components/ToolbarTitle';
 import {RepositoryWelcomeFolder} from './components/RepositoryWelcomeFolder';
 import {RepositoryLoadState} from './components/RepositoryLoadState';
 import {
-  DELIVERY_CONFLICT_CODE,hasCandidateConflict,isDisconnectErrorMessage,isRequirementActive,parseWorkspaceChanges,repoBasename,requirementStateLabel,
+  DELIVERY_CONFLICT_CODE,hasCandidateConflict,isDisconnectErrorMessage,isRequirementActive,parseWorkspaceChanges,repoBasename,requirementStateLabel,selectCanvasBuildView,
   type BoardPost,type MainViewMode,type PeerRole,type RepoInfo,type RepoInspectorItem,type RepoInspectorTab,type RepoSnapshot,type RepoStore,type Requirement,type SessionBoardAttention
 } from './store/repoStore';
 import type {RepoMemoryTab} from './store/repoMemoryStore';
@@ -29,6 +29,7 @@ export const TERMINAL_HEIGHT_MIN=160;
 export const TERMINAL_HEIGHT_MAX=800;
 export const TERMINAL_WORKSPACE_MIN_HEIGHT=180;
 const TERMINAL_COMPACT_MIN=120;
+const EMPTY_PENDING_PATHS:string[]=[];
 
 export function parseStoredTerminalHeight(raw:string|null):number|null{
   if(raw===null || !raw.trim())return null;
@@ -795,6 +796,8 @@ export function RepositoryWorkbench(p:{
 
   function MainViewSwitcher(opt:{glass?:boolean}){
     const tabStyle=()=>opt.glass?{minWidth:mobileIslandSize(),paddingHorizontal:space.sm}:undefined;
+    const hasActiveCanvasBuild=computed(()=>(req()?.canvasBuildViews??[]).some(view=>!!view.activeLabel));
+    const canvasTabDot=()=>r.mainView()!=='canvas' && hasActiveCanvasBuild()?'primary' as const:undefined;
     return <AppTabs
       testID={opt.glass?'mobile-main-view-switcher':'desktop-main-view-switcher'}
       variant="segmented"
@@ -818,8 +821,11 @@ export function RepositoryWorkbench(p:{
       <AppTab
         testID="main-view-tab-canvas"
         label="画布"
+        accessibilityLabel={canvasTabDot()?'画布，构建中':'画布'}
         style={tabStyle()}
         selected={r.mainView()==='canvas'}
+        dot={canvasTabDot()}
+        dotActivity={canvasTabDot()?'running':'static'}
         onPress={()=>{
           hapticSelection();
           if(r.mobile && keyboardFrame().height>0)r.blurComposer();
@@ -837,6 +843,33 @@ export function RepositoryWorkbench(p:{
         stagePicked.set({key:'',options:[]});
       }
     });
+    const activeStageCanvas=computed(()=>{
+      const list=r.canvases();
+      const explicit=r.stageCanvasId()??'';
+      if(explicit){
+        const matched=list.find(item=>item.id===explicit);
+        if(matched)return matched;
+      }
+      return list.find(item=>!item.archived)??list[0]??null;
+    });
+    const activeBuildView=computed(()=>selectCanvasBuildView(req(),{
+      canvasId:activeStageCanvas()?.id??r.stageCanvasId(),
+      canvasSlug:activeStageCanvas()?.slug
+    }));
+    const stagePendingPaths=computed<string[]>(()=>activeBuildView()?.pendingPaths??EMPTY_PENDING_PATHS);
+    let requestedFileSeq=0;
+    const requestedFile=linkedSignal<CanvasRequestedFile|null>(()=>{
+      void r.activeRepo();
+      void rid();
+      return null;
+    });
+    const handleSelectBuildFile=(target:{canvasId:string;path:string})=>{
+      const path=target.path.trim();
+      if(!path)return;
+      const canvasId=target.canvasId.trim() || untracked(activeStageCanvas)?.id || untracked(r.stageCanvasId) || '';
+      if(!canvasId)return;
+      requestedFile.set({canvasId,path,seq:++requestedFileSeq});
+    };
     const stageSelected=()=>activeQuestion() && stagePicked().key===questionKey()?stagePicked().options:[];
     const stageSelectedOptions=()=>{
       const opts=activeQuestion()?.options;
@@ -862,8 +895,10 @@ export function RepositoryWorkbench(p:{
         repo={r}
         compact={p.compact}
         gutter={gutter}
+        buildView={activeBuildView}
         selected={stageSelected}
         onToggleOption={toggleStageOption}
+        onSelectFile={handleSelectBuildFile}
         onBackToChat={()=>r.exitCanvasStage(true)}/>
       <View {...drop.refs}>
         <RepoComposer review repo={r} compact={p.compact} gutter={gutter}
@@ -885,7 +920,12 @@ export function RepositoryWorkbench(p:{
       {...drop.files}>
       <MotionScope active={baseMotionActive}>
         <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
-          <RepoInspectorCanvas repo={r} variant="stage" compact={p.compact() || r.mobile}/>
+          <RepoInspectorCanvas
+            repo={r}
+            variant="stage"
+            compact={p.compact() || r.mobile}
+            pendingPaths={stagePendingPaths}
+            requestedFile={requestedFile}/>
         </View>
         <If when={r.mobile} else={renderFooter()}>
           <AppScroll style={{flexGrow:0,flexShrink:1,minHeight:0,maxHeight:'65%'}} keyboardShouldPersistTaps="handled">

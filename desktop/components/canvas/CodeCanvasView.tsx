@@ -24,22 +24,25 @@ export type CodeCanvasInlineEditRequest={
   endLine:number;
   instruction:string;
   content:string;
+  filePath?:string|null;
 };
 
 export type CodeCanvasViewProps={
   content:string;
   kind?:CanvasKind;
   language?:string|null;
+  filePath?:string|null;
+  isStub?:boolean;
   label:string;
   editable?:boolean;
   canInlineEdit?:boolean;
   saving?:boolean;
   canQuote?:boolean;
   bottomInset?:number;
-  onSave?:(nextContent:string,changeNote?:string)=>Promise<boolean>|boolean;
+  onSave?:(nextContent:string,changeNote?:string,filePath?:string|null)=>Promise<boolean>|boolean;
   onRequestInlineEdit?:(req:CodeCanvasInlineEditRequest)=>Promise<CanvasInlineEditResponse|null>;
   onCancelInlineEdit?:()=>void;
-  onQuoteSelection?:(startLine:number,endLine:number,excerpt:string)=>void;
+  onQuoteSelection?:(startLine:number,endLine:number,excerpt:string,filePath?:string|null)=>void;
 };
 
 type InlinePromptTarget={
@@ -48,11 +51,13 @@ type InlinePromptTarget={
   highlightRange:EditorRange;
   boundsRange:EditorRange;
   baseContent:string;
+  filePath:string|null;
 };
 
 type InlineReviewSession={
   id:number;
   baseContent:string;
+  filePath:string|null;
   summary:string;
   instruction:string;
   startLine:number;
@@ -171,7 +176,8 @@ function lineEndColumn(text:string,offsets:number[],lineIdx:number):number{
 function resolveTargetFromSelection(
   sel:EditorSelection|null,
   text:string,
-  offsets:number[]
+  offsets:number[],
+  filePath:string|null
 ):InlinePromptTarget{
   const maxLine=text.length===0?1:offsets.length;
   const ordered=orderedRange(sel??undefined);
@@ -194,19 +200,25 @@ function resolveTargetFromSelection(
     endLine,
     highlightRange,
     boundsRange:ordered??highlightRange,
-    baseContent:text
+    baseContent:text,
+    filePath
   };
 }
 
 export function CodeCanvasView(p:CodeCanvasViewProps){
   const editing=linkedSignal(()=>{
     void p.label;
+    void p.filePath;
     void p.content;
     return false;
   });
-  const draft=linkedSignal(()=>p.content);
+  const draft=linkedSignal(()=>{
+    void p.filePath;
+    return p.content;
+  });
   const primarySelection=linkedSignal<EditorSelection|null>(()=>{
     void p.label;
+    void p.filePath;
     void p.content;
     return null;
   });
@@ -438,14 +450,17 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
 
   let lastResetKind=untracked(()=>p.kind??'code');
   let lastResetLabel=untracked(()=>p.label);
+  let lastResetFilePath=untracked(()=>p.filePath??'');
   let lastResetContent=untracked(()=>p.content);
   effect(()=>{
     const nextKind=p.kind??'code';
     const nextLabel=p.label;
+    const nextFilePath=p.filePath??'';
     const nextContent=p.content;
-    if(nextKind===lastResetKind && nextLabel===lastResetLabel && nextContent===lastResetContent)return;
+    if(nextKind===lastResetKind && nextLabel===lastResetLabel && nextFilePath===lastResetFilePath && nextContent===lastResetContent)return;
     lastResetKind=nextKind;
     lastResetLabel=nextLabel;
+    lastResetFilePath=nextFilePath;
     lastResetContent=nextContent;
     resetAllInlineState();
   });
@@ -559,7 +574,8 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
           end:{line:Math.max(0,activeReview.endLine-1),column:0}
         },
         boundsRange:anchorRange,
-        baseContent:activeReview.baseContent
+        baseContent:activeReview.baseContent,
+        filePath:activeReview.filePath
       };
       fallbackRef=retryTriggerRef ?? aiTriggerRef ?? toolbarRef;
     }else{
@@ -574,7 +590,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
           sel=null;
         }
       }
-      target=resolveTargetFromSelection(sel,untracked(currentText),untracked(lineStarts));
+      target=resolveTargetFromSelection(sel,untracked(currentText),untracked(lineStarts),untracked(()=>p.filePath??null));
       anchorRange=target.boundsRange;
       fallbackRef=aiTriggerRef ?? toolbarRef;
     }
@@ -620,7 +636,8 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
         startLine:target.startLine,
         endLine:target.endLine,
         instruction:text,
-        content:target.baseContent
+        content:target.baseContent,
+        ...(target.filePath?{filePath:target.filePath}:{})
       });
       if(disposed || seq!==requestSeq)return;
       if(!res)return;
@@ -638,6 +655,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
       const nextSession:InlineReviewSession={
         id:++reviewSessionSeq,
         baseContent:target.baseContent,
+        filePath:target.filePath,
         summary:res.summary?.trim() || 'AI 就地改写',
         instruction:text,
         startLine:target.startLine,
@@ -667,12 +685,13 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
   async function commitReview(
     nextContent:string,
     summary:string,
-    fallbackDecisions:InlineDiffDecision[]
+    fallbackDecisions:InlineDiffDecision[],
+    filePath:string|null
   ){
     if(!p.onSave || untracked(reviewSaving) || p.saving)return;
     reviewSaving.set(true);
     try{
-      const ok=await p.onSave(nextContent,summary.trim() || 'AI 就地改写');
+      const ok=await p.onSave(nextContent,summary.trim() || 'AI 就地改写',filePath);
       if(disposed)return;
       if(ok){
         batch(()=>{
@@ -715,7 +734,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
     }
     if(updated.pendingCount===0){
       if(updated.hasChanges){
-        void commitReview(updated.displayText,session.summary,prev);
+        void commitReview(updated.displayText,session.summary,prev,session.filePath);
       }else{
         clearReviewState();
       }
@@ -740,7 +759,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
       clearReviewState();
       return;
     }
-    await commitReview(updated.displayText,session.summary,prev);
+    await commitReview(updated.displayText,session.summary,prev,session.filePath);
   }
 
   function discardReview(){
@@ -777,7 +796,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
     if(!dirty() || p.saving || !p.onSave || reviewActive() || untracked(inlineLoading))return;
     cancelInFlightRequest();
     closePrompt();
-    const ok=await p.onSave(draft());
+    const ok=await p.onSave(draft(),undefined,p.filePath??null);
     if(ok && !disposed){
       editing.set(false);
     }
@@ -790,7 +809,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
     const excerpt=extractSelection(cur);
     if(!excerpt.length)return;
     hapticImpact('light');
-    p.onQuoteSelection(lines.startLine,lines.endLine,excerpt);
+    p.onQuoteSelection(lines.startLine,lines.endLine,excerpt,p.filePath??null);
   }
 
   effect(()=>{
@@ -910,9 +929,29 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
       class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/70"
       style={{minHeight:32}}>
       <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
-        <Text class="text-muted-foreground" style={{...codeFont,...typeScale.caption,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-          {p.language || 'text'}
-        </Text>
+        <If when={!!p.filePath} else={
+          <Text class="text-muted-foreground" style={{...codeFont,...typeScale.caption,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+            {p.language || 'text'}
+          </Text>
+        }>
+          <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
+            <Text testID="canvas-code-file-path" class="text-foreground font-medium"
+              style={{...codeFont,...typeScale.caption,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
+              {p.filePath}
+            </Text>
+            <View class="shrink-0 px-1.5 rounded bg-secondary/75">
+              <Text testID="canvas-code-language" class="text-muted-foreground" style={{...codeFont,...typeScale.micro,numberOfLines:1}}>
+                {p.language || 'text'}
+              </Text>
+            </View>
+            <If when={!!p.isStub}>
+              <View class="shrink-0 flex-row items-center gap-1">
+                <StatusDot tone="warning"/>
+                <Text class={`${typeClass.micro} font-medium text-warning`}>占位</Text>
+              </View>
+            </If>
+          </View>
+        </If>
         <If when={!reviewActive() && dirty()}>
           <View class="flex-row items-center gap-1">
             <StatusDot tone="warning"/>
@@ -1061,9 +1100,14 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
           <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
             <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
               <Glyph name="skill" size={14} tone="lead" animate={false}/>
-              <Text role="header" accessibilityLevel={2} class={`${typeClass.label} font-semibold text-foreground`} style={{numberOfLines:1}}>
+              <Text role="header" accessibilityLevel={2} class={`${typeClass.label} font-semibold text-foreground shrink-0`} style={{numberOfLines:1}}>
                 AI 改写
               </Text>
+              <If when={target().filePath}>
+                {fp=><Text class="text-muted-foreground" style={{...codeFont,...typeScale.micro,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
+                  {fp()}
+                </Text>}
+              </If>
               <View class="px-2 rounded-md bg-action-soft shrink-0">
                 <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={{...codeFont,...tabular}}>
                   {formatLineLabel(target().startLine,target().endLine)}

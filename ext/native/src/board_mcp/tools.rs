@@ -14,10 +14,10 @@ use crate::{
             MAX_SLEEP_REASON_CHARS,
         },
         canvas::{
-            self, CanvasKind, CanvasPatchEdit, CanvasReadHeader, CanvasReadOptions, CanvasReadView,
-            CanvasRenderAction, CanvasRenderActionKind, CanvasRenderOutcome, CanvasRenderSnapshot,
-            CanvasRenderViewport, CanvasTheme, PatchCanvasInput, PreparedCanvasRender,
-            UpsertCanvasInput,
+            self, CanvasFileSummary, CanvasKind, CanvasPatchEdit, CanvasReadHeader,
+            CanvasReadOptions, CanvasReadView, CanvasRenderAction, CanvasRenderActionKind,
+            CanvasRenderOutcome, CanvasRenderSnapshot, CanvasRenderViewport, CanvasTheme,
+            CanvasVirtualFile, PatchCanvasInput, PreparedCanvasRender, UpsertCanvasInput,
         },
         context_recall::{
             self, ContextReadRequest, ContextSearchQuery, RecallItemSource, RecallScope,
@@ -328,8 +328,9 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         }));
     }
 
-    tools.push(json!({
-        "name": "memory_read",
+    if record.can_access_memory() {
+        tools.push(json!({
+            "name": "memory_read",
         "description": "Read persistent repository-level memories for the current repository. Defaults to active memories only.",
         "inputSchema": {
             "type": "object",
@@ -376,9 +377,10 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
             "idempotentHint": true,
             "openWorldHint": false
         }
-    }));
+        }));
+    }
 
-    if record.memory_author().is_some() {
+    if record.can_access_memory() && record.memory_author().is_some() {
         let description = if record.worker_task_id().is_some() {
             format!(
                 "Propose a persistent repository-level memory for user approval (status='proposed'; worker quota: max {} per attempt, {} per task in this session, capped at {} pending proposals per repository).",
@@ -447,8 +449,9 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         }));
     }
 
-    tools.push(json!({
-        "name": "context_search",
+    if record.can_access_context_recall() {
+        tools.push(json!({
+            "name": "context_search",
         "description": "Search lossless historical session records (messages, board posts, verification/timeline events) and active repository memories within the current session (scope=\"session\", default) or across all sessions in the current repository (scope=\"repository\"). Uses FTS5 trigram search with automatic short-term fallback.",
         "inputSchema": {
             "type": "object",
@@ -550,7 +553,8 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
             "idempotentHint": true,
             "openWorldHint": false
         }
-    }));
+        }));
+    }
 
     tools.push(json!({
         "name": "canvas_list",
@@ -575,7 +579,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
 
     tools.push(json!({
         "name": "canvas_read",
-        "description": "Read a session canvas by canvasId or slug. Prefer low-token views first: view=\"render\" (screenshot + runtime diagnostics, optional interactive actions), \"outline\" (line-numbered structure), \"search\" (case-insensitive line matches), or \"diff\" (version hunks); default \"source\" supports startLine/endLine or offsetChars pagination. Always returns versionCount, omits versions unless includeVersions=true, and omits uiState on continuation pages unless includeUiState=true.",
+        "description": "Read a session canvas by canvasId or slug. Prefer low-token views first: view=\"render\" (screenshot + runtime diagnostics, optional interactive actions; always renders the full multi-file bundle), \"outline\" (line-numbered structure), \"search\" (case-insensitive line matches), or \"diff\" (version hunks + multi-file summary); default \"source\" supports startLine/endLine or offsetChars pagination. For multi-file html/react/vue canvases, header includes entryFile and files summary; pass filePath to inspect a specific virtual file. Always returns versionCount, omits versions unless includeVersions=true, and omits uiState on continuation pages unless includeUiState=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -593,6 +597,12 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Optional historical version number. Defaults to currentVersion."
+                },
+                "filePath": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": avaloon_canvas::CANVAS_MAX_VIRTUAL_PATH_BYTES,
+                    "description": "Optional relative '/'-separated virtual file path inside a multi-file html/react/vue canvas (e.g. \"components/ChartPanel.tsx\"). Applies to source, outline, search, and diff views."
                 },
                 "view": {
                     "type": "string",
@@ -751,12 +761,14 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
     }));
 
     if record.canvas_author().is_some() {
+        let max_writes = record.max_canvas_writes();
         tools.push(json!({
             "name": "canvas_upsert",
             "description": format!(
-                "Create or rewrite a session canvas ({} KiB max; {} writes/turn with canvas_patch). Omit expectedVersion to create; pass currentVersion from canvas_read to update (prefer canvas_patch for local edits).",
+                "Create or update a session canvas ({} KiB/file, {} MiB/bundle, <= {} files for multi-file html/react/vue; {max_writes} writes/turn with canvas_patch). Supports single-file content, batch multi-file creation/rewrite via files + entryFile, and lock-free single-file concurrent writes/deletes via filePath + expectedFileVersion (writing different files never collides on ERR_CANVAS_VERSION_CONFLICT).",
                 avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
-                avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN
+                avaloon_canvas::CANVAS_MAX_BUNDLE_BYTES / (1024 * 1024),
+                avaloon_canvas::CANVAS_MAX_FILES_PER_CANVAS
             ),
             "inputSchema": {
                 "type": "object",
@@ -771,21 +783,78 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 200,
-                        "description": "Concise human-readable canvas title."
+                        "description": "Concise human-readable canvas title. Required when creating a new canvas; optional when updating an existing canvas."
                     },
                     "kind": {
                         "type": "string",
                         "enum": all_canvas_kinds,
-                        "description": "Canvas rendering kind."
+                        "description": "Canvas rendering kind. Required when creating a new canvas; optional when updating an existing canvas."
                     },
                     "language": {
                         "type": "string",
                         "maxLength": 64,
                         "description": "Optional syntax language identifier for code canvases (e.g. rust, typescript, sql)."
                     },
+                    "entryFile": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": avaloon_canvas::CANVAS_MAX_VIRTUAL_PATH_BYTES,
+                        "description": "Optional relative virtual entry file path for multi-file html/react/vue canvases (defaults to App.tsx, App.vue, or index.html)."
+                    },
                     "content": {
                         "type": "string",
-                        "description": "UTF-8 body (<=512 KiB). markdown: GFM+math. code: source. svg: static (strips script/event/SMIL/foreignObject/external refs). mermaid: diagram. chart: JSON {chartType:'bar'|'line'|'area'|'pie'|'sankey'|'treemap',data:[...]} (x/y, label/value, acyclic links, or id/parent/value). html/react/vue: CSP allows esm.sh, cdn.jsdelivr.net, https: img/font; no iframe/arbitrary fetch; ephemeral storage; window.avaloon (getState/setState <=64 KiB, gesture-gated sendPrompt/emitAction, fillDraft, getContext, toast, copyText). react: single-file TSX/JSX with export default + Tailwind v4. vue: Vue 3 SFC, plain CSS, runtime defineProps/withDefaults. No local/dynamic imports in react/vue."
+                        "description": "UTF-8 body (<=512 KiB) for single-file canvases or for the target filePath in concurrent single-file mode. markdown: GFM+math. code: source. svg: static (strips script/event/SMIL/foreignObject/external refs). mermaid: diagram. chart: JSON {chartType,data:[...]}. html/react/vue: CSP allows esm.sh, cdn.jsdelivr.net, https: img/font; no iframe/arbitrary fetch; ephemeral storage; window.avaloon; multi-file bundles support local ./ and ../ imports."
+                    },
+                    "files": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": avaloon_canvas::CANVAS_MAX_FILES_PER_CANVAS,
+                        "description": format!(
+                            "Batch create or rewrite all virtual files of a multi-file html/react/vue canvas (1..={} files, <= {} KiB each, <= {} MiB total). Mutually exclusive with filePath/deleteFile and non-empty content.",
+                            avaloon_canvas::CANVAS_MAX_FILES_PER_CANVAS,
+                            avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
+                            avaloon_canvas::CANVAS_MAX_BUNDLE_BYTES / (1024 * 1024)
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": avaloon_canvas::CANVAS_MAX_VIRTUAL_PATH_BYTES,
+                                    "description": "Relative '/'-separated virtual path (allowed extensions: .ts/.tsx/.js/.jsx/.mjs/.vue/.css/.json/.html/.svg)."
+                                },
+                                "content": {
+                                    "type": "string",
+                                    "description": "UTF-8 file content (<=512 KiB)."
+                                },
+                                "isStub": {
+                                    "type": "boolean",
+                                    "description": "Mark this file as a placeholder stub awaiting a parallel worker to populate."
+                                }
+                            },
+                            "required": ["path", "content"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "filePath": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": avaloon_canvas::CANVAS_MAX_VIRTUAL_PATH_BYTES,
+                        "description": "Target relative virtual file path for lock-free single-file concurrent write or delete in a multi-file html/react/vue canvas. Mutually exclusive with files."
+                    },
+                    "expectedFileVersion": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Expected fileVersion of filePath when updating/deleting an existing non-stub file concurrently. May be omitted when adding a new file or replacing an isStub=true placeholder."
+                    },
+                    "deleteFile": {
+                        "type": "boolean",
+                        "description": "When true alongside filePath, deletes that non-entry virtual file from the multi-file canvas."
+                    },
+                    "isStub": {
+                        "type": "boolean",
+                        "description": "Optional placeholder stub marker when writing a single file via filePath (defaults to false)."
                     },
                     "changeNote": {
                         "type": "string",
@@ -795,10 +864,10 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                     "expectedVersion": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Omit on creation. Required for an existing slug and must match currentVersion from canvas_read. On ERR_CANVAS_VERSION_CONFLICT, read again and merge before retrying."
+                        "description": "Omit on creation or in filePath concurrent mode. Required when rewriting an existing canvas as a whole and must match currentVersion from canvas_read."
                     }
                 },
-                "required": ["slug", "title", "kind", "content"],
+                "required": ["slug"],
                 "additionalProperties": false
             },
             "annotations": {
@@ -812,10 +881,9 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         tools.push(json!({
             "name": "canvas_patch",
             "description": format!(
-                "Apply 1..={} atomic non-overlapping edits (exact oldText replacement or 1-based startLine/endLine range edit/insertion) to an existing session canvas. Call canvas_read first and pass currentVersion as expectedVersion. On ERR_CANVAS_VERSION_CONFLICT, reread and merge before retrying. Enforces {} KiB max content, chart JSON validation, SVG sanitization, OXC compile/import validation for react/vue, and shares the max {} writes per attempt/turn quota with canvas_upsert.",
+                "Apply 1..={} atomic non-overlapping edits (exact oldText replacement or 1-based startLine/endLine range edit/insertion) to an existing session canvas or to one virtual file via filePath + expectedFileVersion (lock-free across different files). Enforces {} KiB max content, chart JSON validation, SVG sanitization, OXC compile/import validation, and shares the max {max_writes} writes per attempt/turn quota with canvas_upsert.",
                 avaloon_canvas::CANVAS_MAX_PATCH_EDITS,
-                avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
-                avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN
+                avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024
             ),
             "inputSchema": {
                 "type": "object",
@@ -834,7 +902,18 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                     "expectedVersion": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Required and must match currentVersion from canvas_read. On ERR_CANVAS_VERSION_CONFLICT, read again and merge before retrying."
+                        "description": "Required when filePath is omitted and must match currentVersion from canvas_read. On ERR_CANVAS_VERSION_CONFLICT, read again and merge before retrying."
+                    },
+                    "filePath": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": avaloon_canvas::CANVAS_MAX_VIRTUAL_PATH_BYTES,
+                        "description": "Optional relative virtual file path inside a multi-file html/react/vue canvas for lock-free single-file concurrent patching."
+                    },
+                    "expectedFileVersion": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Expected fileVersion of filePath from canvas_read when patching a virtual file concurrently (may be omitted when patching an isStub=true file)."
                     },
                     "edits": {
                         "type": "array",
@@ -892,7 +971,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                         "description": "Optional concise summary of changes in this version."
                     }
                 },
-                "required": ["expectedVersion", "edits"],
+                "required": ["edits"],
                 "additionalProperties": false
             },
             "annotations": {
@@ -919,6 +998,18 @@ fn should_always_load(principal: &BoardPrincipal, tool_name: &str) -> bool {
     match principal {
         BoardPrincipal::Coordinator => matches!(tool_name, "board_read" | "board_post"),
         BoardPrincipal::Orchestrator => tool_name == "board_read",
+        BoardPrincipal::Worker {
+            workspace: crate::repo::TaskWorkspace::Canvas,
+            ..
+        } => matches!(
+            tool_name,
+            "board_read"
+                | "board_post"
+                | "canvas_list"
+                | "canvas_read"
+                | "canvas_upsert"
+                | "canvas_patch"
+        ),
         BoardPrincipal::Worker { .. } => {
             matches!(tool_name, "board_read" | "board_post" | "board_sleep")
         }
@@ -1057,6 +1148,8 @@ struct CanvasReadToolArgs {
     #[serde(default)]
     slug: Option<String>,
     version: Option<i64>,
+    #[serde(default, alias = "file_path")]
+    file_path: Option<String>,
     #[serde(default)]
     view: CanvasReadView,
     #[serde(default)]
@@ -1093,14 +1186,29 @@ struct CanvasReadToolArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CanvasUpsertToolArgs {
     slug: String,
-    title: String,
-    kind: CanvasKind,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    kind: Option<CanvasKind>,
     #[serde(default)]
     language: Option<String>,
-    content: String,
+    #[serde(default, alias = "entry_file")]
+    entry_file: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    files: Option<Vec<CanvasVirtualFile>>,
+    #[serde(default, alias = "file_path")]
+    file_path: Option<String>,
+    #[serde(default, alias = "expected_file_version")]
+    expected_file_version: Option<i64>,
+    #[serde(default, alias = "delete_file")]
+    delete_file: bool,
+    #[serde(default, alias = "is_stub")]
+    is_stub: bool,
     #[serde(default, alias = "change_note")]
     change_note: Option<String>,
-    #[serde(alias = "expected_version")]
+    #[serde(default, alias = "expected_version")]
     expected_version: Option<i64>,
 }
 
@@ -1111,8 +1219,12 @@ struct CanvasPatchToolArgs {
     canvas_id: Option<String>,
     #[serde(default)]
     slug: Option<String>,
-    #[serde(alias = "expected_version")]
-    expected_version: i64,
+    #[serde(default, alias = "expected_version")]
+    expected_version: Option<i64>,
+    #[serde(default, alias = "file_path")]
+    file_path: Option<String>,
+    #[serde(default, alias = "expected_file_version")]
+    expected_file_version: Option<i64>,
     edits: Vec<CanvasPatchEdit>,
     #[serde(default)]
     title: Option<String>,
@@ -1550,6 +1662,9 @@ fn exec_board_post(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -
 }
 
 fn exec_board_sleep(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    if !record.can_sleep() {
+        return Ok(tool_err("当前令牌不允许调用 board_sleep"));
+    }
     let Some(task_id) = record.worker_task_id() else {
         return Ok(tool_err("仅 worker 任务可以调用 board_sleep"));
     };
@@ -1571,6 +1686,9 @@ fn exec_board_sleep(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) 
 }
 
 fn exec_memory_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    if !record.can_access_memory() {
+        return Ok(tool_err("画布模式任务不支持调用 memory_read"));
+    }
     let args: MemoryReadToolArgs = match serde_json::from_value(arguments) {
         Ok(args) => args,
         Err(err) => return Ok(tool_err(format!("memory_read 参数无效: {err}"))),
@@ -1735,6 +1853,9 @@ fn exec_context_search(
     record: &BoardTokenSpec,
     arguments: Value,
 ) -> Result<Value> {
+    if !record.can_access_context_recall() {
+        return Ok(tool_err("画布模式任务不支持调用 context_search"));
+    }
     let args: ContextSearchToolArgs = match serde_json::from_value(arguments) {
         Ok(args) => args,
         Err(err) => return Ok(tool_err(format!("context_search 参数无效: {err}"))),
@@ -1802,6 +1923,9 @@ fn exec_context_search(
 }
 
 fn exec_context_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    if !record.can_access_context_recall() {
+        return Ok(tool_err("画布模式任务不支持调用 context_read"));
+    }
     let args: ContextReadToolArgs = match serde_json::from_value(arguments) {
         Ok(args) => args,
         Err(err) => return Ok(tool_err(format!("context_read 参数无效: {err}"))),
@@ -1885,6 +2009,15 @@ fn validate_canvas_read_args(args: &CanvasReadToolArgs) -> std::result::Result<(
         && version < 1
     {
         return Err("canvas_read 参数无效: version 必须 >= 1".to_owned());
+    }
+    if let Some(raw_fp) = args.file_path.as_deref() {
+        let trimmed = raw_fp.trim();
+        if trimmed.is_empty() {
+            return Err("canvas_read 参数无效: filePath 不能为空字符串".to_owned());
+        }
+        if let Err(err) = avaloon_canvas::normalize_canvas_virtual_path(trimmed) {
+            return Err(format!("canvas_read 参数无效: {err}"));
+        }
     }
     if let Some(max_chars) = args.max_chars
         && !(1..=canvas::MAX_READ_PAGE_CHARS).contains(&max_chars)
@@ -2013,10 +2146,17 @@ fn read_canvas_view_payload(
         requirement,
         id_or_slug,
         args.version,
+        args.file_path.as_deref(),
         options,
         is_continuation,
     )?;
-    let (header, content, content_sha256, ui_state_loaded) = target.into_parts(args.view);
+    let parts = target.into_parts(args.view);
+    let header = parts.header;
+    let content = parts.content;
+    let entry_content = parts.entry_content;
+    let content_sha256 = parts.content_sha256;
+    let explicit_file_path = parts.explicit_file_path;
+    let ui_state_loaded = parts.ui_state_loaded;
     let (header, payload) = match args.view {
         CanvasReadView::Source => {
             let page = if use_line_range {
@@ -2056,12 +2196,13 @@ fn read_canvas_view_payload(
                 &content,
                 args.compare_version,
                 args.max_chars,
+                explicit_file_path,
             )?;
             let payload = serde_json::to_value(&diff)?;
             (diff.header, payload)
         }
     };
-    Ok((header, content, content_sha256, ui_state_loaded, payload))
+    Ok((header, entry_content, content_sha256, ui_state_loaded, payload))
 }
 
 fn build_canvas_render_snapshot_meta(
@@ -2287,9 +2428,38 @@ fn exec_canvas_upsert(
     {
         return Ok(tool_err("canvas_upsert 参数无效: expectedVersion 必须 >= 1"));
     }
+    if let Some(expected_fv) = args.expected_file_version
+        && expected_fv < 1
+    {
+        return Ok(tool_err(
+            "canvas_upsert 参数无效: expectedFileVersion 必须 >= 1",
+        ));
+    }
+    if args
+        .file_path
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Ok(tool_err("canvas_upsert 参数无效: filePath 不能为空字符串"));
+    }
+    if args.delete_file && args.file_path.is_none() {
+        return Ok(tool_err(
+            "canvas_upsert 参数无效: deleteFile=true 时必须提供 filePath",
+        ));
+    }
+    if args.files.is_some() && (args.file_path.is_some() || args.delete_file) {
+        return Ok(tool_err(
+            "canvas_upsert 参数无效: files 不能与 filePath 或 deleteFile 同时使用",
+        ));
+    }
+    if args.files.is_none() && !args.delete_file && args.content.is_none() {
+        return Ok(tool_err(
+            "canvas_upsert 参数无效: 必须提供 content、files 或 deleteFile=true",
+        ));
+    }
 
     let write_key = record.canvas_write_key(token_hash);
-    let max_writes = avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN as u32;
+    let max_writes = record.max_canvas_writes();
     let write_count = match st.board_mcp.try_reserve_canvas_write(&write_key, max_writes) {
         Ok(count) => count,
         Err(current) => {
@@ -2299,12 +2469,20 @@ fn exec_canvas_upsert(
         }
     };
 
+    let target_file_path = args.file_path.clone();
+    let deleted_file = args.delete_file;
     let input = UpsertCanvasInput {
         slug: args.slug,
         title: args.title,
         kind: args.kind,
         language: args.language,
+        entry_file: args.entry_file,
         content: args.content,
+        files: args.files,
+        file_path: args.file_path,
+        expected_file_version: args.expected_file_version,
+        delete_file: args.delete_file,
+        is_stub: args.is_stub,
         change_note: args.change_note,
         expected_version: args.expected_version,
         author_kind,
@@ -2319,13 +2497,27 @@ fn exec_canvas_upsert(
         Ok(detail) => {
             st.board_mcp
                 .record_canvas_write_id(&write_key, &detail.summary.id);
-            tool_ok(json!({
+            let mut payload = json!({
                 "canvas": detail.summary,
                 "version": detail.version,
                 "versions": detail.versions,
                 "writeCount": write_count,
                 "maxWritesPerTurn": max_writes,
-            }))
+            });
+            if let Some(files) = detail.files {
+                let summaries: Vec<CanvasFileSummary> =
+                    files.into_iter().map(|f| f.summary).collect();
+                if let Some(fp) = target_file_path.as_deref()
+                    && !deleted_file
+                    && let Ok(norm) = avaloon_canvas::normalize_canvas_virtual_path(fp.trim())
+                    && let Some(found) = summaries.iter().find(|f| f.path == norm)
+                {
+                    payload["filePath"] = json!(found.path);
+                    payload["fileVersion"] = json!(found.file_version);
+                }
+                payload["files"] = json!(summaries);
+            }
+            tool_ok(payload)
         }
         Err(err) => {
             st.board_mcp.release_canvas_write(&write_key);
@@ -2359,11 +2551,32 @@ fn exec_canvas_patch(
     if args.slug.as_deref().is_some_and(|s| s.trim().is_empty()) {
         return Ok(tool_err("canvas_patch 参数无效: slug 不能为空字符串"));
     }
+    if args
+        .file_path
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Ok(tool_err("canvas_patch 参数无效: filePath 不能为空字符串"));
+    }
     let Some(id_or_slug) = args.canvas_id.or(args.slug) else {
         return Ok(tool_err("canvas_patch 参数无效: 必须提供 canvasId 或 slug"));
     };
-    if args.expected_version < 1 {
+    if let Some(ev) = args.expected_version
+        && ev < 1
+    {
         return Ok(tool_err("canvas_patch 参数无效: expectedVersion 必须 >= 1"));
+    }
+    if let Some(efv) = args.expected_file_version
+        && efv < 1
+    {
+        return Ok(tool_err(
+            "canvas_patch 参数无效: expectedFileVersion 必须 >= 1",
+        ));
+    }
+    if args.file_path.is_none() && args.expected_version.is_none() {
+        return Ok(tool_err(
+            "canvas_patch 参数无效: 未指定 filePath 时必须提供 expectedVersion",
+        ));
     }
     if args.edits.is_empty() || args.edits.len() > avaloon_canvas::CANVAS_MAX_PATCH_EDITS {
         return Ok(tool_err(format!(
@@ -2373,7 +2586,7 @@ fn exec_canvas_patch(
     }
 
     let write_key = record.canvas_write_key(token_hash);
-    let max_writes = avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN as u32;
+    let max_writes = record.max_canvas_writes();
     let write_count = match st.board_mcp.try_reserve_canvas_write(&write_key, max_writes) {
         Ok(count) => count,
         Err(current) => {
@@ -2386,6 +2599,8 @@ fn exec_canvas_patch(
     let input = PatchCanvasInput {
         id_or_slug,
         expected_version: args.expected_version,
+        file_path: args.file_path,
+        expected_file_version: args.expected_file_version,
         edits: args.edits,
         title: args.title,
         language: args.language,
@@ -2402,7 +2617,7 @@ fn exec_canvas_patch(
         Ok(patched) => {
             st.board_mcp
                 .record_canvas_write_id(&write_key, &patched.detail.summary.id);
-            tool_ok(json!({
+            let mut payload = json!({
                 "canvas": patched.detail.summary,
                 "version": patched.detail.version,
                 "previousVersion": patched.base_version,
@@ -2412,7 +2627,19 @@ fn exec_canvas_patch(
                 "versions": patched.detail.versions,
                 "writeCount": write_count,
                 "maxWritesPerTurn": max_writes,
-            }))
+            });
+            if let Some(fp) = patched.file_path {
+                payload["filePath"] = json!(fp);
+            }
+            if let Some(fv) = patched.file_version {
+                payload["fileVersion"] = json!(fv);
+            }
+            if let Some(files) = patched.detail.files {
+                let summaries: Vec<CanvasFileSummary> =
+                    files.into_iter().map(|f| f.summary).collect();
+                payload["files"] = json!(summaries);
+            }
+            tool_ok(payload)
         }
         Err(err) => {
             st.board_mcp.release_canvas_write(&write_key);

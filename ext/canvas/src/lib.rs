@@ -12,7 +12,9 @@ pub mod svg;
 pub mod types;
 
 pub use app_sandbox::{
-    validate_react_canvas, validate_vue_canvas, wrap_react_sandbox, wrap_vue_sandbox,
+    validate_canvas_bundle, validate_canvas_single_file, validate_react_canvas,
+    validate_vue_canvas, wrap_react_sandbox, wrap_react_sandbox_files, wrap_vue_sandbox,
+    wrap_vue_sandbox_files,
 };
 pub use bridge::{
     CanvasBridgeAck, CanvasBridgeAckStatus, CanvasBridgeContext, CanvasBridgePromptMode,
@@ -28,9 +30,11 @@ pub use patch::{
     DEFAULT_INLINE_DIFF_MAX_PREVIEW_LINES, INLINE_DIFF_DECORATION_ADDED,
     INLINE_DIFF_DECORATION_DELETED_MARKER, INLINE_DIFF_PLACEMENT_ABOVE, InlineDiffBlockLayout,
     InlineDiffDecision, InlineDiffDecorationRange, apply_canvas_patch_edits,
-    compose_inline_diff_review, compute_line_diff_hunks, count_canvas_lines, slice_canvas_lines,
+    build_canvas_file_tree, compare_canvas_file_paths, compose_inline_diff_review,
+    compute_line_diff_hunks, compute_multifile_diff_summary, count_canvas_lines,
+    slice_canvas_lines, sort_canvas_file_paths,
 };
-pub use sandbox::{wrap_html_sandbox, wrap_mermaid_sandbox};
+pub use sandbox::{wrap_html_sandbox, wrap_html_sandbox_files, wrap_mermaid_sandbox};
 pub use stage::{
     BridgeDispatchAction, BridgeDispatchPlan, BridgeMessageEvalInput, CanvasAutoPresentAction,
     CanvasAutoPresentCanvas, CanvasAutoPresentDecision, CanvasAutoPresentInput, CanvasMainView,
@@ -39,15 +43,22 @@ pub use stage::{
 };
 pub use svg::sanitize_svg;
 pub use types::{
-    CANVAS_APP_SANDBOX_CSP, CANVAS_BRIDGE_COOLDOWN_MS, CANVAS_BRIDGE_GESTURE_WINDOW_MS,
-    CANVAS_BRIDGE_PROMPT_MAX_BYTES, CANVAS_CONTENT_ENCODING_DEFLATE_BASE64,
-    CANVAS_CONTENT_ENCODING_PLAIN, CANVAS_MAX_ACTIVE_PER_SESSION, CANVAS_MAX_CONTENT_BYTES,
-    CANVAS_MAX_VERSIONS_PER_CANVAS, CANVAS_MAX_WRITES_PER_TURN, CANVAS_POST_MESSAGE_MAX_BYTES,
-    CANVAS_SANDBOX_CSP, CANVAS_SANDBOX_HOST, CANVAS_SANDBOX_ORIGIN, CANVAS_UI_STATE_MAX_BYTES,
-    CHART_DOWNSAMPLE_THRESHOLD, CanvasAuthorKind, CanvasKind, CanvasTheme, ChartType,
-    NormalizedChartSpec, NormalizedSankeyLink, PreparedChartSpec, SanitizedSvg, Utf16Range,
-    WrappedAppSandbox, WrappedHtmlSandbox, WrappedMermaidSandbox, canvas_render_cache_key,
-    compress_canvas_content, decompress_canvas_content, find_utf16_matches, sha256_hex,
+    CANVAS_ALLOWED_VIRTUAL_EXTENSIONS, CANVAS_APP_SANDBOX_CSP, CANVAS_BRIDGE_COOLDOWN_MS,
+    CANVAS_BRIDGE_GESTURE_WINDOW_MS, CANVAS_BRIDGE_PROMPT_MAX_BYTES,
+    CANVAS_CONTENT_ENCODING_DEFLATE_BASE64, CANVAS_CONTENT_ENCODING_PLAIN,
+    CANVAS_DEFAULT_HTML_ENTRY, CANVAS_DEFAULT_REACT_ENTRY, CANVAS_DEFAULT_VUE_ENTRY,
+    CANVAS_MAX_ACTIVE_PER_SESSION, CANVAS_MAX_BUNDLE_BYTES, CANVAS_MAX_CONTENT_BYTES,
+    CANVAS_MAX_FILES_PER_CANVAS, CANVAS_MAX_VERSIONS_PER_CANVAS, CANVAS_MAX_VIRTUAL_PATH_BYTES,
+    CANVAS_MAX_WRITES_PER_TURN, CANVAS_POST_MESSAGE_MAX_BYTES, CANVAS_SANDBOX_CSP,
+    CANVAS_SANDBOX_HOST, CANVAS_SANDBOX_ORIGIN, CANVAS_UI_STATE_MAX_BYTES,
+    CHART_DOWNSAMPLE_THRESHOLD, CanvasAuthorKind, CanvasDiagnostic, CanvasFileDetail,
+    CanvasFileDiffStatus, CanvasFileSummary, CanvasFileTreeInput, CanvasFileTreeNode, CanvasKind,
+    CanvasMultiFileDiffEntry, CanvasMultiFileDiffSummary, CanvasTheme, CanvasValidationResult,
+    CanvasVirtualFile, ChartType, NormalizedChartSpec, NormalizedSankeyLink, PreparedChartSpec,
+    SanitizedSvg, Utf16Range, WrappedAppSandbox, WrappedHtmlSandbox, WrappedMermaidSandbox,
+    canvas_render_cache_key, compress_canvas_content, decompress_canvas_content,
+    default_canvas_entry_file, find_utf16_matches, infer_canvas_file_language,
+    normalize_canvas_virtual_path, sha256_hex,
 };
 
 /// Defines the NSH `CanvasEngine` module, `CanvasStageEngine` class, and supporting
@@ -396,6 +407,267 @@ macro_rules! define_nsh_canvas_engine {
             }
         }
 
+        /// Virtual file input accepted by multi-file canvas sandbox, validation, and diff APIs.
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct CanvasVirtualFile {
+            /// Relative `/`-separated virtual file path.
+            pub path: String,
+            /// UTF-8 file content.
+            pub content: String,
+            /// Whether this file is still a placeholder stub.
+            #[prop(default)]
+            pub is_stub: bool,
+        }
+
+        impl From<CanvasVirtualFile> for canvas_engine::CanvasVirtualFile {
+            fn from(file: CanvasVirtualFile) -> Self {
+                Self {
+                    path: file.path,
+                    content: file.content,
+                    is_stub: file.is_stub,
+                }
+            }
+        }
+
+        /// Lightweight file entry passed to [`CanvasEngine::build_canvas_file_tree`].
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct CanvasFileTreeInput {
+            /// Relative `/`-separated virtual file path.
+            pub path: String,
+            /// Uncompressed UTF-8 byte length.
+            #[prop(default)]
+            pub bytes: usize,
+            /// Whether this file is a placeholder stub.
+            #[prop(default)]
+            pub is_stub: bool,
+            /// Optional syntax language override.
+            #[prop(skip_none)]
+            pub language: Option<String>,
+        }
+
+        impl From<CanvasFileTreeInput> for canvas_engine::CanvasFileTreeInput {
+            fn from(item: CanvasFileTreeInput) -> Self {
+                Self {
+                    path: item.path,
+                    bytes: item.bytes,
+                    is_stub: item.is_stub,
+                    language: item.language,
+                }
+            }
+        }
+
+        /// Ordered flat pre-order file tree node returned by [`CanvasEngine::build_canvas_file_tree`].
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct CanvasFileTreeNode {
+            /// Normalized virtual path.
+            pub path: String,
+            /// Display basename segment.
+            pub name: String,
+            /// Parent directory path, if nested.
+            #[prop(skip_none)]
+            pub parent_dir: Option<String>,
+            /// Zero-based directory nesting depth.
+            pub depth: usize,
+            /// Whether this node is a directory (`true`) or a file (`false`).
+            pub is_dir: bool,
+            /// Whether this file node matches the canvas entry file.
+            pub is_entry: bool,
+            /// Whether this file node is a placeholder stub.
+            pub is_stub: bool,
+            /// Inferred syntax language for file nodes.
+            #[prop(skip_none)]
+            pub language: Option<String>,
+            /// File size in UTF-8 bytes (`0` for directories).
+            pub bytes: usize,
+            /// Descendant file count for directories (`0` for files).
+            pub file_count: usize,
+        }
+
+        impl From<canvas_engine::CanvasFileTreeNode> for CanvasFileTreeNode {
+            fn from(node: canvas_engine::CanvasFileTreeNode) -> Self {
+                Self {
+                    path: node.path,
+                    name: node.name,
+                    parent_dir: node.parent_dir,
+                    depth: node.depth,
+                    is_dir: node.is_dir,
+                    is_entry: node.is_entry,
+                    is_stub: node.is_stub,
+                    language: node.language,
+                    bytes: node.bytes,
+                    file_count: node.file_count,
+                }
+            }
+        }
+
+        /// File-level change status between two multi-file canvas versions.
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
+        pub enum CanvasFileDiffStatus {
+            /// File added in target version.
+            Added,
+            /// File modified between versions.
+            Modified,
+            /// File deleted in target version.
+            Deleted,
+            /// File unchanged between versions.
+            #[default]
+            Unchanged,
+        }
+
+        impl From<canvas_engine::CanvasFileDiffStatus> for CanvasFileDiffStatus {
+            fn from(status: canvas_engine::CanvasFileDiffStatus) -> Self {
+                match status {
+                    canvas_engine::CanvasFileDiffStatus::Added => Self::Added,
+                    canvas_engine::CanvasFileDiffStatus::Modified => Self::Modified,
+                    canvas_engine::CanvasFileDiffStatus::Deleted => Self::Deleted,
+                    canvas_engine::CanvasFileDiffStatus::Unchanged => Self::Unchanged,
+                }
+            }
+        }
+
+        /// Per-file diff statistics entry returned inside [`CanvasMultiFileDiffSummary`].
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct CanvasMultiFileDiffEntry {
+            /// Normalized virtual file path.
+            pub path: String,
+            /// Change status (`added`, `modified`, `deleted`, or `unchanged`).
+            pub status: CanvasFileDiffStatus,
+            /// Inferred syntax language.
+            pub language: String,
+            /// Added line count.
+            pub added_lines: usize,
+            /// Removed line count.
+            pub removed_lines: usize,
+            /// Total lines in base version.
+            pub base_lines: usize,
+            /// Total lines in target version.
+            pub target_lines: usize,
+            /// Contiguous diff hunk count.
+            pub hunk_count: usize,
+        }
+
+        impl From<canvas_engine::CanvasMultiFileDiffEntry> for CanvasMultiFileDiffEntry {
+            fn from(entry: canvas_engine::CanvasMultiFileDiffEntry) -> Self {
+                Self {
+                    path: entry.path,
+                    status: entry.status.into(),
+                    language: entry.language,
+                    added_lines: entry.added_lines,
+                    removed_lines: entry.removed_lines,
+                    base_lines: entry.base_lines,
+                    target_lines: entry.target_lines,
+                    hunk_count: entry.hunk_count,
+                }
+            }
+        }
+
+        /// Aggregate multi-file version diff summary returned by [`CanvasEngine::compute_multifile_diff_summary`].
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct CanvasMultiFileDiffSummary {
+            /// Whether any file changed between base and target versions.
+            pub changed: bool,
+            /// Total changed file count (`added + modified + deleted`).
+            pub changed_files: usize,
+            /// Added file count.
+            pub added_files: usize,
+            /// Modified file count.
+            pub modified_files: usize,
+            /// Deleted file count.
+            pub deleted_files: usize,
+            /// Unchanged file count.
+            pub unchanged_files: usize,
+            /// Total added lines across all entries.
+            pub total_added_lines: usize,
+            /// Total removed lines across all entries.
+            pub total_removed_lines: usize,
+            /// Ordered per-file diff entries.
+            pub entries: Vec<CanvasMultiFileDiffEntry>,
+        }
+
+        impl From<canvas_engine::CanvasMultiFileDiffSummary> for CanvasMultiFileDiffSummary {
+            fn from(summary: canvas_engine::CanvasMultiFileDiffSummary) -> Self {
+                Self {
+                    changed: summary.changed,
+                    changed_files: summary.changed_files,
+                    added_files: summary.added_files,
+                    modified_files: summary.modified_files,
+                    deleted_files: summary.deleted_files,
+                    unchanged_files: summary.unchanged_files,
+                    total_added_lines: summary.total_added_lines,
+                    total_removed_lines: summary.total_removed_lines,
+                    entries: summary
+                        .entries
+                        .into_iter()
+                        .map(CanvasMultiFileDiffEntry::from)
+                        .collect(),
+                }
+            }
+        }
+
+        /// Structured compile or validation diagnostic pinpointing a virtual file location.
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct CanvasDiagnostic {
+            /// Virtual file path where the diagnostic originated.
+            #[prop(skip_none)]
+            pub file_path: Option<String>,
+            /// 1-based line number, if available.
+            #[prop(skip_none)]
+            pub line: Option<usize>,
+            /// 1-based column number, if available.
+            #[prop(skip_none)]
+            pub column: Option<usize>,
+            /// Human-readable error message.
+            pub message: String,
+        }
+
+        impl From<canvas_engine::CanvasDiagnostic> for CanvasDiagnostic {
+            fn from(diag: canvas_engine::CanvasDiagnostic) -> Self {
+                Self {
+                    file_path: diag.file_path,
+                    line: diag.line,
+                    column: diag.column,
+                    message: diag.message,
+                }
+            }
+        }
+
+        /// Validation result returned by [`CanvasEngine::validate_canvas_single_file`] and
+        /// [`CanvasEngine::validate_canvas_bundle`].
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct CanvasValidationResult {
+            /// Whether validation passed with no fatal errors.
+            pub ok: bool,
+            /// Combined error message when `ok` is `false`.
+            #[prop(skip_none)]
+            pub error: Option<String>,
+            /// Structured per-file diagnostics.
+            pub diagnostics: Vec<CanvasDiagnostic>,
+            /// Non-fatal warnings.
+            pub warnings: Vec<String>,
+        }
+
+        impl From<canvas_engine::CanvasValidationResult> for CanvasValidationResult {
+            fn from(res: canvas_engine::CanvasValidationResult) -> Self {
+                Self {
+                    ok: res.ok,
+                    error: res.error,
+                    diagnostics: res
+                        .diagnostics
+                        .into_iter()
+                        .map(CanvasDiagnostic::from)
+                        .collect(),
+                    warnings: res.warnings,
+                }
+            }
+        }
+
         /// Native canvas sanitization, OXC compilation, sandboxing, chart normalization, UTF-16 search,
         /// and inline diff review module.
         #[module]
@@ -562,6 +834,130 @@ macro_rules! define_nsh_canvas_engine {
             pub fn derive_stage_status(input: CanvasStageStatusInput) -> CanvasStageStatusModel {
                 let core: canvas_engine::CanvasStageStatusInput = input.into();
                 CanvasStageStatusModel::from(canvas_engine::derive_stage_status(&core))
+            }
+
+            /// Compiles a multi-file React virtual bundle via OXC into a Blob URL + importmap sandbox.
+            pub fn wrap_react_sandbox_files(
+                files: Vec<CanvasVirtualFile>,
+                entry_file: Option<String>,
+                theme: CanvasTheme,
+                pending_paths: Option<Vec<String>>,
+            ) -> WrappedAppSandbox {
+                let core_files: Vec<canvas_engine::CanvasVirtualFile> =
+                    files.into_iter().map(Into::into).collect();
+                let pending = pending_paths.unwrap_or_default();
+                WrappedAppSandbox::from(canvas_engine::wrap_react_sandbox_files(
+                    &core_files,
+                    entry_file.as_deref(),
+                    theme.into(),
+                    &pending,
+                ))
+            }
+
+            /// Compiles a multi-file Vue 3 SFC virtual bundle via OXC into a Blob URL + importmap sandbox.
+            pub fn wrap_vue_sandbox_files(
+                files: Vec<CanvasVirtualFile>,
+                entry_file: Option<String>,
+                theme: CanvasTheme,
+                pending_paths: Option<Vec<String>>,
+            ) -> WrappedAppSandbox {
+                let core_files: Vec<canvas_engine::CanvasVirtualFile> =
+                    files.into_iter().map(Into::into).collect();
+                let pending = pending_paths.unwrap_or_default();
+                WrappedAppSandbox::from(canvas_engine::wrap_vue_sandbox_files(
+                    &core_files,
+                    entry_file.as_deref(),
+                    theme.into(),
+                    &pending,
+                ))
+            }
+
+            /// Compiles and wraps a multi-file HTML virtual bundle with inlined local CSS and module scripts.
+            pub fn wrap_html_sandbox_files(
+                files: Vec<CanvasVirtualFile>,
+                entry_file: Option<String>,
+                theme: CanvasTheme,
+                mobile_stage: Option<bool>,
+                pending_paths: Option<Vec<String>>,
+            ) -> WrappedAppSandbox {
+                let core_files: Vec<canvas_engine::CanvasVirtualFile> =
+                    files.into_iter().map(Into::into).collect();
+                let pending = pending_paths.unwrap_or_default();
+                WrappedAppSandbox::from(canvas_engine::wrap_html_sandbox_files(
+                    &core_files,
+                    entry_file.as_deref(),
+                    theme.into(),
+                    mobile_stage.unwrap_or(false),
+                    &pending,
+                ))
+            }
+
+            /// Validates a single virtual file in a multi-file canvas via OXC/JSON/SVG checks.
+            pub fn validate_canvas_single_file(
+                kind: CanvasKind,
+                path: String,
+                content: String,
+                entry_file: Option<String>,
+            ) -> CanvasValidationResult {
+                CanvasValidationResult::from(canvas_engine::validate_canvas_single_file(
+                    kind.into(),
+                    &path,
+                    &content,
+                    entry_file.as_deref(),
+                ))
+            }
+
+            /// Validates a complete multi-file canvas bundle and its cross-file local import graph.
+            pub fn validate_canvas_bundle(
+                kind: CanvasKind,
+                files: Vec<CanvasVirtualFile>,
+                entry_file: Option<String>,
+                pending_paths: Option<Vec<String>>,
+            ) -> CanvasValidationResult {
+                let core_files: Vec<canvas_engine::CanvasVirtualFile> =
+                    files.into_iter().map(Into::into).collect();
+                let pending = pending_paths.unwrap_or_default();
+                CanvasValidationResult::from(canvas_engine::validate_canvas_bundle(
+                    kind.into(),
+                    &core_files,
+                    entry_file.as_deref(),
+                    &pending,
+                ))
+            }
+
+            /// Infers the editor syntax language identifier from a virtual file path.
+            pub fn infer_canvas_file_language(path: String) -> String {
+                canvas_engine::infer_canvas_file_language(&path).to_owned()
+            }
+
+            /// Builds a deterministically ordered pre-order file tree with entry-file priority.
+            pub fn build_canvas_file_tree(
+                files: Vec<CanvasFileTreeInput>,
+                entry_file: Option<String>,
+            ) -> Vec<CanvasFileTreeNode> {
+                let core_files: Vec<canvas_engine::CanvasFileTreeInput> =
+                    files.into_iter().map(Into::into).collect();
+                canvas_engine::build_canvas_file_tree(&core_files, entry_file.as_deref())
+                    .into_iter()
+                    .map(CanvasFileTreeNode::from)
+                    .collect()
+            }
+
+            /// Computes per-file diff statistics between two multi-file canvas versions.
+            pub fn compute_multifile_diff_summary(
+                base_files: Vec<CanvasVirtualFile>,
+                target_files: Vec<CanvasVirtualFile>,
+                entry_file: Option<String>,
+            ) -> CanvasMultiFileDiffSummary {
+                let core_base: Vec<canvas_engine::CanvasVirtualFile> =
+                    base_files.into_iter().map(Into::into).collect();
+                let core_target: Vec<canvas_engine::CanvasVirtualFile> =
+                    target_files.into_iter().map(Into::into).collect();
+                CanvasMultiFileDiffSummary::from(canvas_engine::compute_multifile_diff_summary(
+                    &core_base,
+                    &core_target,
+                    entry_file.as_deref(),
+                ))
             }
         }
 
@@ -1258,6 +1654,15 @@ macro_rules! define_nsh_canvas_engine {
             /// Whether the current error banner was dismissed by the user.
             #[prop(default)]
             pub dismissed_error: bool,
+            /// Total virtual module count for an active multi-file canvas build.
+            #[prop(skip_none)]
+            pub canvas_build_total: Option<usize>,
+            /// Completed virtual module count for an active multi-file canvas build.
+            #[prop(skip_none)]
+            pub canvas_build_done: Option<usize>,
+            /// Active module path or self-check label for an active multi-file canvas build.
+            #[prop(skip_none)]
+            pub canvas_build_active_label: Option<String>,
         }
 
         impl From<CanvasStageStatusInput> for canvas_engine::CanvasStageStatusInput {
@@ -1283,6 +1688,9 @@ macro_rules! define_nsh_canvas_engine {
                 out.last_reply_excerpt = input.last_reply_excerpt;
                 out.dismissed_reply_id = input.dismissed_reply_id;
                 out.dismissed_error = input.dismissed_error;
+                out.canvas_build_total = input.canvas_build_total;
+                out.canvas_build_done = input.canvas_build_done;
+                out.canvas_build_active_label = input.canvas_build_active_label;
                 out
             }
         }

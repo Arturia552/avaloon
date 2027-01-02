@@ -441,6 +441,7 @@ fn direct_reuse_attempt_preserves_prior_edits_merges_scope_and_keeps_cross_task_
             fork_from: None,
             skills: Vec::new(),
             workspace: TaskWorkspace::Direct,
+            canvas_slug: None,
         };
         db.execute(
             "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
@@ -529,6 +530,7 @@ fn direct_reuse_attempt_preserves_prior_edits_merges_scope_and_keeps_cross_task_
             fork_from: Some("replaced".into()),
             skills: Vec::new(),
             workspace: TaskWorkspace::Direct,
+            canvas_slug: None,
         };
         db.execute(
             "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)

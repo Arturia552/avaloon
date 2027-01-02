@@ -1,9 +1,14 @@
 //! Native canvas line slicing, atomic non-overlapping patching, minimal line-level diff hunks,
 //! and inline diff review layout synthesis (display buffer, pending blocks, UTF-16 decorations).
 
+use crate::types::{
+    CanvasFileDiffStatus, CanvasFileTreeInput, CanvasFileTreeNode, CanvasMultiFileDiffEntry,
+    CanvasMultiFileDiffSummary, CanvasVirtualFile, infer_canvas_file_language,
+};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 
 /// Default UTF-8 character budget for [`slice_canvas_lines`].
 pub const CANVAS_DEFAULT_READ_CHARS: usize = 4_000;
@@ -1102,5 +1107,381 @@ pub fn compose_inline_diff_review(
         rejected_count,
         blocks,
         decorations,
+    }
+}
+
+fn clean_tree_path(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_owned()
+}
+
+fn compare_segment_names(a: &str, b: &str) -> Ordering {
+    a.to_ascii_lowercase()
+        .cmp(&b.to_ascii_lowercase())
+        .then_with(|| a.cmp(b))
+}
+
+/// Deterministically orders two virtual file paths with the entry file (and its ancestor
+/// directories) pinned first, followed by directories before files, then case-insensitive
+/// alphabetical order with exact-case tie-breaking.
+#[must_use]
+pub fn compare_canvas_file_paths(a: &str, b: &str, entry_file: Option<&str>) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let a_segs: Vec<&str> = a.split('/').filter(|s| !s.is_empty()).collect();
+    let b_segs: Vec<&str> = b.split('/').filter(|s| !s.is_empty()).collect();
+    let entry_segs: Option<Vec<&str>> = entry_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|e| e.split('/').filter(|s| !s.is_empty()).collect());
+
+    let shared = a_segs.len().min(b_segs.len());
+    for i in 0..shared {
+        if a_segs[i] == b_segs[i] {
+            continue;
+        }
+        let a_on_entry = entry_segs
+            .as_ref()
+            .is_some_and(|e| i < e.len() && a_segs[..=i] == e[..=i]);
+        let b_on_entry = entry_segs
+            .as_ref()
+            .is_some_and(|e| i < e.len() && b_segs[..=i] == e[..=i]);
+        if a_on_entry != b_on_entry {
+            return if a_on_entry {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+
+        let a_is_dir = i + 1 < a_segs.len();
+        let b_is_dir = i + 1 < b_segs.len();
+        if a_is_dir != b_is_dir {
+            return if a_is_dir {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+
+        return compare_segment_names(a_segs[i], b_segs[i]);
+    }
+
+    a_segs.len().cmp(&b_segs.len()).then_with(|| a.cmp(b))
+}
+
+/// Sorts virtual file paths in-place using [`compare_canvas_file_paths`].
+pub fn sort_canvas_file_paths(paths: &mut [String], entry_file: Option<&str>) {
+    paths.sort_by(|a, b| compare_canvas_file_paths(a, b, entry_file));
+}
+
+#[derive(Default)]
+struct FileTreeDirNode {
+    subdirs: BTreeMap<String, FileTreeDirNode>,
+    files: BTreeMap<String, FileTreeLeaf>,
+    total_files: usize,
+}
+
+struct FileTreeLeaf {
+    path: String,
+    name: String,
+    bytes: usize,
+    is_stub: bool,
+    language: String,
+}
+
+fn emit_file_tree_nodes(
+    dir: &FileTreeDirNode,
+    parent_path: Option<&str>,
+    depth: usize,
+    entry_segs: Option<&[&str]>,
+    entry_full: Option<&str>,
+    out: &mut Vec<CanvasFileTreeNode>,
+) {
+    enum ChildRef<'a> {
+        Dir(&'a str, &'a FileTreeDirNode),
+        File(&'a str, &'a FileTreeLeaf),
+    }
+
+    let mut children: Vec<ChildRef<'_>> =
+        Vec::with_capacity(dir.subdirs.len() + dir.files.len());
+    for (name, sub) in &dir.subdirs {
+        children.push(ChildRef::Dir(name.as_str(), sub));
+    }
+    for (name, leaf) in &dir.files {
+        children.push(ChildRef::File(name.as_str(), leaf));
+    }
+
+    let parent_matches_entry = match (parent_path, entry_segs) {
+        (None, Some(_)) => true,
+        (Some(parent), Some(e)) => {
+            let p_segs: Vec<&str> = parent.split('/').collect();
+            p_segs.len() < e.len() && p_segs.as_slice() == &e[..p_segs.len()]
+        }
+        _ => false,
+    };
+
+    children.sort_by_cached_key(|child| {
+        let (name, is_dir) = match child {
+            ChildRef::Dir(n, _) => (*n, true),
+            ChildRef::File(n, _) => (*n, false),
+        };
+        let on_entry = parent_matches_entry
+            && entry_segs.is_some_and(|e| {
+                depth < e.len() && e[depth] == name && (is_dir == (depth + 1 < e.len()))
+            });
+        (!on_entry, !is_dir, name.to_ascii_lowercase(), name.to_owned())
+    });
+
+    for child in children {
+        match child {
+            ChildRef::Dir(name, sub) => {
+                let full_path = match parent_path {
+                    Some(parent) => format!("{parent}/{name}"),
+                    None => name.to_owned(),
+                };
+                out.push(CanvasFileTreeNode {
+                    path: full_path.clone(),
+                    name: name.to_owned(),
+                    parent_dir: parent_path.map(str::to_owned),
+                    depth,
+                    is_dir: true,
+                    is_entry: false,
+                    is_stub: false,
+                    language: None,
+                    bytes: 0,
+                    file_count: sub.total_files,
+                });
+                emit_file_tree_nodes(
+                    sub,
+                    Some(&full_path),
+                    depth + 1,
+                    entry_segs,
+                    entry_full,
+                    out,
+                );
+            }
+            ChildRef::File(_, leaf) => {
+                out.push(CanvasFileTreeNode {
+                    path: leaf.path.clone(),
+                    name: leaf.name.clone(),
+                    parent_dir: parent_path.map(str::to_owned),
+                    depth,
+                    is_dir: false,
+                    is_entry: entry_full.is_some_and(|e| e == leaf.path),
+                    is_stub: leaf.is_stub,
+                    language: Some(leaf.language.clone()),
+                    bytes: leaf.bytes,
+                    file_count: 0,
+                });
+            }
+        }
+    }
+}
+
+/// Builds a deterministically ordered flat pre-order file tree (directories + files with nesting
+/// depth and entry-file priority) for direct UI rendering.
+#[must_use]
+pub fn build_canvas_file_tree(
+    files: &[CanvasFileTreeInput],
+    entry_file: Option<&str>,
+) -> Vec<CanvasFileTreeNode> {
+    let entry_clean = entry_file
+        .map(clean_tree_path)
+        .filter(|s| !s.is_empty());
+    let entry_segs: Option<Vec<&str>> = entry_clean
+        .as_deref()
+        .map(|e| e.split('/').filter(|s| !s.is_empty()).collect());
+
+    // Deduplicate by cleaned path (last entry wins) so directory counts stay exact.
+    let mut dedup: BTreeMap<String, &CanvasFileTreeInput> = BTreeMap::new();
+    for item in files {
+        let cleaned = clean_tree_path(&item.path);
+        if !cleaned.is_empty() {
+            dedup.insert(cleaned, item);
+        }
+    }
+
+    let mut root = FileTreeDirNode::default();
+    for (path, item) in dedup {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let Some((&filename, dirs)) = segs.split_last() else {
+            continue;
+        };
+        let mut cursor = &mut root;
+        cursor.total_files += 1;
+        for &dir_seg in dirs {
+            cursor = cursor.subdirs.entry(dir_seg.to_owned()).or_default();
+            cursor.total_files += 1;
+        }
+        let language = item
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || infer_canvas_file_language(&path).to_owned(),
+                str::to_owned,
+            );
+        let filename_owned = filename.to_owned();
+        cursor.files.insert(
+            filename_owned.clone(),
+            FileTreeLeaf {
+                path,
+                name: filename_owned,
+                bytes: item.bytes,
+                is_stub: item.is_stub,
+                language,
+            },
+        );
+    }
+
+    let mut out = Vec::new();
+    emit_file_tree_nodes(
+        &root,
+        None,
+        0,
+        entry_segs.as_deref(),
+        entry_clean.as_deref(),
+        &mut out,
+    );
+    out
+}
+
+/// Computes a per-file diff summary (added, modified, deleted, unchanged, plus added/removed line
+/// counts and hunk counts) between two multi-file canvas versions.
+#[must_use]
+pub fn compute_multifile_diff_summary(
+    base_files: &[CanvasVirtualFile],
+    target_files: &[CanvasVirtualFile],
+    entry_file: Option<&str>,
+) -> CanvasMultiFileDiffSummary {
+    let entry_clean = entry_file
+        .map(clean_tree_path)
+        .filter(|s| !s.is_empty());
+
+    let mut base_map: BTreeMap<String, &str> = BTreeMap::new();
+    for file in base_files {
+        let path = clean_tree_path(&file.path);
+        if !path.is_empty() {
+            base_map.insert(path, file.content.as_str());
+        }
+    }
+    let mut target_map: BTreeMap<String, &str> = BTreeMap::new();
+    for file in target_files {
+        let path = clean_tree_path(&file.path);
+        if !path.is_empty() {
+            target_map.insert(path, file.content.as_str());
+        }
+    }
+
+    let mut all_paths: Vec<String> = base_map
+        .keys()
+        .chain(target_map.keys())
+        .cloned()
+        .collect();
+    all_paths.sort();
+    all_paths.dedup();
+
+    let mut entries = Vec::with_capacity(all_paths.len());
+    let mut added_files = 0usize;
+    let mut modified_files = 0usize;
+    let mut deleted_files = 0usize;
+    let mut unchanged_files = 0usize;
+    let mut total_added_lines = 0usize;
+    let mut total_removed_lines = 0usize;
+
+    for path in all_paths {
+        let language = infer_canvas_file_language(&path).to_owned();
+        let entry = match (base_map.get(&path).copied(), target_map.get(&path).copied()) {
+            (Some(base), Some(target)) if base == target => {
+                unchanged_files += 1;
+                let lines = count_canvas_lines(base);
+                CanvasMultiFileDiffEntry {
+                    path,
+                    status: CanvasFileDiffStatus::Unchanged,
+                    language,
+                    added_lines: 0,
+                    removed_lines: 0,
+                    base_lines: lines,
+                    target_lines: lines,
+                    hunk_count: 0,
+                }
+            }
+            (Some(base), Some(target)) => {
+                modified_files += 1;
+                let hunks = compute_line_diff_hunks(base, target);
+                let added_lines: usize = hunks.iter().map(|h| h.added_lines.len()).sum();
+                let removed_lines: usize = hunks.iter().map(|h| h.removed_lines.len()).sum();
+                total_added_lines += added_lines;
+                total_removed_lines += removed_lines;
+                CanvasMultiFileDiffEntry {
+                    path,
+                    status: CanvasFileDiffStatus::Modified,
+                    language,
+                    added_lines,
+                    removed_lines,
+                    base_lines: count_canvas_lines(base),
+                    target_lines: count_canvas_lines(target),
+                    hunk_count: hunks.len(),
+                }
+            }
+            (None, Some(target)) => {
+                added_files += 1;
+                let target_lines = count_canvas_lines(target);
+                total_added_lines += target_lines;
+                CanvasMultiFileDiffEntry {
+                    path,
+                    status: CanvasFileDiffStatus::Added,
+                    language,
+                    added_lines: target_lines,
+                    removed_lines: 0,
+                    base_lines: 0,
+                    target_lines,
+                    hunk_count: usize::from(target_lines > 0),
+                }
+            }
+            (Some(base), None) => {
+                deleted_files += 1;
+                let base_lines = count_canvas_lines(base);
+                total_removed_lines += base_lines;
+                CanvasMultiFileDiffEntry {
+                    path,
+                    status: CanvasFileDiffStatus::Deleted,
+                    language,
+                    added_lines: 0,
+                    removed_lines: base_lines,
+                    base_lines,
+                    target_lines: 0,
+                    hunk_count: usize::from(base_lines > 0),
+                }
+            }
+            (None, None) => continue,
+        };
+        entries.push(entry);
+    }
+
+    entries.sort_by(|a, b| {
+        let a_unchanged = a.status == CanvasFileDiffStatus::Unchanged;
+        let b_unchanged = b.status == CanvasFileDiffStatus::Unchanged;
+        a_unchanged
+            .cmp(&b_unchanged)
+            .then_with(|| compare_canvas_file_paths(&a.path, &b.path, entry_clean.as_deref()))
+    });
+
+    let changed_files = added_files + modified_files + deleted_files;
+    CanvasMultiFileDiffSummary {
+        changed: changed_files > 0,
+        changed_files,
+        added_files,
+        modified_files,
+        deleted_files,
+        unchanged_files,
+        total_added_lines,
+        total_removed_lines,
+        entries,
     }
 }

@@ -139,6 +139,7 @@ fn seed_workspace_session(
             fork_from: None,
             skills: Vec::new(),
             workspace: *workspace,
+            canvas_slug: None,
         };
         db.execute(
             "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)

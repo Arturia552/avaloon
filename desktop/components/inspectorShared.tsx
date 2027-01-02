@@ -1,6 +1,6 @@
 import {Animated,batch,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,Image,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {hasNonWorktreeWorkspace,shouldShowWorkspaceBadge,taskWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
-import {Action,EmptyState,Glyph,StatusDot,StatusHint,captionClass,codeFont,color,discussionBadgeSurface,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,spring,statusToneColor,tabular,toneTextClass,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
+import {Action,EmptyState,Glyph,StatusDot,StatusHint,captionClass,codeFont,color,discussionBadgeSurface,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,spring,statusToneColor,tabular,toneTextClass,typeClass,withAlpha,type IconTone,type SemanticTone,type StatusDotProps,type SymbolName} from '../../shared/ui';
 import {auroraMotion} from '../../shared/ui/auroraMotion';
 import {CoordinatorAction} from './CoordinatorAction';
 import {
@@ -31,7 +31,9 @@ export function splitPathParts(path:string):{name:string;dir:string}{
 export function taskDiffUnavailableReason(task:TaskRow|undefined):string{
   if(!task)return '当前会话中找不到此任务。';
   if(!task.enabled)return '任务已替换，无法查看原任务的改动。';
-  if(taskWorkspace(getTaskSpec(task).workspace)==='readonly')return '只读任务不产生代码改动。';
+  const mode=taskWorkspace(getTaskSpec(task).workspace);
+  if(mode==='readonly')return '只读任务不产生代码改动。';
+  if(mode==='canvas')return '画布任务仅编辑会话画布虚拟文件，不产生仓库代码改动。';
   if(!task.dir && !task.artifact)return '此任务暂无可审查的工作区或交付产物。';
   return '';
 }
@@ -125,7 +127,9 @@ export function diffableTasksFor(repo:{
     .sort((a,b)=>a.ordinal-b.ordinal);
 }
 
-export function workspaceBadgeMeta(workspace?:TaskWorkspace|null):{label:string;bg:string;text:string;hint:string}{
+export function workspaceBadgeMeta(workspace?:TaskWorkspace|null):{
+  label:string;bg:string;text:string;hint:string;icon?:SymbolName;iconTone?:IconTone;
+}{
   switch(taskWorkspace(workspace)){
     case 'readonly':
       return {
@@ -148,6 +152,15 @@ export function workspaceBadgeMeta(workspace?:TaskWorkspace|null):{label:string;
         text:'text-action-soft-foreground',
         hint:'隔离工作区任务：在独立 Git worktree 中运行，完成后参与候选合成与交付'
       };
+    case 'canvas':
+      return {
+        label:taskWorkspaceLabel('canvas'),
+        bg:'bg-hit',
+        text:'text-link',
+        icon:'files',
+        iconTone:'link',
+        hint:'画布任务：并发协作编写会话画布虚拟文件，免隔离工作区与 Git 提交'
+      };
   }
 }
 
@@ -156,7 +169,10 @@ export function TaskWorkspaceBadge(p:{workspace?:TaskWorkspace|null;mixed?:boole
   const meta=()=>workspaceBadgeMeta(p.workspace);
   return <If when={show()}>
     <View testID={p.testID}
-      class={`px-2 rounded ${meta().bg}`} style={{flexShrink:0}}>
+      class={`flex-row items-center gap-1 px-2 rounded ${meta().bg}`} style={{flexShrink:0}}>
+      <If when={meta().icon}>
+        {icon=><Glyph name={icon()} size={11} tone={meta().iconTone??'muted'} animate={false}/>}
+      </If>
       <Text class={`${typeClass.micro} font-medium ${meta().text}`} style={{numberOfLines:1}}>
         {meta().label}
       </Text>

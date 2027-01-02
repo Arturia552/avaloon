@@ -539,7 +539,7 @@ pub(super) fn worker_session_purpose(
     effective_skills: &[String],
 ) -> process::SessionPurpose {
     match workspace {
-        TaskWorkspace::Readonly => {
+        TaskWorkspace::Readonly | TaskWorkspace::Canvas => {
             process::SessionPurpose::Standard(process::CodexPolicy::ReadOnly)
         }
         TaskWorkspace::Direct | TaskWorkspace::Worktree => {

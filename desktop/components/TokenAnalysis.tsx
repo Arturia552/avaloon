@@ -3,9 +3,11 @@ import {Button,Pagination} from 'nsh/base';
 import {Bar,Grid,Plot,PlotAxis,type PlotMotion,type Scale} from 'nsh/base/plot';
 import {
   Action,AppProgress,AppTab,AppTabs,Collapsible,Glyph,captionClass,chatType,controlMetrics,elevatedShadow,focusRingClass,
-  formatDuration,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,motion,pressTransition,spring,tabular,typeClass
+  formatDuration,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,motion,pressTransition,spring,tabular,typeClass,
+  type SemanticTone
 } from '../../shared/ui';
-import {type TaskWorkspace} from '../../shared/tasks';
+import {hasNonWorktreeWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
+import {TaskWorkspaceBadge,workspaceBadgeMeta} from './inspectorShared';
 import {TokenCost,hasCachedWriteTokens,hasThoughtTokens,type TokenPrices,type TotalSource} from './TokenCost';
 
 export type TokenRole='lead'|'worker'|'build'|'review'|'predict'|'router';
@@ -103,6 +105,13 @@ const metrics:Array<{key:Metric;label:string}>=[
   {key:'total',label:'总量'},{key:'input',label:'输入'},{key:'cached',label:'缓存读取'},
   {key:'uncached',label:'非缓存输入'},{key:'output',label:'输出'},{key:'cacheHitRate',label:'命中率'}
 ];
+
+function workspaceProgressTone(workspace:TaskWorkspace):SemanticTone{
+  if(workspace==='canvas')return 'lead';
+  if(workspace==='direct')return 'warning';
+  if(workspace==='readonly')return 'muted';
+  return 'default';
+}
 
 export function roleLabel(role:TokenRole){
   if(role==='lead')return '协调员';
@@ -464,12 +473,18 @@ export function tokenMarkdown(tokens?:RetroTokens|null){
   const tasks=new Map<string,string>();
   lines.push('- 总览 ('+b.summary.records+' 条记录) '+usage(b.summary),'- '+summaryNote(b.summary),'','### 角色占比');
   for(const r of b.byRole)lines.push('- '+roleLabel(r.role)+' '+percent(share(r,b.summary))+' / '+usage(r));
+  if(b.byWorkspace?.length){
+    lines.push('','### 工作区占比');
+    for(const w of b.byWorkspace){
+      lines.push('- '+taskWorkspaceLabel(w.workspace)+' '+percent(share(w,b.summary))+' / '+usage(w));
+    }
+  }
   if(b.byTask.length){
     lines.push('','### 任务消耗');
     for(const t of b.byTask){
       const label=taskLabel(t);
       tasks.set(t.taskId,label);
-      lines.push('- '+label+' / '+usage(t));
+      lines.push('- '+label+(t.workspace?' ['+taskWorkspaceLabel(t.workspace)+']':'')+' / '+usage(t));
     }
   }
   if(b.byModel.length){
@@ -501,6 +516,7 @@ const nestedItemStyle=(compact:boolean)=>compact?mobileMinimalCardSurface({level
 
 function TaskUsage(p:{tasks:()=>Task[];compact:()=>boolean}){
   const sort=signal<{key:Metric;descending:boolean}>({key:'total',descending:true});
+  const mixedWorkspace=computed(()=>hasNonWorktreeWorkspace(p.tasks().map(t=>({workspace:t.workspace??undefined}))));
   const rows=computed(()=>{
     const {key,descending}=sort();
     return [...p.tasks()].sort((a,b)=>{
@@ -522,8 +538,13 @@ function TaskUsage(p:{tasks:()=>Task[];compact:()=>boolean}){
       </View>
       <Each of={rows()} key={t=>t.taskId}>{task=>
         <View class={nestedItemClass(p.compact())} style={nestedItemStyle(p.compact())}>
-          <View class="flex-row flex-wrap justify-between gap-1">
-            <Text class="text-foreground" style={{...chatType.role,minWidth:0,flexShrink:1}}>{taskLabel(task())}</Text>
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <View class="flex-1 flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+              <Text class="text-foreground" style={{...chatType.role,minWidth:0,flexShrink:1}}>{taskLabel(task())}</Text>
+              <If when={!!task().workspace}>
+                <TaskWorkspaceBadge workspace={task().workspace} mixed={mixedWorkspace()}/>
+              </If>
+            </View>
             <Text class="text-lead-ink" style={{...chatType.role,...tabular}}>{metricHighlight(task(),sort().key)}</Text>
           </View>
           <Text class={captionClass} style={tabular}>{usage(task())}</Text>
@@ -745,6 +766,39 @@ function TokenDetails(p:{data:()=>Breakdown;compact:()=>boolean;onPricesChange?:
         </View>;
       }}</Each>
     </View>
+    <If when={(p.data().byWorkspace?.length??0)>0}>
+      <View testID="token-by-workspace" class="gap-2">
+        <Text class="text-foreground" style={chatType.role}>工作区占比</Text>
+        <Each of={p.data().byWorkspace??[]} key={w=>w.workspace}>{w=>{
+          const meta=()=>workspaceBadgeMeta(w().workspace);
+          const ratio=()=>share(w(),summary());
+          const detail=()=>{
+            const hints:string[]=[];
+            const coverage=coverageDetail(w(),true);
+            if(coverage)hints.push(coverage);
+            const compat=compactCompatDetail(w());
+            if(compat)hints.push(compat);
+            if(hasPairedFallback(w()))hints.push('配对命中 '+percent(w().pairedCacheHitRate));
+            return displayTotal(w())+' / '+percent(ratio())+(hints.length?' ('+hints.join('，')+')':'');
+          };
+          return <View class="gap-1">
+            <View class="flex-row flex-wrap items-center justify-between gap-1">
+              <View class="flex-row items-center gap-1">
+                <If when={meta().icon}>
+                  {icon=><Glyph name={icon()} size={12} tone={meta().iconTone??'muted'} animate={false}/>}
+                </If>
+                <Text class={captionClass}>{meta().label}</Text>
+              </View>
+              <Text class={captionClass} style={tabular}>{detail()}</Text>
+            </View>
+            <If when={ratio()!=null}>
+              <AppProgress class="w-full" value={ratio()!*100} accessibilityLabel={meta().label+'工作区 Token 占比'}
+                tone={workspaceProgressTone(w().workspace)}/>
+            </If>
+          </View>;
+        }}</Each>
+      </View>
+    </If>
     <AppTabs orientation="horizontal" variant="segmented" equal={p.compact()} accessibilityLabel="Token 明细">
       <AppTab label={p.compact()?'任务':'任务消耗'} accessibilityLabel="任务消耗" selected={tab()==='tasks'} onPress={()=>{hapticSelection();tab.set('tasks');}}/>
       <AppTab label={p.compact()?'轮次':'执行轮次'} accessibilityLabel="执行轮次" selected={tab()==='runs'} onPress={()=>{hapticSelection();tab.set('runs');}}/>

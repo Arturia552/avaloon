@@ -15,6 +15,7 @@ import {
 } from '../../../shared/canvas';
 import {formatAccessError,type RequestFn} from '../../../shared/request';
 import type {DeliveryError,DiffSide,FilePreviewTarget,GitInspectorSection,MainViewMode,RepoInspectorItem,RepoSnapshot} from '../repoTypes';
+import {isRequirementActive} from '../repoSelectors';
 import {isDisconnectError} from './snapshotSync';
 
 export type NavigationDeps={
@@ -283,14 +284,17 @@ export function createNavigationController(deps:NavigationDeps){
         updatedAt:item.updatedAt
       }));
     }
+    const hasPendingQuestion=input.hasPendingQuestion??blockers.hasPendingQuestion;
+    const hasPendingDiscussion=input.hasPendingDiscussion??blockers.hasPendingDiscussion;
+    const hasPendingPlan=input.hasPendingPlan??blockers.hasPendingPlan;
     const decision=engine.evaluateAutoPresent({
       root,
       requirement:rid,
       snapshotReady,
       isMobile:input.isMobile??mobile,
-      hasPendingQuestion:input.hasPendingQuestion??blockers.hasPendingQuestion,
-      hasPendingDiscussion:input.hasPendingDiscussion??blockers.hasPendingDiscussion,
-      hasPendingPlan:input.hasPendingPlan??blockers.hasPendingPlan,
+      hasPendingQuestion,
+      hasPendingDiscussion,
+      hasPendingPlan,
       inspectorOpen:input.inspectorOpen??!!curInspector,
       inspectorIsCanvas:input.inspectorIsCanvas??(curInspector?.kind==='canvas'),
       inspectorCanvasId:input.inspectorCanvasId!==undefined
@@ -300,6 +304,41 @@ export function createNavigationController(deps:NavigationDeps){
     });
     const nextStageId=decision.stageCanvasId??null;
     const isActiveSession=root===activeRoot && rid===activeRid;
+    const hasBlocking=hasPendingQuestion || hasPendingDiscussion || hasPendingPlan;
+    if(
+      isActiveSession
+      && snapshotReady
+      && decision.action!=='enterStage'
+      && curMain!=='canvas'
+      && !hasBlocking
+      && !untracked(diffExpanded)
+      && curInspector?.kind!=='canvas'
+      && !engine.isCanvasStageDismissed()
+    ){
+      const req=untracked(snapshots)[root]?.requirements.find(item=>item.id===rid);
+      const views=req?.canvasBuildViews;
+      if(views?.length){
+        const activeIds=new Set(canvases.filter(item=>!item.archived && item.id).map(item=>item.id));
+        const activeBuild=views.find(view=>
+          view.canvasId!==null
+          && activeIds.has(view.canvasId)
+          && (
+            !!view.activeLabel
+            || (isRequirementActive(req?.executionState??req?.state) && view.totalModules>0 && view.doneModules<view.totalModules)
+          )
+        );
+        if(activeBuild?.canvasId){
+          const entered=applyStageTransition(engine.enterStage(activeBuild.canvasId));
+          return {
+            action:'enterStage',
+            canvasId:entered.stageCanvasId??activeBuild.canvasId,
+            mainView:entered.mainView,
+            stageCanvasId:entered.stageCanvasId??null,
+            shouldCloseCanvasInspector:entered.shouldCloseCanvasInspector
+          };
+        }
+      }
+    }
     if(
       isActiveSession
       && (

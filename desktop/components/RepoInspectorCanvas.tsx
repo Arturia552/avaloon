@@ -1,20 +1,31 @@
 import {batch,cleanup,Clipboard,colorScheme,computed,effect,linkedSignal,openUrl,platform,signal,Text,untracked,View,windowSize,type JSX} from 'nsh';
+import {Button} from 'nsh/base';
 import {FileDialog,isAvailable as desktopAvailable} from 'nsh/desktop';
 import {writeFile} from 'fs/promises';
 import {
+  buildCanvasFileTree,
   canvasKindLabel,
+  computeMultifileDiffSummary,
   formatBridgeAckMessage,
+  inferCanvasFileLanguage,
   isWebSandboxKind,
+  supportsMultiFileCanvas,
   supportsViewportSwitch,
   type BridgeDispatchPlan,
   type CanvasBridgeContext,
   type CanvasDetail,
+  type CanvasFileDetail,
+  type CanvasFileDiffStatus,
+  type CanvasFileTreeNode,
   type CanvasInlineEditResponse,
   type CanvasKind,
+  type CanvasMultiFileDiffEntry,
+  type CanvasMultiFileDiffSummary,
   type CanvasSummary,
   type CanvasTheme,
   type CanvasViewSurface,
   type CanvasViewportMode,
+  type CanvasVirtualFile,
   type SandboxCanvasProps
 } from '../../shared/canvas';
 import {formatAccessError} from '../../shared/request';
@@ -22,9 +33,9 @@ import {deferEffect} from '../defer';
 import {sourceCodeReference} from '../store/diffReference';
 import {isRequirementActive,type RepoStore} from '../store/repoStore';
 import {
-  Action,AppDialog,AppInput,AppMenu,AppMenuItem,AppMenuSeparator,AppSelect,AppTab,AppTabs,DiffView,EmptyState,Glyph,IconButton,SkeletonBlock,TopProgressBar,
-  captionClass,codeFont,color,confirmAlert,createDelayedReveal,createRetainedValue,dialogStyles,hapticImpact,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,
-  pushToast,radius,space,tabular,textScale,typeClass,typeScale
+  Action,AppDialog,AppInput,AppMenu,AppMenuItem,AppMenuSeparator,AppScroll,AppSelect,AppTab,AppTabs,DiffView,EmptyState,Glyph,IconButton,ResizablePanel,SkeletonBlock,SplitGroup,StatusDot,TopProgressBar,
+  captionClass,codeFont,color,confirmAlert,createDelayedReveal,createRetainedValue,dialogStyles,focusRingClass,hapticImpact,hapticSelection,headingClass,layoutSpace,mobileMinimalCardSurface,
+  pressTransition,pushToast,radius,space,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
 import {CanvasStandaloneWindow,canOpenStandaloneCanvasWindow} from './canvas/CanvasStandaloneWindow';
 import {ChartCanvasView} from './canvas/ChartCanvasView';
@@ -36,6 +47,12 @@ import {SvgCanvasView} from './canvas/SvgCanvasView';
 export type CanvasViewMode='preview'|'source'|'diff';
 export type CanvasContainerVariant='inspector'|'stage';
 
+export type CanvasRequestedFile={
+  canvasId:string;
+  path:string;
+  seq:number;
+};
+
 export type RepoInspectorCanvasProps={
   repo:RepoStore;
   variant?:CanvasContainerVariant;
@@ -43,6 +60,8 @@ export type RepoInspectorCanvasProps={
   mobileGlass?:boolean;
   topInset?:()=>number;
   bottomInset?:()=>number;
+  pendingPaths?:()=>string[];
+  requestedFile?:()=>CanvasRequestedFile|null;
   renderSandbox?:(props:SandboxCanvasProps)=>JSX.Element;
   onOpenStandaloneWindow?:(detail:CanvasDetail)=>void;
   onExportCanvas?:(detail:CanvasDetail)=>Promise<void>|void;
@@ -83,13 +102,58 @@ function defaultExtension(kind:CanvasKind,language?:string|null):string{
   }
 }
 
+const EMPTY_PENDING_PATHS:string[]=[];
+
+type ExportRepoMode='file'|'all';
+
 type ExportRepoTarget={
   canvasId:string;
   version:number;
+  slug:string;
   title:string;
+  isMultiFile:boolean;
+  fileCount:number;
+  files:Array<{path:string;isEntry:boolean}>;
 };
 
+function defaultEntryPathForKind(kind:CanvasKind):string{
+  if(kind==='react')return 'App.tsx';
+  if(kind==='vue')return 'App.vue';
+  return 'index.html';
+}
+
+function fileBasename(path:string):string{
+  const idx=path.lastIndexOf('/');
+  return idx>=0?path.slice(idx+1):path;
+}
+
+function isHiddenByCollapsedDir(node:CanvasFileTreeNode,collapsed:Record<string,boolean>):boolean{
+  let cur=node.parentDir;
+  while(cur){
+    if(collapsed[cur])return true;
+    const slash=cur.lastIndexOf('/');
+    cur=slash>0?cur.slice(0,slash):null;
+  }
+  return false;
+}
+
+function diffStatusBadge(status:CanvasFileDiffStatus):{code:string;label:string;textClass:string;bgColor:string}{
+  switch(status){
+    case 'added':
+      return {code:'A',label:'新增',textClass:'text-success',bgColor:color.tintSuccessSubtle};
+    case 'modified':
+      return {code:'M',label:'修改',textClass:'text-warning',bgColor:color.tintWarningSubtle};
+    case 'deleted':
+      return {code:'D',label:'删除',textClass:'text-destructive',bgColor:color.tintDanger};
+    default:
+      return {code:'=',label:'无变更',textClass:'text-muted-foreground',bgColor:color.tintNeutralSubtle};
+  }
+}
+
 function sourceLanguageFor(detail:CanvasDetail):string{
+  if(detail.entryFile && supportsMultiFileCanvas(detail.kind)){
+    return inferCanvasFileLanguage(detail.entryFile);
+  }
   switch(detail.kind){
     case 'markdown':return 'markdown';
     case 'svg':return 'xml';
@@ -223,9 +287,28 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   });
   const retainedExportRepoTarget=createRetainedValue(exportRepoTarget);
   const diffPanelWidth=signal(0);
-  const exportRepoPath=signal('');
+  const diffCodeWidth=signal(0);
+  const sourcePanelWidth=signal(0);
+  const sourceTreeWidth=signal(204);
+  const diffTreeWidth=signal(224);
+  const selectedSourceByCanvas=linkedSignal<Record<string,string>>(()=>{
+    void r.activeRepo();
+    void r.requirement();
+    return {};
+  });
+  const selectedDiffByKey=linkedSignal<Record<string,string>>(()=>{
+    void r.activeRepo();
+    void r.requirement();
+    return {};
+  });
+  const exportRepoMode=signal<ExportRepoMode>('file');
+  const exportRepoSelectedFile=signal('');
+  const exportRepoFilePath=signal('');
+  const exportRepoDirPath=signal('');
   const exportRepoError=signal('');
   const exportRepoConfirming=signal(false);
+  let exportRepoFilePathDirty=false;
+  let lastRequestedFileSeq=Number.NaN;
   let disposed=false;
 
   const isStage=()=>p.variant==='stage';
@@ -317,6 +400,149 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     return r.canvas.detailError(summary.id,baseVer);
   });
 
+  const collapsedDirs=linkedSignal<Record<string,boolean>>(()=>{
+    void selectedId();
+    return {};
+  });
+
+  const rawPendingPaths=computed<string[]>(()=>{
+    const list=p.pendingPaths?.();
+    return list?.length?list:EMPTY_PENDING_PATHS;
+  });
+
+  const activePendingPaths=computed<string[]>(()=>{
+    const s=selectedSummary();
+    const d=detail();
+    if(!s || !d || d.version!==s.currentVersion)return EMPTY_PENDING_PATHS;
+    return rawPendingPaths();
+  });
+
+  const pendingPathSet=computed(()=>new Set(activePendingPaths()));
+
+  const sourceFiles=computed<CanvasFileDetail[]>(()=>{
+    const d=detail();
+    if(!d || !supportsMultiFileCanvas(d.kind) || !d.files?.length)return [];
+    return d.files;
+  });
+
+  const sourceTreeNodes=computed<CanvasFileTreeNode[]>(()=>{
+    const d=detail();
+    const files=sourceFiles();
+    if(!d || !files.length)return [];
+    return buildCanvasFileTree(
+      files.map(f=>({path:f.path,bytes:f.bytes,isStub:!!f.isStub,language:f.language})),
+      d.entryFile??null
+    );
+  });
+
+  const sourceFileNodes=computed<CanvasFileTreeNode[]>(()=>
+    sourceTreeNodes().filter(node=>!node.isDir)
+  );
+
+  const hasSourceFileList=computed(()=>
+    sourceFiles().length>1 || sourceTreeNodes().length>1
+  );
+
+  const activeSourceFile=computed<CanvasFileDetail|null>(()=>{
+    const d=detail();
+    const files=sourceFiles();
+    if(!d || !files.length)return null;
+    const wanted=selectedSourceByCanvas()[d.id];
+    if(wanted){
+      const exact=files.find(f=>f.path===wanted);
+      if(exact)return exact;
+    }
+    if(d.entryFile){
+      const entry=files.find(f=>f.path===d.entryFile);
+      if(entry)return entry;
+    }
+    return files[0]??null;
+  });
+
+  const showDesktopSourceTree=computed(()=>
+    hasSourceFileList()
+    && platform.desktop
+    && !r.mobile
+    && !isCompact()
+    && (sourcePanelWidth()>=540*textScale() || (isStage() && sourcePanelWidth()===0))
+  );
+
+  const hasMultiFileDiff=computed(()=>{
+    const cur=detail(),base=compareDetail();
+    if(!cur || !base)return false;
+    return supportsMultiFileCanvas(cur.kind) && ((cur.files?.length??0)>0 || (base.files?.length??0)>0);
+  });
+
+  const diffTargetFilesMap=computed(()=>{
+    const cur=detail(),base=compareDetail();
+    const map=new Map<string,string>();
+    if(!cur)return map;
+    if(cur.files?.length){
+      for(const f of cur.files)map.set(f.path,f.content);
+    }else if(supportsMultiFileCanvas(cur.kind)){
+      const entry=cur.entryFile || base?.entryFile || defaultEntryPathForKind(cur.kind);
+      map.set(entry,cur.content);
+    }
+    return map;
+  });
+
+  const diffBaseFilesMap=computed(()=>{
+    const cur=detail(),base=compareDetail();
+    const map=new Map<string,string>();
+    if(!base)return map;
+    if(base.files?.length){
+      for(const f of base.files)map.set(f.path,f.content);
+    }else if(cur && supportsMultiFileCanvas(cur.kind)){
+      const entry=base.entryFile || cur.entryFile || defaultEntryPathForKind(cur.kind);
+      map.set(entry,base.content);
+    }
+    return map;
+  });
+
+  const multiFileDiffSummary=computed<CanvasMultiFileDiffSummary|null>(()=>{
+    if(mode()!=='diff' || !hasMultiFileDiff())return null;
+    const cur=detail(),base=compareDetail();
+    if(!cur || !base)return null;
+    const fallbackEntry=cur.entryFile || base.entryFile || defaultEntryPathForKind(cur.kind);
+    const toVirtual=(d:CanvasDetail):CanvasVirtualFile[]=>
+      d.files?.length
+        ? d.files.map(f=>({path:f.path,content:f.content,isStub:!!f.isStub}))
+        : [{path:fallbackEntry,content:d.content,isStub:false}];
+    return computeMultifileDiffSummary(
+      toVirtual(base),
+      toVirtual(cur),
+      cur.entryFile??base.entryFile??null
+    );
+  });
+
+  const diffScopeKey=computed(()=>{
+    const cur=detail(),base=compareDetail();
+    return cur && base?`${cur.id}:${base.version}->${cur.version}`:'';
+  });
+
+  const activeDiffEntry=computed<CanvasMultiFileDiffEntry|null>(()=>{
+    const summary=multiFileDiffSummary();
+    if(!summary?.entries.length)return null;
+    const wanted=selectedDiffByKey()[diffScopeKey()];
+    if(wanted){
+      const exact=summary.entries.find(entry=>entry.path===wanted);
+      if(exact)return exact;
+    }
+    return summary.entries[0]??null;
+  });
+
+  const showDesktopDiffFileList=computed(()=>
+    !!multiFileDiffSummary()?.entries.length
+    && platform.desktop
+    && !r.mobile
+    && !isCompact()
+    && (diffPanelWidth()>=560*textScale() || (isStage() && diffPanelWidth()===0))
+  );
+
+  const effectiveDiffCodeWidth=computed(()=>
+    showDesktopDiffFileList() && diffCodeWidth()>0 ? diffCodeWidth() : diffPanelWidth()
+  );
+
   const listInitialLoading=computed(()=>!selectedSummary() && r.canvas.listLoading());
   const detailInitialLoading=computed(()=>!!selectedSummary() && !detail() && detailLoading());
   const compareInitialLoading=computed(()=>mode()==='diff' && !!selectedSummary() && compareBaseVersion()>0 && !compareDetail() && compareLoading());
@@ -329,8 +555,34 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     || (compareLoading() && !!compareDetail())
   );
   const showRefreshingBar=createDelayedReveal(refreshingInPlace);
-  const diffLayout=computed<'unified'|'split'>(()=>!isCompact() && platform.desktop && diffPanelWidth()>=840*textScale()?'split':'unified');
+  const diffLayout=computed<'unified'|'split'>(()=>!isCompact() && platform.desktop && effectiveDiffCodeWidth()>=840*textScale()?'split':'unified');
   const mobileSurface=()=>!!p.mobileGlass || !platform.desktop;
+
+  effect(()=>{
+    const req=p.requestedFile?.();
+    if(!req || !req.path || req.seq===lastRequestedFileSeq)return;
+    lastRequestedFileSeq=req.seq;
+    const targetId=req.canvasId || untracked(selectedId);
+    const list=untracked(canvases);
+    const targetSummary=targetId?list.find(item=>item.id===targetId):undefined;
+    batch(()=>{
+      if(targetId){
+        selectedSourceByCanvas.set({...untracked(selectedSourceByCanvas),[targetId]:req.path});
+        if(targetId!==untracked(selectedId)){
+          selectedId.set(targetId);
+          if(targetSummary)selectedVersion.set(targetSummary.currentVersion);
+        }
+      }
+      mode.set('source');
+    });
+    if(targetId){
+      if(isStage()){
+        if(untracked(r.stageCanvasId)!==targetId)r.setStageCanvasId(targetId);
+      }else if(untracked(r.activeInspector)?.kind==='canvas' && untracked(r.activeInspector)?.canvasId!==targetId){
+        r.openInspector({kind:'canvas',canvasId:targetId},{replace:true});
+      }
+    }
+  });
 
   effect(()=>{
     const root=r.activeRepo(),rid=r.requirement();
@@ -359,11 +611,11 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   });
 
   let activeInlineCanvasId='';
-  let lastInlineContext=untracked(()=>`${selectedSummary()?.id??''}\0${selectedVersion()}\0${mode()}`);
+  let lastInlineContext=untracked(()=>`${selectedSummary()?.id??''}\0${selectedVersion()}\0${mode()}\0${activeSourceFile()?.path??''}`);
   let lastInlineCanvasId=untracked(()=>selectedSummary()?.id??'');
   effect(()=>{
     const curId=selectedSummary()?.id??'';
-    const nextContext=`${curId}\0${selectedVersion()}\0${mode()}`;
+    const nextContext=`${curId}\0${selectedVersion()}\0${mode()}\0${activeSourceFile()?.path??''}`;
     if(nextContext===lastInlineContext)return;
     const prevId=lastInlineCanvasId;
     lastInlineContext=nextContext;
@@ -378,8 +630,40 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
 
   const canvasSelectItems=computed(()=>canvases().map(item=>({
     value:item.id,
-    title:`${item.pinned?'[置顶] ':''}${item.title} (${canvasKindLabel(item.kind)} · v${item.currentVersion}${item.archived?' · 已归档':''})`
+    title:`${item.pinned?'[置顶] ':''}${item.title} (${canvasKindLabel(item.kind)}${item.fileCount && item.fileCount>1?` · ${item.fileCount} 文件`:''} · v${item.currentVersion}${item.archived?' · 已归档':''})`
   })));
+
+  const sourceFileSelectItems=computed(()=>{
+    const pending=pendingPathSet();
+    return sourceFileNodes().map(node=>({
+      value:node.path,
+      title:`${node.path}${node.isEntry?' · 入口':''}${node.isStub || pending.has(node.path)?' · 占位':''}`
+    }));
+  });
+
+  const diffFileSelectItems=computed(()=>{
+    const summary=multiFileDiffSummary();
+    if(!summary)return [];
+    return summary.entries.map(entry=>{
+      const badge=diffStatusBadge(entry.status);
+      const stats:string[]=[];
+      if(entry.addedLines>0)stats.push(`+${entry.addedLines}`);
+      if(entry.removedLines>0)stats.push(`-${entry.removedLines}`);
+      return {
+        value:entry.path,
+        title:`[${badge.label}] ${entry.path}${stats.length?' ('+stats.join(' ')+')':''}`
+      };
+    });
+  });
+
+  const sourcePendingCount=computed(()=>{
+    const pending=pendingPathSet();
+    let count=0;
+    for(const node of sourceFileNodes()){
+      if(node.isStub || pending.has(node.path))count++;
+    }
+    return count;
+  });
 
   const versionList=computed(()=>{
     const d=detail();
@@ -414,13 +698,36 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
 
   const canExportFile=()=>!!p.onExportCanvas || (desktopAvailable && !r.mobile);
   const exportRepoBusy=()=>r.canvas.exporting() || exportRepoConfirming();
+  const activeExportRepoPath=()=>exportRepoMode()==='all'?exportRepoDirPath():exportRepoFilePath();
+
+  function selectSourceFile(path:string){
+    const d=detail();
+    if(!d || !path)return;
+    hapticSelection();
+    selectedSourceByCanvas.set({...untracked(selectedSourceByCanvas),[d.id]:path});
+  }
+
+  function toggleSourceDir(dirPath:string){
+    hapticSelection();
+    const prev=untracked(collapsedDirs);
+    collapsedDirs.set({...prev,[dirPath]:!prev[dirPath]});
+  }
+
+  function selectDiffFile(path:string){
+    const key=diffScopeKey();
+    if(!key || !path)return;
+    hapticSelection();
+    selectedDiffByKey.set({...untracked(selectedDiffByKey),[key]:path});
+  }
 
   async function copyContent(){
     const d=detail();
     if(!d)return;
+    const focused=mode()==='source'?activeSourceFile():null;
+    const text=focused?focused.content:d.content;
     try{
-      await Clipboard.writeText(d.content);
-      pushToast('已复制画布内容','success');
+      await Clipboard.writeText(text);
+      pushToast(focused?`已复制 ${focused.path}`:'已复制画布内容','success');
     }catch{
       pushToast('复制失败','danger');
     }
@@ -433,8 +740,11 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
       await p.onExportCanvas(d);
       return;
     }
+    const focused=mode()==='source'?activeSourceFile():null;
     const ext=defaultExtension(d.kind,d.language);
-    const filename=`${d.slug}-v${d.version}.${ext}`;
+    const filename=focused?fileBasename(focused.path):`${d.slug}-v${d.version}.${ext}`;
+    const extDot=filename.lastIndexOf('.');
+    const filterExt=extDot>0?filename.slice(extDot+1).toLowerCase():ext;
     const repoRoot=r.activeRepo().trim();
     const defaultDir=!r.isRemotePeer && /^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(repoRoot)?repoRoot:undefined;
     try{
@@ -443,10 +753,10 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         buttonLabel:'导出',
         fileName:filename,
         ...(defaultDir?{directory:defaultDir}:{}),
-        filters:[{name:`${canvasKindLabel(d.kind)} (*.${ext})`,extensions:[ext]}]
+        filters:[{name:`${canvasKindLabel(d.kind)} (*.${filterExt})`,extensions:[filterExt]}]
       });
       if(disposed || !targetPath)return;
-      await writeFile(targetPath,d.content);
+      await writeFile(targetPath,focused?focused.content:d.content);
       if(!disposed)pushToast(`已导出到 ${targetPath}`,'success');
     }catch(e){
       if(!disposed)pushToast(formatAccessError(e,'导出文件失败'),'danger');
@@ -456,15 +766,40 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   function openExportRepoDialog(){
     const d=detail();
     if(!d || r.readOnly() || r.disconnected())return;
+    const hasFiles=supportsMultiFileCanvas(d.kind) && !!d.files?.length;
+    const isMultiFile=hasFiles && d.files!.length>1;
+    const orderedFiles=hasFiles
+      ? buildCanvasFileTree(
+        d.files!.map(f=>({path:f.path,bytes:f.bytes,isStub:!!f.isStub,language:f.language})),
+        d.entryFile??null
+      ).filter(n=>!n.isDir).map(n=>({path:n.path,isEntry:n.isEntry}))
+      : [];
+    const focusedVirtual=hasFiles
+      ? (mode()==='source'
+        ? activeSourceFile()?.path
+        : mode()==='diff'
+          ? (activeDiffEntry() && activeDiffEntry()!.status!=='deleted'?activeDiffEntry()!.path:undefined)
+          : undefined) || d.entryFile || orderedFiles[0]?.path || d.files![0].path
+      : null;
     const ext=defaultExtension(d.kind,d.language);
-    const defaultName=d.slug.toLowerCase().endsWith('.'+ext)?d.slug:`${d.slug}.${ext}`;
+    const defaultSinglePath=focusedVirtual || (d.slug.toLowerCase().endsWith('.'+ext)?d.slug:`${d.slug}.${ext}`);
+    const defaultDir=d.slug.trim() || 'canvas';
+    const initialMode:ExportRepoMode=isMultiFile && mode()!=='source'?'all':'file';
+    exportRepoFilePathDirty=false;
     batch(()=>{
       exportRepoTarget.set({
         canvasId:d.id,
         version:d.version,
-        title:d.title
+        slug:d.slug,
+        title:d.title,
+        isMultiFile,
+        fileCount:orderedFiles.length || (d.files?.length??1),
+        files:orderedFiles
       });
-      exportRepoPath.set(defaultName);
+      exportRepoMode.set(initialMode);
+      exportRepoSelectedFile.set(focusedVirtual??'');
+      exportRepoFilePath.set(defaultSinglePath);
+      exportRepoDirPath.set(defaultDir);
       exportRepoError.set('');
     });
   }
@@ -479,10 +814,17 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
 
   async function submitExportToRepo(){
     const target=exportRepoTarget();
-    const relativePath=exportRepoPath().trim();
+    const isAll=!!target?.isMultiFile && exportRepoMode()==='all';
+    const relativePath=(isAll?exportRepoDirPath():exportRepoFilePath()).trim();
+    const selectedVirtualFile=!isAll && target?.isMultiFile?exportRepoSelectedFile().trim() || undefined:undefined;
     if(!target || !relativePath || exportRepoBusy() || r.readOnly() || r.disconnected())return;
     exportRepoError.set('');
-    const req={canvasId:target.canvasId,version:target.version,relativePath};
+    const req={
+      canvasId:target.canvasId,
+      version:target.version,
+      relativePath,
+      ...(isAll?{exportAll:true}:(selectedVirtualFile?{filePath:selectedVirtualFile}:{}))
+    };
     let overwritten=false;
     let res=await r.canvas.exportToRepo({...req,overwrite:false});
     if(disposed)return;
@@ -492,7 +834,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
       try{
         answer=await confirmAlert({
           title:'覆盖已有文件？',
-          description:`仓库中已存在 ${relativePath}，是否使用画布「${target.title}」(v${target.version}) 的内容覆盖该文件？`,
+          description:isAll
+            ? `目标目录 ${relativePath} 存在冲突（${res.message}），是否使用画布「${target.title}」(v${target.version}) 的全部 ${target.fileCount} 个文件覆盖写入？`
+            : `仓库中已存在 ${relativePath}，是否使用画布「${target.title}」(v${target.version})${selectedVirtualFile?` 中的 ${selectedVirtualFile}`:''} 覆盖该文件？`,
           closeOnEscape:true,
           closeOnBackdropPress:true,
           actions:[
@@ -513,7 +857,12 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         exportRepoTarget.set(null);
         exportRepoError.set('');
       });
-      pushToast(`${overwritten?'已覆盖写入':'已写入仓库文件'} ${res.response.relativePath}`,'success');
+      if(isAll){
+        const count=res.response.fileCount??target.fileCount;
+        pushToast(`${overwritten?'已覆盖写入':'已写入'} ${count} 个文件到 ${res.response.relativePath}`,'success');
+      }else{
+        pushToast(`${overwritten?'已覆盖写入':'已写入仓库文件'} ${res.response.relativePath}`,'success');
+      }
     }else if(res.status==='error'){
       exportRepoError.set(res.message);
     }
@@ -573,36 +922,49 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     else standaloneOpen.set(true);
   }
 
-  async function saveEditedContent(nextContent:string,changeNote?:string):Promise<boolean>{
+  async function saveEditedContent(nextContent:string,changeNote?:string,filePath?:string|null):Promise<boolean>{
     const d=detail();
     if(!d)return false;
     const note=changeNote?.trim() || '手动编辑保存';
+    const isMulti=supportsMultiFileCanvas(d.kind) && !!d.files?.length;
+    const targetPath=isMulti?(filePath?.trim() || activeSourceFile()?.path || d.entryFile || d.files![0].path):undefined;
+    const existingFile=targetPath?d.files!.find(f=>f.path===targetPath):undefined;
     const saved=await r.canvas.save({
       slug:d.slug,
       title:d.title,
       kind:d.kind,
       ...(d.language?{language:d.language}:{}),
+      ...(targetPath
+        ? {
+          filePath:targetPath,
+          ...(existingFile?{expectedFileVersion:existingFile.fileVersion}:{})
+        }
+        : {expectedVersion:d.currentVersion}),
       content:nextContent,
-      changeNote:note,
-      expectedVersion:d.currentVersion
+      changeNote:note
     });
     if(!saved)return false;
     batch(()=>{
+      if(targetPath){
+        selectedSourceByCanvas.set({...untracked(selectedSourceByCanvas),[saved.id]:targetPath});
+      }
       selectedVersion.set(saved.version);
       runtimeError.set('');
     });
-    pushToast(`已保存为 v${saved.version}`,'success');
+    pushToast(targetPath?`已保存 ${targetPath} 为 v${saved.version}`:`已保存为 v${saved.version}`,'success');
     return true;
   }
 
   async function requestInlineEdit(req:CodeCanvasInlineEditRequest):Promise<CanvasInlineEditResponse|null>{
     const d=detail();
     if(!d || !canEditCurrent())return null;
+    const targetPath=req.filePath?.trim() || (supportsMultiFileCanvas(d.kind) && d.files?.length?activeSourceFile()?.path:undefined) || undefined;
     activeInlineCanvasId=d.id;
     try{
       const res=await r.canvas.inlineEdit({
         canvasId:d.id,
         version:d.version,
+        ...(targetPath?{filePath:targetPath}:{}),
         startLine:req.startLine,
         endLine:req.endLine,
         instruction:req.instruction,
@@ -661,12 +1023,13 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     r.focusComposer();
   }
 
-  function quoteCodeSelection(startLine:number,endLine:number,excerpt:string){
+  function quoteCodeSelection(startLine:number,endLine:number,excerpt:string,filePath?:string|null){
     const d=detail();
     if(!d || r.readOnly())return;
+    const targetVirtual=filePath?.trim() || (supportsMultiFileCanvas(d.kind) && d.files?.length?activeSourceFile()?.path:undefined);
     const ext=defaultExtension(d.kind,d.language);
     const ref=sourceCodeReference({
-      path:`canvas/${d.slug}-v${d.version}.${ext}`,
+      path:targetVirtual?`canvas/${d.slug}/${targetVirtual}`:`canvas/${d.slug}-v${d.version}.${ext}`,
       startLine,
       endLine,
       text:excerpt
@@ -824,6 +1187,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
       title:d.title,
       version:d.version,
       content:d.content,
+      entryFile:d.entryFile??null,
+      files:d.files??null,
+      pendingPaths:activePendingPaths(),
       renderedSvg:d.renderedSvg??null,
       uiState:r.canvas.getUiState(d.id),
       theme:theme(),
@@ -950,6 +1316,25 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
       <Glyph name="chevronDown" size={13} tone="muted"/>
     </View>
   </View>;
+
+  function renderSourceCodeView(loaded:()=>CanvasDetail){
+    return <CodeCanvasView
+      content={activeSourceFile()?.content ?? loaded().content}
+      kind={loaded().kind}
+      language={activeSourceFile()?.language || sourceLanguageFor(loaded())}
+      filePath={activeSourceFile()?.path}
+      isStub={activeSourceFile()?.isStub}
+      label={'画布源码 '+(activeSourceFile()?`${loaded().title} / ${activeSourceFile()!.path}`:loaded().title)}
+      editable={canEditCurrent()}
+      canInlineEdit={canEditCurrent()}
+      saving={r.canvas.saving()}
+      canQuote={!r.readOnly()}
+      bottomInset={bottomPad()}
+      onSave={saveEditedContent}
+      onRequestInlineEdit={requestInlineEdit}
+      onCancelInlineEdit={()=>cancelInlineEdit(loaded().id)}
+      onQuoteSelection={quoteCodeSelection}/>;
+  }
 
   function renderViewControls(summary:()=>CanvasSummary){
     if(isMobileStage()){
@@ -1360,6 +1745,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                       title={loaded().title}
                       version={loaded().version}
                       content={loaded().content}
+                      entryFile={loaded().entryFile??null}
+                      files={loaded().files??null}
+                      pendingPaths={activePendingPaths()}
                       renderedSvg={loaded().renderedSvg??null}
                       uiState={r.canvas.getUiState(loaded().id)}
                       viewSurface={viewSurface()}
@@ -1408,24 +1796,139 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
             </If>
 
             <If when={mode()==='source'}>
-              <CodeCanvasView
-                content={loaded().content}
-                kind={loaded().kind}
-                language={sourceLanguageFor(loaded())}
-                label={'画布源码 '+loaded().title}
-                editable={canEditCurrent()}
-                canInlineEdit={canEditCurrent()}
-                saving={r.canvas.saving()}
-                canQuote={!r.readOnly()}
-                bottomInset={bottomPad()}
-                onSave={saveEditedContent}
-                onRequestInlineEdit={requestInlineEdit}
-                onCancelInlineEdit={()=>cancelInlineEdit(loaded().id)}
-                onQuoteSelection={quoteCodeSelection}/>
+              <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}
+                onLayout={e=>{
+                  const w=e.bounds.size.width;
+                  if(w>0 && Math.abs(w-untracked(sourcePanelWidth))>0.5)sourcePanelWidth.set(w);
+                }}>
+                <If when={showDesktopSourceTree()} else={
+                  <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
+                    <If when={hasSourceFileList()}>
+                      <View testID="canvas-source-file-picker"
+                        class="flex-row items-center gap-2 px-3 py-1 border-b border-border/60 bg-card/70"
+                        style={{minHeight:34,minWidth:0}}>
+                        <AppSelect variant="toolbar"
+                          accessibilityLabel="选择源码虚拟文件"
+                          searchable={sourceFileSelectItems().length>6}
+                          searchPlaceholder="筛选虚拟文件"
+                          searchAccessibilityLabel="筛选源码虚拟文件"
+                          items={sourceFileSelectItems()}
+                          value={activeSourceFile()?.path??''}
+                          minWidth={200} maxWidth={340}
+                          class="flex-1"
+                          style={{minWidth:0}}
+                          trigger={<View class="flex-1 flex-row items-center gap-2 overflow-hidden" style={{minWidth:0}}>
+                            <View class="shrink-0">
+                              <Glyph name="fileCode" size={13} tone="muted" animate={false}/>
+                            </View>
+                            <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
+                              style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
+                              {activeSourceFile()?.path??'选择文件'}
+                            </Text>
+                            <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={tabular}>
+                              {`${sourceFiles().length} 文件`}
+                            </Text>
+                            <View class="shrink-0">
+                              <Glyph name="chevronDown" size={13} tone="muted" animate={false}/>
+                            </View>
+                          </View>}
+                          onChange={e=>{
+                            const next=String(e.value??'');
+                            if(next)selectSourceFile(next);
+                          }}/>
+                      </View>
+                    </If>
+                    {renderSourceCodeView(loaded)}
+                  </View>
+                }>
+                  <SplitGroup axis="horizontal" class="flex-1" subtleHandle
+                    handleAccessibilityLabel="调整源码文件列表宽度"
+                    onReset={()=>sourceTreeWidth.set(204)}>
+                    <ResizablePanel size={sourceTreeWidth()} minSize={164} maxSize={300}
+                      onResize={e=>sourceTreeWidth.set(e.size)}>
+                      <View testID="canvas-source-file-tree" class="flex-1 bg-sidebar/50 border-r border-border/60" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
+                        <View class="flex-row items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60" style={{minHeight:32,minWidth:0}}>
+                          <Text class={`${typeClass.micro} font-semibold text-muted-foreground`} style={tabular}>
+                            {`文件 (${sourceFiles().length})`}
+                          </Text>
+                          <If when={sourcePendingCount()>0}>
+                            <Text class={`shrink-0 ${typeClass.micro} text-warning`} style={tabular}>
+                              {`${sourcePendingCount()} 占位`}
+                            </Text>
+                          </If>
+                        </View>
+                        <AppScroll class="flex-1" style={{minHeight:0}}
+                          contentStyle={{padding:space.xs,paddingBottom:space.md+bottomPad(),gap:2}}>
+                          <Each of={sourceTreeNodes()} key={node=>(node.isDir?'d:':'f:')+node.path}>
+                            {node=>{
+                              const hidden=()=>isHiddenByCollapsedDir(node(),collapsedDirs());
+                              const dirCollapsed=()=>!!collapsedDirs()[node().path];
+                              const active=()=>!node().isDir && activeSourceFile()?.path===node().path;
+                              const isPending=()=>!node().isDir && (node().isStub || pendingPathSet().has(node().path));
+                              return <If when={!hidden()}>
+                                <If when={node().isDir} else={
+                                  <Button
+                                    testID={`canvas-source-file-${node().path}`}
+                                    accessibilityLabel={`查看源码文件 ${node().path}${node().isEntry?'（入口文件）':''}${isPending()?'（待写入）':''}`}
+                                    selected={active()}
+                                    onPress={()=>selectSourceFile(node().path)}
+                                    class={'flex-row items-center gap-1.5 pr-2 py-1 rounded-md hover:bg-muted active:bg-accent selected:bg-accent '+focusRingClass}
+                                    style={{paddingLeft:space.sm+node().depth*space.md,minHeight:28,minWidth:0,...pressTransition()}}>
+                                    <View class="shrink-0">
+                                      <Glyph name="fileCode" size={13} tone={active()?'action-soft':'muted'} animate={false}/>
+                                    </View>
+                                    <Text class={active()?'flex-1 text-action-soft-foreground':'flex-1 text-foreground'}
+                                      style={{...codeFont,...typeScale.caption,fontWeight:active()?600:400,minWidth:0,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
+                                      {node().name}
+                                    </Text>
+                                    <If when={node().isEntry}>
+                                      <View class="shrink-0 px-1 rounded bg-action-soft">
+                                        <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`}>入口</Text>
+                                      </View>
+                                    </If>
+                                    <If when={isPending()}>
+                                      <StatusDot tone="warning" activity="waiting"/>
+                                    </If>
+                                  </Button>
+                                }>
+                                  <Button
+                                    testID={`canvas-source-dir-${node().path}`}
+                                    accessibilityLabel={`${dirCollapsed()?'展开':'折叠'}目录 ${node().path}，包含 ${node().fileCount} 个文件`}
+                                    expanded={!dirCollapsed()}
+                                    onPress={()=>toggleSourceDir(node().path)}
+                                    class={'flex-row items-center gap-1 pr-2 py-1 rounded-md hover:bg-muted/70 active:bg-accent '+focusRingClass}
+                                    style={{paddingLeft:space.sm+node().depth*space.md,minHeight:26,minWidth:0,...pressTransition()}}>
+                                    <View class="shrink-0">
+                                      <Glyph name={dirCollapsed()?'chevronRight':'chevronDown'} size={11} tone="muted" animate={false}/>
+                                    </View>
+                                    <View class="shrink-0">
+                                      <Glyph name="folder" size={13} tone="muted" animate={false}/>
+                                    </View>
+                                    <Text class={`flex-1 ${typeClass.caption} font-medium text-muted-foreground`}
+                                      style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                                      {node().name}
+                                    </Text>
+                                    <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={tabular}>
+                                      {String(node().fileCount)}
+                                    </Text>
+                                  </Button>
+                                </If>
+                              </If>;
+                            }}
+                          </Each>
+                        </AppScroll>
+                      </View>
+                    </ResizablePanel>
+                    <ResizablePanel class="flex-1" style={{minWidth:0,minHeight:0}}>
+                      {renderSourceCodeView(loaded)}
+                    </ResizablePanel>
+                  </SplitGroup>
+                </If>
+              </View>
             </If>
 
             <If when={mode()==='diff'}>
-              <View class="flex-1" style={{minWidth:0,minHeight:0}}
+              <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}
                 onLayout={e=>{
                   const w=e.bounds.size.width;
                   if(w>0 && Math.abs(w-untracked(diffPanelWidth))>0.5)diffPanelWidth.set(w);
@@ -1455,7 +1958,21 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                         }}/>
                       <Text class={`shrink-0 ${captionClass}`} style={tabular}>{`-> v${loaded().version}`}</Text>
                     </View>
-                    <Text class={captionClass} style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{loaded().slug}</Text>
+                    <If when={multiFileDiffSummary()} else={
+                      <Text class={captionClass} style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{loaded().slug}</Text>
+                    }>
+                      {diffSum=><View testID="canvas-multifile-diff-summary" class="flex-row items-center gap-2 shrink-0">
+                        <Text class={captionClass} style={tabular}>
+                          {diffSum().changed?`${diffSum().changedFiles}/${diffSum().entries.length} 文件变更`:'无文件变更'}
+                        </Text>
+                        <If when={diffSum().totalAddedLines>0}>
+                          <Text class={`${typeClass.caption} text-success font-medium`} style={tabular}>{`+${diffSum().totalAddedLines}`}</Text>
+                        </If>
+                        <If when={diffSum().totalRemovedLines>0}>
+                          <Text class={`${typeClass.caption} text-destructive font-medium`} style={tabular}>{`-${diffSum().totalRemovedLines}`}</Text>
+                        </If>
+                      </View>}
+                    </If>
                   </View>
 
                   <If when={compareDetail()} else={
@@ -1476,15 +1993,168 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                         onAction={()=>void r.canvas.loadDetail(summary().id,{version:compareBaseVersion(),force:true})}/>
                     </If>
                   }>
-                    {base=><DiffView
-                      class="flex-1"
-                      oldValue={base().content}
-                      newValue={loaded().content}
-                      language={sourceLanguageFor(loaded())}
-                      layout={diffLayout()}
-                      inline="wordAlt"
-                      lineHeight={r.mobile?24:22}
-                      contentInset={{bottom:bottomPad()}}/>}
+                    {base=><If when={multiFileDiffSummary()} else={
+                      <DiffView
+                        class="flex-1"
+                        oldValue={base().content}
+                        newValue={loaded().content}
+                        language={sourceLanguageFor(loaded())}
+                        layout={diffLayout()}
+                        inline="wordAlt"
+                        lineHeight={r.mobile?24:22}
+                        contentInset={{bottom:bottomPad()}}/>
+                    }>
+                      {diffSum=><If when={activeDiffEntry()} else={
+                        <DiffView
+                          class="flex-1"
+                          oldValue={base().content}
+                          newValue={loaded().content}
+                          language={sourceLanguageFor(loaded())}
+                          layout={diffLayout()}
+                          inline="wordAlt"
+                          lineHeight={r.mobile?24:22}
+                          contentInset={{bottom:bottomPad()}}/>
+                      }>
+                        {entry=><If when={showDesktopDiffFileList()} else={
+                          <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
+                            <View testID="canvas-diff-file-picker"
+                              class="flex-row items-center gap-2 px-3 py-1 border-b border-border/60 bg-card/70"
+                              style={{minHeight:34,minWidth:0}}>
+                              <AppSelect variant="toolbar"
+                                accessibilityLabel="选择对比虚拟文件"
+                                searchable={diffFileSelectItems().length>6}
+                                searchPlaceholder="筛选对比文件"
+                                searchAccessibilityLabel="筛选对比虚拟文件"
+                                items={diffFileSelectItems()}
+                                value={entry().path}
+                                minWidth={220} maxWidth={360}
+                                class="flex-1"
+                                style={{minWidth:0}}
+                                trigger={<View class="flex-1 flex-row items-center gap-2 overflow-hidden" style={{minWidth:0}}>
+                                  <View class="shrink-0 px-1 rounded" style={{backgroundColor:diffStatusBadge(entry().status).bgColor}}>
+                                    <Text class={`${typeClass.micro} font-semibold ${diffStatusBadge(entry().status).textClass}`}>
+                                      {diffStatusBadge(entry().status).code}
+                                    </Text>
+                                  </View>
+                                  <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
+                                    style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
+                                    {entry().path}
+                                  </Text>
+                                  <If when={entry().addedLines>0 || entry().removedLines>0}>
+                                    <View class="shrink-0 flex-row items-center gap-1">
+                                      <If when={entry().addedLines>0}>
+                                        <Text class={`${typeClass.micro} text-success font-medium`} style={tabular}>{`+${entry().addedLines}`}</Text>
+                                      </If>
+                                      <If when={entry().removedLines>0}>
+                                        <Text class={`${typeClass.micro} text-destructive font-medium`} style={tabular}>{`-${entry().removedLines}`}</Text>
+                                      </If>
+                                    </View>
+                                  </If>
+                                  <View class="shrink-0">
+                                    <Glyph name="chevronDown" size={13} tone="muted" animate={false}/>
+                                  </View>
+                                </View>}
+                                onChange={e=>{
+                                  const next=String(e.value??'');
+                                  if(next)selectDiffFile(next);
+                                }}/>
+                            </View>
+                            <DiffView
+                              class="flex-1"
+                              oldValue={diffBaseFilesMap().get(entry().path)??''}
+                              newValue={diffTargetFilesMap().get(entry().path)??''}
+                              language={entry().language || inferCanvasFileLanguage(entry().path)}
+                              layout={diffLayout()}
+                              inline="wordAlt"
+                              lineHeight={r.mobile?24:22}
+                              contentInset={{bottom:bottomPad()}}/>
+                          </View>
+                        }>
+                          <SplitGroup axis="horizontal" class="flex-1" subtleHandle
+                            handleAccessibilityLabel="调整对比文件列表宽度"
+                            onReset={()=>diffTreeWidth.set(224)}>
+                            <ResizablePanel size={diffTreeWidth()} minSize={180} maxSize={340}
+                              onResize={e=>diffTreeWidth.set(e.size)}>
+                              <View testID="canvas-diff-file-list" class="flex-1 bg-sidebar/50 border-r border-border/60" style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
+                                <AppScroll class="flex-1" style={{minHeight:0}}
+                                  contentStyle={{padding:space.xs,paddingBottom:space.md+bottomPad(),gap:2}}>
+                                  <Each of={diffSum().entries} key={item=>item.path}>
+                                    {item=>{
+                                      const active=()=>entry().path===item().path;
+                                      const badge=()=>diffStatusBadge(item().status);
+                                      return <Button
+                                        testID={`canvas-diff-file-${item().path}`}
+                                        accessibilityLabel={`对比文件 ${item().path}，${badge().label}${item().addedLines>0?`，新增 ${item().addedLines} 行`:''}${item().removedLines>0?`，删除 ${item().removedLines} 行`:''}`}
+                                        selected={active()}
+                                        onPress={()=>selectDiffFile(item().path)}
+                                        class={'flex-row items-center gap-1.5 px-2 py-1 rounded-md hover:bg-muted active:bg-accent selected:bg-accent '+focusRingClass}
+                                        style={{minHeight:28,minWidth:0,...pressTransition()}}>
+                                        <View class="shrink-0 px-1 rounded items-center justify-center" style={{minWidth:18,backgroundColor:badge().bgColor}}>
+                                          <Text class={`${typeClass.micro} font-semibold ${badge().textClass}`}>{badge().code}</Text>
+                                        </View>
+                                        <Text class={active()?'flex-1 text-action-soft-foreground':'flex-1 text-foreground'}
+                                          style={{...codeFont,...typeScale.caption,fontWeight:active()?600:400,minWidth:0,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
+                                          {item().path}
+                                        </Text>
+                                        <If when={item().addedLines>0 || item().removedLines>0}>
+                                          <View class="shrink-0 flex-row items-center gap-1">
+                                            <If when={item().addedLines>0}>
+                                              <Text class={`${typeClass.micro} text-success font-medium`} style={tabular}>{`+${item().addedLines}`}</Text>
+                                            </If>
+                                            <If when={item().removedLines>0}>
+                                              <Text class={`${typeClass.micro} text-destructive font-medium`} style={tabular}>{`-${item().removedLines}`}</Text>
+                                            </If>
+                                          </View>
+                                        </If>
+                                      </Button>;
+                                    }}
+                                  </Each>
+                                </AppScroll>
+                              </View>
+                            </ResizablePanel>
+                            <ResizablePanel class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column'}}
+                              onLayout={e=>{
+                                const w=e.bounds.size.width;
+                                if(w>0 && Math.abs(w-untracked(diffCodeWidth))>0.5)diffCodeWidth.set(w);
+                              }}>
+                              <View class="flex-row items-center justify-between gap-2 px-3 py-0.5 border-b border-border/60 bg-card/60" style={{minHeight:28,minWidth:0}}>
+                                <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
+                                  <View class="shrink-0 px-1.5 rounded" style={{backgroundColor:diffStatusBadge(entry().status).bgColor}}>
+                                    <Text class={`${typeClass.micro} font-medium ${diffStatusBadge(entry().status).textClass}`}>
+                                      {diffStatusBadge(entry().status).label}
+                                    </Text>
+                                  </View>
+                                  <Text class="text-foreground font-medium"
+                                    style={{...codeFont,...typeScale.caption,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis-middle'}}>
+                                    {entry().path}
+                                  </Text>
+                                </View>
+                                <View class="shrink-0 flex-row items-center gap-2">
+                                  <If when={entry().addedLines>0}>
+                                    <Text class={`${typeClass.micro} text-success font-medium`} style={tabular}>{`+${entry().addedLines}`}</Text>
+                                  </If>
+                                  <If when={entry().removedLines>0}>
+                                    <Text class={`${typeClass.micro} text-destructive font-medium`} style={tabular}>{`-${entry().removedLines}`}</Text>
+                                  </If>
+                                  <Text class="text-muted-foreground" style={{...codeFont,...typeScale.micro}}>
+                                    {entry().language}
+                                  </Text>
+                                </View>
+                              </View>
+                              <DiffView
+                                class="flex-1"
+                                oldValue={diffBaseFilesMap().get(entry().path)??''}
+                                newValue={diffTargetFilesMap().get(entry().path)??''}
+                                language={entry().language || inferCanvasFileLanguage(entry().path)}
+                                layout={diffLayout()}
+                                inline="wordAlt"
+                                lineHeight={r.mobile?24:22}
+                                contentInset={{bottom:bottomPad()}}/>
+                            </ResizablePanel>
+                          </SplitGroup>
+                        </If>}
+                      </If>}
+                    </If>}
                   </If>
                 </If>
               </View>
@@ -1500,41 +2170,100 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
       closeOnEscape={!exportRepoBusy()} closeOnBackdropPress={!exportRepoBusy()}
       onOpenChange={e=>{if(!e.open)closeExportRepoDialog();}}
       onClose={retainedExportRepoTarget.clear}
-      cardStyle={{width:Math.min(440,Math.max(280,windowSize().width-space.gutter)),...dialogStyles.form}}>
+      cardStyle={{width:Math.min(460,Math.max(280,windowSize().width-space.gutter)),...dialogStyles.form}}>
       <If when={retainedExportRepoTarget.value()}>
-        {target=><>
-          <View class="flex-row items-center justify-between gap-2">
-            <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>写入仓库文件</Text>
-            <IconButton size="md" touch={r.mobile} icon="close" label="关闭写入仓库文件"
-              disabled={exportRepoBusy()} onPress={closeExportRepoDialog}/>
-          </View>
-          <Text class={captionClass} style={dialogStyles.description}>
-            {`将画布「${target().title}」(v${target().version}) 写入当前仓库目录，缺失的父目录将自动创建。`}
-          </Text>
-          <View class="gap-2">
-            <Text class="text-foreground" style={dialogStyles.label}>仓库内相对路径</Text>
-            <AppInput autoFocus autoCorrect={false} spellCheck={false} accessibilityLabel="仓库内相对路径"
-              placeholder="例如 docs/design.md"
-              submitBehavior="submit"
-              disabled={exportRepoBusy()}
-              onSubmit={()=>void submitExportToRepo()}
-              value={exportRepoPath()}
-              onChange={e=>{
-                exportRepoPath.set(e.value);
-                if(exportRepoError())exportRepoError.set('');
-              }}/>
-          </View>
-          <If when={exportRepoError()}>
-            {err=><Text accessibilityLiveRegion="polite" class="text-destructive" style={{...typeScale.label,fontWeight:400}}>{err()}</Text>}
-          </If>
-          <View style={dialogStyles.actions}>
-            <Action variant="ghost" touch={r.mobile} label="取消" disabled={exportRepoBusy()} onPress={closeExportRepoDialog}/>
-            <Action variant="primary" touch={r.mobile} label="写入文件"
-              disabled={exportRepoBusy() || !exportRepoPath().trim()}
-              busy={r.canvas.exporting()} busyLabel="正在写入"
-              onPress={()=>void submitExportToRepo()}/>
-          </View>
-        </>}
+        {target=>{
+          const isAll=()=>target().isMultiFile && exportRepoMode()==='all';
+          return <>
+            <View class="flex-row items-center justify-between gap-2">
+              <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>
+                {target().isMultiFile?'写入仓库':'写入仓库文件'}
+              </Text>
+              <IconButton size="md" touch={r.mobile} icon="close" label="关闭写入仓库弹窗"
+                disabled={exportRepoBusy()} onPress={closeExportRepoDialog}/>
+            </View>
+            <Text class={captionClass} style={dialogStyles.description}>
+              {isAll()
+                ? `将画布「${target().title}」(v${target().version}) 的全部 ${target().fileCount} 个虚拟文件按原有目录结构写入指定仓库目录，缺失的目录将自动创建。`
+                : target().isMultiFile
+                  ? `将画布「${target().title}」(v${target().version}) 中的 ${exportRepoSelectedFile() || target().files[0]?.path || ''} 写入当前仓库目录，缺失的父目录将自动创建。`
+                  : `将画布「${target().title}」(v${target().version}) 写入当前仓库目录，缺失的父目录将自动创建。`}
+            </Text>
+            <If when={target().isMultiFile}>
+              <AppTabs variant="segmented" equal accessibilityLabel="选择写入仓库范围">
+                <AppTab label="当前文件" selected={exportRepoMode()==='file'}
+                  disabled={exportRepoBusy()} class="disabled:opacity-50"
+                  onPress={()=>{
+                    if(exportRepoBusy() || exportRepoMode()==='file')return;
+                    hapticSelection();
+                    exportRepoMode.set('file');
+                    if(exportRepoError())exportRepoError.set('');
+                  }}/>
+                <AppTab label={`整套目录 (${target().fileCount})`} tabular selected={exportRepoMode()==='all'}
+                  disabled={exportRepoBusy()} class="disabled:opacity-50"
+                  onPress={()=>{
+                    if(exportRepoBusy() || exportRepoMode()==='all')return;
+                    hapticSelection();
+                    exportRepoMode.set('all');
+                    if(exportRepoError())exportRepoError.set('');
+                  }}/>
+              </AppTabs>
+            </If>
+            <If when={target().isMultiFile && !isAll()}>
+              <View class="gap-2">
+                <Text class="text-foreground" style={dialogStyles.label}>画布虚拟文件</Text>
+                <AppSelect accessibilityLabel="选择要导出的画布虚拟文件"
+                  disabled={exportRepoBusy()}
+                  searchable={target().files.length>6}
+                  searchPlaceholder="筛选虚拟文件"
+                  searchAccessibilityLabel="筛选要导出的画布虚拟文件"
+                  items={target().files.map(f=>({
+                    value:f.path,
+                    title:f.isEntry?`${f.path} (入口)`:f.path
+                  }))}
+                  value={exportRepoSelectedFile()}
+                  onChange={e=>{
+                    const next=String(e.value??'');
+                    if(!next)return;
+                    exportRepoSelectedFile.set(next);
+                    if(!exportRepoFilePathDirty)exportRepoFilePath.set(next);
+                    if(exportRepoError())exportRepoError.set('');
+                  }}/>
+              </View>
+            </If>
+            <View class="gap-2">
+              <Text class="text-foreground" style={dialogStyles.label}>
+                {isAll()?'仓库内目标目录':'仓库内相对路径'}
+              </Text>
+              <AppInput autoFocus autoCorrect={false} spellCheck={false}
+                accessibilityLabel={isAll()?'仓库内目标目录':'仓库内相对路径'}
+                placeholder={isAll()?`例如 prototypes/${target().slug || 'canvas'}`:'例如 docs/design.md'}
+                submitBehavior="submit"
+                disabled={exportRepoBusy()}
+                onSubmit={()=>void submitExportToRepo()}
+                value={activeExportRepoPath()}
+                onChange={e=>{
+                  if(isAll()){
+                    exportRepoDirPath.set(e.value);
+                  }else{
+                    exportRepoFilePathDirty=true;
+                    exportRepoFilePath.set(e.value);
+                  }
+                  if(exportRepoError())exportRepoError.set('');
+                }}/>
+            </View>
+            <If when={exportRepoError()}>
+              {err=><Text accessibilityLiveRegion="polite" class="text-destructive" style={{...typeScale.label,fontWeight:400}}>{err()}</Text>}
+            </If>
+            <View style={dialogStyles.actions}>
+              <Action variant="ghost" touch={r.mobile} label="取消" disabled={exportRepoBusy()} onPress={closeExportRepoDialog}/>
+              <Action variant="primary" touch={r.mobile} label={isAll()?'写入目录':'写入文件'}
+                disabled={exportRepoBusy() || !activeExportRepoPath().trim()}
+                busy={r.canvas.exporting()} busyLabel="正在写入"
+                onPress={()=>void submitExportToRepo()}/>
+            </View>
+          </>;
+        }}
       </If>
     </AppDialog>
 
@@ -1548,6 +2277,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         kind={d().kind}
         version={d().version}
         content={d().content}
+        entryFile={d().entryFile??null}
+        files={d().files??null}
+        pendingPaths={activePendingPaths()}
         renderedSvg={d().renderedSvg??null}
         uiState={r.canvas.getUiState(d().id)}
         bridgeContext={buildBridgeContext(d(),'standalone')}

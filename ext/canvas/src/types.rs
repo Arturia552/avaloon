@@ -14,6 +14,22 @@ use std::{
 
 /// Maximum uncompressed UTF-8 byte length of a single canvas version (512 KiB).
 pub const CANVAS_MAX_CONTENT_BYTES: usize = 512 * 1024;
+/// Maximum combined uncompressed UTF-8 byte length across all virtual files in a canvas (2 MiB).
+pub const CANVAS_MAX_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of virtual files allowed in a single multi-file canvas.
+pub const CANVAS_MAX_FILES_PER_CANVAS: usize = 32;
+/// Maximum UTF-8 byte length of a normalized virtual file path.
+pub const CANVAS_MAX_VIRTUAL_PATH_BYTES: usize = 256;
+/// Allowed virtual file extensions in multi-file canvases (lowercase without leading dot).
+pub const CANVAS_ALLOWED_VIRTUAL_EXTENSIONS: &[&str] = &[
+    "ts", "tsx", "js", "jsx", "mjs", "vue", "css", "json", "html", "svg",
+];
+/// Default virtual entry file path for React canvases.
+pub const CANVAS_DEFAULT_REACT_ENTRY: &str = "App.tsx";
+/// Default virtual entry file path for Vue 3 canvases.
+pub const CANVAS_DEFAULT_VUE_ENTRY: &str = "App.vue";
+/// Default virtual entry file path for HTML canvases.
+pub const CANVAS_DEFAULT_HTML_ENTRY: &str = "index.html";
 /// Maximum number of active (non-archived) canvases per repository session.
 pub const CANVAS_MAX_ACTIVE_PER_SESSION: usize = 32;
 /// Maximum number of retained versions per canvas.
@@ -104,6 +120,23 @@ impl CanvasKind {
     #[must_use]
     pub const fn is_interactive_sandbox(self) -> bool {
         matches!(self, Self::Html | Self::React | Self::Vue)
+    }
+
+    /// Returns whether this canvas kind supports multi-file virtual bundles (`html`, `react`, `vue`).
+    #[must_use]
+    pub const fn supports_multi_file(self) -> bool {
+        self.is_interactive_sandbox()
+    }
+
+    /// Returns the default virtual entry file name for multi-file capable canvas kinds.
+    #[must_use]
+    pub const fn default_entry_file(self) -> Option<&'static str> {
+        match self {
+            Self::React => Some(CANVAS_DEFAULT_REACT_ENTRY),
+            Self::Vue => Some(CANVAS_DEFAULT_VUE_ENTRY),
+            Self::Html => Some(CANVAS_DEFAULT_HTML_ENTRY),
+            _ => None,
+        }
     }
 }
 
@@ -323,6 +356,392 @@ pub struct WrappedAppSandbox {
     pub error: Option<String>,
     /// Deduplicated non-fatal warnings emitted during compilation or SFC splitting.
     pub warnings: Vec<String>,
+}
+
+/// Virtual file entry inside a multi-file canvas bundle.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasVirtualFile {
+    /// Relative `/`-separated virtual file path (e.g. `"App.tsx"`, `"components/ChartPanel.tsx"`).
+    pub path: String,
+    /// Uncompressed UTF-8 file content.
+    pub content: String,
+    /// Whether this file is a placeholder stub awaiting population.
+    #[serde(default)]
+    pub is_stub: bool,
+}
+
+/// Metadata summary for a single virtual file stored in a canvas version.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasFileSummary {
+    /// Normalized relative `/`-separated virtual file path.
+    pub path: String,
+    /// Editor syntax language inferred from the file extension.
+    pub language: String,
+    /// Uncompressed UTF-8 byte length of the file content.
+    pub bytes: usize,
+    /// Lowercase hex SHA-256 digest of the file content.
+    pub content_sha256: String,
+    /// Monotonically increasing per-file version counter.
+    pub file_version: i64,
+    /// Whether this file is still an unpopulated placeholder stub.
+    #[serde(default)]
+    pub is_stub: bool,
+    /// Author category of the latest write to this file.
+    pub author_kind: CanvasAuthorKind,
+    /// Author key (user / coordinator / native / worker task key).
+    pub author_key: String,
+    /// Last modification timestamp in milliseconds since Unix epoch.
+    pub updated_at: i64,
+}
+
+/// Full virtual file payload combining [`CanvasFileSummary`] metadata with UTF-8 content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasFileDetail {
+    /// File metadata summary flattened onto the wire JSON object.
+    #[serde(flatten)]
+    pub summary: CanvasFileSummary,
+    /// Full uncompressed UTF-8 file content.
+    pub content: String,
+}
+
+/// Lightweight file entry accepted by [`crate::build_canvas_file_tree`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasFileTreeInput {
+    /// Relative `/`-separated virtual file path.
+    pub path: String,
+    /// Uncompressed UTF-8 byte length of the file.
+    #[serde(default)]
+    pub bytes: usize,
+    /// Whether this file is a placeholder stub.
+    #[serde(default)]
+    pub is_stub: bool,
+    /// Optional syntax language override (inferred from `path` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl From<&CanvasVirtualFile> for CanvasFileTreeInput {
+    fn from(file: &CanvasVirtualFile) -> Self {
+        Self {
+            path: file.path.clone(),
+            bytes: file.content.len(),
+            is_stub: file.is_stub,
+            language: None,
+        }
+    }
+}
+
+impl From<&CanvasFileSummary> for CanvasFileTreeInput {
+    fn from(summary: &CanvasFileSummary) -> Self {
+        Self {
+            path: summary.path.clone(),
+            bytes: summary.bytes,
+            is_stub: summary.is_stub,
+            language: (!summary.language.trim().is_empty()).then(|| summary.language.clone()),
+        }
+    }
+}
+
+impl From<&CanvasFileDetail> for CanvasFileTreeInput {
+    fn from(detail: &CanvasFileDetail) -> Self {
+        Self::from(&detail.summary)
+    }
+}
+
+/// Ordered flat pre-order node returned by [`crate::build_canvas_file_tree`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasFileTreeNode {
+    /// Normalized virtual path (directory prefix for directories, full relative path for files).
+    pub path: String,
+    /// Final segment display name.
+    pub name: String,
+    /// Parent directory path, or `None` for root-level entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_dir: Option<String>,
+    /// Zero-based nesting depth (`0` at canvas root).
+    pub depth: usize,
+    /// Whether this node represents a virtual directory (`true`) or a file (`false`).
+    pub is_dir: bool,
+    /// Whether this file node matches the canvas entry file.
+    pub is_entry: bool,
+    /// Whether this file node is a placeholder stub (`false` for directories).
+    pub is_stub: bool,
+    /// Inferred editor syntax language for file nodes (`None` for directories).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Uncompressed UTF-8 byte length for file nodes (`0` for directories).
+    pub bytes: usize,
+    /// Number of descendant files under a directory node (`0` for file nodes).
+    pub file_count: usize,
+}
+
+/// File-level change status between two multi-file canvas versions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CanvasFileDiffStatus {
+    /// File exists only in the target version.
+    Added,
+    /// File exists in both versions with modified content.
+    Modified,
+    /// File exists only in the base version.
+    Deleted,
+    /// File exists in both versions with identical content.
+    #[default]
+    Unchanged,
+}
+
+impl CanvasFileDiffStatus {
+    /// Returns the lowercase wire name (`"added"`, `"modified"`, `"deleted"`, or `"unchanged"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+impl fmt::Display for CanvasFileDiffStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CanvasFileDiffStatus {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "added" => Ok(Self::Added),
+            "modified" => Ok(Self::Modified),
+            "deleted" => Ok(Self::Deleted),
+            "unchanged" => Ok(Self::Unchanged),
+            _ => bail!("不支持的画布文件变更状态: {raw}"),
+        }
+    }
+}
+
+/// Per-file diff entry returned inside [`CanvasMultiFileDiffSummary`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasMultiFileDiffEntry {
+    /// Normalized virtual file path.
+    pub path: String,
+    /// File change status (`added`, `modified`, `deleted`, or `unchanged`).
+    pub status: CanvasFileDiffStatus,
+    /// Inferred editor syntax language for the file.
+    pub language: String,
+    /// Added line count in the target version compared to base.
+    pub added_lines: usize,
+    /// Removed line count from the base version.
+    pub removed_lines: usize,
+    /// Total lines in the base version (`0` for added files).
+    pub base_lines: usize,
+    /// Total lines in the target version (`0` for deleted files).
+    pub target_lines: usize,
+    /// Number of contiguous diff hunks between base and target.
+    pub hunk_count: usize,
+}
+
+/// Aggregate multi-file version diff summary returned by [`crate::compute_multifile_diff_summary`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasMultiFileDiffSummary {
+    /// Whether any file was added, modified, or deleted between base and target.
+    pub changed: bool,
+    /// Number of files with status `added`, `modified`, or `deleted`.
+    pub changed_files: usize,
+    /// Number of added files.
+    pub added_files: usize,
+    /// Number of modified files.
+    pub modified_files: usize,
+    /// Number of deleted files.
+    pub deleted_files: usize,
+    /// Number of unchanged files.
+    pub unchanged_files: usize,
+    /// Total added lines summed across all entries.
+    pub total_added_lines: usize,
+    /// Total removed lines summed across all entries.
+    pub total_removed_lines: usize,
+    /// Deterministically ordered per-file diff entries (changed files first, entry file prioritized).
+    pub entries: Vec<CanvasMultiFileDiffEntry>,
+}
+
+/// Structured compile or validation diagnostic pinpointing a virtual file location.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasDiagnostic {
+    /// Virtual file path where the error originated, if attributable to a file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// 1-based line number inside `file_path`, if available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    /// 1-based column number inside `file_path`, if available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    /// Human-readable error message.
+    pub message: String,
+}
+
+/// Result returned by [`crate::validate_canvas_single_file`] and [`crate::validate_canvas_bundle`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasValidationResult {
+    /// Whether validation succeeded without fatal errors.
+    pub ok: bool,
+    /// Combined error summary when `ok` is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Structured per-file diagnostics when `ok` is `false`.
+    #[serde(default)]
+    pub diagnostics: Vec<CanvasDiagnostic>,
+    /// Deduplicated non-fatal validation warnings.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl CanvasValidationResult {
+    /// Creates a successful validation result with optional non-fatal warnings.
+    #[must_use]
+    pub fn ok(warnings: Vec<String>) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            diagnostics: Vec::new(),
+            warnings,
+        }
+    }
+
+    /// Creates a failed validation result from one or more structured diagnostics.
+    #[must_use]
+    pub fn from_diagnostics(diagnostics: Vec<CanvasDiagnostic>, warnings: Vec<String>) -> Self {
+        let error = if diagnostics.is_empty() {
+            Some("ERR_CANVAS_COMPILE: 画布校验失败".to_owned())
+        } else {
+            let summary = diagnostics
+                .iter()
+                .take(4)
+                .map(|diag| match (&diag.file_path, diag.line, diag.column) {
+                    (Some(path), Some(line), Some(col)) => {
+                        format!("{path}:L{line}:{col}: {}", diag.message)
+                    }
+                    (Some(path), Some(line), None) => format!("{path}:L{line}: {}", diag.message),
+                    (Some(path), None, _) => format!("{path}: {}", diag.message),
+                    (None, _, _) => diag.message.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            if summary.starts_with("ERR_CANVAS_COMPILE:") {
+                Some(summary)
+            } else {
+                Some(format!("ERR_CANVAS_COMPILE: {summary}"))
+            }
+        };
+        Self {
+            ok: false,
+            error,
+            diagnostics,
+            warnings,
+        }
+    }
+}
+
+/// Returns the default virtual entry file name for multi-file capable [`CanvasKind`] values.
+#[must_use]
+pub const fn default_canvas_entry_file(kind: CanvasKind) -> Option<&'static str> {
+    kind.default_entry_file()
+}
+
+/// Validates and normalizes a relative `/`-separated virtual file path for multi-file canvases.
+///
+/// Rejects empty paths, leading/trailing `/`, `\\`, `.`/`..` segments, empty segments, control or
+/// whitespace characters, filesystem-unsafe punctuation, and disallowed file extensions.
+///
+/// # Errors
+/// Returns an error describing the violated virtual path rule.
+pub fn normalize_canvas_virtual_path(raw: &str) -> Result<String> {
+    ensure!(!raw.is_empty(), "虚拟文件路径不能为空");
+    ensure!(
+        raw.len() <= CANVAS_MAX_VIRTUAL_PATH_BYTES,
+        "虚拟文件路径超过 {CANVAS_MAX_VIRTUAL_PATH_BYTES} 字节上限"
+    );
+    ensure!(
+        !raw.contains('\\'),
+        "虚拟文件路径禁止包含反斜杠 '\\': {raw}"
+    );
+    ensure!(
+        !raw.starts_with('/') && !raw.ends_with('/'),
+        "虚拟文件路径必须为相对路径，禁止前导或尾随 '/': {raw}"
+    );
+    ensure!(
+        !raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()),
+        "虚拟文件路径禁止包含控制字符或空白: {raw}"
+    );
+
+    let mut last_seg = "";
+    for seg in raw.split('/') {
+        ensure!(!seg.is_empty(), "虚拟文件路径禁止包含空路径段: {raw}");
+        ensure!(
+            seg != "." && seg != "..",
+            "虚拟文件路径禁止包含 '.' 或 '..' 路径段: {raw}"
+        );
+        ensure!(
+            !seg.ends_with('.'),
+            "虚拟文件路径段禁止以 '.' 结尾: {raw}"
+        );
+        ensure!(
+            !seg.contains([':', '*', '?', '"', '<', '>', '|', '#']),
+            "虚拟文件路径包含非法字符: {raw}"
+        );
+        last_seg = seg;
+    }
+
+    let Some((stem, ext)) = last_seg.rsplit_once('.') else {
+        bail!("虚拟文件路径缺少扩展名: {raw}");
+    };
+    ensure!(!stem.is_empty(), "虚拟文件名主干不能为空: {raw}");
+    let ext_lower = ext.to_ascii_lowercase();
+    ensure!(
+        CANVAS_ALLOWED_VIRTUAL_EXTENSIONS.contains(&ext_lower.as_str()),
+        "不支持的画布虚拟文件扩展名 '.{ext}'（仅支持 .ts/.tsx/.js/.jsx/.mjs/.vue/.css/.json/.html/.svg）: {raw}"
+    );
+
+    Ok(raw.to_owned())
+}
+
+/// Extracts the lowercased extension of `path` without leading dot, if present.
+pub(crate) fn virtual_path_extension_lower(path: &str) -> Option<String> {
+    let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    filename
+        .rsplit_once('.')
+        .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+}
+
+/// Infers the editor syntax highlight language identifier from a virtual file path.
+#[must_use]
+pub fn infer_canvas_file_language(path: &str) -> &'static str {
+    match virtual_path_extension_lower(path).as_deref() {
+        Some("tsx") => "tsx",
+        Some("ts") => "typescript",
+        Some("jsx") => "jsx",
+        Some("js" | "mjs") => "javascript",
+        Some("vue") => "html",
+        Some("css") => "css",
+        Some("json") => "json",
+        Some("html" | "htm") => "html",
+        Some("svg" | "xml") => "xml",
+        Some("md" | "markdown") => "markdown",
+        _ => "text",
+    }
 }
 
 /// Half-open UTF-16 code-unit range `[start, end)` matching `nsh/base` `TextViewRange`.

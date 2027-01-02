@@ -136,7 +136,7 @@ pub(crate) fn reply_excerpt(message: &str) -> Option<String> {
     Some(out)
 }
 
-/// 单个任务的工作区执行模式：readonly 只读、direct 主工作区原地读写、worktree 隔离工作区。
+/// 单个任务的工作区执行模式：readonly 只读、direct 主工作区原地读写、worktree 隔离工作区、canvas 会话画布协作。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum TaskWorkspace {
@@ -144,6 +144,18 @@ pub(crate) enum TaskWorkspace {
     Direct,
     #[default]
     Worktree,
+    Canvas,
+}
+
+impl TaskWorkspace {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Readonly => "readonly",
+            Self::Direct => "direct",
+            Self::Worktree => "worktree",
+            Self::Canvas => "canvas",
+        }
+    }
 }
 
 pub(crate) const MAX_FAN_OUT_GROUPS: usize = 8;
@@ -214,6 +226,9 @@ pub(crate) struct TaskSpec {
     /// 任务工作区执行模式，省略时默认 worktree。
     #[serde(default)]
     pub(crate) workspace: TaskWorkspace,
+    /// 画布任务（workspace = "canvas"）对应的目标画布 slug；非画布任务填 null。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) canvas_slug: Option<String>,
 }
 
 /// 受控分片扇出分组内的单个分片条目。
@@ -260,6 +275,9 @@ pub(crate) struct FanOutGroup {
     /// 适用于本组分片的任务技能名称列表。
     #[serde(default)]
     pub(crate) skills: Vec<String>,
+    /// 所有分片共享的目标画布 slug（用于 workspace = "canvas" 的分片组；其余模式填 null）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) canvas_slug: Option<String>,
 }
 
 impl FanOutGroup {
@@ -379,6 +397,7 @@ impl FanOutGroup {
                 fork_from: self.fork_from.clone(),
                 skills: self.skills.clone(),
                 workspace: self.workspace,
+                canvas_slug: self.canvas_slug.clone(),
             };
             spec.validate()?;
             expanded.push(spec);
@@ -445,6 +464,18 @@ impl TaskSpec {
             self.workspace == TaskWorkspace::Worktree || self.reuse_paths.is_empty(),
             "仅隔离工作区任务支持 reusePaths"
         );
+        if let Some(slug) = self.canvas_slug.as_deref() {
+            let trimmed = slug.trim();
+            ensure!(
+                !trimmed.is_empty()
+                    && trimmed == slug
+                    && trimmed.chars().count() <= 128
+                    && !trimmed
+                        .chars()
+                        .any(|ch| ch.is_control() || ch.is_whitespace()),
+                "canvasSlug 必须是非空且不含空白或控制字符的画布标识"
+            );
+        }
         if let Some(fork_from) = self.fork_from.as_deref() {
             ensure!(
                 self.reuse_attempt.is_none(),
@@ -1050,6 +1081,7 @@ mod task_spec_tests {
             fork_from: Some("coordinator".into()),
             shared_paths: vec!["src/common.rs".into(), "src/types.rs".into()],
             skills: vec!["simplify".into()],
+            canvas_slug: None,
         };
         let expanded = group.expand()?;
         assert_eq!(expanded.len(), 2);
@@ -1085,6 +1117,7 @@ mod task_spec_tests {
             fork_from: None,
             shared_paths: vec![],
             skills: vec![],
+            canvas_slug: None,
         };
         let implicit_expanded = implicit.expand()?;
         assert_eq!(implicit_expanded[0].key, "fix_1");

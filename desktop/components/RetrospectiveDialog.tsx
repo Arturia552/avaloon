@@ -9,6 +9,7 @@ import {
   repoMemoryKindLabel,type RepoMemory,type RepoMemoryKind,type RepoMemoryTab
 } from '../store/repoMemoryStore';
 import {TokenAnalysis,compactCompatDetail,coverageDetail,fmtTokens,hasPairedFallback,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenCounts,type TokenRole} from './TokenAnalysis';
+import {TaskWorkspaceBadge} from './inspectorShared';
 import {estimateTokenCost,formatTokenCost,type TokenCostModel,type TokenPrices} from './TokenCost';
 import {
   Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,IconButton,SkeletonBlock,StatusDot,Toolbar,
@@ -166,6 +167,7 @@ export function workspaceLabel(workspace:RetroWorkspaceKind,short=false):string{
     case 'readonly':return '只读';
     case 'direct':return '直改';
     case 'worktree':return '隔离';
+    case 'canvas':return '画布';
   }
 }
 
@@ -482,7 +484,7 @@ function SpanLabels(p:{span:()=>RetroSpan;compact?:boolean;showCommandCount?:boo
         <Text class={`${typeClass.micro} text-lead-ink font-medium`}>关键路径</Text>
       </If>
       <If when={p.span().workspace}>
-        {ws=><Text class={`${typeClass.micro} text-muted-foreground`}>{workspaceLabel(ws(),true)}</Text>}
+        {ws=><TaskWorkspaceBadge workspace={ws()} mixed/>}
       </If>
       <If when={hasSleep()}>
         <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>{'休眠 '+formatDuration(p.span().sleepMs!)}</Text>
@@ -558,7 +560,7 @@ function WorkspaceBreakdownCard(p:{items:()=>RetroWorkspaceBreakdown[];prices:()
     <View testID="retro-workspace-breakdown" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
       <View class="flex-row flex-wrap items-center justify-between gap-2">
         <Text role="header" accessibilityLevel={3} class="text-foreground" style={chatType.role}>工作区模式分布</Text>
-        <Text class={captionClass}>按 readonly / direct / worktree 汇总</Text>
+        <Text class={captionClass}>按 readonly / direct / worktree / canvas 汇总</Text>
       </View>
       <View class="gap-2">
         <Each of={p.items()} key={ws=>ws.workspace}>
@@ -574,7 +576,10 @@ function WorkspaceBreakdownCard(p:{items:()=>RetroWorkspaceBreakdown[];prices:()
             });
             return <View class={nestedItemClass(p.compact(),'gap-1')} style={nestedItemStyle(p.compact())}>
               <View class="flex-row flex-wrap items-center justify-between gap-2">
-                <Text class={`${typeClass.label} text-foreground`}>{workspaceLabel(ws().workspace)}</Text>
+                <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+                  <TaskWorkspaceBadge workspace={ws().workspace} mixed/>
+                  <Text class={captionClass} style={codeFont}>{ws().workspace}</Text>
+                </View>
                 <Text class={ws().failedTasks>0?`${typeClass.caption} text-destructive`:captionClass} style={tabular}>
                   {ws().succeededTasks+'/'+ws().taskCount+' 成功 ('+formatPercentRate(ws().successRate)+')'}
                 </Text>

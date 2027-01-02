@@ -111,6 +111,39 @@ struct TaskDirectSafetyView {
     paths: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CanvasBuildItemStatus {
+    Waiting,
+    Writing,
+    Ready,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CanvasBuildFileItem {
+    path: String,
+    task_id: String,
+    task_key: String,
+    task_title: String,
+    status: CanvasBuildItemStatus,
+    stage: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CanvasBuildView {
+    canvas_slug: String,
+    canvas_id: Option<String>,
+    total_modules: usize,
+    done_modules: usize,
+    active_label: Option<String>,
+    pending_paths: Vec<String>,
+    items: Vec<CanvasBuildFileItem>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskView<'a> {
@@ -1714,9 +1747,388 @@ pub(super) fn attach_snapshot_views(
             obj.remove("buildRun");
         }
     }
+    attach_canvas_build_views(db, root, requirements, tasks)?;
     if !stale {
         views.seq = seq;
         *guard = Some(views);
+    }
+    Ok(())
+}
+
+struct CanvasMetaRow {
+    id: String,
+    slug: String,
+    entry_file: Option<String>,
+}
+
+struct CanvasFileStateRow {
+    is_stub: bool,
+    author_attempt: Option<String>,
+}
+
+fn format_canvas_build_task_names(titles: &[&str]) -> String {
+    match titles {
+        [] => String::new(),
+        [a] => (*a).to_owned(),
+        [a, b] => format!("{a}、{b}"),
+        [a, b, rest @ ..] => format!("{a}、{b} 等 {} 项", rest.len() + 2),
+    }
+}
+
+fn canvas_item_priority(status: CanvasBuildItemStatus) -> u8 {
+    match status {
+        CanvasBuildItemStatus::Error => 3,
+        CanvasBuildItemStatus::Writing => 2,
+        CanvasBuildItemStatus::Waiting => 1,
+        CanvasBuildItemStatus::Ready => 0,
+    }
+}
+
+fn attach_canvas_build_views(
+    db: &Connection,
+    root: &str,
+    requirements: &mut [Value],
+    tasks: &[Value],
+) -> Result<()> {
+    let has_canvas_tasks = tasks.iter().any(|t| {
+        t["enabled"].as_i64().unwrap_or(1) != 0
+            && t["spec"]["workspace"].as_str() == Some("canvas")
+    });
+    if !has_canvas_tasks {
+        for req in requirements.iter_mut() {
+            req["canvasBuildViews"] = Value::Array(Vec::new());
+        }
+        return Ok(());
+    }
+
+    let mut by_req_slug: HashMap<(String, String), CanvasMetaRow> = HashMap::new();
+    let mut primary_by_req: HashMap<String, CanvasMetaRow> = HashMap::new();
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT id, requirement, slug, entry_file
+             FROM session_canvases
+             WHERE root = ?1
+             ORDER BY archived ASC, pinned DESC, updated_at DESC, id ASC",
+        )?;
+        let mut rows = stmt.query([root])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let requirement: String = row.get(1)?;
+            let slug: String = row.get(2)?;
+            let entry_file: Option<String> = row.get(3)?;
+            primary_by_req
+                .entry(requirement.clone())
+                .or_insert_with(|| CanvasMetaRow {
+                    id: id.clone(),
+                    slug: slug.clone(),
+                    entry_file: entry_file.clone(),
+                });
+            by_req_slug.entry((requirement, slug.clone())).or_insert(CanvasMetaRow {
+                id,
+                slug,
+                entry_file,
+            });
+        }
+    }
+
+    let mut files_by_canvas: HashMap<String, HashMap<String, CanvasFileStateRow>> = HashMap::new();
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT f.canvas_id, f.path, f.is_stub, f.author_attempt
+             FROM session_canvas_version_files f
+             JOIN session_canvases c ON c.id = f.canvas_id AND c.current_version = f.version
+             WHERE c.root = ?1",
+        )?;
+        let mut rows = stmt.query([root])?;
+        while let Some(row) = rows.next()? {
+            let canvas_id: String = row.get(0)?;
+            let path: String = row.get(1)?;
+            let is_stub = row.get::<_, i64>(2)? != 0;
+            let author_attempt: Option<String> = row.get(3)?;
+            files_by_canvas.entry(canvas_id).or_default().insert(
+                path,
+                CanvasFileStateRow {
+                    is_stub,
+                    author_attempt,
+                },
+            );
+        }
+    }
+
+    let mut tasks_by_req: HashMap<&str, Vec<(i64, usize, &Value)>> = HashMap::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        if task["enabled"].as_i64().unwrap_or(1) == 0
+            || task["spec"]["workspace"].as_str() != Some("canvas")
+        {
+            continue;
+        }
+        let Some(rid) = task["requirement"].as_str() else {
+            continue;
+        };
+        let ordinal = task["ordinal"].as_i64().unwrap_or(idx as i64);
+        tasks_by_req
+            .entry(rid)
+            .or_default()
+            .push((ordinal, idx, task));
+    }
+
+    for req in requirements.iter_mut() {
+        let Some(rid) = req["id"].as_str() else {
+            req["canvasBuildViews"] = Value::Array(Vec::new());
+            continue;
+        };
+        let Some(mut req_tasks) = tasks_by_req.remove(rid) else {
+            req["canvasBuildViews"] = Value::Array(Vec::new());
+            continue;
+        };
+        req_tasks.sort_by_key(|(ordinal, idx, _)| (*ordinal, *idx));
+        let req_exec_state = execution_state(req).unwrap_or("");
+        let fallback_slug = primary_by_req
+            .get(rid)
+            .map(|c| c.slug.as_str())
+            .unwrap_or("");
+
+        let mut slug_order: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, Vec<&Value>> = HashMap::new();
+        for (_, _, task) in req_tasks {
+            let slug = task["spec"]["canvasSlug"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_slug)
+                .to_owned();
+            if !grouped.contains_key(&slug) {
+                slug_order.push(slug.clone());
+            }
+            grouped.entry(slug).or_default().push(task);
+        }
+
+        let mut views = Vec::with_capacity(slug_order.len());
+        for slug in slug_order {
+            let Some(group_tasks) = grouped.remove(&slug) else {
+                continue;
+            };
+            let canvas_meta = by_req_slug.get(&(rid.to_owned(), slug.clone()));
+            let canvas_id = canvas_meta.map(|c| c.id.clone());
+            let entry_file = canvas_meta.and_then(|c| c.entry_file.as_deref());
+            let file_states = canvas_id.as_deref().and_then(|id| files_by_canvas.get(id));
+            let has_multi_files = file_states.is_some_and(|m| !m.is_empty());
+
+            let mut items: Vec<CanvasBuildFileItem> = Vec::new();
+            let mut item_idx_by_path: HashMap<String, usize> = HashMap::new();
+            let mut pending_set: HashSet<String> = HashSet::new();
+
+            for task in &group_tasks {
+                let task_id = task["id"].as_str().unwrap_or_default().to_owned();
+                let task_key = task["plan_key"].as_str().unwrap_or_default().to_owned();
+                let task_title = task["spec"]["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&task_key)
+                    .to_owned();
+                let task_state = task["state"].as_str().unwrap_or("waiting");
+                let task_stage = task["stage"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let task_error = task["error"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let current_attempt = task["current_attempt"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                for raw_path in task["spec"]["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    let trimmed = raw_path.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let (path, valid_vpath) =
+                        match avaloon_canvas::normalize_canvas_virtual_path(trimmed) {
+                            Ok(norm) => (norm, true),
+                            Err(_) => {
+                                let fallback = trimmed
+                                    .replace('\\', "/")
+                                    .trim_start_matches("./")
+                                    .to_owned();
+                                if fallback.is_empty() {
+                                    continue;
+                                }
+                                (fallback, false)
+                            }
+                        };
+                    let file_state = file_states.and_then(|m| m.get(&path));
+                    let status = match task_state {
+                        "failed" | "resume_failed" => CanvasBuildItemStatus::Error,
+                        "artifact_ready" => match file_state {
+                            Some(fs) if !fs.is_stub => CanvasBuildItemStatus::Ready,
+                            Some(_) => CanvasBuildItemStatus::Waiting,
+                            None if !has_multi_files || req_exec_state == "completed" => {
+                                CanvasBuildItemStatus::Ready
+                            }
+                            None => CanvasBuildItemStatus::Waiting,
+                        },
+                        "running" => match file_state {
+                            Some(fs)
+                                if !fs.is_stub
+                                    && current_attempt.is_some()
+                                    && fs.author_attempt.as_deref() == current_attempt =>
+                            {
+                                CanvasBuildItemStatus::Ready
+                            }
+                            _ => CanvasBuildItemStatus::Writing,
+                        },
+                        _ => CanvasBuildItemStatus::Waiting,
+                    };
+
+                    if valid_vpath {
+                        let is_pending = matches!(
+                            status,
+                            CanvasBuildItemStatus::Waiting | CanvasBuildItemStatus::Writing
+                        ) || (status == CanvasBuildItemStatus::Error
+                            && file_state.is_none_or(|fs| fs.is_stub));
+                        if is_pending {
+                            pending_set.insert(path.clone());
+                        }
+                    }
+
+                    let candidate = CanvasBuildFileItem {
+                        path: path.clone(),
+                        task_id: task_id.clone(),
+                        task_key: task_key.clone(),
+                        task_title: task_title.clone(),
+                        status,
+                        stage: task_stage.clone(),
+                        error: task_error.clone(),
+                    };
+                    if let Some(&existing_idx) = item_idx_by_path.get(&path) {
+                        if canvas_item_priority(candidate.status)
+                            >= canvas_item_priority(items[existing_idx].status)
+                        {
+                            items[existing_idx] = candidate;
+                        }
+                    } else {
+                        let idx = items.len();
+                        item_idx_by_path.insert(path, idx);
+                        items.push(candidate);
+                    }
+                }
+            }
+
+            if req_exec_state != "failed"
+                && let Some(states) = file_states
+            {
+                for (path, fs) in states {
+                    if fs.is_stub
+                        && let Ok(norm) = avaloon_canvas::normalize_canvas_virtual_path(path)
+                    {
+                        pending_set.insert(norm);
+                    }
+                }
+            }
+
+            items.sort_by(|a, b| {
+                avaloon_canvas::compare_canvas_file_paths(&a.path, &b.path, entry_file)
+            });
+            let mut pending_paths: Vec<String> = pending_set.into_iter().collect();
+            pending_paths.sort_by(|a, b| {
+                avaloon_canvas::compare_canvas_file_paths(a, b, entry_file)
+            });
+
+            let (total_modules, done_modules) = if !items.is_empty() {
+                let done = items
+                    .iter()
+                    .filter(|item| item.status == CanvasBuildItemStatus::Ready)
+                    .count();
+                (items.len(), done)
+            } else {
+                let done = group_tasks
+                    .iter()
+                    .filter(|t| t["state"].as_str() == Some("artifact_ready"))
+                    .count();
+                (group_tasks.len(), done)
+            };
+
+            let verifying = req_exec_state == "running"
+                && group_tasks
+                    .iter()
+                    .any(|t| t["stage"].as_str() == Some("画布自检中"));
+            let active_label = if verifying {
+                Some("画布自检中".to_owned())
+            } else {
+                let mut running_titles: Vec<&str> = Vec::new();
+                let mut all_repairing = true;
+                for task in &group_tasks {
+                    if task["state"].as_str() != Some("running") {
+                        continue;
+                    }
+                    if task["stage"].as_str() != Some("画布自检返修中") {
+                        all_repairing = false;
+                    }
+                    let title = task["spec"]["title"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| task["plan_key"].as_str())
+                        .unwrap_or("画布模块");
+                    if !running_titles.contains(&title) {
+                        running_titles.push(title);
+                    }
+                }
+                if !running_titles.is_empty() {
+                    let prefix = if all_repairing {
+                        "画布自检返修中"
+                    } else {
+                        "构建中"
+                    };
+                    Some(format!(
+                        "{prefix}：{}",
+                        format_canvas_build_task_names(&running_titles)
+                    ))
+                } else if req_exec_state == "running" {
+                    let waiting = group_tasks.iter().find(|t| {
+                        matches!(t["state"].as_str(), Some("waiting" | "sleeping"))
+                    });
+                    waiting.map(|task| {
+                        let title = task["spec"]["title"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| task["plan_key"].as_str())
+                            .unwrap_or("画布模块");
+                        if task["stage"].as_str() == Some("等待画布自检返修") {
+                            format!("等待画布自检返修：{title}")
+                        } else {
+                            format!("等待构建：{title}")
+                        }
+                    })
+                } else {
+                    None
+                }
+            };
+
+            views.push(CanvasBuildView {
+                canvas_slug: slug,
+                canvas_id,
+                total_modules,
+                done_modules,
+                active_label,
+                pending_paths,
+                items,
+            });
+        }
+
+        req["canvasBuildViews"] = serde_json::to_value(views)?;
     }
     Ok(())
 }

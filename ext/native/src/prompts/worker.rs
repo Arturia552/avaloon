@@ -9,7 +9,8 @@ use super::{
         VERIFICATION_DIAGNOSTICS_MAX_ITEMS, VERIFICATION_DIAGNOSTICS_TOTAL_CHARS,
         VERIFICATION_KEY_TAIL_MAX_CHARS, WORKER_BOARD_CONTRACTS_CHARS,
         WORKER_BOARD_HANDOFFS_CHARS, WORKER_BOARD_MENTIONS_CHARS, WORKER_BOARD_PINNED_CHARS,
-        WORKER_BOARD_PROTOCOL, WORKER_CANVAS_PROTOCOL, WORKER_COMPACT_BOARD_CONTRACTS_CHARS,
+        WORKER_BOARD_PROTOCOL, WORKER_CANVAS_HOST_RULES, WORKER_CANVAS_PROTOCOL,
+        WORKER_CANVAS_STATIC_PREFIX, WORKER_COMPACT_BOARD_CONTRACTS_CHARS,
         WORKER_COMPACT_BOARD_HANDOFFS_CHARS, WORKER_COMPACT_BOARD_MENTIONS_CHARS,
         WORKER_COMPACT_BOARD_PINNED_CHARS, WORKER_COMPACT_BOARD_POST_MAX_CHARS,
         WORKER_COMPACT_HANDOFF_MAX_CHARS, WORKER_COMPACT_PINNED_MEMORIES_CHARS,
@@ -202,6 +203,17 @@ pub(crate) fn format_canvas_index_line(item: &crate::repo::canvas::CanvasSummary
         .filter(|s| !s.is_empty())
     {
         let _ = write!(line, " ({lang})");
+    }
+    if let Some(file_count) = item.file_count.filter(|&n| n > 1) {
+        let _ = write!(line, " | {file_count} files");
+        if let Some(entry) = item
+            .entry_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(line, " (entry: {entry})");
+        }
     }
     let _ = write!(line, " | v{}", item.current_version);
     if item.pinned {
@@ -795,6 +807,9 @@ pub(crate) fn worker_handoff_extract_prompt(workspace: crate::repo::TaskWorkspac
         crate::repo::TaskWorkspace::Worktree => {
             "当前为隔离工作区开发任务，请提炼本线程迄今已完成的改动与符号定位、关键实现决策与接口约定、已排除方案或失败路径以及待完成的剩余步骤。"
         }
+        crate::repo::TaskWorkspace::Canvas => {
+            "当前为会话画布协作任务，请提炼本线程迄今已编写或修改的画布虚拟文件、导出接口与契约约定、已排查的编译或渲染错误以及尚未完成的虚拟文件步骤。"
+        }
     };
     format!(
         "当前子代理线程上下文即将达到交接阈值，系统将在保留当前工作区现场的前提下新开线程续作。\n\
@@ -835,6 +850,7 @@ pub(crate) fn format_cross_task_fork_header(
         crate::repo::TaskWorkspace::Readonly => "readonly（只读，严禁修改文件）",
         crate::repo::TaskWorkspace::Direct => "direct（主工作区原地读写，保留无关本地改动）",
         crate::repo::TaskWorkspace::Worktree => "worktree（独立隔离工作区，可按任务修改并产出提交）",
+        crate::repo::TaskWorkspace::Canvas => "canvas（会话画布协作，仓库只读，仅通过画布工具编写分配的虚拟文件）",
     };
     let raw = format!(
         "【跨任务上下文切换】本线程从{source}热派生，上方历史对话仅作只读背景参考，不再沿用原角色、原输出格式或原工作区限制。\n\
@@ -899,6 +915,10 @@ fn worker_instructions(input: &WorkerPrompt<'_>) -> (String, String) {
             );
             (prefix_and_skills, rules)
         }
+        crate::repo::TaskWorkspace::Canvas => (
+            WORKER_CANVAS_STATIC_PREFIX.to_owned(),
+            WORKER_CANVAS_HOST_RULES.to_owned(),
+        ),
         crate::repo::TaskWorkspace::Worktree => {
             let assignment = match input.mode {
                 WorkerSessionMode::Fresh => "在当前隔离工作区实现任务。",
@@ -977,6 +997,9 @@ fn worker_resume_delta_message(source: &Value) -> (Option<Value>, bool) {
     if let Some(repair) = source.get("verificationRepair").filter(|v| !v.is_null()) {
         delta.insert("verificationRepair".into(), repair.clone());
     }
+    if let Some(repair) = source.get("canvasVerifyRepair").filter(|v| !v.is_null()) {
+        delta.insert("canvasVerifyRepair".into(), repair.clone());
+    }
     let value = (!delta.is_empty()).then_some(Value::Object(delta));
     (value, has_current_attachments)
 }
@@ -985,11 +1008,7 @@ fn worker_resume_task_anchor(
     task_spec_json: &str,
     fallback_workspace: crate::repo::TaskWorkspace,
 ) -> String {
-    let fallback_ws = match fallback_workspace {
-        crate::repo::TaskWorkspace::Readonly => "readonly",
-        crate::repo::TaskWorkspace::Direct => "direct",
-        crate::repo::TaskWorkspace::Worktree => "worktree",
-    };
+    let fallback_ws = fallback_workspace.as_str();
     let Ok(parsed) = serde_json::from_str::<Value>(task_spec_json) else {
         return json!({
             "key": "",
@@ -1010,6 +1029,13 @@ fn worker_resume_task_anchor(
         .and_then(Value::as_str)
         .unwrap_or(fallback_ws);
     anchor.insert("workspace".into(), Value::String(ws.to_owned()));
+    if let Some(slug) = parsed
+        .get("canvasSlug")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        anchor.insert("canvasSlug".into(), Value::String(slug.to_owned()));
+    }
     Value::Object(anchor).to_string()
 }
 
@@ -1100,11 +1126,21 @@ fn worker_sections(input: &WorkerPrompt<'_>) -> PromptSections {
         }
         user.push_str(&correction_rules(ids));
     }
-    if let Some(pinned_memories) = input.pinned_memories {
+    if input.workspace != crate::repo::TaskWorkspace::Canvas
+        && let Some(pinned_memories) = input.pinned_memories
+    {
         let memory_section = format_worker_pinned_memories(pinned_memories, input.budget_mode);
         if !memory_section.is_empty() {
             user.push_str(&memory_section);
         }
+    }
+    if input.workspace == crate::repo::TaskWorkspace::Canvas
+        && input
+            .source_message
+            .get("canvasVerifyRepair")
+            .is_some_and(Value::is_object)
+    {
+        user.push_str("本轮为画布零 Token 自检触发的自动返修，请优先按 canvasVerifyRepair 中的错误文件与诊断定位并修复。\n");
     }
     if let Some(board_ctx) = input.board_context {
         let board_section = format_worker_board_context(board_ctx, input.budget_mode);

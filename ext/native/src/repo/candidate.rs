@@ -375,6 +375,7 @@ pub(super) fn dispatch_verification_repair(
         fork_from: None,
         skills: vec![],
         workspace: TaskWorkspace::Worktree,
+        canvas_slug: None,
     };
     db.execute(
         "INSERT INTO messages(requirement,role,content,created_at) VALUES(?,'lead',?,?)",

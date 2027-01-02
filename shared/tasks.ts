@@ -1,13 +1,13 @@
-export type TaskWorkspace = 'readonly' | 'direct' | 'worktree';
+export type TaskWorkspace = 'readonly' | 'direct' | 'worktree' | 'canvas';
 
 export type TaskSpec = {
   key:string; title:string; delivery:string; dependsOn:string[]; paths:string[];
   reuseAttempt?:string; reusePaths:string[]; skills?:string[];
-  workspace?:TaskWorkspace;
+  workspace?:TaskWorkspace; canvasSlug?:string|null;
 };
 
 export function isTaskWorkspace(value:unknown):value is TaskWorkspace{
-  return value==='readonly' || value==='direct' || value==='worktree';
+  return value==='readonly' || value==='direct' || value==='worktree' || value==='canvas';
 }
 
 export function taskWorkspace(workspace?:unknown):TaskWorkspace{
@@ -20,6 +20,7 @@ export function taskWorkspaceLabel(workspace?:TaskWorkspace|null):string{
     case 'readonly':return '只读';
     case 'direct':return '主工作区';
     case 'worktree':return '隔离工作区';
+    case 'canvas':return '画布';
   }
 }
 

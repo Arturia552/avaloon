@@ -13,7 +13,7 @@ import type {
 import type {ChoiceQuestion} from '../../shared/chat';
 import type {GitInspectorSection} from '../../shared/git';
 import type {ChatStreamEvent,RequirementLiveStream} from '../../shared/stream';
-import type {TaskActivity,TaskSpec} from '../../shared/tasks';
+import type {TaskActivity,TaskSpec,TaskWorkspace} from '../../shared/tasks';
 import type {
   PeerRole,
   RemotePeerSummary
@@ -31,7 +31,8 @@ export type {
   CanvasStageEngineHandle,CanvasStageStatusInput,CanvasStageStatusKind,CanvasStageStatusModel,
   CanvasStageStatusTone,CanvasStageViewState,CanvasStateRequest,CanvasStateResponse,
   CanvasSummary,CanvasTheme,CanvasVersionMeta,CanvasViewSurface,MergedCanvasUiState,
-  ChatStreamEvent,CodeReference,DiffSide,GitInspectorSection,PeerRole,RemotePeerSummary,RequirementLiveStream
+  ChatStreamEvent,CodeReference,DiffSide,GitInspectorSection,PeerRole,RemotePeerSummary,RequirementLiveStream,
+  TaskSpec,TaskWorkspace
 };
 export type FederationBindings={
   isActiveMachine?:()=>boolean;
@@ -163,6 +164,25 @@ export type BuildStep=BuildProgress & {
 export type BuildView=BuildProgress & {
   startedAt:number;duration?:number;stage:string|null;lastEvent:BuildLastEvent|null;steps:BuildStep[];
 };
+export type CanvasBuildItemStatus='waiting'|'writing'|'ready'|'error';
+export type CanvasBuildFileItem={
+  path:string;
+  taskId:string;
+  taskKey:string;
+  taskTitle:string;
+  status:CanvasBuildItemStatus;
+  stage:string|null;
+  error:string|null;
+};
+export type CanvasBuildView={
+  canvasSlug:string;
+  canvasId:string|null;
+  totalModules:number;
+  doneModules:number;
+  activeLabel:string|null;
+  pendingPaths:string[];
+  items:CanvasBuildFileItem[];
+};
 export type AutoResolvedConflicts={source:'synthesis'|'delivery'|'rebase';paths:string[]};
 
 export type NativeDiscussMode='queue'|'interrupt';
@@ -188,6 +208,7 @@ export type Requirement={
   nativeLive?:boolean;
   id:string;rev:number;goal:string;state:string;analysis?:string|null;analysisStartedAt?:number|null;plan:string|null;error:string|null;question:(ChoiceQuestion & {mergeCandidate?:string;rev?:number;targetTaskId?:string|null;sourceMessages?:number[]})|null;
   planTasks?:TaskSpec[];discussionPlan?:boolean;analysisSteps?:AnalysisStep[];analysisGroups?:AnalysisGroup[];buildView?:BuildView|null;
+  canvasBuildViews?:CanvasBuildView[];
   executionState?:string;candidateRun?:string|null;stopping?:boolean;canResume?:boolean;
   queuedMessages?:QueuedNativeMessage[];interrupting?:boolean;
   liveStream?:RequirementLiveStream|null;

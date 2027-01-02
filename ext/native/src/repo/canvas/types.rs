@@ -4,7 +4,9 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 pub(crate) use avaloon_canvas::{
-    CanvasAuthorKind, CanvasDiffHunk, CanvasKind, CanvasPatchEdit, CanvasTheme,
+    CanvasAuthorKind, CanvasDiagnostic, CanvasDiffHunk, CanvasFileDetail, CanvasFileDiffStatus,
+    CanvasFileSummary, CanvasKind, CanvasMultiFileDiffEntry, CanvasMultiFileDiffSummary,
+    CanvasPatchEdit, CanvasTheme, CanvasValidationResult, CanvasVirtualFile,
 };
 
 /// Lightweight canvas summary carried in `/canvas/list` and `RepoSnapshot.canvases` (no body).
@@ -18,6 +20,10 @@ pub(crate) struct CanvasSummary {
     pub kind: CanvasKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<usize>,
     pub current_version: i64,
     pub pinned: bool,
     pub archived: bool,
@@ -52,6 +58,8 @@ pub(crate) struct CanvasDetail {
     pub summary: CanvasSummary,
     pub version: i64,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<CanvasFileDetail>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rendered_svg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +138,12 @@ pub(crate) struct CanvasReadHeader {
     pub version_count: usize,
     pub total_chars: usize,
     pub total_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<CanvasFileSummary>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_state: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,13 +226,17 @@ pub(crate) struct CanvasDiffRead {
     pub hunks: Vec<CanvasDiffHunk>,
     pub total_hunks: usize,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_diff: Option<CanvasMultiFileDiffSummary>,
 }
 
 /// Input accepted by [`super::patch_canvas`].
 #[derive(Debug, Clone)]
 pub(crate) struct PatchCanvasInput {
     pub id_or_slug: String,
-    pub expected_version: i64,
+    pub expected_version: Option<i64>,
+    pub file_path: Option<String>,
+    pub expected_file_version: Option<i64>,
     pub edits: Vec<CanvasPatchEdit>,
     pub title: Option<String>,
     pub language: Option<String>,
@@ -236,6 +254,10 @@ pub(crate) struct CanvasPatchResult {
     #[serde(flatten)]
     pub detail: CanvasDetail,
     pub base_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_version: Option<i64>,
     pub total_lines: usize,
     pub applied_edits: usize,
     pub replacement_count: usize,
@@ -247,10 +269,16 @@ pub(crate) struct CanvasPatchResult {
 #[derive(Debug, Clone)]
 pub(crate) struct UpsertCanvasInput {
     pub slug: String,
-    pub title: String,
-    pub kind: CanvasKind,
+    pub title: Option<String>,
+    pub kind: Option<CanvasKind>,
     pub language: Option<String>,
-    pub content: String,
+    pub entry_file: Option<String>,
+    pub content: Option<String>,
+    pub files: Option<Vec<CanvasVirtualFile>>,
+    pub file_path: Option<String>,
+    pub expected_file_version: Option<i64>,
+    pub delete_file: bool,
+    pub is_stub: bool,
     pub change_note: Option<String>,
     pub expected_version: Option<i64>,
     pub author_kind: CanvasAuthorKind,
@@ -332,6 +360,29 @@ pub(crate) struct CanvasExportRepoResult {
     pub relative_path: String,
     pub path: String,
     pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_files: Option<Vec<String>>,
+}
+
+/// Serializable virtual file row embedded in [`ExportedCanvasVersion`] for cross-PC handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExportedCanvasFile {
+    pub path: String,
+    pub content: String,
+    pub content_encoding: String,
+    pub content_sha256: String,
+    pub bytes: usize,
+    pub file_version: i64,
+    #[serde(default)]
+    pub is_stub: bool,
+    pub author_kind: CanvasAuthorKind,
+    pub author_key: String,
+    #[serde(default)]
+    pub author_attempt: Option<String>,
+    pub updated_at: i64,
 }
 
 /// Serializable version row embedded in [`ExportedCanvas`] for cross-PC handoff.
@@ -349,6 +400,8 @@ pub(crate) struct ExportedCanvasVersion {
     #[serde(default)]
     pub author_attempt: Option<String>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ExportedCanvasFile>,
 }
 
 /// Serializable canvas bundle embedded in session handoff payloads.
@@ -361,6 +414,8 @@ pub(crate) struct ExportedCanvas {
     pub kind: CanvasKind,
     #[serde(default)]
     pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_file: Option<String>,
     pub current_version: i64,
     pub pinned: bool,
     pub archived: bool,

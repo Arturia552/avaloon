@@ -97,6 +97,9 @@ impl fmt::Debug for BoardMcpEndpoint {
     }
 }
 
+/// Relaxed per-attempt canvas write limit for dedicated `TaskWorkspace::Canvas` workers.
+pub(super) const CANVAS_WORKER_MAX_WRITES_PER_ATTEMPT: u32 = 12;
+
 /// Authenticated actor identity and permission tier bound to a board MCP Bearer token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BoardPrincipal {
@@ -259,6 +262,16 @@ impl BoardTokenSpec {
         }
     }
 
+    pub(super) fn is_canvas_worker(&self) -> bool {
+        matches!(
+            self.principal,
+            BoardPrincipal::Worker {
+                workspace: TaskWorkspace::Canvas,
+                ..
+            }
+        )
+    }
+
     pub(super) fn can_pin(&self) -> bool {
         matches!(self.principal, BoardPrincipal::Coordinator)
     }
@@ -268,7 +281,23 @@ impl BoardTokenSpec {
     }
 
     pub(super) fn can_sleep(&self) -> bool {
-        self.worker_task_id().is_some()
+        self.worker_task_id().is_some() && !self.is_canvas_worker()
+    }
+
+    pub(super) fn can_access_memory(&self) -> bool {
+        !self.is_canvas_worker()
+    }
+
+    pub(super) fn can_access_context_recall(&self) -> bool {
+        !self.is_canvas_worker()
+    }
+
+    pub(super) fn max_canvas_writes(&self) -> u32 {
+        if self.is_canvas_worker() {
+            CANVAS_WORKER_MAX_WRITES_PER_ATTEMPT
+        } else {
+            avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN as u32
+        }
     }
 
     pub(super) fn canvas_author(&self) -> Option<(CanvasAuthorKind, &str, Option<&str>)> {
@@ -321,6 +350,9 @@ impl BoardTokenSpec {
     }
 
     pub(super) fn memory_author(&self) -> Option<AuthorFields<'_>> {
+        if self.is_canvas_worker() {
+            return None;
+        }
         match &self.principal {
             BoardPrincipal::Coordinator | BoardPrincipal::Orchestrator => {
                 Some((BoardAuthorKind::Coordinator, None, COORDINATOR_KEY, None))
@@ -358,14 +390,19 @@ impl BoardTokenSpec {
             ),
             BoardPrincipal::Worker {
                 task_key,
+                workspace: TaskWorkspace::Canvas,
+                ..
+            } => format!(
+                "Session board MCP for session {} as canvas worker {task_key} (workspace=canvas; board_read, board_post, canvas_list, canvas_read, canvas_upsert, canvas_patch; max {} canvas writes per attempt).",
+                self.requirement,
+                self.max_canvas_writes()
+            ),
+            BoardPrincipal::Worker {
+                task_key,
                 workspace,
                 ..
             } => {
-                let ws = match workspace {
-                    TaskWorkspace::Readonly => "readonly",
-                    TaskWorkspace::Direct => "direct",
-                    TaskWorkspace::Worktree => "worktree",
-                };
+                let ws = workspace.as_str();
                 format!(
                     "Session board MCP for session {} as worker {task_key} (workspace={ws}; board_read, board_post, board_sleep, memory_read, memory_propose, context_search, context_read, canvas_list, canvas_read, canvas_upsert, canvas_patch).",
                     self.requirement

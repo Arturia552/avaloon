@@ -192,11 +192,7 @@ pub(super) fn record_plan_observation(db: &Connection, s: &str, source: i64, dec
         .iter()
         .take(8)
         .map(|task| {
-            let ws = match task.workspace {
-                TaskWorkspace::Readonly => "readonly",
-                TaskWorkspace::Direct => "direct",
-                TaskWorkspace::Worktree => "worktree",
-            };
+            let ws = task.workspace.as_str();
             let task_title = task.title.trim();
             if task_title.is_empty() || task_title == task.key {
                 format!("{}[{ws}]", task.key)

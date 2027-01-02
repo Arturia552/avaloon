@@ -2,7 +2,7 @@ import {isImageFilename} from '../../shared/chat';
 import {errorCode,formatAccessError} from '../../shared/request';
 import {isTaskWorkspace,taskWorkspace,type TaskSpec} from '../../shared/tasks';
 import type {
-  BoardAuthorKind,BoardPost,BoardPostAttachment,BoardPostKind,BuildStep,BuildView,ConflictDeliveryPolicy,DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,
+  BoardAuthorKind,BoardPost,BoardPostAttachment,BoardPostKind,BuildStep,BuildView,CanvasBuildView,ConflictDeliveryPolicy,DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,
   RepoMessageAttachment,RepoSnapshot,Requirement,StoreNoticeTone,TaskRow,WorkspaceChangeEntry,WorkspaceChangeStatus
 } from './repoTypes';
 
@@ -41,6 +41,7 @@ export function getTaskSpec(task:TaskRow):TaskSpec{
       reusePaths:Array.isArray(parsed.reusePaths)?parsed.reusePaths:[],
       ...(parsed.reuseAttempt!==undefined?{reuseAttempt:parsed.reuseAttempt}:{}),
       ...(Array.isArray(parsed.skills)?{skills:parsed.skills}:{}),
+      ...(typeof parsed.canvasSlug==='string' || parsed.canvasSlug===null?{canvasSlug:parsed.canvasSlug}:{}),
       workspace:taskWorkspace(parsed.workspace)
     };
   }catch{
@@ -649,6 +650,26 @@ export function defaultWorkspaceCommitMessage(
 export function uncommittedChangesHint(repo:RepoInfo|null):string{
   const count=parseWorkspaceChanges(repo).length;
   return count?`工作区有 ${count} 项未提交改动。可直接提交本地改动，或处理后刷新工作区再合并。`:'';
+}
+
+export function selectCanvasBuildView(
+  req:Pick<Requirement,'canvasBuildViews'>|null|undefined,
+  target?:{canvasId?:string|null;canvasSlug?:string|null}|null
+):CanvasBuildView|null{
+  const views=req?.canvasBuildViews;
+  if(!Array.isArray(views) || !views.length)return null;
+  const id=target?.canvasId?.trim() || '';
+  const slug=target?.canvasSlug?.trim() || '';
+  if(id){
+    const byId=views.find(v=>v.canvasId===id);
+    if(byId)return byId;
+  }
+  if(slug){
+    const bySlug=views.find(v=>v.canvasSlug===slug);
+    if(bySlug)return bySlug;
+  }
+  if(!id && !slug)return views[0]??null;
+  return views.find(v=>!v.canvasId && !v.canvasSlug)??null;
 }
 
 export function selectBuildView(req:Requirement|undefined,timeline:RepoSnapshot['timeline']|undefined):BuildView|null{

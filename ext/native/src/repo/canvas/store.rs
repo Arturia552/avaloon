@@ -2,10 +2,11 @@
 
 use super::types::{
     CanvasAction, CanvasActionResult, CanvasAuthorKind, CanvasDetail, CanvasDiffHunk,
-    CanvasDiffRead, CanvasExportRepoResult, CanvasKind, CanvasOutlineEntry, CanvasOutlineRead,
-    CanvasPatchResult, CanvasReadHeader, CanvasReadOptions, CanvasReadPage, CanvasReadView,
-    CanvasSearchMatch, CanvasSearchRead, CanvasStateResult, CanvasSummary, CanvasTheme,
-    CanvasVersionMeta, ExportedCanvas, ExportedCanvasVersion, PatchCanvasInput, UpsertCanvasInput,
+    CanvasDiffRead, CanvasExportRepoResult, CanvasFileDetail, CanvasFileSummary, CanvasKind,
+    CanvasOutlineEntry, CanvasOutlineRead, CanvasPatchResult, CanvasReadHeader, CanvasReadOptions,
+    CanvasReadPage, CanvasReadView, CanvasSearchMatch, CanvasSearchRead, CanvasStateResult,
+    CanvasSummary, CanvasTheme, CanvasVersionMeta, CanvasVirtualFile, ExportedCanvas,
+    ExportedCanvasFile, ExportedCanvasVersion, PatchCanvasInput, UpsertCanvasInput,
 };
 use crate::{
     files,
@@ -14,15 +15,19 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use avaloon_canvas::{
     CANVAS_CONTENT_ENCODING_PLAIN, CANVAS_DEFAULT_READ_CHARS, CANVAS_MAX_ACTIVE_PER_SESSION,
-    CANVAS_MAX_CONTENT_BYTES, CANVAS_MAX_READ_CHARS, CANVAS_MAX_VERSIONS_PER_CANVAS,
-    CANVAS_UI_STATE_MAX_BYTES, apply_canvas_patch_edits, canvas_render_cache_key,
-    compress_canvas_content, compute_line_diff_hunks, count_canvas_lines,
-    decompress_canvas_content, merge_canvas_ui_state, sanitize_svg, sha256_hex, slice_canvas_lines,
+    CANVAS_MAX_BUNDLE_BYTES, CANVAS_MAX_CONTENT_BYTES, CANVAS_MAX_FILES_PER_CANVAS,
+    CANVAS_MAX_READ_CHARS, CANVAS_MAX_VERSIONS_PER_CANVAS, CANVAS_UI_STATE_MAX_BYTES,
+    apply_canvas_patch_edits, canvas_render_cache_key, compare_canvas_file_paths,
+    compress_canvas_content, compute_line_diff_hunks, compute_multifile_diff_summary,
+    count_canvas_lines, decompress_canvas_content, infer_canvas_file_language,
+    merge_canvas_ui_state, normalize_canvas_virtual_path, sanitize_svg, sha256_hex,
+    slice_canvas_lines, validate_canvas_bundle, validate_canvas_single_file,
     validate_canvas_ui_state, validate_chart_canvas, validate_react_canvas, validate_vue_canvas,
 };
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
@@ -46,7 +51,9 @@ const MAX_SEARCH_LINE_CHARS: usize = 200;
 const MAX_DIFF_HUNKS: usize = 32;
 pub(crate) const DEFAULT_DIFF_READ_CHARS: usize = 8_000;
 
-const SUMMARY_COLUMNS: &str = "id, requirement, slug, title, kind, language, current_version, pinned, archived, created_by_kind, created_by_key, source_message_id, created_at, updated_at";
+const SUMMARY_COLUMNS: &str = "c.id, c.requirement, c.slug, c.title, c.kind, c.language, c.entry_file, \
+    (SELECT count(*) FROM session_canvas_version_files f WHERE f.canvas_id = c.id AND f.version = c.current_version) AS file_count, \
+    c.current_version, c.pinned, c.archived, c.created_by_kind, c.created_by_key, c.source_message_id, c.created_at, c.updated_at";
 
 fn ensure_session_in_root(db: &Connection, root: &str, requirement: &str) -> Result<()> {
     let exists = db
@@ -114,7 +121,10 @@ fn validate_source_message(
 fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<CanvasSummary> {
     let kind_raw: String = row.get(4)?;
     let kind = CanvasKind::from_str(&kind_raw).unwrap_or(CanvasKind::Markdown);
-    let author_raw: String = row.get(9)?;
+    let entry_file: Option<String> = row.get(6)?;
+    let file_count_raw: i64 = row.get(7)?;
+    let file_count = (file_count_raw > 0).then(|| usize::try_from(file_count_raw).unwrap_or(0));
+    let author_raw: String = row.get(11)?;
     let created_by_kind = CanvasAuthorKind::from_str(&author_raw).unwrap_or(CanvasAuthorKind::User);
     Ok(CanvasSummary {
         id: row.get(0)?,
@@ -123,14 +133,40 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<CanvasSummary> {
         title: row.get(3)?,
         kind,
         language: row.get(5)?,
-        current_version: row.get(6)?,
-        pinned: row.get::<_, i64>(7)? != 0,
-        archived: row.get::<_, i64>(8)? != 0,
+        entry_file,
+        file_count,
+        current_version: row.get(8)?,
+        pinned: row.get::<_, i64>(9)? != 0,
+        archived: row.get::<_, i64>(10)? != 0,
         created_by_kind,
-        created_by_key: row.get(10)?,
-        source_message_id: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
+        created_by_key: row.get(12)?,
+        source_message_id: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+    })
+}
+
+fn file_summary_from_row(row: &Row<'_>) -> rusqlite::Result<CanvasFileSummary> {
+    let path: String = row.get(0)?;
+    let content_sha256: String = row.get(1)?;
+    let bytes_raw: i64 = row.get(2)?;
+    let file_version: i64 = row.get(3)?;
+    let is_stub = row.get::<_, i64>(4)? != 0;
+    let author_raw: String = row.get(5)?;
+    let author_kind = CanvasAuthorKind::from_str(&author_raw).unwrap_or(CanvasAuthorKind::User);
+    let author_key: String = row.get(6)?;
+    let updated_at: i64 = row.get(7)?;
+    let language = infer_canvas_file_language(&path).to_owned();
+    Ok(CanvasFileSummary {
+        path,
+        language,
+        bytes: usize::try_from(bytes_raw).unwrap_or(0),
+        content_sha256,
+        file_version,
+        is_stub,
+        author_kind,
+        author_key,
+        updated_at,
     })
 }
 
@@ -155,7 +191,7 @@ fn load_summary_by_id(
     canvas_id: &str,
 ) -> Result<Option<CanvasSummary>> {
     let mut stmt = db.prepare_cached(&format!(
-        "SELECT {SUMMARY_COLUMNS} FROM session_canvases WHERE id = ?1 AND root = ?2 AND requirement = ?3"
+        "SELECT {SUMMARY_COLUMNS} FROM session_canvases c WHERE c.id = ?1 AND c.root = ?2 AND c.requirement = ?3"
     ))?;
     Ok(stmt
         .query_row(params![canvas_id, root, requirement], summary_from_row)
@@ -169,7 +205,7 @@ fn load_summary_by_slug(
     slug: &str,
 ) -> Result<Option<CanvasSummary>> {
     let mut stmt = db.prepare_cached(&format!(
-        "SELECT {SUMMARY_COLUMNS} FROM session_canvases WHERE requirement = ?1 AND slug = ?2 AND root = ?3"
+        "SELECT {SUMMARY_COLUMNS} FROM session_canvases c WHERE c.requirement = ?1 AND c.slug = ?2 AND c.root = ?3"
     ))?;
     Ok(stmt
         .query_row(params![requirement, slug, root], summary_from_row)
@@ -260,6 +296,141 @@ pub(super) fn load_ui_state_by_id(db: &Connection, canvas_id: &str) -> Result<Op
     Ok(parse_stored_ui_state(raw))
 }
 
+fn load_version_file_summaries(
+    db: &Connection,
+    canvas_id: &str,
+    version: i64,
+    entry_file: Option<&str>,
+) -> Result<Vec<CanvasFileSummary>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT path, content_sha256, bytes, file_version, is_stub, author_kind, author_key, updated_at
+         FROM session_canvas_version_files
+         WHERE canvas_id = ?1 AND version = ?2",
+    )?;
+    let mut files = stmt
+        .query_map(params![canvas_id, version], file_summary_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    files.sort_by(|a, b| compare_canvas_file_paths(&a.path, &b.path, entry_file));
+    Ok(files)
+}
+
+fn load_version_files(
+    db: &Connection,
+    canvas_id: &str,
+    version: i64,
+    entry_file: Option<&str>,
+) -> Result<Vec<CanvasFileDetail>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT path, content_sha256, bytes, file_version, is_stub, author_kind, author_key, updated_at,
+                content, content_encoding
+         FROM session_canvas_version_files
+         WHERE canvas_id = ?1 AND version = ?2",
+    )?;
+    let raw_rows = stmt
+        .query_map(params![canvas_id, version], |r| {
+            let summary = file_summary_from_row(r)?;
+            let stored: String = r.get(8)?;
+            let encoding: String = r.get(9)?;
+            Ok((summary, stored, encoding))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut files = Vec::with_capacity(raw_rows.len());
+    for (summary, stored, encoding) in raw_rows {
+        let content = decompress_canvas_content(&stored, &encoding)?;
+        files.push(CanvasFileDetail { summary, content });
+    }
+    files.sort_by(|a, b| compare_canvas_file_paths(&a.summary.path, &b.summary.path, entry_file));
+    Ok(files)
+}
+
+pub(super) fn load_version_virtual_files(
+    db: &Connection,
+    canvas_id: &str,
+    version: i64,
+    entry_file: Option<&str>,
+) -> Result<Vec<CanvasVirtualFile>> {
+    let details = load_version_files(db, canvas_id, version, entry_file)?;
+    Ok(details
+        .into_iter()
+        .map(|f| CanvasVirtualFile {
+            path: f.summary.path,
+            content: f.content,
+            is_stub: f.summary.is_stub,
+        })
+        .collect())
+}
+
+fn load_single_version_file(
+    db: &Connection,
+    canvas_id: &str,
+    version: i64,
+    path: &str,
+) -> Result<Option<CanvasFileDetail>> {
+    let row = db
+        .prepare_cached(
+            "SELECT path, content_sha256, bytes, file_version, is_stub, author_kind, author_key, updated_at,
+                    content, content_encoding
+             FROM session_canvas_version_files
+             WHERE canvas_id = ?1 AND version = ?2 AND path = ?3",
+        )?
+        .query_row(params![canvas_id, version, path], |r| {
+            let summary = file_summary_from_row(r)?;
+            let stored: String = r.get(8)?;
+            let encoding: String = r.get(9)?;
+            Ok((summary, stored, encoding))
+        })
+        .optional()?;
+    let Some((summary, stored, encoding)) = row else {
+        return Ok(None);
+    };
+    let content = decompress_canvas_content(&stored, &encoding)?;
+    Ok(Some(CanvasFileDetail { summary, content }))
+}
+
+struct StoredFileMeta {
+    path: String,
+    content_sha256: String,
+    bytes: usize,
+    file_version: i64,
+    is_stub: bool,
+    author_kind: CanvasAuthorKind,
+    author_key: String,
+    author_attempt: Option<String>,
+    updated_at: i64,
+}
+
+fn load_version_file_metas(
+    db: &Connection,
+    canvas_id: &str,
+    version: i64,
+) -> Result<Vec<StoredFileMeta>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT path, content_sha256, bytes, file_version, is_stub, author_kind, author_key, author_attempt, updated_at
+         FROM session_canvas_version_files
+         WHERE canvas_id = ?1 AND version = ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![canvas_id, version], |r| {
+            let author_raw: String = r.get(5)?;
+            let author_kind =
+                CanvasAuthorKind::from_str(&author_raw).unwrap_or(CanvasAuthorKind::User);
+            let bytes_raw: i64 = r.get(2)?;
+            Ok(StoredFileMeta {
+                path: r.get(0)?,
+                content_sha256: r.get(1)?,
+                bytes: usize::try_from(bytes_raw).unwrap_or(0),
+                file_version: r.get(3)?,
+                is_stub: r.get::<_, i64>(4)? != 0,
+                author_kind,
+                author_key: r.get(6)?,
+                author_attempt: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 fn load_detail(
     db: &Connection,
     summary: CanvasSummary,
@@ -270,6 +441,9 @@ fn load_detail(
     let Some((content, _)) = load_version_content(db, &summary.id, target_version)? else {
         return Ok(None);
     };
+    let version_files =
+        load_version_files(db, &summary.id, target_version, summary.entry_file.as_deref())?;
+    let files = (!version_files.is_empty()).then_some(version_files);
     let rendered_svg = load_cached_svg(db, summary.kind, &content, theme)?;
     let ui_state = load_ui_state_by_id(db, &summary.id)?;
     let versions = load_version_metas(db, &summary.id)?;
@@ -277,6 +451,7 @@ fn load_detail(
         summary,
         version: target_version,
         content,
+        files,
         rendered_svg,
         ui_state,
         versions,
@@ -302,19 +477,50 @@ fn compress_previous_version(db: &Connection, canvas_id: &str, prev_version: i64
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
-    let Some((raw, encoding)) = row else {
-        return Ok(());
-    };
-    if encoding != CANVAS_CONTENT_ENCODING_PLAIN {
-        return Ok(());
+    if let Some((raw, encoding)) = row
+        && encoding == CANVAS_CONTENT_ENCODING_PLAIN
+    {
+        let (compressed, next_encoding) = compress_canvas_content(&raw)?;
+        if next_encoding != CANVAS_CONTENT_ENCODING_PLAIN {
+            db.execute(
+                "UPDATE session_canvas_versions SET content = ?1, content_encoding = ?2
+                 WHERE canvas_id = ?3 AND version = ?4",
+                params![compressed, next_encoding, canvas_id, prev_version],
+            )?;
+        }
     }
-    let (compressed, next_encoding) = compress_canvas_content(&raw)?;
-    if next_encoding != CANVAS_CONTENT_ENCODING_PLAIN {
-        db.execute(
-            "UPDATE session_canvas_versions SET content = ?1, content_encoding = ?2
-             WHERE canvas_id = ?3 AND version = ?4",
-            params![compressed, next_encoding, canvas_id, prev_version],
+
+    let plain_files: Vec<(String, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT path, content FROM session_canvas_version_files
+             WHERE canvas_id = ?1 AND version = ?2 AND content_encoding = ?3",
         )?;
+        let rows = stmt
+            .query_map(
+                params![canvas_id, prev_version, CANVAS_CONTENT_ENCODING_PLAIN],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    if !plain_files.is_empty() {
+        let mut upd = db.prepare_cached(
+            "UPDATE session_canvas_version_files
+             SET content = ?1, content_encoding = ?2
+             WHERE canvas_id = ?3 AND version = ?4 AND path = ?5",
+        )?;
+        for (path, raw) in plain_files {
+            let (compressed, next_encoding) = compress_canvas_content(&raw)?;
+            if next_encoding != CANVAS_CONTENT_ENCODING_PLAIN {
+                upd.execute(params![
+                    compressed,
+                    next_encoding,
+                    canvas_id,
+                    prev_version,
+                    path
+                ])?;
+            }
+        }
     }
     Ok(())
 }
@@ -332,6 +538,14 @@ fn prune_old_versions(db: &Connection, canvas_id: &str, current_version: i64) ->
                LIMIT ?3
            )",
         params![canvas_id, current_version, max_versions],
+    )?;
+    db.execute(
+        "DELETE FROM session_canvas_version_files
+         WHERE canvas_id = ?1
+           AND version NOT IN (
+               SELECT version FROM session_canvas_versions WHERE canvas_id = ?1
+           )",
+        [canvas_id],
     )?;
     db.execute(
         "DELETE FROM session_canvas_render_cache
@@ -355,15 +569,15 @@ pub(crate) fn list_canvases(
     ensure_session_in_root(db, root, requirement)?;
     let sql = if include_archived {
         format!(
-            "SELECT {SUMMARY_COLUMNS} FROM session_canvases
-             WHERE root = ?1 AND requirement = ?2
-             ORDER BY archived ASC, pinned DESC, updated_at DESC, id ASC"
+            "SELECT {SUMMARY_COLUMNS} FROM session_canvases c
+             WHERE c.root = ?1 AND c.requirement = ?2
+             ORDER BY c.archived ASC, c.pinned DESC, c.updated_at DESC, c.id ASC"
         )
     } else {
         format!(
-            "SELECT {SUMMARY_COLUMNS} FROM session_canvases
-             WHERE root = ?1 AND requirement = ?2 AND archived = 0
-             ORDER BY pinned DESC, updated_at DESC, id ASC"
+            "SELECT {SUMMARY_COLUMNS} FROM session_canvases c
+             WHERE c.root = ?1 AND c.requirement = ?2 AND c.archived = 0
+             ORDER BY c.pinned DESC, c.updated_at DESC, c.id ASC"
         )
     };
     let mut stmt = db.prepare_cached(&sql)?;
@@ -376,9 +590,9 @@ pub(crate) fn list_canvases(
 /// Lists lightweight canvas summaries across all sessions of a repository for `RepoSnapshot`.
 pub(crate) fn list_canvases_for_root(db: &Connection, root: &str) -> Result<Vec<CanvasSummary>> {
     let mut stmt = db.prepare_cached(&format!(
-        "SELECT {SUMMARY_COLUMNS} FROM session_canvases
-         WHERE root = ?1
-         ORDER BY archived ASC, pinned DESC, updated_at DESC, id ASC"
+        "SELECT {SUMMARY_COLUMNS} FROM session_canvases c
+         WHERE c.root = ?1
+         ORDER BY c.archived ASC, c.pinned DESC, c.updated_at DESC, c.id ASC"
     ))?;
     let items = stmt
         .query_map([root], summary_from_row)?
@@ -394,9 +608,9 @@ pub(crate) fn list_active_index_for_prompt(
     limit: usize,
 ) -> Result<Vec<CanvasSummary>> {
     let mut stmt = db.prepare_cached(&format!(
-        "SELECT {SUMMARY_COLUMNS} FROM session_canvases
-         WHERE requirement = ?1 AND archived = 0
-         ORDER BY pinned DESC, updated_at DESC, id ASC
+        "SELECT {SUMMARY_COLUMNS} FROM session_canvases c
+         WHERE c.requirement = ?1 AND c.archived = 0
+         ORDER BY c.pinned DESC, c.updated_at DESC, c.id ASC
          LIMIT ?2"
     ))?;
     let items = stmt
@@ -444,18 +658,30 @@ pub(crate) struct CanvasReadTarget {
     summary: CanvasSummary,
     version: i64,
     content: String,
+    entry_content: String,
     content_sha256: String,
+    file_path: Option<String>,
+    file_version: Option<i64>,
+    explicit_file_path: bool,
+    files: Option<Vec<CanvasFileSummary>>,
     version_count: usize,
     versions: Option<Vec<CanvasVersionMeta>>,
     ui_state: Option<Value>,
     ui_state_loaded: bool,
 }
 
+/// Unpacked read target components shared between view builders and offscreen render preparation.
+pub(crate) struct LoadedCanvasReadParts {
+    pub(crate) header: CanvasReadHeader,
+    pub(crate) content: String,
+    pub(crate) entry_content: String,
+    pub(crate) content_sha256: String,
+    pub(crate) explicit_file_path: bool,
+    pub(crate) ui_state_loaded: bool,
+}
+
 impl CanvasReadTarget {
-    pub(crate) fn into_parts(
-        self,
-        view: CanvasReadView,
-    ) -> (CanvasReadHeader, String, String, bool) {
+    pub(crate) fn into_parts(self, view: CanvasReadView) -> LoadedCanvasReadParts {
         let total_chars = self.content.chars().count();
         let total_lines = count_canvas_lines(&self.content);
         let header = CanvasReadHeader {
@@ -465,10 +691,20 @@ impl CanvasReadTarget {
             version_count: self.version_count,
             total_chars,
             total_lines,
+            file_path: self.file_path,
+            file_version: self.file_version,
+            files: self.files,
             ui_state: self.ui_state,
             versions: self.versions,
         };
-        (header, self.content, self.content_sha256, self.ui_state_loaded)
+        LoadedCanvasReadParts {
+            header,
+            content: self.content,
+            entry_content: self.entry_content,
+            content_sha256: self.content_sha256,
+            explicit_file_path: self.explicit_file_path,
+            ui_state_loaded: self.ui_state_loaded,
+        }
     }
 }
 
@@ -482,12 +718,14 @@ fn count_canvas_versions(db: &Connection, canvas_id: &str) -> Result<usize> {
 }
 
 /// Loads one canvas version and optional metadata once for consistent view projection and rendering.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_canvas_read_target(
     db: &Connection,
     root: &str,
     requirement: &str,
     id_or_slug: &str,
     version: Option<i64>,
+    file_path: Option<&str>,
     options: CanvasReadOptions,
     is_continuation: bool,
 ) -> Result<CanvasReadTarget> {
@@ -497,8 +735,66 @@ pub(crate) fn load_canvas_read_target(
     let summary = load_summary_by_id_or_slug(db, root, requirement, needle)?
         .context("目标画布或指定版本不存在")?;
     let target_version = version.unwrap_or(summary.current_version);
-    let (content, content_sha256) = load_version_content(db, &summary.id, target_version)?
+    let (entry_content, content_sha256) = load_version_content(db, &summary.id, target_version)?
         .context("目标画布或指定版本不存在")?;
+    let file_summaries =
+        load_version_file_summaries(db, &summary.id, target_version, summary.entry_file.as_deref())?;
+    let is_multi_file = !file_summaries.is_empty();
+
+    let requested_file = file_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_canvas_virtual_path)
+        .transpose()?;
+    let explicit_file_path = requested_file.is_some();
+
+    let (content, active_file_path, active_file_version) = match requested_file {
+        Some(norm_path) => {
+            if is_multi_file {
+                let file = load_single_version_file(db, &summary.id, target_version, &norm_path)?
+                    .with_context(|| {
+                        format!(
+                            "画布 `{}` 版本 v{target_version} 不存在虚拟文件 `{norm_path}`",
+                            summary.slug
+                        )
+                    })?;
+                let fv = file.summary.file_version;
+                (file.content, Some(norm_path), Some(fv))
+            } else {
+                let default_entry = summary
+                    .entry_file
+                    .as_deref()
+                    .or_else(|| summary.kind.default_entry_file());
+                if summary.kind.supports_multi_file() && default_entry == Some(norm_path.as_str()) {
+                    (entry_content.clone(), Some(norm_path), Some(1))
+                } else {
+                    bail!(
+                        "画布 `{}` 为单文件画布，不存在虚拟文件 `{norm_path}`",
+                        summary.slug
+                    );
+                }
+            }
+        }
+        None => {
+            if is_multi_file {
+                let entry_path = summary
+                    .entry_file
+                    .clone()
+                    .or_else(|| summary.kind.default_entry_file().map(str::to_owned))
+                    .or_else(|| file_summaries.first().map(|f| f.path.clone()));
+                let entry_fv = entry_path.as_deref().and_then(|ep| {
+                    file_summaries
+                        .iter()
+                        .find(|f| f.path == ep)
+                        .map(|f| f.file_version)
+                });
+                (entry_content.clone(), entry_path, entry_fv)
+            } else {
+                (entry_content.clone(), None, None)
+            }
+        }
+    };
+
     let (version_count, versions) = if options.include_versions {
         let metas = load_version_metas(db, &summary.id)?;
         (metas.len(), Some(metas))
@@ -515,7 +811,12 @@ pub(crate) fn load_canvas_read_target(
         summary,
         version: target_version,
         content,
+        entry_content,
         content_sha256,
+        file_path: active_file_path,
+        file_version: active_file_version,
+        explicit_file_path,
+        files: is_multi_file.then_some(file_summaries),
         version_count,
         versions,
         ui_state,
@@ -596,18 +897,38 @@ pub(crate) fn build_canvas_lines(
     })
 }
 
+fn extract_css_file_outline(content: &str, out: &mut OutlineCollector) {
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        extract_css_outline_line(idx + 1, line, out);
+    }
+}
+
 /// Extracts a compact line-numbered structural outline from a preloaded canvas version (`view="outline"`).
 pub(crate) fn build_canvas_outline(header: CanvasReadHeader, content: &str) -> CanvasOutlineRead {
     let mut collector = OutlineCollector::new();
-    match header.summary.kind {
-        CanvasKind::Markdown => extract_markdown_outline(content, &mut collector),
-        CanvasKind::Html => extract_html_outline(content, &mut collector),
-        CanvasKind::React => extract_react_outline(content, &mut collector),
-        CanvasKind::Vue => extract_vue_outline(content, &mut collector),
-        CanvasKind::Code => extract_code_outline(content, &mut collector),
-        CanvasKind::Svg => extract_svg_outline(content, &mut collector),
-        CanvasKind::Chart => extract_chart_outline(content, &mut collector),
-        CanvasKind::Mermaid => extract_mermaid_outline(content, &mut collector),
+    let file_ext = header
+        .file_path
+        .as_deref()
+        .and_then(|p| p.rsplit_once('.'))
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    match file_ext.as_deref() {
+        Some("tsx" | "jsx") => extract_react_outline(content, &mut collector),
+        Some("vue") => extract_vue_outline(content, &mut collector),
+        Some("html") => extract_html_outline(content, &mut collector),
+        Some("svg") => extract_svg_outline(content, &mut collector),
+        Some("css") => extract_css_file_outline(content, &mut collector),
+        Some("ts" | "js" | "mjs" | "json") => extract_code_outline(content, &mut collector),
+        _ => match header.summary.kind {
+            CanvasKind::Markdown => extract_markdown_outline(content, &mut collector),
+            CanvasKind::Html => extract_html_outline(content, &mut collector),
+            CanvasKind::React => extract_react_outline(content, &mut collector),
+            CanvasKind::Vue => extract_vue_outline(content, &mut collector),
+            CanvasKind::Code => extract_code_outline(content, &mut collector),
+            CanvasKind::Svg => extract_svg_outline(content, &mut collector),
+            CanvasKind::Chart => extract_chart_outline(content, &mut collector),
+            CanvasKind::Mermaid => extract_mermaid_outline(content, &mut collector),
+        },
     }
     let truncated = collector.total > collector.entries.len();
     CanvasOutlineRead {
@@ -668,6 +989,30 @@ pub(crate) fn build_canvas_search(
     })
 }
 
+fn load_version_virtual_files_or_single(
+    db: &Connection,
+    summary: &CanvasSummary,
+    version: i64,
+) -> Result<Vec<CanvasVirtualFile>> {
+    let vfiles = load_version_virtual_files(db, &summary.id, version, summary.entry_file.as_deref())?;
+    if !vfiles.is_empty() {
+        return Ok(vfiles);
+    }
+    let Some((content, _)) = load_version_content(db, &summary.id, version)? else {
+        return Ok(Vec::new());
+    };
+    let entry_path = summary
+        .entry_file
+        .clone()
+        .or_else(|| summary.kind.default_entry_file().map(str::to_owned))
+        .unwrap_or_else(|| format!("{}.txt", summary.slug));
+    Ok(vec![CanvasVirtualFile {
+        path: entry_path,
+        content,
+        is_stub: false,
+    }])
+}
+
 /// Computes bounded line-level diff hunks against `compare_version` or the immediately preceding
 /// retained version (`view="diff"`).
 pub(crate) fn build_canvas_diff(
@@ -676,41 +1021,100 @@ pub(crate) fn build_canvas_diff(
     content: &str,
     compare_version: Option<i64>,
     max_chars: Option<usize>,
+    explicit_file_path: bool,
 ) -> Result<CanvasDiffRead> {
     if let Some(cmp_ver) = compare_version {
         ensure!(cmp_ver >= 1, "compareVersion 必须 >= 1");
     }
 
-    let (base_version, base_content) = match compare_version {
+    let base_version = match compare_version {
         Some(cmp_ver) => {
-            let (base, _) = load_version_content(db, &header.summary.id, cmp_ver)?
-                .with_context(|| format!("找不到用于对比的画布版本 v{cmp_ver}"))?;
-            (Some(cmp_ver), base)
+            ensure!(
+                load_version_content(db, &header.summary.id, cmp_ver)?.is_some(),
+                "找不到用于对比的画布版本 v{cmp_ver}"
+            );
+            Some(cmp_ver)
         }
-        None => {
-            let prev_ver: Option<i64> = db
-                .prepare_cached(
-                    "SELECT version FROM session_canvas_versions
-                     WHERE canvas_id = ?1 AND version < ?2
-                     ORDER BY version DESC
-                     LIMIT 1",
-                )?
-                .query_row(params![header.summary.id, header.version], |r| r.get(0))
-                .optional()?;
-            match prev_ver {
-                Some(prev) => {
-                    let (base, _) = load_version_content(db, &header.summary.id, prev)?
-                        .with_context(|| format!("找不到画布历史版本 v{prev}"))?;
-                    (Some(prev), base)
+        None => db
+            .prepare_cached(
+                "SELECT version FROM session_canvas_versions
+                 WHERE canvas_id = ?1 AND version < ?2
+                 ORDER BY version DESC
+                 LIMIT 1",
+            )?
+            .query_row(params![header.summary.id, header.version], |r| r.get(0))
+            .optional()?,
+    };
+
+    let base_content = match base_version {
+        Some(bv) => {
+            if explicit_file_path && let Some(target_fp) = header.file_path.as_deref() {
+                if let Some(file) = load_single_version_file(db, &header.summary.id, bv, target_fp)? {
+                    file.content
+                } else {
+                    let base_has_files = !load_version_file_summaries(
+                        db,
+                        &header.summary.id,
+                        bv,
+                        header.summary.entry_file.as_deref(),
+                    )?
+                    .is_empty();
+                    let default_entry = header
+                        .summary
+                        .entry_file
+                        .as_deref()
+                        .or_else(|| header.summary.kind.default_entry_file());
+                    if !base_has_files && default_entry == Some(target_fp) {
+                        load_version_content(db, &header.summary.id, bv)?
+                            .map(|(c, _)| c)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
                 }
-                None => (None, String::new()),
+            } else {
+                load_version_content(db, &header.summary.id, bv)?
+                    .with_context(|| format!("找不到画布历史版本 v{bv}"))?
+                    .0
             }
         }
+        None => String::new(),
+    };
+
+    let file_diff = if !explicit_file_path {
+        let target_has_files = header.files.as_ref().is_some_and(|f| !f.is_empty());
+        let base_has_files = match base_version {
+            Some(bv) => !load_version_file_summaries(
+                db,
+                &header.summary.id,
+                bv,
+                header.summary.entry_file.as_deref(),
+            )?
+            .is_empty(),
+            None => false,
+        };
+        if target_has_files || base_has_files {
+            let target_vfiles =
+                load_version_virtual_files_or_single(db, &header.summary, header.version)?;
+            let base_vfiles = match base_version {
+                Some(bv) => load_version_virtual_files_or_single(db, &header.summary, bv)?,
+                None => Vec::new(),
+            };
+            Some(compute_multifile_diff_summary(
+                &base_vfiles,
+                &target_vfiles,
+                header.summary.entry_file.as_deref(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     let all_hunks = compute_line_diff_hunks(&base_content, content);
     let total_hunks = all_hunks.len();
-    let changed = !all_hunks.is_empty();
+    let changed = !all_hunks.is_empty() || file_diff.as_ref().is_some_and(|d| d.changed);
     let budget = max_chars
         .unwrap_or(DEFAULT_DIFF_READ_CHARS)
         .clamp(1, MAX_READ_PAGE_CHARS);
@@ -723,6 +1127,7 @@ pub(crate) fn build_canvas_diff(
         hunks,
         total_hunks,
         truncated,
+        file_diff,
     })
 }
 
@@ -1910,6 +2315,59 @@ pub(super) fn prepare_validated_content(
     }
 }
 
+fn compute_bundle_sha256(entry_file: &str, entries: &[(&str, &str, bool)]) -> String {
+    let mut sorted: Vec<(&str, &str, bool)> = entries.to_vec();
+    sorted.sort_by(|a, b| compare_canvas_file_paths(a.0, b.0, Some(entry_file)));
+    let mut hasher = Sha256::new();
+    hasher.update(b"avaloon-canvas-bundle-v1\0");
+    hasher.update((entry_file.len() as u64).to_be_bytes());
+    hasher.update(entry_file.as_bytes());
+    for (path, sha, is_stub) in sorted {
+        hasher.update((path.len() as u64).to_be_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update(sha.as_bytes());
+        hasher.update([u8::from(is_stub)]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn validate_single_virtual_file(
+    kind: CanvasKind,
+    author_kind: CanvasAuthorKind,
+    path: &str,
+    content: &str,
+    entry_file: &str,
+    is_stub: bool,
+) -> Result<()> {
+    ensure!(
+        content.len() <= CANVAS_MAX_CONTENT_BYTES,
+        "单文件内容超过 512 KiB 上限: {path}"
+    );
+    if author_kind != CanvasAuthorKind::User && !(is_stub && content.trim().is_empty()) {
+        let validation = validate_canvas_single_file(kind, path, content, Some(entry_file));
+        if !validation.ok {
+            bail!(
+                "{}",
+                validation
+                    .error
+                    .unwrap_or_else(|| format!("ERR_CANVAS_COMPILE: 单文件校验失败: {path}"))
+            );
+        }
+    }
+    Ok(())
+}
+
+fn resolve_default_entry_for_existing(existing: &CanvasSummary) -> Result<String> {
+    existing
+        .entry_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing.kind.default_entry_file())
+        .map(str::to_owned)
+        .with_context(|| format!("画布类型 '{}' 不支持多文件入口", existing.kind))
+}
+
 struct ExistingCanvasVersionWrite<'a> {
     root: &'a str,
     requirement: &'a str,
@@ -1946,8 +2404,12 @@ fn persist_existing_canvas_version(
         )?
         .query_row(params![existing.id, existing.current_version], |r| r.get(0))
         .optional()?;
+    let existing_is_multifile = existing.file_count.unwrap_or(0) > 0;
 
-    if latest_sha.as_deref() == Some(content_sha.as_str()) && existing.kind == write.kind {
+    if !existing_is_multifile
+        && latest_sha.as_deref() == Some(content_sha.as_str())
+        && existing.kind == write.kind
+    {
         if existing.title != write.title
             || &existing.language != write.language
             || existing.archived
@@ -1967,7 +2429,6 @@ fn persist_existing_canvas_version(
         return Ok((detail, false));
     }
 
-    compress_previous_version(db, &existing.id, existing.current_version)?;
     let next_version = existing.current_version + 1;
     db.execute(
         "INSERT INTO session_canvas_versions(
@@ -1987,10 +2448,11 @@ fn persist_existing_canvas_version(
             write.timestamp,
         ],
     )?;
+    compress_previous_version(db, &existing.id, existing.current_version)?;
     let next_msg = write.validated_msg.or(existing.source_message_id);
     db.execute(
         "UPDATE session_canvases
-         SET title = ?1, kind = ?2, language = ?3, current_version = ?4,
+         SET title = ?1, kind = ?2, language = ?3, entry_file = NULL, current_version = ?4,
              archived = 0, source_message_id = ?5, updated_at = ?6
          WHERE id = ?7",
         params![
@@ -2034,8 +2496,866 @@ fn check_canvas_version(
     )
 }
 
+fn check_file_version_conflict(
+    slug: &str,
+    target_path: &str,
+    prev_meta: Option<&StoredFileMeta>,
+    expected_file_version: Option<i64>,
+    author_kind: CanvasAuthorKind,
+    is_delete: bool,
+) -> Result<()> {
+    let retry = if author_kind == CanvasAuthorKind::User {
+        ""
+    } else {
+        "。请用 canvas_read 指定该 filePath 重新读取最新内容并合并修改，将 fileVersion 作为 expectedFileVersion 重试"
+    };
+    match prev_meta {
+        Some(prev) => match expected_file_version {
+            Some(ver) if ver != prev.file_version => bail!(
+                "ERR_CANVAS_VERSION_CONFLICT: 画布 `{slug}` 文件 `{target_path}` 版本冲突，期望 fileVersion v{ver}，当前为 v{}{retry}",
+                prev.file_version
+            ),
+            None if author_kind != CanvasAuthorKind::User && !prev.is_stub => {
+                let op = if is_delete { "删除" } else { "更新" };
+                bail!(
+                    "ERR_CANVAS_VERSION_CONFLICT: 画布 `{slug}` 文件 `{target_path}` 已存在且非占位文件，{op}时缺少 expectedFileVersion（当前为 v{}）{retry}",
+                    prev.file_version
+                );
+            }
+            _ => Ok(()),
+        },
+        None => {
+            if let Some(ver) = expected_file_version
+                && ver != 0
+            {
+                bail!(
+                    "ERR_CANVAS_VERSION_CONFLICT: 画布 `{slug}` 文件 `{target_path}` 尚不存在，期望 fileVersion v{ver} 无效"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+struct PreparedBatchFile {
+    path: String,
+    content: String,
+    content_sha256: String,
+    bytes: usize,
+    is_stub: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_canvas_batch_files(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+    slug: &str,
+    input: &UpsertCanvasInput,
+    raw_files: &[CanvasVirtualFile],
+    language: &Option<String>,
+    change_note: &Option<String>,
+    author_key: &str,
+    validated_msg: Option<i64>,
+    timestamp: i64,
+) -> Result<CanvasDetail> {
+    ensure!(
+        input.file_path.is_none() && !input.delete_file,
+        "files 不能与 filePath 或 deleteFile 同时使用"
+    );
+    ensure!(
+        input.content.as_deref().is_none_or(str::is_empty),
+        "files 与非空 content 不能同时提供"
+    );
+    ensure!(!raw_files.is_empty(), "files 不能为空");
+    ensure!(
+        raw_files.len() <= CANVAS_MAX_FILES_PER_CANVAS,
+        "ERR_CANVAS_LIMIT_EXCEEDED: 单画布最多包含 {CANVAS_MAX_FILES_PER_CANVAS} 个虚拟文件"
+    );
+
+    let existing = load_summary_by_slug(db, root, requirement, slug)?;
+    let kind = match (&existing, input.kind) {
+        (_, Some(k)) => k,
+        (Some(ex), None) => ex.kind,
+        (None, None) => bail!("创建画布时必须提供 kind"),
+    };
+    ensure!(
+        kind.supports_multi_file(),
+        "画布类型 '{kind}' 不支持多文件，仅 react/vue/html 支持多文件"
+    );
+
+    let title = match (&existing, input.title.as_deref()) {
+        (_, Some(raw)) => normalize_title(raw)?,
+        (Some(ex), None) => ex.title.clone(),
+        (None, None) => bail!("创建画布时必须提供 title"),
+    };
+
+    let mut seen_paths = HashSet::with_capacity(raw_files.len());
+    let mut prepared = Vec::with_capacity(raw_files.len());
+    let mut total_bytes = 0usize;
+    let mut stub_paths = Vec::new();
+    for file in raw_files {
+        let path = normalize_canvas_virtual_path(&file.path)?;
+        ensure!(seen_paths.insert(path.clone()), "虚拟文件路径重复: {path}");
+        let bytes = file.content.len();
+        ensure!(
+            bytes <= CANVAS_MAX_CONTENT_BYTES,
+            "单文件内容超过 512 KiB 上限: {path}"
+        );
+        total_bytes = total_bytes.saturating_add(bytes);
+        ensure!(
+            total_bytes <= CANVAS_MAX_BUNDLE_BYTES,
+            "多文件画布总大小超过 {} MiB 上限",
+            CANVAS_MAX_BUNDLE_BYTES / (1024 * 1024)
+        );
+        if file.is_stub {
+            stub_paths.push(path.clone());
+        }
+        let content_sha256 = sha256_hex(file.content.as_bytes());
+        prepared.push(PreparedBatchFile {
+            path,
+            content: file.content.clone(),
+            content_sha256,
+            bytes,
+            is_stub: file.is_stub,
+        });
+    }
+
+    let entry_file = if let Some(raw_entry) = input
+        .entry_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let norm = normalize_canvas_virtual_path(raw_entry)?;
+        ensure!(
+            seen_paths.contains(&norm),
+            "指定的入口文件 '{norm}' 不在 files 列表中"
+        );
+        norm
+    } else if let Some(def) = kind.default_entry_file()
+        && seen_paths.contains(def)
+    {
+        def.to_owned()
+    } else if let Some(ex_entry) = existing
+        .as_ref()
+        .and_then(|e| e.entry_file.as_deref())
+        .filter(|ep| seen_paths.contains(*ep))
+    {
+        ex_entry.to_owned()
+    } else {
+        let expected_hint = kind.default_entry_file().unwrap_or("App.tsx");
+        bail!("多文件画布必须包含默认入口文件 '{expected_hint}' 或显式指定 entryFile");
+    };
+
+    prepared.sort_by(|a, b| compare_canvas_file_paths(&a.path, &b.path, Some(&entry_file)));
+
+    if input.author_kind != CanvasAuthorKind::User {
+        for f in &prepared {
+            validate_single_virtual_file(
+                kind,
+                input.author_kind,
+                &f.path,
+                &f.content,
+                &entry_file,
+                f.is_stub,
+            )?;
+        }
+        let vfiles: Vec<CanvasVirtualFile> = prepared
+            .iter()
+            .map(|f| CanvasVirtualFile {
+                path: f.path.clone(),
+                content: f.content.clone(),
+                is_stub: f.is_stub,
+            })
+            .collect();
+        let bundle_check = validate_canvas_bundle(kind, &vfiles, Some(&entry_file), &stub_paths);
+        if !bundle_check.ok {
+            bail!(
+                "{}",
+                bundle_check
+                    .error
+                    .unwrap_or_else(|| "ERR_CANVAS_COMPILE: 多文件画布编译校验失败".to_owned())
+            );
+        }
+    }
+
+    let entry_content = prepared
+        .iter()
+        .find(|f| f.path == entry_file)
+        .map(|f| f.content.as_str())
+        .context("找不到入口文件内容")?;
+    let digest_entries: Vec<(&str, &str, bool)> = prepared
+        .iter()
+        .map(|f| (f.path.as_str(), f.content_sha256.as_str(), f.is_stub))
+        .collect();
+    let bundle_sha = compute_bundle_sha256(&entry_file, &digest_entries);
+
+    if let Some(existing) = existing {
+        check_canvas_version(&existing, input.expected_version, input.author_kind)?;
+        if existing.archived {
+            ensure!(
+                active_canvas_count(db, requirement)? < CANVAS_MAX_ACTIVE_PER_SESSION,
+                "ERR_CANVAS_LIMIT_EXCEEDED: 单会话活跃画布数已达上限 ({CANVAS_MAX_ACTIVE_PER_SESSION})"
+            );
+        }
+        let latest_sha: Option<String> = db
+            .prepare_cached(
+                "SELECT content_sha256 FROM session_canvas_versions
+                 WHERE canvas_id = ?1 AND version = ?2",
+            )?
+            .query_row(params![existing.id, existing.current_version], |r| r.get(0))
+            .optional()?;
+        let eff_lang = language.clone().or_else(|| existing.language.clone());
+        if latest_sha.as_deref() == Some(bundle_sha.as_str())
+            && existing.kind == kind
+            && existing.entry_file.as_deref() == Some(entry_file.as_str())
+        {
+            if existing.title != title
+                || existing.language != eff_lang
+                || existing.archived
+                || (validated_msg.is_some() && existing.source_message_id != validated_msg)
+            {
+                let next_msg = validated_msg.or(existing.source_message_id);
+                db.execute(
+                    "UPDATE session_canvases
+                     SET title = ?1, language = ?2, archived = 0, source_message_id = ?3, updated_at = ?4
+                     WHERE id = ?5",
+                    params![title, eff_lang, next_msg, timestamp, existing.id],
+                )?;
+            }
+            let refreshed = load_summary_by_id(db, root, requirement, &existing.id)?
+                .context("更新画布后无法读取记录")?;
+            return load_detail(db, refreshed, None, None)?.context("更新画布后无法读取版本内容");
+        }
+
+        let prev_metas: HashMap<String, StoredFileMeta> =
+            load_version_file_metas(db, &existing.id, existing.current_version)?
+                .into_iter()
+                .map(|m| (m.path.clone(), m))
+                .collect();
+        let next_version = existing.current_version + 1;
+        db.execute(
+            "INSERT INTO session_canvas_versions(
+                canvas_id, version, content, content_encoding, content_sha256,
+                change_note, author_kind, author_key, author_attempt, created_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                existing.id,
+                next_version,
+                entry_content,
+                CANVAS_CONTENT_ENCODING_PLAIN,
+                bundle_sha,
+                change_note,
+                input.author_kind.as_str(),
+                author_key,
+                input.author_attempt.as_deref(),
+                timestamp,
+            ],
+        )?;
+        {
+            let mut file_stmt = db.prepare_cached(
+                "INSERT INTO session_canvas_version_files(
+                    canvas_id, version, path, content, content_encoding, content_sha256,
+                    bytes, file_version, is_stub, author_kind, author_key, author_attempt, updated_at
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            for f in &prepared {
+                let (fv, ak, akey, aatt, uat) = match prev_metas.get(&f.path) {
+                    Some(prev)
+                        if prev.content_sha256 == f.content_sha256 && prev.is_stub == f.is_stub =>
+                    {
+                        (
+                            prev.file_version,
+                            prev.author_kind.as_str(),
+                            prev.author_key.as_str(),
+                            prev.author_attempt.as_deref(),
+                            prev.updated_at,
+                        )
+                    }
+                    Some(prev) => (
+                        prev.file_version + 1,
+                        input.author_kind.as_str(),
+                        author_key,
+                        input.author_attempt.as_deref(),
+                        timestamp,
+                    ),
+                    None => (
+                        1,
+                        input.author_kind.as_str(),
+                        author_key,
+                        input.author_attempt.as_deref(),
+                        timestamp,
+                    ),
+                };
+                file_stmt.execute(params![
+                    existing.id,
+                    next_version,
+                    f.path,
+                    f.content,
+                    CANVAS_CONTENT_ENCODING_PLAIN,
+                    f.content_sha256,
+                    i64::try_from(f.bytes).unwrap_or(i64::MAX),
+                    fv,
+                    i64::from(f.is_stub),
+                    ak,
+                    akey,
+                    aatt,
+                    uat,
+                ])?;
+            }
+        }
+        compress_previous_version(db, &existing.id, existing.current_version)?;
+        let next_msg = validated_msg.or(existing.source_message_id);
+        db.execute(
+            "UPDATE session_canvases
+             SET title = ?1, kind = ?2, language = ?3, entry_file = ?4, current_version = ?5,
+                 archived = 0, source_message_id = ?6, updated_at = ?7
+             WHERE id = ?8",
+            params![
+                title,
+                kind.as_str(),
+                eff_lang,
+                entry_file,
+                next_version,
+                next_msg,
+                timestamp,
+                existing.id,
+            ],
+        )?;
+        prune_old_versions(db, &existing.id, next_version)?;
+        let refreshed = load_summary_by_id(db, root, requirement, &existing.id)?
+            .context("更新画布后无法读取记录")?;
+        return load_detail(db, refreshed, Some(next_version), None)?
+            .context("更新画布后无法读取新版本内容");
+    }
+
+    if let Some(expected) = input.expected_version
+        && expected != 0
+    {
+        bail!("ERR_CANVAS_VERSION_CONFLICT: 画布 `{slug}` 尚不存在，期望版本 v{expected} 无效");
+    }
+    ensure!(
+        active_canvas_count(db, requirement)? < CANVAS_MAX_ACTIVE_PER_SESSION,
+        "ERR_CANVAS_LIMIT_EXCEEDED: 单会话活跃画布数已达上限 ({CANVAS_MAX_ACTIVE_PER_SESSION})"
+    );
+
+    let canvas_id = new_uuid();
+    db.execute(
+        "INSERT INTO session_canvases(
+            id, root, requirement, slug, title, kind, language, entry_file, current_version,
+            pinned, archived, created_by_kind, created_by_key, source_message_id,
+            created_at, updated_at
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 0, 0, ?9, ?10, ?11, ?12, ?12)",
+        params![
+            canvas_id,
+            root,
+            requirement,
+            slug,
+            title,
+            kind.as_str(),
+            language,
+            entry_file,
+            input.author_kind.as_str(),
+            author_key,
+            validated_msg,
+            timestamp,
+        ],
+    )?;
+    db.execute(
+        "INSERT INTO session_canvas_versions(
+            canvas_id, version, content, content_encoding, content_sha256,
+            change_note, author_kind, author_key, author_attempt, created_at
+         ) VALUES(?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            canvas_id,
+            entry_content,
+            CANVAS_CONTENT_ENCODING_PLAIN,
+            bundle_sha,
+            change_note,
+            input.author_kind.as_str(),
+            author_key,
+            input.author_attempt.as_deref(),
+            timestamp,
+        ],
+    )?;
+    {
+        let mut file_stmt = db.prepare_cached(
+            "INSERT INTO session_canvas_version_files(
+                canvas_id, version, path, content, content_encoding, content_sha256,
+                bytes, file_version, is_stub, author_kind, author_key, author_attempt, updated_at
+             ) VALUES(?1, 1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        for f in &prepared {
+            file_stmt.execute(params![
+                canvas_id,
+                f.path,
+                f.content,
+                CANVAS_CONTENT_ENCODING_PLAIN,
+                f.content_sha256,
+                i64::try_from(f.bytes).unwrap_or(i64::MAX),
+                i64::from(f.is_stub),
+                input.author_kind.as_str(),
+                author_key,
+                input.author_attempt.as_deref(),
+                timestamp,
+            ])?;
+        }
+    }
+
+    let created =
+        load_summary_by_id(db, root, requirement, &canvas_id)?.context("创建画布后无法读取记录")?;
+    load_detail(db, created, Some(1), None)?.context("创建画布后无法读取初始版本")
+}
+
+struct SingleFileWriteSpec<'a> {
+    root: &'a str,
+    requirement: &'a str,
+    existing: &'a CanvasSummary,
+    target_path: &'a str,
+    entry_override: Option<&'a str>,
+    new_content: Option<&'a str>,
+    delete_file: bool,
+    is_stub: bool,
+    expected_file_version: Option<i64>,
+    fallback_canvas_version: Option<i64>,
+    title: &'a str,
+    language: &'a Option<String>,
+    change_note: &'a Option<String>,
+    author_kind: CanvasAuthorKind,
+    author_key: &'a str,
+    author_attempt: Option<&'a str>,
+    validated_msg: Option<i64>,
+    timestamp: i64,
+}
+
+fn persist_concurrent_single_file_change(
+    db: &Connection,
+    spec: &SingleFileWriteSpec<'_>,
+) -> Result<(CanvasDetail, bool, Option<i64>)> {
+    let existing = spec.existing;
+    ensure!(
+        existing.kind.supports_multi_file(),
+        "画布类型 '{}' 不支持多文件虚拟路径",
+        existing.kind
+    );
+    if existing.archived {
+        ensure!(
+            active_canvas_count(db, spec.requirement)? < CANVAS_MAX_ACTIVE_PER_SESSION,
+            "ERR_CANVAS_LIMIT_EXCEEDED: 单会话活跃画布数已达上限 ({CANVAS_MAX_ACTIVE_PER_SESSION})"
+        );
+    }
+
+    let mut current_metas = load_version_file_metas(db, &existing.id, existing.current_version)?;
+    let mut legacy_promoted_entry: Option<(String, String, String)> = None;
+    let default_entry = resolve_default_entry_for_existing(existing)?;
+    if current_metas.is_empty() {
+        let (legacy_content, legacy_sha) =
+            load_version_content(db, &existing.id, existing.current_version)?
+                .context("无法读取画布当前版本内容")?;
+        let legacy_bytes = legacy_content.len();
+        current_metas.push(StoredFileMeta {
+            path: default_entry.clone(),
+            content_sha256: legacy_sha.clone(),
+            bytes: legacy_bytes,
+            file_version: 1,
+            is_stub: false,
+            author_kind: existing.created_by_kind,
+            author_key: existing.created_by_key.clone(),
+            author_attempt: None,
+            updated_at: existing.updated_at,
+        });
+        legacy_promoted_entry = Some((default_entry.clone(), legacy_content, legacy_sha));
+    }
+
+    let effective_entry = match spec.entry_override {
+        Some(raw) => normalize_canvas_virtual_path(raw)?,
+        None => default_entry,
+    };
+
+    let prev_meta = current_metas.iter().find(|m| m.path == spec.target_path);
+    if spec.expected_file_version.is_some() || spec.fallback_canvas_version.is_none() {
+        check_file_version_conflict(
+            &existing.slug,
+            spec.target_path,
+            prev_meta,
+            spec.expected_file_version,
+            spec.author_kind,
+            spec.delete_file,
+        )?;
+    } else if let Some(expected_ver) = spec.fallback_canvas_version {
+        check_canvas_version(existing, Some(expected_ver), spec.author_kind)?;
+    }
+
+    let mut next_entries: Vec<(String, String, usize, bool)> = Vec::with_capacity(current_metas.len() + 1);
+    for meta in &current_metas {
+        if meta.path != spec.target_path {
+            next_entries.push((
+                meta.path.clone(),
+                meta.content_sha256.clone(),
+                meta.bytes,
+                meta.is_stub,
+            ));
+        }
+    }
+
+    let (target_sha, next_file_version) = if spec.delete_file {
+        ensure!(
+            prev_meta.is_some(),
+            "画布 `{}` 中不存在虚拟文件 `{}`",
+            existing.slug,
+            spec.target_path
+        );
+        ensure!(
+            spec.target_path != effective_entry,
+            "不能删除画布入口文件 `{}`",
+            spec.target_path
+        );
+        ensure!(
+            !next_entries.is_empty(),
+            "多文件画布至少需要保留一个虚拟文件"
+        );
+        (None, None)
+    } else {
+        let raw_content = spec.new_content.context("缺少字段 content")?;
+        if prev_meta.is_none() {
+            ensure!(
+                current_metas.len() < CANVAS_MAX_FILES_PER_CANVAS,
+                "ERR_CANVAS_LIMIT_EXCEEDED: 单画布最多包含 {CANVAS_MAX_FILES_PER_CANVAS} 个虚拟文件"
+            );
+        }
+        validate_single_virtual_file(
+            existing.kind,
+            spec.author_kind,
+            spec.target_path,
+            raw_content,
+            &effective_entry,
+            spec.is_stub,
+        )?;
+        let sha = sha256_hex(raw_content.as_bytes());
+        let bytes = raw_content.len();
+        let unchanged = prev_meta.is_some_and(|p| {
+            p.content_sha256 == sha
+                && p.is_stub == spec.is_stub
+                && existing.entry_file.as_deref() == Some(effective_entry.as_str())
+                && legacy_promoted_entry.is_none()
+        });
+        if unchanged {
+            let prev_fv = prev_meta.map(|p| p.file_version);
+            if existing.title != spec.title
+                || &existing.language != spec.language
+                || existing.archived
+                || (spec.validated_msg.is_some() && existing.source_message_id != spec.validated_msg)
+            {
+                let next_msg = spec.validated_msg.or(existing.source_message_id);
+                db.execute(
+                    "UPDATE session_canvases
+                     SET title = ?1, language = ?2, archived = 0, source_message_id = ?3, updated_at = ?4
+                     WHERE id = ?5",
+                    params![
+                        spec.title,
+                        spec.language,
+                        next_msg,
+                        spec.timestamp,
+                        existing.id
+                    ],
+                )?;
+            }
+            let refreshed = load_summary_by_id(db, spec.root, spec.requirement, &existing.id)?
+                .context("更新画布后无法读取记录")?;
+            let detail =
+                load_detail(db, refreshed, None, None)?.context("更新画布后无法读取版本内容")?;
+            return Ok((detail, false, prev_fv));
+        }
+
+        let next_fv = prev_meta.map_or(1, |p| p.file_version + 1);
+        next_entries.push((spec.target_path.to_owned(), sha.clone(), bytes, spec.is_stub));
+        (Some(sha), Some(next_fv))
+    };
+
+    ensure!(
+        next_entries.iter().any(|(p, _, _, _)| p == &effective_entry),
+        "指定的入口文件 '{effective_entry}' 不在画布文件列表中"
+    );
+    let total_bytes: usize = next_entries
+        .iter()
+        .fold(0usize, |acc, (_, _, b, _)| acc.saturating_add(*b));
+    ensure!(
+        total_bytes <= CANVAS_MAX_BUNDLE_BYTES,
+        "多文件画布总大小超过 {} MiB 上限",
+        CANVAS_MAX_BUNDLE_BYTES / (1024 * 1024)
+    );
+
+    let entry_content = if !spec.delete_file && spec.target_path == effective_entry {
+        spec.new_content.unwrap_or_default().to_owned()
+    } else if let Some((ref legacy_path, ref legacy_content, _)) = legacy_promoted_entry
+        && legacy_path == &effective_entry
+    {
+        legacy_content.clone()
+    } else if let Some(file) =
+        load_single_version_file(db, &existing.id, existing.current_version, &effective_entry)?
+    {
+        file.content
+    } else {
+        load_version_content(db, &existing.id, existing.current_version)?
+            .map(|(c, _)| c)
+            .context("无法读取入口文件内容")?
+    };
+
+    let digest_refs: Vec<(&str, &str, bool)> = next_entries
+        .iter()
+        .map(|(p, s, _, stub)| (p.as_str(), s.as_str(), *stub))
+        .collect();
+    let bundle_sha = compute_bundle_sha256(&effective_entry, &digest_refs);
+    let next_version = existing.current_version + 1;
+
+    db.execute(
+        "INSERT INTO session_canvas_versions(
+            canvas_id, version, content, content_encoding, content_sha256,
+            change_note, author_kind, author_key, author_attempt, created_at
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            existing.id,
+            next_version,
+            entry_content,
+            CANVAS_CONTENT_ENCODING_PLAIN,
+            bundle_sha,
+            spec.change_note,
+            spec.author_kind.as_str(),
+            spec.author_key,
+            spec.author_attempt,
+            spec.timestamp,
+        ],
+    )?;
+
+    if let Some((legacy_path, legacy_content, legacy_sha)) = legacy_promoted_entry {
+        if legacy_path != spec.target_path {
+            db.execute(
+                "INSERT INTO session_canvas_version_files(
+                    canvas_id, version, path, content, content_encoding, content_sha256,
+                    bytes, file_version, is_stub, author_kind, author_key, author_attempt, updated_at
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, ?8, ?9, NULL, ?10)",
+                params![
+                    existing.id,
+                    next_version,
+                    legacy_path,
+                    legacy_content,
+                    CANVAS_CONTENT_ENCODING_PLAIN,
+                    legacy_sha,
+                    i64::try_from(legacy_content.len()).unwrap_or(i64::MAX),
+                    existing.created_by_kind.as_str(),
+                    existing.created_by_key,
+                    existing.updated_at,
+                ],
+            )?;
+        }
+    } else {
+        db.execute(
+            "INSERT INTO session_canvas_version_files(
+                canvas_id, version, path, content, content_encoding, content_sha256,
+                bytes, file_version, is_stub, author_kind, author_key, author_attempt, updated_at
+             )
+             SELECT canvas_id, ?3, path, content, content_encoding, content_sha256,
+                    bytes, file_version, is_stub, author_kind, author_key, author_attempt, updated_at
+             FROM session_canvas_version_files
+             WHERE canvas_id = ?1 AND version = ?2 AND path != ?4",
+            params![existing.id, existing.current_version, next_version, spec.target_path],
+        )?;
+    }
+
+    if !spec.delete_file
+        && let (Some(raw_content), Some(sha), Some(fv)) =
+            (spec.new_content, target_sha, next_file_version)
+    {
+        db.execute(
+            "INSERT INTO session_canvas_version_files(
+                canvas_id, version, path, content, content_encoding, content_sha256,
+                bytes, file_version, is_stub, author_kind, author_key, author_attempt, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                existing.id,
+                next_version,
+                spec.target_path,
+                raw_content,
+                CANVAS_CONTENT_ENCODING_PLAIN,
+                sha,
+                i64::try_from(raw_content.len()).unwrap_or(i64::MAX),
+                fv,
+                i64::from(spec.is_stub),
+                spec.author_kind.as_str(),
+                spec.author_key,
+                spec.author_attempt,
+                spec.timestamp,
+            ],
+        )?;
+    }
+
+    compress_previous_version(db, &existing.id, existing.current_version)?;
+    let next_msg = spec.validated_msg.or(existing.source_message_id);
+    db.execute(
+        "UPDATE session_canvases
+         SET title = ?1, language = ?2, entry_file = ?3, current_version = ?4,
+             archived = 0, source_message_id = ?5, updated_at = ?6
+         WHERE id = ?7",
+        params![
+            spec.title,
+            spec.language,
+            effective_entry,
+            next_version,
+            next_msg,
+            spec.timestamp,
+            existing.id,
+        ],
+    )?;
+    prune_old_versions(db, &existing.id, next_version)?;
+
+    let refreshed = load_summary_by_id(db, spec.root, spec.requirement, &existing.id)?
+        .context("更新画布后无法读取记录")?;
+    let detail = load_detail(db, refreshed, Some(next_version), None)?
+        .context("更新画布后无法读取新版本内容")?;
+    Ok((detail, true, next_file_version))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_canvas_single_file(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+    slug: &str,
+    input: &UpsertCanvasInput,
+    language: &Option<String>,
+    change_note: &Option<String>,
+    author_key: &str,
+    validated_msg: Option<i64>,
+    timestamp: i64,
+) -> Result<CanvasDetail> {
+    let raw_path = input
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("缺少字段 filePath")?;
+    let target_path = normalize_canvas_virtual_path(raw_path)?;
+
+    if let Some(existing) = load_summary_by_slug(db, root, requirement, slug)? {
+        if let Some(req_kind) = input.kind {
+            ensure!(
+                req_kind == existing.kind,
+                "不能通过单文件并发写入切换画布类型（当前为 {}，传入 {}）",
+                existing.kind,
+                req_kind
+            );
+        }
+        let title = match input.title.as_deref() {
+            Some(raw) => normalize_title(raw)?,
+            None => existing.title.clone(),
+        };
+        let eff_lang = language.clone().or_else(|| existing.language.clone());
+        let (detail, _, _) = persist_concurrent_single_file_change(
+            db,
+            &SingleFileWriteSpec {
+                root,
+                requirement,
+                existing: &existing,
+                target_path: &target_path,
+                entry_override: input
+                    .entry_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                new_content: input.content.as_deref(),
+                delete_file: input.delete_file,
+                is_stub: input.is_stub,
+                expected_file_version: input.expected_file_version,
+                fallback_canvas_version: None,
+                title: &title,
+                language: &eff_lang,
+                change_note,
+                author_kind: input.author_kind,
+                author_key,
+                author_attempt: input.author_attempt.as_deref(),
+                validated_msg,
+                timestamp,
+            },
+        )?;
+        return Ok(detail);
+    }
+
+    ensure!(
+        !input.delete_file,
+        "画布 `{slug}` 尚不存在，无法删除文件 `{target_path}`"
+    );
+    let raw_content = input.content.as_deref().context("缺少字段 content")?;
+    let kind = input.kind.context("创建画布时必须提供 kind")?;
+    ensure!(
+        kind.supports_multi_file(),
+        "画布类型 '{kind}' 不支持多文件，仅 react/vue/html 支持多文件"
+    );
+    let title = normalize_title(input.title.as_deref().context("创建画布时必须提供 title")?)?;
+    if let Some(expected_fv) = input.expected_file_version
+        && expected_fv != 0
+    {
+        bail!(
+            "ERR_CANVAS_VERSION_CONFLICT: 画布 `{slug}` 尚不存在，期望 fileVersion v{expected_fv} 无效"
+        );
+    }
+    let entry_file = if let Some(raw_entry) = input
+        .entry_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let norm = normalize_canvas_virtual_path(raw_entry)?;
+        ensure!(
+            norm == target_path,
+            "新建单文件多文件画布时 entryFile ('{norm}') 必须与 filePath ('{target_path}') 一致"
+        );
+        norm
+    } else {
+        target_path.clone()
+    };
+    let single_files = vec![CanvasVirtualFile {
+        path: target_path,
+        content: raw_content.to_owned(),
+        is_stub: input.is_stub,
+    }];
+    let batch_input = UpsertCanvasInput {
+        slug: slug.to_owned(),
+        title: Some(title),
+        kind: Some(kind),
+        language: language.clone(),
+        entry_file: Some(entry_file),
+        content: None,
+        files: Some(single_files.clone()),
+        file_path: None,
+        expected_file_version: None,
+        delete_file: false,
+        is_stub: false,
+        change_note: change_note.clone(),
+        expected_version: input.expected_version,
+        author_kind: input.author_kind,
+        author_key: author_key.to_owned(),
+        author_attempt: input.author_attempt.clone(),
+        source_message_id: input.source_message_id,
+    };
+    upsert_canvas_batch_files(
+        db,
+        root,
+        requirement,
+        slug,
+        &batch_input,
+        &single_files,
+        language,
+        change_note,
+        author_key,
+        validated_msg,
+        timestamp,
+    )
+}
+
 /// Creates or updates a session canvas by `slug` with SVG sanitization, SHA-256 deduplication,
-/// optimistic version locking, history compression, and version/count limits.
+/// optimistic version locking, multi-file bundle support, file-level lock-free concurrency,
+/// history compression, and version/count limits.
 pub(crate) fn upsert_canvas(
     db: &Connection,
     root: &str,
@@ -2044,29 +3364,65 @@ pub(crate) fn upsert_canvas(
 ) -> Result<CanvasDetail> {
     ensure_session_in_root(db, root, requirement)?;
     let slug = normalize_slug(&input.slug)?;
-    let title = normalize_title(&input.title)?;
     let language = normalize_optional_field(input.language.as_deref(), MAX_LANGUAGE_CHARS, "语言标识")?;
     let change_note =
         normalize_optional_field(input.change_note.as_deref(), MAX_CHANGE_NOTE_CHARS, "变更说明")?;
     let author_key = input.author_key.trim();
     ensure!(!author_key.is_empty(), "画布作者标识不能为空");
-
-    let final_content = prepare_validated_content(input.kind, input.author_kind, &input.content)?;
-    let content_sha = sha256_hex(final_content.as_bytes());
     let timestamp = now();
     let validated_msg = validate_source_message(db, requirement, input.source_message_id)?;
 
+    if let Some(files) = input.files.as_deref() {
+        return upsert_canvas_batch_files(
+            db,
+            root,
+            requirement,
+            &slug,
+            input,
+            files,
+            &language,
+            &change_note,
+            author_key,
+            validated_msg,
+            timestamp,
+        );
+    }
+
+    if input.file_path.is_some() || input.delete_file {
+        return upsert_canvas_single_file(
+            db,
+            root,
+            requirement,
+            &slug,
+            input,
+            &language,
+            &change_note,
+            author_key,
+            validated_msg,
+            timestamp,
+        );
+    }
+
+    let raw_content = input.content.as_deref().context("缺少字段 content")?;
+
     if let Some(existing) = load_summary_by_slug(db, root, requirement, &slug)? {
         check_canvas_version(&existing, input.expected_version, input.author_kind)?;
+        let kind = input.kind.unwrap_or(existing.kind);
+        let title = match input.title.as_deref() {
+            Some(raw) => normalize_title(raw)?,
+            None => existing.title.clone(),
+        };
+        let eff_lang = language.or_else(|| existing.language.clone());
+        let final_content = prepare_validated_content(kind, input.author_kind, raw_content)?;
         let (detail, _) = persist_existing_canvas_version(
             db,
             &ExistingCanvasVersionWrite {
                 root,
                 requirement,
                 existing: &existing,
-                kind: input.kind,
+                kind,
                 title: &title,
-                language: &language,
+                language: &eff_lang,
                 final_content: &final_content,
                 change_note: &change_note,
                 author_kind: input.author_kind,
@@ -2078,6 +3434,11 @@ pub(crate) fn upsert_canvas(
         )?;
         return Ok(detail);
     }
+
+    let title = normalize_title(input.title.as_deref().context("创建画布时必须提供 title")?)?;
+    let kind = input.kind.context("创建画布时必须提供 kind")?;
+    let final_content = prepare_validated_content(kind, input.author_kind, raw_content)?;
+    let content_sha = sha256_hex(final_content.as_bytes());
 
     if let Some(expected) = input.expected_version
         && expected != 0
@@ -2102,7 +3463,7 @@ pub(crate) fn upsert_canvas(
             requirement,
             slug,
             title,
-            input.kind.as_str(),
+            kind.as_str(),
             language,
             input.author_kind.as_str(),
             author_key,
@@ -2133,9 +3494,10 @@ pub(crate) fn upsert_canvas(
     load_detail(db, created, Some(1), None)?.context("创建画布后无法读取初始版本")
 }
 
-/// Applies atomic non-overlapping edits to an existing canvas version (requires `expected_version >= 1`)
-/// and persists the patched version with full validation, SVG sanitization, SHA-256 deduplication,
-/// history compression, and 32-version retention.
+/// Applies atomic non-overlapping edits to an existing canvas version (either whole/single-file via
+/// `expected_version >= 1`, or lock-free file-level concurrent patch via `file_path` +
+/// `expected_file_version`), persisting the patched version with full validation, SHA-256
+/// deduplication, history compression, and 32-version retention.
 pub(crate) fn patch_canvas(
     db: &Connection,
     root: &str,
@@ -2145,10 +3507,6 @@ pub(crate) fn patch_canvas(
     ensure_session_in_root(db, root, requirement)?;
     let needle = input.id_or_slug.trim();
     ensure!(!needle.is_empty(), "必须提供 canvasId 或 slug");
-    ensure!(
-        input.expected_version >= 1,
-        "ERR_CANVAS_VERSION_CONFLICT: patch 操作必须提供 >= 1 的 expectedVersion"
-    );
     let author_key = input.author_key.trim();
     ensure!(!author_key.is_empty(), "画布作者标识不能为空");
     let change_note =
@@ -2156,8 +3514,6 @@ pub(crate) fn patch_canvas(
 
     let existing = load_summary_by_id_or_slug(db, root, requirement, needle)?
         .context("目标画布不存在或不属于当前会话")?;
-    check_canvas_version(&existing, Some(input.expected_version), input.author_kind)?;
-
     let title = match input.title.as_deref() {
         Some(raw) => normalize_title(raw)?,
         None => existing.title.clone(),
@@ -2166,6 +3522,180 @@ pub(crate) fn patch_canvas(
         Some(raw) => normalize_optional_field(Some(raw), MAX_LANGUAGE_CHARS, "语言标识")?,
         None => existing.language.clone(),
     };
+    let timestamp = now();
+    let validated_msg = validate_source_message(db, requirement, input.source_message_id)?;
+
+    let requested_file = input
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_canvas_virtual_path)
+        .transpose()?;
+    let existing_is_multifile = existing.file_count.unwrap_or(0) > 0;
+
+    if let Some(target_path) = requested_file {
+        ensure!(
+            existing.kind.supports_multi_file(),
+            "画布类型 '{}' 不支持多文件虚拟路径",
+            existing.kind
+        );
+        if let Some(efv) = input.expected_file_version {
+            ensure!(
+                efv >= 1,
+                "ERR_CANVAS_VERSION_CONFLICT: expectedFileVersion 必须 >= 1"
+            );
+        }
+        if let Some(ev) = input.expected_version {
+            ensure!(
+                ev >= 1,
+                "ERR_CANVAS_VERSION_CONFLICT: expectedVersion 必须 >= 1"
+            );
+        }
+        let default_entry = resolve_default_entry_for_existing(&existing)?;
+        let current_metas = load_version_file_metas(db, &existing.id, existing.current_version)?;
+        let prev_meta_owned = if current_metas.is_empty() && target_path == default_entry {
+            Some(StoredFileMeta {
+                path: default_entry.clone(),
+                content_sha256: String::new(),
+                bytes: 0,
+                file_version: 1,
+                is_stub: false,
+                author_kind: existing.created_by_kind,
+                author_key: existing.created_by_key.clone(),
+                author_attempt: None,
+                updated_at: existing.updated_at,
+            })
+        } else {
+            current_metas.into_iter().find(|m| m.path == target_path)
+        };
+        let Some(prev_meta) = prev_meta_owned.as_ref() else {
+            bail!(
+                "画布 `{}` 中不存在虚拟文件 `{target_path}`",
+                existing.slug
+            );
+        };
+        if input.expected_file_version.is_some() || input.expected_version.is_none() {
+            check_file_version_conflict(
+                &existing.slug,
+                &target_path,
+                Some(prev_meta),
+                input.expected_file_version,
+                input.author_kind,
+                false,
+            )?;
+        } else if let Some(expected_ver) = input.expected_version {
+            check_canvas_version(&existing, Some(expected_ver), input.author_kind)?;
+        }
+        let base_content = if let Some(file) =
+            load_single_version_file(db, &existing.id, existing.current_version, &target_path)?
+        {
+            file.content
+        } else if !existing_is_multifile && target_path == default_entry {
+            load_version_content(db, &existing.id, existing.current_version)?
+                .context("无法读取画布当前版本内容")?
+                .0
+        } else {
+            bail!(
+                "画布 `{}` 中不存在虚拟文件 `{target_path}`",
+                existing.slug
+            );
+        };
+        let applied = apply_canvas_patch_edits(&base_content, &input.edits)?;
+        let hunks = compute_line_diff_hunks(&base_content, &applied.content);
+        let total_lines = count_canvas_lines(&applied.content);
+        let (detail, version_bumped, file_version) = persist_concurrent_single_file_change(
+            db,
+            &SingleFileWriteSpec {
+                root,
+                requirement,
+                existing: &existing,
+                target_path: &target_path,
+                entry_override: None,
+                new_content: Some(&applied.content),
+                delete_file: false,
+                is_stub: false,
+                expected_file_version: input.expected_file_version,
+                fallback_canvas_version: input.expected_version,
+                title: &title,
+                language: &language,
+                change_note: &change_note,
+                author_kind: input.author_kind,
+                author_key,
+                author_attempt: input.author_attempt.as_deref(),
+                validated_msg,
+                timestamp,
+            },
+        )?;
+        return Ok(CanvasPatchResult {
+            detail,
+            base_version: existing.current_version,
+            file_path: Some(target_path),
+            file_version,
+            total_lines,
+            applied_edits: applied.applied_edits,
+            replacement_count: applied.replacement_count,
+            changed: version_bumped,
+            hunks,
+        });
+    }
+
+    let expected_version = input
+        .expected_version
+        .filter(|&v| v >= 1)
+        .context("ERR_CANVAS_VERSION_CONFLICT: patch 操作必须提供 >= 1 的 expectedVersion")?;
+    check_canvas_version(&existing, Some(expected_version), input.author_kind)?;
+
+    if existing_is_multifile {
+        let entry_path = resolve_default_entry_for_existing(&existing)?;
+        let base_content =
+            load_single_version_file(db, &existing.id, existing.current_version, &entry_path)?
+                .map(|f| f.content)
+                .or_else(|| {
+                    load_version_content(db, &existing.id, existing.current_version)
+                        .ok()
+                        .flatten()
+                        .map(|(c, _)| c)
+                })
+                .context("无法读取画布入口文件内容")?;
+        let applied = apply_canvas_patch_edits(&base_content, &input.edits)?;
+        let hunks = compute_line_diff_hunks(&base_content, &applied.content);
+        let total_lines = count_canvas_lines(&applied.content);
+        let (detail, version_bumped, file_version) = persist_concurrent_single_file_change(
+            db,
+            &SingleFileWriteSpec {
+                root,
+                requirement,
+                existing: &existing,
+                target_path: &entry_path,
+                entry_override: None,
+                new_content: Some(&applied.content),
+                delete_file: false,
+                is_stub: false,
+                expected_file_version: None,
+                fallback_canvas_version: Some(expected_version),
+                title: &title,
+                language: &language,
+                change_note: &change_note,
+                author_kind: input.author_kind,
+                author_key,
+                author_attempt: input.author_attempt.as_deref(),
+                validated_msg,
+                timestamp,
+            },
+        )?;
+        return Ok(CanvasPatchResult {
+            detail,
+            base_version: existing.current_version,
+            file_path: Some(entry_path),
+            file_version,
+            total_lines,
+            applied_edits: applied.applied_edits,
+            replacement_count: applied.replacement_count,
+            changed: version_bumped,
+            hunks,
+        });
+    }
 
     let (base_content, _) = load_version_content(db, &existing.id, existing.current_version)?
         .context("无法读取画布当前版本内容")?;
@@ -2175,8 +3705,6 @@ pub(crate) fn patch_canvas(
     let hunks = compute_line_diff_hunks(&base_content, &final_content);
     let total_lines = count_canvas_lines(&final_content);
 
-    let timestamp = now();
-    let validated_msg = validate_source_message(db, requirement, input.source_message_id)?;
     let (detail, version_bumped) = persist_existing_canvas_version(
         db,
         &ExistingCanvasVersionWrite {
@@ -2199,6 +3727,8 @@ pub(crate) fn patch_canvas(
     Ok(CanvasPatchResult {
         detail,
         base_version: existing.current_version,
+        file_path: None,
+        file_version: None,
         total_lines,
         applied_edits: applied.applied_edits,
         replacement_count: applied.replacement_count,
@@ -2253,7 +3783,28 @@ pub(crate) fn apply_canvas_action(
             let (restored_content, restored_sha) =
                 load_version_content(db, &existing.id, target_ver)?
                     .with_context(|| format!("找不到画布版本 v{target_ver}"))?;
-            compress_previous_version(db, &existing.id, existing.current_version)?;
+            let restored_files = load_version_files(
+                db,
+                &existing.id,
+                target_ver,
+                existing.entry_file.as_deref(),
+            )?;
+            let next_entry_file = if restored_files.is_empty() {
+                None
+            } else {
+                existing
+                    .entry_file
+                    .as_deref()
+                    .filter(|ep| restored_files.iter().any(|f| f.summary.path == *ep))
+                    .or_else(|| {
+                        existing
+                            .kind
+                            .default_entry_file()
+                            .filter(|ep| restored_files.iter().any(|f| f.summary.path == *ep))
+                    })
+                    .or_else(|| restored_files.first().map(|f| f.summary.path.as_str()))
+                    .map(str::to_owned)
+            };
             let next_version = existing.current_version + 1;
             let note = format!("恢复自 v{target_ver}");
             db.execute(
@@ -2271,9 +3822,32 @@ pub(crate) fn apply_canvas_action(
                     timestamp,
                 ],
             )?;
+            if !restored_files.is_empty() {
+                let mut file_stmt = db.prepare_cached(
+                    "INSERT INTO session_canvas_version_files(
+                        canvas_id, version, path, content, content_encoding, content_sha256,
+                        bytes, file_version, is_stub, author_kind, author_key, author_attempt, updated_at
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'user', 'user', NULL, ?10)",
+                )?;
+                for f in &restored_files {
+                    file_stmt.execute(params![
+                        existing.id,
+                        next_version,
+                        f.summary.path,
+                        f.content,
+                        CANVAS_CONTENT_ENCODING_PLAIN,
+                        f.summary.content_sha256,
+                        i64::try_from(f.content.len()).unwrap_or(i64::MAX),
+                        f.summary.file_version,
+                        i64::from(f.summary.is_stub),
+                        timestamp,
+                    ])?;
+                }
+            }
+            compress_previous_version(db, &existing.id, existing.current_version)?;
             db.execute(
-                "UPDATE session_canvases SET current_version = ?1, updated_at = ?2 WHERE id = ?3",
-                params![next_version, timestamp, existing.id],
+                "UPDATE session_canvases SET entry_file = ?1, current_version = ?2, updated_at = ?3 WHERE id = ?4",
+                params![next_entry_file, next_version, timestamp, existing.id],
             )?;
             prune_old_versions(db, &existing.id, next_version)?;
         }
@@ -2422,23 +3996,24 @@ pub(crate) fn normalize_export_relative_path(raw: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-/// Writes `detail`'s UTF-8 content to `relative_path` inside `root`, rejecting symlink escapes,
-/// `.git` targets, and existing targets when `overwrite` is false (`ERR_CANVAS_EXPORT_EXISTS:`).
-pub(crate) fn export_canvas_detail_to_repo(
-    root: &str,
-    detail: &CanvasDetail,
-    relative_path: &str,
-    overwrite: bool,
-) -> Result<CanvasExportRepoResult> {
-    let norm_rel = normalize_export_relative_path(relative_path)?;
-    let root_path = Path::new(root);
-    ensure!(root_path.is_absolute(), "仓库根目录必须是绝对路径");
-    let canon_root = files::canonicalize_local_path(root_path)
-        .with_context(|| format!("无法访问仓库根目录 {root}"))?;
-    ensure!(canon_root.is_dir(), "仓库根目录不存在或不是目录");
+/// Validates and normalizes a repository-relative directory path for batch multi-file export.
+pub(crate) fn normalize_export_dir_relative_path(raw: &str) -> Result<String> {
+    ensure!(
+        !raw.chars().any(char::is_control),
+        "导出目录路径不能包含控制字符"
+    );
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    ensure!(!trimmed.is_empty(), "导出目录路径不能为空");
+    normalize_export_relative_path(trimmed)
+}
 
-    let rel = Path::new(&norm_rel);
-    let mut cur = canon_root.clone();
+fn validate_export_file_target(
+    canon_root: &Path,
+    norm_rel: &str,
+    overwrite: bool,
+) -> Result<(PathBuf, PathBuf, bool, Option<PathBuf>)> {
+    let rel = Path::new(norm_rel);
+    let mut cur = canon_root.to_path_buf();
     let mut parent_exists = true;
     if let Some(parent_rel) = rel.parent()
         && !parent_rel.as_os_str().is_empty()
@@ -2463,7 +4038,7 @@ pub(crate) fn export_canvas_detail_to_repo(
                         "无法解析导出父目录"
                     };
                     let resolved =
-                        resolve_export_path_within_repo(&canon_root, &cur, &norm_rel, err_prefix)?;
+                        resolve_export_path_within_repo(canon_root, &cur, norm_rel, err_prefix)?;
                     if is_symlink {
                         ensure!(resolved.is_dir(), "导出父路径不是目录: {norm_rel}");
                     }
@@ -2494,7 +4069,7 @@ pub(crate) fn export_canvas_detail_to_repo(
                     "无法解析导出目标路径"
                 };
                 let resolved =
-                    resolve_export_path_within_repo(&canon_root, &target, &norm_rel, err_prefix)?;
+                    resolve_export_path_within_repo(canon_root, &target, norm_rel, err_prefix)?;
                 if is_symlink {
                     ensure!(
                         !fs::metadata(&resolved)?.is_dir(),
@@ -2513,21 +4088,32 @@ pub(crate) fn export_canvas_detail_to_repo(
         }
     }
 
+    Ok((cur, target, parent_exists, existing_canon_target))
+}
+
+fn write_validated_export_file(
+    canon_root: &Path,
+    norm_rel: &str,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<PathBuf> {
+    let (parent_dir, target, parent_exists, existing_canon_target) =
+        validate_export_file_target(canon_root, norm_rel, overwrite)?;
+
     if !parent_exists {
-        fs::create_dir_all(&cur).with_context(|| format!("无法创建导出父目录: {norm_rel}"))?;
-        if let Some(parent_rel) = rel.parent()
+        fs::create_dir_all(&parent_dir).with_context(|| format!("无法创建导出父目录: {norm_rel}"))?;
+        if let Some(parent_rel) = Path::new(norm_rel).parent()
             && !parent_rel.as_os_str().is_empty()
         {
             resolve_export_path_within_repo(
-                &canon_root,
-                &cur,
-                &norm_rel,
+                canon_root,
+                &parent_dir,
+                norm_rel,
                 "无法解析导出父目录",
             )?;
         }
     }
 
-    let bytes = detail.content.as_bytes();
     if overwrite {
         fs::write(&target, bytes).with_context(|| format!("无法写入导出文件: {norm_rel}"))?;
     } else {
@@ -2548,8 +4134,155 @@ pub(crate) fn export_canvas_detail_to_repo(
             .with_context(|| format!("无法写入导出文件: {norm_rel}"))?;
     }
 
-    let canon_target = existing_canon_target
-        .unwrap_or_else(|| files::canonicalize_local_path(&target).unwrap_or(target));
+    Ok(existing_canon_target
+        .unwrap_or_else(|| files::canonicalize_local_path(&target).unwrap_or(target)))
+}
+
+fn default_single_export_filename(detail: &CanvasDetail) -> String {
+    if let Some(entry) = detail
+        .summary
+        .entry_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return entry.to_owned();
+    }
+    if let Some(def) = detail.summary.kind.default_entry_file() {
+        return def.to_owned();
+    }
+    let ext = match detail.summary.kind {
+        CanvasKind::Markdown => "md",
+        CanvasKind::Svg => "svg",
+        CanvasKind::Chart => "json",
+        CanvasKind::Mermaid => "mmd",
+        CanvasKind::Code => "txt",
+        CanvasKind::Html => "html",
+        CanvasKind::React => "tsx",
+        CanvasKind::Vue => "vue",
+    };
+    let stem = detail
+        .summary
+        .slug
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let clean = stem.trim_matches('-');
+    let base = if clean.is_empty() { "canvas" } else { clean };
+    format!("{base}.{ext}")
+}
+
+/// Writes `detail`'s UTF-8 content to `relative_path` inside `root`, rejecting symlink escapes,
+/// `.git` targets, and existing targets when `overwrite` is false (`ERR_CANVAS_EXPORT_EXISTS:`).
+#[allow(dead_code)]
+pub(crate) fn export_canvas_detail_to_repo(
+    root: &str,
+    detail: &CanvasDetail,
+    relative_path: &str,
+    overwrite: bool,
+) -> Result<CanvasExportRepoResult> {
+    export_canvas_detail_to_repo_with_options(root, detail, relative_path, None, false, overwrite)
+}
+
+/// Exports either a single canvas file (entry or specific `file_path`) or the entire multi-file
+/// virtual directory tree (`export_all = true`) into `root/relative_path`, enforcing symlink,
+/// `.git`, and overwrite guards across all target files.
+pub(crate) fn export_canvas_detail_to_repo_with_options(
+    root: &str,
+    detail: &CanvasDetail,
+    relative_path: &str,
+    file_path: Option<&str>,
+    export_all: bool,
+    overwrite: bool,
+) -> Result<CanvasExportRepoResult> {
+    ensure!(
+        !(export_all && file_path.is_some()),
+        "exportAll 与 filePath 不能同时指定"
+    );
+    let root_path = Path::new(root);
+    ensure!(root_path.is_absolute(), "仓库根目录必须是绝对路径");
+    let canon_root = files::canonicalize_local_path(root_path)
+        .with_context(|| format!("无法访问仓库根目录 {root}"))?;
+    ensure!(canon_root.is_dir(), "仓库根目录不存在或不是目录");
+
+    if export_all {
+        let norm_dir = normalize_export_dir_relative_path(relative_path)?;
+        let entries: Vec<(String, &[u8])> = match detail.files.as_deref() {
+            Some(files) if !files.is_empty() => files
+                .iter()
+                .map(|f| {
+                    let vpath = normalize_canvas_virtual_path(&f.summary.path)?;
+                    let full_rel = normalize_export_relative_path(&format!("{norm_dir}/{vpath}"))?;
+                    Ok((full_rel, f.content.as_bytes()))
+                })
+                .collect::<Result<Vec<_>>>()?,
+            _ => {
+                let single_name = default_single_export_filename(detail);
+                let full_rel =
+                    normalize_export_relative_path(&format!("{norm_dir}/{single_name}"))?;
+                vec![(full_rel, detail.content.as_bytes())]
+            }
+        };
+
+        // Pre-flight validate all targets before writing so partial exports do not occur on conflicts.
+        for (full_rel, _) in &entries {
+            let _ = validate_export_file_target(&canon_root, full_rel, overwrite)?;
+        }
+
+        let mut total_bytes = 0usize;
+        let mut exported_files = Vec::with_capacity(entries.len());
+        for (full_rel, bytes) in entries {
+            let _ = write_validated_export_file(&canon_root, &full_rel, bytes, overwrite)?;
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            exported_files.push(full_rel);
+        }
+
+        let dir_target = canon_root.join(&norm_dir);
+        let canon_dir = files::canonicalize_local_path(&dir_target).unwrap_or(dir_target);
+        return Ok(CanvasExportRepoResult {
+            ok: true,
+            canvas_id: detail.summary.id.clone(),
+            version: detail.version,
+            relative_path: norm_dir,
+            path: canon_dir.to_string_lossy().into_owned(),
+            bytes: total_bytes,
+            file_count: Some(exported_files.len()),
+            exported_files: Some(exported_files),
+        });
+    }
+
+    let norm_rel = normalize_export_relative_path(relative_path)?;
+    let bytes: &[u8] = if let Some(raw_fp) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_fp = normalize_canvas_virtual_path(raw_fp)?;
+        if let Some(files) = detail.files.as_deref() {
+            files
+                .iter()
+                .find(|f| f.summary.path == norm_fp)
+                .map(|f| f.content.as_bytes())
+                .with_context(|| format!("画布中不存在虚拟文件: {norm_fp}"))?
+        } else {
+            let default_entry = detail
+                .summary
+                .entry_file
+                .as_deref()
+                .or_else(|| detail.summary.kind.default_entry_file());
+            ensure!(
+                default_entry == Some(norm_fp.as_str()),
+                "画布中不存在虚拟文件: {norm_fp}"
+            );
+            detail.content.as_bytes()
+        }
+    } else {
+        detail.content.as_bytes()
+    };
+
+    let canon_target = write_validated_export_file(&canon_root, &norm_rel, bytes, overwrite)?;
     Ok(CanvasExportRepoResult {
         ok: true,
         canvas_id: detail.summary.id.clone(),
@@ -2557,6 +4290,8 @@ pub(crate) fn export_canvas_detail_to_repo(
         relative_path: norm_rel,
         path: canon_target.to_string_lossy().into_owned(),
         bytes: bytes.len(),
+        file_count: None,
+        exported_files: None,
     })
 }
 
@@ -2660,20 +4395,21 @@ pub(crate) fn set_canvas_ui_state(
     })
 }
 
-/// Exports all canvases and version rows belonging to `requirement` for cross-PC handoff.
+/// Exports all canvases and version rows (including multi-file virtual files and `entryFile`)
+/// belonging to `requirement` for cross-PC handoff.
 pub(crate) fn export_session_canvases(
     db: &Connection,
     requirement: &str,
 ) -> Result<Vec<ExportedCanvas>> {
     let mut canvas_stmt = db.prepare_cached(&format!(
-        "SELECT {SUMMARY_COLUMNS}, ui_state FROM session_canvases
-         WHERE requirement = ?1
-         ORDER BY created_at ASC, id ASC"
+        "SELECT {SUMMARY_COLUMNS}, c.ui_state FROM session_canvases c
+         WHERE c.requirement = ?1
+         ORDER BY c.created_at ASC, c.id ASC"
     ))?;
     let summaries = canvas_stmt
         .query_map([requirement], |r| {
             let summary = summary_from_row(r)?;
-            let ui_state_raw: Option<String> = r.get(14)?;
+            let ui_state_raw: Option<String> = r.get(16)?;
             Ok((summary, parse_stored_ui_state(ui_state_raw)))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2684,9 +4420,15 @@ pub(crate) fn export_session_canvases(
          WHERE canvas_id = ?1
          ORDER BY version ASC",
     )?;
+    let mut file_stmt = db.prepare_cached(
+        "SELECT path, content, content_encoding, content_sha256, bytes, file_version,
+                is_stub, author_kind, author_key, author_attempt, updated_at
+         FROM session_canvas_version_files
+         WHERE canvas_id = ?1 AND version = ?2",
+    )?;
     let mut out = Vec::with_capacity(summaries.len());
     for (summary, ui_state) in summaries {
-        let versions = ver_stmt
+        let mut versions = ver_stmt
             .query_map([&summary.id], |r| {
                 let author_raw: String = r.get(5)?;
                 let author_kind =
@@ -2701,15 +4443,44 @@ pub(crate) fn export_session_canvases(
                     author_key: r.get(6)?,
                     author_attempt: r.get(7)?,
                     created_at: r.get(8)?,
+                    files: Vec::new(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        for ver in &mut versions {
+            let mut files = file_stmt
+                .query_map(params![&summary.id, ver.version], |r| {
+                    let author_raw: String = r.get(7)?;
+                    let author_kind =
+                        CanvasAuthorKind::from_str(&author_raw).unwrap_or(CanvasAuthorKind::User);
+                    let bytes_raw: i64 = r.get(4)?;
+                    Ok(ExportedCanvasFile {
+                        path: r.get(0)?,
+                        content: r.get(1)?,
+                        content_encoding: r.get(2)?,
+                        content_sha256: r.get(3)?,
+                        bytes: usize::try_from(bytes_raw).unwrap_or(0),
+                        file_version: r.get(5)?,
+                        is_stub: r.get::<_, i64>(6)? != 0,
+                        author_kind,
+                        author_key: r.get(8)?,
+                        author_attempt: r.get(9)?,
+                        updated_at: r.get(10)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            files.sort_by(|a, b| {
+                compare_canvas_file_paths(&a.path, &b.path, summary.entry_file.as_deref())
+            });
+            ver.files = files;
+        }
         out.push(ExportedCanvas {
             id: summary.id,
             slug: summary.slug,
             title: summary.title,
             kind: summary.kind,
             language: summary.language,
+            entry_file: summary.entry_file,
             current_version: summary.current_version,
             pinned: summary.pinned,
             archived: summary.archived,
@@ -2725,8 +4496,9 @@ pub(crate) fn export_session_canvases(
     Ok(out)
 }
 
-/// Imports canvases exported during cross-PC handoff, remapping `source_message_id` and
-/// ensuring the current version is stored uncompressed for FTS5 indexing.
+/// Imports canvases exported during cross-PC handoff, remapping `source_message_id`, preserving
+/// `entryFile` and versioned multi-file bundles, and ensuring the current version is stored
+/// uncompressed for FTS5 indexing.
 pub(crate) fn import_session_canvases(
     db: &Connection,
     root: &str,
@@ -2736,16 +4508,22 @@ pub(crate) fn import_session_canvases(
 ) -> Result<()> {
     let mut canvas_stmt = db.prepare_cached(
         "INSERT INTO session_canvases(
-            id, root, requirement, slug, title, kind, language, current_version,
+            id, root, requirement, slug, title, kind, language, entry_file, current_version,
             pinned, archived, created_by_kind, created_by_key, source_message_id,
             created_at, updated_at, ui_state
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
     )?;
     let mut ver_stmt = db.prepare_cached(
         "INSERT INTO session_canvas_versions(
             canvas_id, version, content, content_encoding, content_sha256,
             change_note, author_kind, author_key, author_attempt, created_at
          ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )?;
+    let mut file_stmt = db.prepare_cached(
+        "INSERT INTO session_canvas_version_files(
+            canvas_id, version, path, content, content_encoding, content_sha256,
+            bytes, file_version, is_stub, author_kind, author_key, author_attempt, updated_at
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
 
     for item in canvases {
@@ -2754,6 +4532,31 @@ pub(crate) fn import_session_canvases(
         let author_key = item.created_by_key.trim();
         ensure!(!author_key.is_empty(), "迁移画布缺少 createdByKey");
         ensure!(item.current_version >= 1, "迁移画布版本号无效");
+        let has_any_files = item.versions.iter().any(|v| !v.files.is_empty());
+        let entry_file = match item
+            .entry_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                ensure!(
+                    item.kind.supports_multi_file(),
+                    "迁移画布类型 '{}' 不支持 entryFile",
+                    item.kind
+                );
+                Some(normalize_canvas_virtual_path(raw)?)
+            }
+            None if has_any_files => {
+                ensure!(
+                    item.kind.supports_multi_file(),
+                    "迁移画布类型 '{}' 不支持多文件版本",
+                    item.kind
+                );
+                item.kind.default_entry_file().map(str::to_owned)
+            }
+            None => None,
+        };
         let mapped_msg = item
             .source_message_id
             .and_then(|old_id| message_ids.get(&old_id).copied());
@@ -2774,6 +4577,7 @@ pub(crate) fn import_session_canvases(
             title,
             item.kind.as_str(),
             item.language.as_deref(),
+            entry_file.as_deref(),
             item.current_version,
             i64::from(item.pinned),
             i64::from(item.archived),
@@ -2812,6 +4616,67 @@ pub(crate) fn import_session_canvases(
                 ver.author_attempt.as_deref(),
                 ver.created_at,
             ])?;
+
+            if !ver.files.is_empty() {
+                ensure!(
+                    item.kind.supports_multi_file(),
+                    "迁移画布类型 '{}' 不支持多文件版本",
+                    item.kind
+                );
+                ensure!(
+                    ver.files.len() <= CANVAS_MAX_FILES_PER_CANVAS,
+                    "迁移画布版本虚拟文件数超过 {CANVAS_MAX_FILES_PER_CANVAS} 上限"
+                );
+                let mut seen_paths = HashSet::with_capacity(ver.files.len());
+                let mut bundle_bytes = 0usize;
+                for file in &ver.files {
+                    let path = normalize_canvas_virtual_path(&file.path)?;
+                    ensure!(
+                        seen_paths.insert(path.clone()),
+                        "迁移画布版本存在重复虚拟路径: {path}"
+                    );
+                    ensure!(file.file_version >= 1, "迁移画布虚拟文件版本号无效: {path}");
+                    let f_plain = decompress_canvas_content(&file.content, &file.content_encoding)?;
+                    ensure!(
+                        f_plain.len() <= CANVAS_MAX_CONTENT_BYTES,
+                        "迁移画布虚拟文件超过 512 KiB 上限: {path}"
+                    );
+                    bundle_bytes = bundle_bytes.saturating_add(f_plain.len());
+                    ensure!(
+                        bundle_bytes <= CANVAS_MAX_BUNDLE_BYTES,
+                        "迁移画布版本总大小超过 {} MiB 上限",
+                        CANVAS_MAX_BUNDLE_BYTES / (1024 * 1024)
+                    );
+                    let f_author_key = file.author_key.trim();
+                    ensure!(!f_author_key.is_empty(), "迁移画布虚拟文件缺少 authorKey");
+                    let f_sha = if file.content_sha256.trim().is_empty() {
+                        sha256_hex(f_plain.as_bytes())
+                    } else {
+                        file.content_sha256.clone()
+                    };
+                    let f_bytes = f_plain.len();
+                    let (f_stored, f_encoding) = if ver.version == item.current_version {
+                        (f_plain, CANVAS_CONTENT_ENCODING_PLAIN)
+                    } else {
+                        compress_canvas_content(&f_plain)?
+                    };
+                    file_stmt.execute(params![
+                        item.id,
+                        ver.version,
+                        path,
+                        f_stored,
+                        f_encoding,
+                        f_sha,
+                        i64::try_from(f_bytes).unwrap_or(i64::MAX),
+                        file.file_version,
+                        i64::from(file.is_stub),
+                        file.author_kind.as_str(),
+                        f_author_key,
+                        file.author_attempt.as_deref(),
+                        file.updated_at,
+                    ])?;
+                }
+            }
         }
     }
     Ok(())

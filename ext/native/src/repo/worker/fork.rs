@@ -391,6 +391,7 @@ pub(super) fn resolve_cross_task_fork(
     let source_workspace = match upstream["workspace"].as_str() {
         Some("readonly") => TaskWorkspace::Readonly,
         Some("direct") => TaskWorkspace::Direct,
+        Some("canvas") => TaskWorkspace::Canvas,
         _ => TaskWorkspace::Worktree,
     };
     Ok(CrossTaskForkResolution::Fork {

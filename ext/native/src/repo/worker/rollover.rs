@@ -265,6 +265,7 @@ fn format_worker_environment_header(
     let mode_note = match workspace_mode {
         "readonly" => "只读模式（严禁修改文件）",
         "direct" => "主工作区原地读写（保留无关改动，不提交/不合并）",
+        "canvas" => "会话画布模式（仓库只读，仅通过画布工具编辑分配的虚拟文件）",
         _ => "隔离工作区（测试留待候选阶段，不自行合并）",
     };
     let _ = write!(out, "\n- 约束：{nsh_note} | {mode_note}");
@@ -328,6 +329,20 @@ pub(super) async fn collect_workspace_rollover_state(
     };
 
     match workspace {
+        schedule::WorkerWorkspace::Canvas => {
+            let environment_header = format_worker_environment_header(
+                "canvas",
+                dir,
+                None,
+                None,
+                "",
+                false,
+            );
+            Ok(WorkspaceRolloverSnapshot {
+                environment_header,
+                workspace_state: "会话画布协作模式（仓库只读，未修改仓库文件），以下结合目标画布虚拟文件与前序进度续作。".to_owned(),
+            })
+        }
         schedule::WorkerWorkspace::Readonly => {
             let is_git_repo =
                 run_git_readonly_async(dir, &["rev-parse", "--is-inside-work-tree"], cancel)
@@ -2625,7 +2640,12 @@ pub(super) fn build_worker_prompt_bundle(
                     allowed_user_skills,
                 );
                 if let Some(repair) = repair {
-                    message["verificationRepair"] = repair.clone();
+                    let key = if repair["kind"] == "canvas_verify_repair" {
+                        "canvasVerifyRepair"
+                    } else {
+                        "verificationRepair"
+                    };
+                    message[key] = repair.clone();
                 }
                 (message, effective_skills, has_current_inputs)
             }
@@ -2660,47 +2680,61 @@ pub(super) fn build_worker_prompt_bundle(
     };
     let (board_context, pinned_memories, active_canvases) = st.read(|db| {
         let board_context = board::worker_board_context(db, s, tid)?;
-        let mut memory_query = memory::MemoryRecallQuery::default();
-        memory_query.push_text(&spec.title);
-        memory_query.push_text(&spec.delivery);
-        for path in &spec.paths {
-            memory_query.push_path(path);
-        }
-        if let Some(content) = message["content"].as_str() {
-            memory_query.push_text(content);
-        }
-        if let Some(inputs) = message["taskInputs"].as_array() {
-            for input in inputs {
-                if let Some(content) = input["content"].as_str() {
-                    memory_query.push_text(content);
-                }
-                if let Some(instruction) = input["instruction"].as_str() {
-                    memory_query.push_text(instruction);
-                }
+        let pinned_memories = if spec.workspace == TaskWorkspace::Canvas {
+            None
+        } else {
+            let mut memory_query = memory::MemoryRecallQuery::default();
+            memory_query.push_text(&spec.title);
+            memory_query.push_text(&spec.delivery);
+            for path in &spec.paths {
+                memory_query.push_path(path);
             }
-        }
-        if let Some(repair_obj) = message.get("verificationRepair").filter(|v| v.is_object()) {
-            for key in ["reason", "command", "failedCommand", "firstFailedCase"] {
-                if let Some(text) = repair_obj[key].as_str() {
-                    memory_query.push_text(text);
-                }
+            if let Some(content) = message["content"].as_str() {
+                memory_query.push_text(content);
             }
-            if let Some(diags) = repair_obj["diagnostics"].as_array() {
-                for diag in diags {
-                    if let Some(file) = diag["file"].as_str() {
-                        memory_query.push_path(file);
+            if let Some(inputs) = message["taskInputs"].as_array() {
+                for input in inputs {
+                    if let Some(content) = input["content"].as_str() {
+                        memory_query.push_text(content);
+                    }
+                    if let Some(instruction) = input["instruction"].as_str() {
+                        memory_query.push_text(instruction);
                     }
                 }
             }
+            if let Some(repair_obj) = message.get("verificationRepair").filter(|v| v.is_object()) {
+                for key in ["reason", "command", "failedCommand", "firstFailedCase"] {
+                    if let Some(text) = repair_obj[key].as_str() {
+                        memory_query.push_text(text);
+                    }
+                }
+                if let Some(diags) = repair_obj["diagnostics"].as_array() {
+                    for diag in diags {
+                        if let Some(file) = diag["file"].as_str() {
+                            memory_query.push_path(file);
+                        }
+                    }
+                }
+            }
+            Some(memory::relevant_memories_for_worker(
+                db,
+                root,
+                &memory_query,
+                memory::DEFAULT_WORKER_PINNED_MAX_ITEMS,
+                memory::DEFAULT_WORKER_PINNED_MAX_CHARS,
+            )?)
+        };
+        let mut active_canvases = crate::repo::canvas::list_active_index_for_prompt(db, s, 16)?;
+        if spec.workspace == TaskWorkspace::Canvas
+            && let Some(target_slug) = spec
+                .canvas_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|slug| !slug.is_empty())
+            && active_canvases.iter().any(|c| c.slug == target_slug)
+        {
+            active_canvases.retain(|c| c.slug == target_slug);
         }
-        let pinned_memories = memory::relevant_memories_for_worker(
-            db,
-            root,
-            &memory_query,
-            memory::DEFAULT_WORKER_PINNED_MAX_ITEMS,
-            memory::DEFAULT_WORKER_PINNED_MAX_CHARS,
-        )?;
-        let active_canvases = crate::repo::canvas::list_active_index_for_prompt(db, s, 16)?;
         Ok((board_context, pinned_memories, active_canvases))
     })?;
     let task_spec_json = serde_json::to_string(spec)?;
@@ -2715,7 +2749,7 @@ pub(super) fn build_worker_prompt_bundle(
             handoff_section: &handoff_section,
             rollover_section,
             cross_task_fork_section,
-            pinned_memories: Some(&pinned_memories),
+            pinned_memories: pinned_memories.as_ref(),
             board_context: Some(&board_context),
             active_canvases: &active_canvases,
             source_message: &message,
@@ -2837,6 +2871,7 @@ pub(super) async fn maybe_run_proactive_rollover(
             TaskWorkspace::Readonly => "降级新开只读分析",
             TaskWorkspace::Direct => "降级新开主工作区执行",
             TaskWorkspace::Worktree => "降级新开会话编写",
+            TaskWorkspace::Canvas => "降级新开画布构建",
         };
         let (recorded_old, orphaned_agy) = {
             let st = Arc::clone(st);

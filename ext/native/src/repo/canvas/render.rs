@@ -1,13 +1,15 @@
 //! Headless Edge/Chrome (CDP) offscreen canvas renderer and SQLite snapshot cache.
 
-use super::types::{CanvasKind, CanvasSummary, CanvasTheme};
+use super::types::{CanvasDiagnostic, CanvasKind, CanvasSummary, CanvasTheme, CanvasVirtualFile};
 use crate::state::{State, now};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use avaloon_canvas::{
     CANVAS_SANDBOX_HOST, CANVAS_SANDBOX_ORIGIN, CANVAS_UI_STATE_MAX_BYTES, CanvasBridgeContext,
     CanvasViewSurface, format_bridge_context_message, format_bridge_state_sync_message,
     merge_canvas_ui_state, parse_sandbox_post_message, sandbox::wrap_html_sandbox_for_view,
-    sanitize_svg, sha256_hex, wrap_mermaid_sandbox, wrap_react_sandbox, wrap_vue_sandbox,
+    sanitize_svg, sha256_hex, validate_canvas_bundle, validate_chart_canvas,
+    wrap_html_sandbox_files, wrap_mermaid_sandbox, wrap_react_sandbox, wrap_react_sandbox_files,
+    wrap_vue_sandbox, wrap_vue_sandbox_files,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -681,6 +683,9 @@ pub(crate) struct CanvasRenderSource {
     pub(crate) kind: CanvasKind,
     pub(crate) version: i64,
     pub(crate) content: String,
+    pub(crate) entry_file: Option<String>,
+    pub(crate) files: Option<Vec<CanvasVirtualFile>>,
+    pub(crate) allow_stub_placeholders: bool,
     pub(crate) content_sha256: String,
     pub(crate) ui_state: Option<Value>,
     pub(crate) ui_state_sha256: String,
@@ -749,6 +754,17 @@ pub(crate) fn prepare_canvas_render_from_loaded(
         Some(val) => sha256_hex(&serde_json::to_vec(val)?),
         None => sha256_hex(b"null"),
     };
+    let version_files = if summary.kind.supports_multi_file() {
+        let loaded = super::store::load_version_virtual_files(
+            db,
+            &summary.id,
+            version,
+            summary.entry_file.as_deref(),
+        )?;
+        (!loaded.is_empty()).then_some(loaded)
+    } else {
+        None
+    };
     let mut source = CanvasRenderSource {
         canvas_id: summary.id,
         slug: summary.slug,
@@ -756,6 +772,9 @@ pub(crate) fn prepare_canvas_render_from_loaded(
         kind: summary.kind,
         version,
         content,
+        entry_file: summary.entry_file,
+        files: version_files,
+        allow_stub_placeholders: true,
         content_sha256,
         ui_state,
         ui_state_sha256,
@@ -795,6 +814,9 @@ pub(crate) async fn render_canvas_uncached(
         kind,
         version,
         content,
+        entry_file,
+        files,
+        allow_stub_placeholders,
         ui_state,
         cached_mermaid_svg,
         ..
@@ -848,6 +870,9 @@ pub(crate) async fn render_canvas_uncached(
             prepare_sandbox_document(
                 kind,
                 &content,
+                entry_file.as_deref(),
+                files.as_deref(),
+                allow_stub_placeholders,
                 cached_mermaid_svg.as_deref(),
                 theme,
                 viewport,
@@ -1147,6 +1172,15 @@ fn compute_snapshot_cache_key(
     update_hash_field(&mut hasher, theme.as_str().as_bytes());
     update_hash_field(&mut hasher, viewport.as_str().as_bytes());
     hasher.update([u8::from(full_page)]);
+    if let Some(files) = source.files.as_deref() {
+        update_hash_field(
+            &mut hasher,
+            source.entry_file.as_deref().unwrap_or("").as_bytes(),
+        );
+        if files.iter().any(|f| f.is_stub) {
+            hasher.update([u8::from(source.allow_stub_placeholders)]);
+        }
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -1246,13 +1280,65 @@ html,body{{color-scheme:{scheme};background:{bg};color:{fg};margin:0;padding:16p
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_sandbox_document(
     kind: CanvasKind,
     content: &str,
+    entry_file: Option<&str>,
+    files: Option<&[CanvasVirtualFile]>,
+    allow_stub_placeholders: bool,
     cached_mermaid_svg: Option<&str>,
     theme: CanvasTheme,
     viewport: CanvasRenderViewport,
 ) -> SandboxPreparation {
+    if kind.supports_multi_file()
+        && let Some(bundle_files) = files.filter(|f| !f.is_empty())
+    {
+        let pending_paths: Vec<String> = if allow_stub_placeholders {
+            bundle_files
+                .iter()
+                .filter(|f| f.is_stub)
+                .map(|f| f.path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (wrapped, is_app_framework) = match kind {
+            CanvasKind::Html => (
+                wrap_html_sandbox_files(
+                    bundle_files,
+                    entry_file,
+                    theme,
+                    viewport.is_mobile(),
+                    &pending_paths,
+                ),
+                false,
+            ),
+            CanvasKind::React => (
+                wrap_react_sandbox_files(bundle_files, entry_file, theme, &pending_paths),
+                true,
+            ),
+            CanvasKind::Vue => (
+                wrap_vue_sandbox_files(bundle_files, entry_file, theme, &pending_paths),
+                true,
+            ),
+            _ => unreachable!("supports_multi_file only matches html/react/vue"),
+        };
+        if !wrapped.ok {
+            return SandboxPreparation::CompileError(
+                wrapped
+                    .error
+                    .unwrap_or_else(|| format!("{kind} 多文件编译失败")),
+            );
+        }
+        return SandboxPreparation::Ready(PreparedSandboxDocument {
+            html: wrapped.html,
+            wait_for_bridge_ready: true,
+            is_mermaid_live: false,
+            is_app_framework,
+        });
+    }
+
     match kind {
         CanvasKind::Html => SandboxPreparation::Ready(PreparedSandboxDocument {
             html: wrap_html_sandbox_for_view(content, theme, viewport.is_mobile()).html,
@@ -1318,6 +1404,495 @@ fn prepare_sandbox_document(
         }
         CanvasKind::Markdown | CanvasKind::Code | CanvasKind::Chart => {
             SandboxPreparation::CompileError("不支持的离屏渲染画布类型".to_owned())
+        }
+    }
+}
+
+/// Deterministic zero-token verification report returned by [`verify_canvas_bundle_zero_token`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasZeroTokenVerifyResult {
+    pub ok: bool,
+    pub canvas_id: String,
+    pub slug: String,
+    pub version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_file: Option<String>,
+    pub browser_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_skip_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub diagnostics: Vec<CanvasDiagnostic>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub error_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_error: Option<String>,
+    #[serde(default)]
+    pub runtime_errors: Vec<String>,
+    pub blank_screen: bool,
+    pub failed_resources: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_diagnostics: Option<CanvasRenderDiagnostics>,
+}
+
+#[allow(dead_code)]
+fn push_unique_path(out: &mut Vec<String>, path: &str) {
+    if !path.is_empty() && !out.iter().any(|existing| existing == path) {
+        out.push(path.to_owned());
+    }
+}
+
+#[allow(dead_code)]
+fn collect_implicated_error_files(
+    diagnostics: &[CanvasDiagnostic],
+    messages: &[&str],
+    known_paths: &[String],
+    entry_file: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for diag in diagnostics {
+        if let Some(fp) = diag.file_path.as_deref() {
+            push_unique_path(&mut out, fp);
+        }
+    }
+    for msg in messages {
+        for path in known_paths {
+            if msg.contains(path.as_str()) {
+                push_unique_path(&mut out, path);
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(entry) = entry_file
+    {
+        push_unique_path(&mut out, entry);
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn format_zero_token_failure_summary(
+    compile_error: Option<&str>,
+    diagnostics: &[CanvasDiagnostic],
+    runtime_errors: &[String],
+    blank_screen: bool,
+    failed_resources: u32,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(err) = compile_error.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("编译错误: {}", truncate_chars(err.trim(), 400)));
+    } else if !diagnostics.is_empty() {
+        let diag_lines: Vec<String> = diagnostics
+            .iter()
+            .take(4)
+            .map(|d| match (&d.file_path, d.line, d.column) {
+                (Some(fp), Some(line), Some(col)) => format!("{fp}:L{line}:{col} {}", d.message),
+                (Some(fp), Some(line), None) => format!("{fp}:L{line} {}", d.message),
+                (Some(fp), None, _) => format!("{fp}: {}", d.message),
+                (None, _, _) => d.message.clone(),
+            })
+            .collect();
+        parts.push(format!("校验错误: {}", diag_lines.join("; ")));
+    }
+    if !runtime_errors.is_empty() {
+        let joined = runtime_errors
+            .iter()
+            .take(3)
+            .map(|e| truncate_chars(e.trim(), 200))
+            .collect::<Vec<_>>()
+            .join("; ");
+        parts.push(format!("运行期错误: {joined}"));
+    }
+    if blank_screen {
+        parts.push("离屏渲染检测到白屏（无可见内容）".to_owned());
+    }
+    if failed_resources > 0 {
+        parts.push(format!("离屏渲染存在 {failed_resources} 个失败资源请求"));
+    }
+    if parts.is_empty() {
+        "画布自检未通过".to_owned()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+/// Runs deterministic zero-LLM verification on a session canvas:
+/// 1. Full pure-Rust OXC cross-file compilation, local import graph resolution, and stub check.
+/// 2. When compilation passes and a local headless browser is available, runs offscreen render
+///    diagnostics checking `compile_error`, `runtime_errors`, `blank_screen`, and
+///    `failed_resources` (gracefully degrading to OXC-only when no headless browser is available).
+#[allow(dead_code)]
+pub(crate) async fn verify_canvas_bundle_zero_token(
+    st: &Arc<State>,
+    root: &str,
+    requirement: &str,
+    slug: &str,
+) -> Result<CanvasZeroTokenVerifyResult> {
+    let loaded = {
+        let st = Arc::clone(st);
+        let root = root.to_owned();
+        let requirement = requirement.to_owned();
+        let slug = slug.to_owned();
+        tokio::task::spawn_blocking(move || {
+            st.read_snapshot(|db| {
+                let target = super::store::load_canvas_read_target(
+                    db,
+                    &root,
+                    &requirement,
+                    &slug,
+                    None,
+                    None,
+                    super::types::CanvasReadOptions {
+                        include_versions: false,
+                        include_ui_state: Some(true),
+                    },
+                    false,
+                )?;
+                let parts = target.into_parts(super::types::CanvasReadView::Render);
+                let version_files = if parts.header.summary.kind.supports_multi_file() {
+                    super::store::load_version_virtual_files(
+                        db,
+                        &parts.header.summary.id,
+                        parts.header.version,
+                        parts.header.summary.entry_file.as_deref(),
+                    )?
+                } else {
+                    Vec::new()
+                };
+                Ok((
+                    parts.header.summary,
+                    parts.header.version,
+                    parts.entry_content,
+                    parts.content_sha256,
+                    parts.header.ui_state,
+                    version_files,
+                ))
+            })
+        })
+        .await
+        .context("读取画布自检快照任务异常")??
+    };
+
+    let (summary, version, entry_content, content_sha256, ui_state, stored_vfiles) = loaded;
+    let canvas_id = summary.id.clone();
+    let canvas_slug = summary.slug.clone();
+    let kind = summary.kind;
+    let entry_file = summary
+        .entry_file
+        .clone()
+        .or_else(|| kind.default_entry_file().map(str::to_owned));
+
+    // Stage 1: pure-Rust OXC cross-file / static validation (zero LLM tokens).
+    let (stage1_ok, stage1_diags, stage1_warnings, stage1_compile_err, known_paths) = {
+        let entry_content = entry_content.clone();
+        let entry_file = entry_file.clone();
+        let stored_vfiles = stored_vfiles.clone();
+        tokio::task::spawn_blocking(move || {
+            if kind.supports_multi_file() {
+                let bundle_files = if stored_vfiles.is_empty() {
+                    vec![CanvasVirtualFile {
+                        path: entry_file
+                            .clone()
+                            .unwrap_or_else(|| "App.tsx".to_owned()),
+                        content: entry_content,
+                        is_stub: false,
+                    }]
+                } else {
+                    stored_vfiles
+                };
+                let known_paths: Vec<String> =
+                    bundle_files.iter().map(|f| f.path.clone()).collect();
+                let mut diagnostics = Vec::new();
+                for file in &bundle_files {
+                    if file.is_stub {
+                        diagnostics.push(CanvasDiagnostic {
+                            file_path: Some(file.path.clone()),
+                            line: None,
+                            column: None,
+                            message: "虚拟文件仍为未完成的占位模块 (isStub=true)".to_owned(),
+                        });
+                    }
+                }
+                let validation =
+                    validate_canvas_bundle(kind, &bundle_files, entry_file.as_deref(), &[]);
+                let warnings = validation.warnings;
+                let compile_err = validation.error;
+                diagnostics.extend(validation.diagnostics);
+                let ok = validation.ok && diagnostics.is_empty();
+                return (ok, diagnostics, warnings, compile_err, known_paths);
+            }
+            match kind {
+                CanvasKind::Chart => match validate_chart_canvas(&entry_content) {
+                    Ok(_) => (true, Vec::new(), Vec::new(), None, Vec::new()),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        (
+                            false,
+                            vec![CanvasDiagnostic {
+                                file_path: None,
+                                line: None,
+                                column: None,
+                                message: msg.clone(),
+                            }],
+                            Vec::new(),
+                            Some(msg),
+                            Vec::new(),
+                        )
+                    }
+                },
+                CanvasKind::Svg => {
+                    let sanitized = sanitize_svg(&entry_content);
+                    if sanitized.svg.is_empty() {
+                        let msg = "SVG 内容净化后为空".to_owned();
+                        (
+                            false,
+                            vec![CanvasDiagnostic {
+                                file_path: None,
+                                line: None,
+                                column: None,
+                                message: msg.clone(),
+                            }],
+                            sanitized.warnings,
+                            Some(msg),
+                            Vec::new(),
+                        )
+                    } else {
+                        (true, Vec::new(), sanitized.warnings, None, Vec::new())
+                    }
+                }
+                CanvasKind::Markdown | CanvasKind::Code | CanvasKind::Mermaid => {
+                    (true, Vec::new(), Vec::new(), None, Vec::new())
+                }
+                CanvasKind::Html | CanvasKind::React | CanvasKind::Vue => {
+                    unreachable!("handled by supports_multi_file")
+                }
+            }
+        })
+        .await
+        .context("执行画布 OXC 静态校验任务异常")?
+    };
+
+    if !stage1_ok {
+        let err_msgs: Vec<&str> = stage1_compile_err.iter().map(String::as_str).collect();
+        let error_files = collect_implicated_error_files(
+            &stage1_diags,
+            &err_msgs,
+            &known_paths,
+            entry_file.as_deref(),
+        );
+        let failure_summary = format_zero_token_failure_summary(
+            stage1_compile_err.as_deref(),
+            &stage1_diags,
+            &[],
+            false,
+            0,
+        );
+        return Ok(CanvasZeroTokenVerifyResult {
+            ok: false,
+            canvas_id,
+            slug: canvas_slug,
+            version,
+            entry_file,
+            browser_checked: false,
+            browser_skip_reason: Some("静态编译校验未通过，已跳过无头浏览器离屏渲染".to_owned()),
+            summary: Some(failure_summary),
+            diagnostics: stage1_diags,
+            warnings: stage1_warnings,
+            error_files,
+            compile_error: stage1_compile_err,
+            runtime_errors: Vec::new(),
+            blank_screen: false,
+            failed_resources: 0,
+            render_diagnostics: None,
+        });
+    }
+
+    // Stage 2: optional headless browser offscreen diagnostics (gracefully degrades if unavailable).
+    if let Some(reason) = unsupported_kind_reason(kind) {
+        return Ok(CanvasZeroTokenVerifyResult {
+            ok: true,
+            canvas_id,
+            slug: canvas_slug,
+            version,
+            entry_file,
+            browser_checked: false,
+            browser_skip_reason: Some(reason.to_owned()),
+            summary: None,
+            diagnostics: Vec::new(),
+            warnings: stage1_warnings,
+            error_files: Vec::new(),
+            compile_error: None,
+            runtime_errors: Vec::new(),
+            blank_screen: false,
+            failed_resources: 0,
+            render_diagnostics: None,
+        });
+    }
+
+    let theme = CanvasTheme::Light;
+    let viewport = CanvasRenderViewport::Desktop;
+    let full_page = false;
+    let render_prep = {
+        let st = Arc::clone(st);
+        let summary_for_prep = summary.clone();
+        let entry_content_for_prep = entry_content.clone();
+        let sha_for_prep = content_sha256.clone();
+        let ui_state_for_prep = ui_state.clone();
+        tokio::task::spawn_blocking(move || {
+            st.read_snapshot(|db| {
+                prepare_canvas_render_from_loaded(
+                    db,
+                    summary_for_prep,
+                    version,
+                    entry_content_for_prep,
+                    sha_for_prep,
+                    ui_state_for_prep,
+                    true,
+                    theme,
+                    viewport,
+                    full_page,
+                    false,
+                )
+            })
+        })
+        .await
+        .context("准备画布离屏自检任务异常")??
+    };
+
+    let outcome = match render_prep {
+        PreparedCanvasRender::Immediate(outcome) => outcome,
+        PreparedCanvasRender::NeedsRender {
+            mut source,
+            cache_key,
+        } => {
+            source.allow_stub_placeholders = false;
+            match render_canvas_uncached(st, source, cache_key, theme, viewport, full_page, &[])
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => CanvasRenderOutcome::Unavailable {
+                    reason: format!("画布离屏自检执行失败: {err}"),
+                },
+            }
+        }
+    };
+
+    match outcome {
+        CanvasRenderOutcome::Unsupported { reason }
+        | CanvasRenderOutcome::Unavailable { reason } => Ok(CanvasZeroTokenVerifyResult {
+            ok: true,
+            canvas_id,
+            slug: canvas_slug,
+            version,
+            entry_file,
+            browser_checked: false,
+            browser_skip_reason: Some(reason),
+            summary: None,
+            diagnostics: Vec::new(),
+            warnings: stage1_warnings,
+            error_files: Vec::new(),
+            compile_error: None,
+            runtime_errors: Vec::new(),
+            blank_screen: false,
+            failed_resources: 0,
+            render_diagnostics: None,
+        }),
+        CanvasRenderOutcome::Rendered { snapshot, .. } => {
+            let diag = snapshot.diagnostics;
+            let compile_error = diag
+                .compile_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let runtime_errors = diag.runtime_errors.clone();
+            let blank_screen = diag.blank_screen;
+            let failed_resources = diag.failed_resources;
+            let ok = compile_error.is_none()
+                && runtime_errors.is_empty()
+                && !blank_screen
+                && failed_resources == 0;
+
+            let mut diagnostics = Vec::new();
+            let mut raw_messages: Vec<&str> = Vec::new();
+            if let Some(ref err) = compile_error {
+                raw_messages.push(err.as_str());
+                diagnostics.push(CanvasDiagnostic {
+                    file_path: None,
+                    line: None,
+                    column: None,
+                    message: err.clone(),
+                });
+            }
+            for err in &runtime_errors {
+                raw_messages.push(err.as_str());
+                diagnostics.push(CanvasDiagnostic {
+                    file_path: None,
+                    line: None,
+                    column: None,
+                    message: err.clone(),
+                });
+            }
+            if blank_screen {
+                diagnostics.push(CanvasDiagnostic {
+                    file_path: entry_file.clone(),
+                    line: None,
+                    column: None,
+                    message: "离屏渲染检测到白屏（页面未渲染出可见像素内容）".to_owned(),
+                });
+            }
+            if failed_resources > 0 {
+                diagnostics.push(CanvasDiagnostic {
+                    file_path: None,
+                    line: None,
+                    column: None,
+                    message: format!("离屏渲染存在 {failed_resources} 个失败资源请求"),
+                });
+            }
+
+            let error_files = if ok {
+                Vec::new()
+            } else {
+                collect_implicated_error_files(
+                    &diagnostics,
+                    &raw_messages,
+                    &known_paths,
+                    entry_file.as_deref(),
+                )
+            };
+            let failure_summary = (!ok).then(|| {
+                format_zero_token_failure_summary(
+                    compile_error.as_deref(),
+                    &diagnostics,
+                    &runtime_errors,
+                    blank_screen,
+                    failed_resources,
+                )
+            });
+
+            Ok(CanvasZeroTokenVerifyResult {
+                ok,
+                canvas_id,
+                slug: canvas_slug,
+                version,
+                entry_file,
+                browser_checked: true,
+                browser_skip_reason: None,
+                summary: failure_summary,
+                diagnostics,
+                warnings: stage1_warnings,
+                error_files,
+                compile_error,
+                runtime_errors,
+                blank_screen,
+                failed_resources,
+                render_diagnostics: Some(diag),
+            })
         }
     }
 }
@@ -6698,6 +7273,9 @@ body { margin: 0; font-family: sans-serif; background: #f6f5f1; color: #1e201f; 
             let SandboxPreparation::Ready(doc) = prepare_sandbox_document(
                 CanvasKind::Html,
                 html,
+                None,
+                None,
+                true,
                 None,
                 CanvasTheme::Light,
                 viewport,

@@ -28,7 +28,9 @@ use std::{
 };
 use avaloon_canvas::{
     CANVAS_MAX_CONTENT_BYTES, CANVAS_MAX_PATCH_EDITS, CANVAS_MAX_READ_CHARS,
-    apply_canvas_patch_edits, compute_line_diff_hunks, count_canvas_lines, slice_canvas_lines,
+    apply_canvas_patch_edits, compute_line_diff_hunks, count_canvas_lines,
+    infer_canvas_file_language, normalize_canvas_virtual_path, slice_canvas_lines,
+    validate_canvas_single_file,
 };
 
 pub(crate) const INLINE_EDIT_ROUTE: &str = "/canvas/inline-edit";
@@ -60,7 +62,7 @@ const INLINE_EDIT_CORE_RULES: &str = "\
 4. 上下文每行前缀 \"{行号}| \" 仅用于标明 1-based 行号，绝对不要将其写入 oldText 或 newText。\n\
 5. 聚焦用户选中行区间完成改动；仅在确有必要时做最小范围联动修改。\n";
 
-fn build_inline_edit_system_prompt(kind: CanvasKind) -> String {
+fn build_inline_edit_system_prompt(kind: CanvasKind, is_multi_file: bool) -> String {
     let (role_line, kind_rule) = match kind {
         CanvasKind::Markdown => (
             "你是 Avaloon 画布文档就地改写引擎，负责按用户指令对 Markdown 文档选定区域产出最小、精准的原子补丁。",
@@ -82,13 +84,25 @@ fn build_inline_edit_system_prompt(kind: CanvasKind) -> String {
             "你是 Avaloon 画布代码就地改写引擎，负责按用户指令对画布选定代码区域产出最小、精准、可编译的原子补丁。",
             "6. 保持目标编程语言语法、缩进、类型与符号引用完整有效；仅在确有必要（如补充 import、同步相邻签名或引用）时做最小范围联动修改。",
         ),
+        CanvasKind::Html if is_multi_file => (
+            "你是 Avaloon 多文件画布代码就地改写引擎，负责按用户指令对多文件 HTML 原型中的目标虚拟文件选定区域产出最小、精准、可运行的原子补丁。",
+            "6. 当前为多文件 HTML 虚拟工程中的单个文件：允许使用 ./ 与 ../ 相对路径引用画布内已存在的本地样式、脚本或 SVG 资源，禁止引入受限的 <meta http-equiv> 或 <base> 标签，保持当前文件语法完整有效。",
+        ),
         CanvasKind::Html => (
             "你是 Avaloon 画布代码就地改写引擎，负责按用户指令对单文件 HTML 原型选定区域产出最小、精准、可运行的原子补丁。",
             "6. 保持自包含单文件 HTML 结构、内联样式与脚本语法完整有效，不引入受限的 <meta http-equiv> 或 <base> 标签。",
         ),
+        CanvasKind::React if is_multi_file => (
+            "你是 Avaloon 多文件画布代码就地改写引擎，负责按用户指令对多文件 React 19 画布中的目标虚拟文件选定区域产出最小、精准、可编译的原子补丁。",
+            "6. 当前为多文件 React 19 虚拟工程中的单个文件：允许使用 ./ 与 ../ 相对路径导入画布内已存在的本地模块（禁止动态 import() 或未授权外部 URL）；若当前文件为入口文件必须保留 export default 默认导出组件；保持可由 OXC 正常编译，仅使用合法 npm 包与 Tailwind v4 类名；必要时同步补充 import。",
+        ),
         CanvasKind::React => (
             "你是 Avaloon 画布代码就地改写引擎，负责按用户指令对单文件 React 19 组件选定区域产出最小、精准、可编译的原子补丁。",
             "6. 保持单文件 React 19 TSX/JSX 可由 OXC 正常编译，必须保留 export default 默认导出组件，严禁引入本地相对路径（./、../），仅使用合法 npm 包与 Tailwind v4 类名；必要时同步补充 import。",
+        ),
+        CanvasKind::Vue if is_multi_file => (
+            "你是 Avaloon 多文件画布代码就地改写引擎，负责按用户指令对多文件 Vue 3 画布中的目标虚拟文件选定区域产出最小、精准、可编译的原子补丁。",
+            "6. 当前为多文件 Vue 3 虚拟工程中的单个文件：允许使用 ./ 与 ../ 相对路径导入画布内已存在的本地模块（禁止动态 import()）；.vue 文件保持有效 SFC 结构，声明 props 时使用运行时参数或 withDefaults(defineProps<...>(), ...)，避免无默认值的纯泛型 defineProps<...>()，保持可由 OXC 正常编译。",
         ),
         CanvasKind::Vue => (
             "你是 Avaloon 画布代码就地改写引擎，负责按用户指令对单文件 Vue 3 SFC 组件选定区域产出最小、精准、可编译的原子补丁。",
@@ -150,6 +164,8 @@ static INLINE_EDIT_SCHEMA: LazyLock<String> = LazyLock::new(|| {
 pub(crate) struct CanvasInlineEditResult {
     pub canvas_id: String,
     pub base_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
     pub summary: String,
     pub proposed_content: String,
     pub edits: Vec<CanvasPatchEdit>,
@@ -161,6 +177,7 @@ struct ParsedInlineEditInput {
     root: String,
     requirement: String,
     canvas_id: String,
+    file_path: Option<String>,
     start_line: usize,
     end_line: usize,
     instruction: String,
@@ -175,6 +192,10 @@ struct LoadedInlineEditContext {
     title: String,
     kind: CanvasKind,
     language: Option<String>,
+    entry_file: Option<String>,
+    file_path: Option<String>,
+    is_multi_file: bool,
+    sibling_files: Vec<String>,
     base_version: i64,
     base_content: String,
     lead_config: AgentConfig,
@@ -315,6 +336,9 @@ fn parse_inline_edit_input(body: &Value) -> Result<ParsedInlineEditInput> {
     let root = required_nonempty(body, "root")?.to_owned();
     let requirement = required_nonempty(body, "requirement")?.to_owned();
     let canvas_id = required_nonempty(body, "canvasId")?.to_owned();
+    let file_path = parse_optional_nonempty(body, "filePath")?
+        .map(|raw| normalize_canvas_virtual_path(&raw))
+        .transpose()?;
 
     let start_line = parse_required_usize(body, "startLine")?;
     let end_line = parse_required_usize(body, "endLine")?;
@@ -356,6 +380,7 @@ fn parse_inline_edit_input(body: &Value) -> Result<ParsedInlineEditInput> {
         root,
         requirement,
         canvas_id,
+        file_path,
         start_line,
         end_line,
         instruction,
@@ -433,6 +458,14 @@ fn build_inline_edit_prompt(
     let _ = writeln!(prompt, "- title: {}", ctx.title);
     let _ = writeln!(prompt, "- slug: {}", ctx.slug);
     let _ = writeln!(prompt, "- kind: {}", ctx.kind.as_str());
+    if let Some(fp) = ctx.file_path.as_deref() {
+        let _ = writeln!(prompt, "- filePath: {fp}");
+    }
+    if let Some(entry) = ctx.entry_file.as_deref()
+        && ctx.is_multi_file
+    {
+        let _ = writeln!(prompt, "- entryFile: {entry}");
+    }
     if let Some(lang) = ctx
         .language
         .as_deref()
@@ -444,6 +477,9 @@ fn build_inline_edit_prompt(
     let _ = writeln!(prompt, "- baseVersion: v{}", ctx.base_version);
     let _ = writeln!(prompt, "- totalLines: {total_lines}");
     let _ = writeln!(prompt, "- selectedLines: L{start_line}-L{end_line}");
+    if ctx.is_multi_file && !ctx.sibling_files.is_empty() {
+        let _ = writeln!(prompt, "- virtualFiles: {}", ctx.sibling_files.join(", "));
+    }
     let _ = writeln!(prompt);
 
     if !ctx.pinned_board_posts.is_empty() {
@@ -610,6 +646,7 @@ pub(crate) async fn inline_edit_async(st: &Arc<State>, body: &Value) -> Result<V
         let root = input.root.clone();
         let requirement = input.requirement.clone();
         let canvas_id = input.canvas_id.clone();
+        let requested_file_path = input.file_path.clone();
         let version = input.version;
         let content_override = input.content_override;
         tokio::task::spawn_blocking(move || {
@@ -621,7 +658,49 @@ pub(crate) async fn inline_edit_async(st: &Arc<State>, body: &Value) -> Result<V
                     .lead;
                 let recent_messages = load_recent_messages(db, &requirement)?;
                 let pinned_board_posts = load_pinned_board_posts(db, &requirement)?;
-                let base_content = content_override.unwrap_or(detail.content);
+                let is_multi_file = detail.files.as_ref().is_some_and(|f| !f.is_empty());
+                let entry_file = detail
+                    .summary
+                    .entry_file
+                    .clone()
+                    .or_else(|| detail.summary.kind.default_entry_file().map(str::to_owned));
+                let sibling_files: Vec<String> = detail
+                    .files
+                    .as_deref()
+                    .map(|fs| fs.iter().map(|f| f.summary.path.clone()).collect())
+                    .unwrap_or_default();
+                let (resolved_file_path, stored_content, resolved_lang) =
+                    if let Some(req_fp) = requested_file_path {
+                        ensure!(
+                            detail.summary.kind.supports_multi_file(),
+                            "画布类型 '{}' 不支持多文件虚拟路径",
+                            detail.summary.kind
+                        );
+                        let content = if let Some(files) = detail.files.as_deref() {
+                            files
+                                .iter()
+                                .find(|f| f.summary.path == req_fp)
+                                .map(|f| f.content.clone())
+                                .with_context(|| format!("画布中不存在虚拟文件: {req_fp}"))?
+                        } else {
+                            ensure!(
+                                entry_file.as_deref() == Some(req_fp.as_str()),
+                                "画布中不存在虚拟文件: {req_fp}"
+                            );
+                            detail.content
+                        };
+                        let lang = Some(infer_canvas_file_language(&req_fp).to_owned());
+                        (Some(req_fp), content, lang)
+                    } else if is_multi_file {
+                        let lang = entry_file
+                            .as_deref()
+                            .map(|ep| infer_canvas_file_language(ep).to_owned())
+                            .or(detail.summary.language);
+                        (entry_file.clone(), detail.content, lang)
+                    } else {
+                        (None, detail.content, detail.summary.language)
+                    };
+                let base_content = content_override.unwrap_or(stored_content);
                 ensure!(
                     base_content.len() <= CANVAS_MAX_CONTENT_BYTES,
                     "画布内容超过 512 KiB 上限"
@@ -631,7 +710,11 @@ pub(crate) async fn inline_edit_async(st: &Arc<State>, body: &Value) -> Result<V
                     slug: detail.summary.slug,
                     title: detail.summary.title,
                     kind: detail.summary.kind,
-                    language: detail.summary.language,
+                    language: resolved_lang,
+                    entry_file,
+                    file_path: resolved_file_path,
+                    is_multi_file,
+                    sibling_files,
                     base_version: detail.version,
                     base_content,
                     lead_config,
@@ -661,7 +744,8 @@ pub(crate) async fn inline_edit_async(st: &Arc<State>, body: &Value) -> Result<V
         );
     }
 
-    let system_prompt = build_inline_edit_system_prompt(ctx.kind);
+    let system_prompt =
+        build_inline_edit_system_prompt(ctx.kind, ctx.is_multi_file || ctx.file_path.is_some());
     let prompt = build_inline_edit_prompt(&ctx, input.start_line, input.end_line, &input.instruction)?;
     let schema = INLINE_EDIT_SCHEMA.as_str();
 
@@ -762,8 +846,34 @@ pub(crate) async fn inline_edit_async(st: &Arc<State>, body: &Value) -> Result<V
         (ctx.base_content.clone(), Vec::new(), true)
     } else {
         let applied = apply_canvas_patch_edits(&ctx.base_content, &edits)?;
-        let validated =
-            prepare_validated_content(ctx.kind, CanvasAuthorKind::Native, &applied.content)?;
+        let validated = if ctx.is_multi_file || ctx.file_path.is_some() {
+            ensure!(
+                applied.content.len() <= CANVAS_MAX_CONTENT_BYTES,
+                "单文件内容超过 512 KiB 上限"
+            );
+            let target_path = ctx
+                .file_path
+                .as_deref()
+                .or(ctx.entry_file.as_deref())
+                .context("缺少目标虚拟文件路径")?;
+            let check = validate_canvas_single_file(
+                ctx.kind,
+                target_path,
+                &applied.content,
+                ctx.entry_file.as_deref(),
+            );
+            if !check.ok {
+                bail!(
+                    "{}",
+                    check
+                        .error
+                        .unwrap_or_else(|| "ERR_CANVAS_COMPILE: 单文件编译校验失败".to_owned())
+                );
+            }
+            applied.content
+        } else {
+            prepare_validated_content(ctx.kind, CanvasAuthorKind::Native, &applied.content)?
+        };
         let hunks = compute_line_diff_hunks(&ctx.base_content, &validated);
         let unchanged = hunks.is_empty() || validated == ctx.base_content;
         (validated, hunks, unchanged)
@@ -775,6 +885,7 @@ pub(crate) async fn inline_edit_async(st: &Arc<State>, body: &Value) -> Result<V
     Ok(serde_json::to_value(CanvasInlineEditResult {
         canvas_id: ctx.canvas_id,
         base_version: ctx.base_version,
+        file_path: ctx.file_path,
         summary,
         proposed_content,
         edits,

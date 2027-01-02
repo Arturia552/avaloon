@@ -6,7 +6,7 @@ import {isAvailable as desktopAvailable,Window} from 'nsh/desktop';
 import {
   canvasKindLabel,isWebSandboxKind,supportsViewportSwitch,
   type BridgeDispatchPlan,type CanvasBridgeContext,type CanvasKind,type CanvasStageEngineHandle,
-  type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
+  type CanvasTheme,type CanvasViewportMode,type CanvasVirtualFile,type SandboxCanvasProps
 } from '../../../shared/canvas';
 import {
   Action,AppScroll,AppTab,AppTabs,IconButton,TitleBar,Toolbar,
@@ -27,6 +27,9 @@ export type CanvasStandaloneWindowProps={
   kind:CanvasKind;
   version:number;
   content:string;
+  entryFile?:string|null;
+  files?:CanvasVirtualFile[]|null;
+  pendingPaths?:string[]|null;
   renderedSvg?:string|null;
   uiState?:Record<string,unknown>|null;
   bridgeContext?:CanvasBridgeContext|null;
@@ -98,6 +101,9 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
                 {p.title}
               </Text>
               <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={tabular}>v{p.version}</Text>
+              <If when={p.files && p.files.length>1?p.files.length:0}>
+                {count=><Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={tabular}>{`${count()} 文件`}</Text>}
+              </If>
             </View>
             <Toolbar axis="horizontal" accessibilityLabel="独立预览窗口操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
               <If when={hasViewportSwitch()}>
@@ -141,6 +147,9 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
                   title={p.title}
                   version={p.version}
                   content={p.content}
+                  entryFile={p.entryFile}
+                  files={p.files}
+                  pendingPaths={p.pendingPaths}
                   renderedSvg={p.renderedSvg}
                   uiState={p.uiState}
                   viewSurface="standalone"

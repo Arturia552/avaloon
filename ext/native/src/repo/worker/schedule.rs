@@ -19,6 +19,7 @@ pub(crate) fn can_resume_tasks(db: &Connection, s: &str) -> Result<bool> {
 pub(super) enum WorkerWorkspace {
     Readonly,
     Direct(direct::DirectBaseline),
+    Canvas,
     Worktree {
         commands: crate::validation::WorkerCommands,
         before: String,
@@ -27,6 +28,10 @@ pub(super) enum WorkerWorkspace {
         initial_tree: Option<String>,
     },
 }
+
+const CANVAS_VERIFY_JOB_KEY: &str = "canvas_verify";
+const CANVAS_VERIFY_HANDOFF_JOB_KEY: &str = "canvas_verify_handoff";
+const MAX_CANVAS_AUTO_REPAIR_ROUNDS: usize = 2;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -180,7 +185,8 @@ pub(crate) fn recover_task_sessions(st: &Arc<State>) -> Result<()> {
               WHERE s.state='running' AND t.enabled=1
               AND ((t.state='running' AND t.stage='自动核验执行者停止')
                 OR (t.state='resume_failed' AND t.stage='停止核验暂停')
-                OR (t.state='waiting' AND t.current_attempt IS NOT NULL AND t.stage IN ('等待修正续跑','等待公告板新帖续跑'))
+                OR (t.state='waiting' AND t.current_attempt IS NOT NULL AND t.stage IN ('等待修正续跑','等待公告板新帖续跑','等待画布自检返修'))
+                OR (t.state='artifact_ready' AND t.stage='画布自检中')
                 OR t.state='sleeping')",
             [],
         )
@@ -219,9 +225,15 @@ struct ScheduledTask {
     slot: ActiveWorkerSlot,
 }
 
+struct CanvasVerifyPlan {
+    rev: i64,
+    slugs: Vec<String>,
+}
+
 struct SchedulePlan {
     selected: Vec<ScheduledTask>,
     build: bool,
+    canvas_verify: Option<CanvasVerifyPlan>,
     completed: bool,
     failed: bool,
     wake_others: bool,
@@ -291,12 +303,8 @@ fn resolve_scheduled_session_plan(
                         }
                     })
             }
-            TaskWorkspace::Readonly | TaskWorkspace::Direct => {
-                let expected_ws = match def.workspace {
-                    TaskWorkspace::Readonly => "readonly",
-                    TaskWorkspace::Direct => "direct",
-                    TaskWorkspace::Worktree => unreachable!(),
-                };
+            TaskWorkspace::Readonly | TaskWorkspace::Direct | TaskWorkspace::Canvas => {
+                let expected_ws = def.workspace.as_str();
                 run["inputs"] == inputs_json
                     && (run["task"] == tid
                         || (cli == process::Cli::Codex
@@ -488,6 +496,7 @@ fn plan_schedule(
         return Ok(SchedulePlan {
             selected: Vec::new(),
             build: false,
+            canvas_verify: None,
             completed: false,
             failed: false,
             wake_others: false,
@@ -623,15 +632,32 @@ fn plan_schedule(
             };
             let active_slot = ActiveWorkerSlot::new(Arc::clone(st), slot);
             let attempt = id();
-            let repair: Option<Value> = db
-                .query_row(
+            let is_waiting_canvas_repair = def.workspace == TaskWorkspace::Canvas
+                && task["stage"].as_str() == Some("等待画布自检返修");
+            let repair: Option<Value> = if is_waiting_canvas_repair {
+                db.query_row(
+                    "SELECT event FROM timeline WHERE requirement=?1 AND task=?2
+                     AND json_extract(event,'$.kind')='canvas_verify_repair'
+                     AND json_extract(event,'$.rev')=?3
+                     ORDER BY id DESC LIMIT 1",
+                    params![s, tid, r["rev"]],
+                    |row| row.get(0),
+                )
+                .optional()?
+            } else if def.workspace != TaskWorkspace::Canvas {
+                db.query_row(
                     "SELECT event FROM timeline WHERE requirement=? AND task=?
                      AND json_extract(event,'$.kind')='verification_repair' AND json_extract(event,'$.rev')=?",
                     params![s, tid, r["rev"]],
                     |row| row.get(0),
                 )
-                .optional()?;
-            let base = if let Some(failure) = &repair {
+                .optional()?
+            } else {
+                None
+            };
+            let base = if def.workspace != TaskWorkspace::Canvas
+                && let Some(failure) = &repair
+            {
                 inputs.clear();
                 field(failure, "candidate")?.to_owned()
             } else {
@@ -701,6 +727,8 @@ fn plan_schedule(
                 TaskWorkspace::Readonly => "只读分析中",
                 TaskWorkspace::Direct => "捕获主工作区快照",
                 TaskWorkspace::Worktree => "准备工作区",
+                TaskWorkspace::Canvas if repair.is_some() => "画布自检返修中",
+                TaskWorkspace::Canvas => "画布构建中",
             };
             db.execute(
                 "UPDATE tasks SET state='running',stage=?,current_attempt=?,dir=?,fresh_session=0,error=NULL WHERE id=?",
@@ -758,7 +786,44 @@ fn plan_schedule(
     };
     let has_sleeping = tasks.iter().any(|t| t["state"] == "sleeping");
     let build = all_ready && (has_worktree_artifact || has_retained_checkpoint);
-    let completed = all_ready && !build;
+    let mut canvas_verify = None;
+    let mut completed = all_ready && !build;
+    if completed {
+        let canvas_slugs = collect_canvas_verify_slugs(db, s, &tasks)?;
+        if !canvas_slugs.is_empty() {
+            completed = false;
+            if !st.is_busy(s, CANVAS_VERIFY_JOB_KEY) {
+                for task in &tasks {
+                    let is_canvas = task["definition"]
+                        .as_str()
+                        .and_then(|raw| serde_json::from_str::<TaskSpec>(raw).ok())
+                        .is_some_and(|spec| spec.workspace == TaskWorkspace::Canvas);
+                    if is_canvas {
+                        let tid = field(task, "id")?;
+                        db.execute(
+                            "UPDATE tasks SET stage='画布自检中' WHERE id=?1 AND state='artifact_ready'",
+                            [tid],
+                        )?;
+                    }
+                }
+                log(
+                    db,
+                    s,
+                    None,
+                    None,
+                    &json!({
+                        "kind": "canvas_verify_started",
+                        "rev": rev,
+                        "slugs": canvas_slugs,
+                    }),
+                )?;
+                canvas_verify = Some(CanvasVerifyPlan {
+                    rev,
+                    slugs: canvas_slugs,
+                });
+            }
+        }
+    }
     if completed {
         db.execute(
             "UPDATE sessions SET state='completed',candidate=NULL,candidate_run=NULL,dir=NULL,error=NULL WHERE id=? AND state='running'",
@@ -793,6 +858,7 @@ fn plan_schedule(
         return Ok(SchedulePlan {
             selected: picked,
             build,
+            canvas_verify: None,
             completed: false,
             failed: state == "failed",
             wake_others: released_unused_slot,
@@ -800,16 +866,517 @@ fn plan_schedule(
             board_events,
         });
     }
-    let check_watchdog = !completed && !build && (has_sleeping || st.watchdog.has_incident(s));
+    let check_watchdog =
+        !completed && !build && canvas_verify.is_none() && (has_sleeping || st.watchdog.has_incident(s));
     Ok(SchedulePlan {
         selected: picked,
         build,
+        canvas_verify,
         completed,
         failed: false,
         wake_others: released_unused_slot,
         check_watchdog,
         board_events,
     })
+}
+
+fn collect_canvas_verify_slugs(
+    db: &Connection,
+    s: &str,
+    tasks: &[Value],
+) -> Result<Vec<String>> {
+    let mut has_canvas_task = false;
+    let mut has_unspecified_slug = false;
+    let mut slugs = Vec::new();
+    for task in tasks {
+        let Some(raw) = task["definition"].as_str() else {
+            continue;
+        };
+        let Ok(spec) = serde_json::from_str::<TaskSpec>(raw) else {
+            continue;
+        };
+        if spec.workspace != TaskWorkspace::Canvas {
+            continue;
+        }
+        has_canvas_task = true;
+        if let Some(slug) = spec
+            .canvas_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|slug| !slug.is_empty())
+        {
+            if !slugs.iter().any(|existing: &String| existing == slug) {
+                slugs.push(slug.to_owned());
+            }
+        } else {
+            has_unspecified_slug = true;
+        }
+    }
+    if !has_canvas_task {
+        return Ok(Vec::new());
+    }
+    if has_unspecified_slug && slugs.is_empty() {
+        let active = canvas::list_active_index_for_prompt(db, s, 4)?;
+        if let Some(first) = active.first() {
+            slugs.push(first.slug.clone());
+        }
+    }
+    Ok(slugs)
+}
+
+fn select_canvas_repair_tasks(
+    tasks: &[(String, String, TaskSpec)],
+    failed: &canvas::CanvasZeroTokenVerifyResult,
+) -> Vec<usize> {
+    let candidates: Vec<usize> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, spec))| {
+            spec.workspace == TaskWorkspace::Canvas
+                && spec
+                    .canvas_slug
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|slug| slug == failed.slug)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let normalized_error_files: HashSet<String> = failed
+        .error_files
+        .iter()
+        .filter_map(|p| {
+            avaloon_canvas::normalize_canvas_virtual_path(p.trim())
+                .ok()
+                .or_else(|| {
+                    let s = p.trim().replace('\\', "/").trim_start_matches("./").to_owned();
+                    (!s.is_empty()).then_some(s)
+                })
+        })
+        .collect();
+    let task_norm_paths = |spec: &TaskSpec| -> Vec<String> {
+        spec.paths
+            .iter()
+            .filter_map(|p| {
+                avaloon_canvas::normalize_canvas_virtual_path(p.trim())
+                    .ok()
+                    .or_else(|| {
+                        let s = p.trim().replace('\\', "/").trim_start_matches("./").to_owned();
+                        (!s.is_empty()).then_some(s)
+                    })
+            })
+            .collect()
+    };
+
+    // Tier 1: exact virtual path match against reported error_files.
+    if !normalized_error_files.is_empty() {
+        let exact: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                task_norm_paths(&tasks[idx].2)
+                    .iter()
+                    .any(|path| normalized_error_files.contains(path))
+            })
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+    }
+
+    // Tier 2: diagnostic/error text mentions a task's virtual path or filename.
+    let mut error_blobs: Vec<&str> = Vec::new();
+    if let Some(err) = failed.compile_error.as_deref() {
+        error_blobs.push(err);
+    }
+    if let Some(summary) = failed.summary.as_deref() {
+        error_blobs.push(summary);
+    }
+    for err in &failed.runtime_errors {
+        error_blobs.push(err.as_str());
+    }
+    for diag in &failed.diagnostics {
+        error_blobs.push(diag.message.as_str());
+        if let Some(fp) = diag.file_path.as_deref() {
+            error_blobs.push(fp);
+        }
+    }
+    if !error_blobs.is_empty() {
+        let mentioned: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                task_norm_paths(&tasks[idx].2).iter().any(|path| {
+                    let basename = path.rsplit('/').next().unwrap_or(path.as_str());
+                    error_blobs
+                        .iter()
+                        .any(|blob| blob.contains(path.as_str()) || blob.contains(basename))
+                })
+            })
+            .collect();
+        if !mentioned.is_empty() {
+            return mentioned;
+        }
+    }
+
+    // Tier 3: task explicitly owning entry_file.
+    if let Some(entry) = failed
+        .entry_file
+        .as_deref()
+        .and_then(|p| avaloon_canvas::normalize_canvas_virtual_path(p.trim()).ok())
+    {
+        let entry_owners: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&idx| task_norm_paths(&tasks[idx].2).iter().any(|p| p == &entry))
+            .collect();
+        if !entry_owners.is_empty() {
+            return entry_owners;
+        }
+    }
+
+    // Tier 4: fallback to the last enabled canvas task for this slug (1 task only to cap token spend).
+    vec![*candidates.last().expect("non-empty canvas candidates")]
+}
+
+enum CanvasVerifyCompletion {
+    Noop,
+    Completed,
+    RepairScheduled,
+    Failed(String),
+}
+
+fn finish_canvas_verify(
+    db: &Connection,
+    s: &str,
+    rev: i64,
+    results: &[canvas::CanvasZeroTokenVerifyResult],
+) -> Result<CanvasVerifyCompletion> {
+    let r = session(db, s)?;
+    if r["state"] != "running" || r["rev"].as_i64() != Some(rev) {
+        return Ok(CanvasVerifyCompletion::Noop);
+    }
+    let task_rows = rows(
+        db,
+        "SELECT id, plan_key, state, definition FROM tasks WHERE requirement=?1 AND enabled=1 ORDER BY ordinal, rowid",
+        [s],
+    )?;
+    if task_rows.is_empty() || !task_rows.iter().all(|t| t["state"] == "artifact_ready") {
+        return Ok(CanvasVerifyCompletion::Noop);
+    }
+    let mut parsed_tasks: Vec<(String, String, TaskSpec)> = Vec::with_capacity(task_rows.len());
+    for row in &task_rows {
+        let tid = field(row, "id")?.to_owned();
+        let key = field(row, "plan_key")?.to_owned();
+        let spec: TaskSpec = serde_json::from_str(field(row, "definition")?)?;
+        parsed_tasks.push((tid, key, spec));
+    }
+
+    let failed: Vec<&canvas::CanvasZeroTokenVerifyResult> =
+        results.iter().filter(|res| !res.ok).collect();
+    if failed.is_empty() {
+        for (tid, _, spec) in &parsed_tasks {
+            if spec.workspace == TaskWorkspace::Canvas {
+                db.execute(
+                    "UPDATE tasks SET stage='已完成' WHERE id=?1 AND state='artifact_ready'",
+                    [tid],
+                )?;
+            }
+        }
+        log(
+            db,
+            s,
+            None,
+            None,
+            &json!({
+                "kind": "canvas_verify",
+                "rev": rev,
+                "ok": true,
+                "results": results,
+            }),
+        )?;
+        db.execute(
+            "UPDATE sessions SET state='completed',candidate=NULL,candidate_run=NULL,dir=NULL,error=NULL WHERE id=?1 AND state='running'",
+            [s],
+        )?;
+        return Ok(CanvasVerifyCompletion::Completed);
+    }
+
+    let prior_rounds: i64 = db.query_row(
+        "SELECT count(*) FROM timeline
+         WHERE requirement=?1 AND task IS NULL
+           AND json_extract(event,'$.kind')='canvas_verify_repair_round'
+           AND json_extract(event,'$.rev')=?2",
+        params![s, rev],
+        |row| row.get(0),
+    )?;
+    let prior_rounds = usize::try_from(prior_rounds).unwrap_or(0);
+
+    let mut repair_targets: HashMap<usize, Vec<&canvas::CanvasZeroTokenVerifyResult>> =
+        HashMap::new();
+    for res in &failed {
+        for idx in select_canvas_repair_tasks(&parsed_tasks, res) {
+            repair_targets.entry(idx).or_default().push(*res);
+        }
+    }
+
+    if prior_rounds < MAX_CANVAS_AUTO_REPAIR_ROUNDS && !repair_targets.is_empty() {
+        let next_round = prior_rounds + 1;
+        let mut target_indices: Vec<usize> = repair_targets.keys().copied().collect();
+        target_indices.sort_unstable();
+        let target_set: HashSet<usize> = target_indices.iter().copied().collect();
+        let mut target_task_ids = Vec::with_capacity(target_indices.len());
+        let mut target_task_keys = Vec::with_capacity(target_indices.len());
+
+        for &idx in &target_indices {
+            let (tid, key, _) = &parsed_tasks[idx];
+            let failures = &repair_targets[&idx];
+            let primary = failures[0];
+            let repair_event = json!({
+                "kind": "canvas_verify_repair",
+                "rev": rev,
+                "round": next_round,
+                "maxRounds": MAX_CANVAS_AUTO_REPAIR_ROUNDS,
+                "slug": primary.slug,
+                "canvasId": primary.canvas_id,
+                "version": primary.version,
+                "entryFile": primary.entry_file,
+                "summary": primary.summary,
+                "errorFiles": primary.error_files,
+                "compileError": primary.compile_error,
+                "runtimeErrors": primary.runtime_errors,
+                "blankScreen": primary.blank_screen,
+                "failedResources": primary.failed_resources,
+                "diagnostics": primary.diagnostics,
+                "allFailures": failures,
+                "instruction": format!(
+                    "画布 `{}` 零 Token 自动自检未通过（第 {next_round}/{MAX_CANVAS_AUTO_REPAIR_ROUNDS} 轮自动修复）。请依据结构化诊断定位并修复报错虚拟文件（若报错源自入口文件导入/导出不匹配，可一并修正），不要重写无关同伴文件。",
+                    primary.slug
+                ),
+            });
+            log(db, s, Some(tid), None, &repair_event)?;
+            db.execute(
+                "UPDATE tasks SET state='waiting',stage='等待画布自检返修',error=NULL WHERE id=?1 AND enabled=1",
+                [tid],
+            )?;
+            target_task_ids.push(tid.clone());
+            target_task_keys.push(key.clone());
+        }
+
+        for (idx, (tid, _, spec)) in parsed_tasks.iter().enumerate() {
+            if spec.workspace == TaskWorkspace::Canvas && !target_set.contains(&idx) {
+                db.execute(
+                    "UPDATE tasks SET stage='已完成' WHERE id=?1 AND state='artifact_ready'",
+                    [tid],
+                )?;
+            }
+        }
+
+        log(
+            db,
+            s,
+            None,
+            None,
+            &json!({
+                "kind": "canvas_verify",
+                "rev": rev,
+                "round": next_round,
+                "ok": false,
+                "autoRepair": true,
+                "targetTaskKeys": target_task_keys,
+                "results": results,
+            }),
+        )?;
+        log(
+            db,
+            s,
+            None,
+            None,
+            &json!({
+                "kind": "canvas_verify_repair_round",
+                "rev": rev,
+                "round": next_round,
+                "targetTaskIds": target_task_ids,
+                "targetTaskKeys": target_task_keys,
+            }),
+        )?;
+        return Ok(CanvasVerifyCompletion::RepairScheduled);
+    }
+
+    // Circuit breaker: max auto-repair rounds reached (or no responsible canvas task found).
+    let failure_lines: Vec<String> = failed
+        .iter()
+        .map(|res| {
+            let summary = res
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("画布自检未通过");
+            format!("- {}: {summary}", res.slug)
+        })
+        .collect();
+    let session_error = format!(
+        "画布自检未通过（已达自动修复上限 {MAX_CANVAS_AUTO_REPAIR_ROUNDS} 次，停止自动重试）：\n{}",
+        failure_lines.join("\n")
+    );
+    let target_set: HashSet<usize> = repair_targets.keys().copied().collect();
+    for (idx, (tid, _, spec)) in parsed_tasks.iter().enumerate() {
+        if spec.workspace != TaskWorkspace::Canvas {
+            continue;
+        }
+        if let Some(failures) = repair_targets.get(&idx) {
+            let task_err = failures
+                .iter()
+                .filter_map(|res| res.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let task_err = if task_err.is_empty() {
+                "画布自检未通过".to_owned()
+            } else {
+                task_err
+            };
+            db.execute(
+                "UPDATE tasks SET state='failed',stage='画布自检失败',error=?2 WHERE id=?1 AND enabled=1",
+                params![tid, &task_err],
+            )?;
+            lifecycle::record_worker_error_observation(db, s, tid, None, &task_err);
+        } else if !target_set.contains(&idx) {
+            db.execute(
+                "UPDATE tasks SET stage='已完成' WHERE id=?1 AND state='artifact_ready'",
+                [tid],
+            )?;
+        }
+    }
+    log(
+        db,
+        s,
+        None,
+        None,
+        &json!({
+            "kind": "canvas_verify",
+            "rev": rev,
+            "ok": false,
+            "circuitBroken": true,
+            "rounds": prior_rounds,
+            "error": &session_error,
+            "results": results,
+        }),
+    )?;
+    db.execute(
+        "UPDATE sessions SET state='failed',error=?1 WHERE id=?2 AND state='running'",
+        params![&session_error, s],
+    )?;
+    Ok(CanvasVerifyCompletion::Failed(session_error))
+}
+
+fn spawn_canvas_verify(
+    st: &Arc<State>,
+    runtime: &tokio::runtime::Handle,
+    root: &str,
+    s: &str,
+    plan: CanvasVerifyPlan,
+) {
+    let job = st.register_job(s, CANVAS_VERIFY_JOB_KEY);
+    let cancel = job.cancellation();
+    let st_run = Arc::clone(st);
+    let root = root.to_owned();
+    let s = s.to_owned();
+    runtime.spawn(async move {
+        let mut results = Vec::with_capacity(plan.slugs.len());
+        for slug in &plan.slugs {
+            if cancel.is_cancelled() {
+                drop(job);
+                return;
+            }
+            let report = match canvas::verify_canvas_bundle_zero_token(&st_run, &root, &s, slug)
+                .await
+            {
+                Ok(report) => report,
+                Err(err) => canvas::CanvasZeroTokenVerifyResult {
+                    ok: false,
+                    canvas_id: String::new(),
+                    slug: slug.clone(),
+                    version: 0,
+                    entry_file: None,
+                    browser_checked: false,
+                    browser_skip_reason: Some("读取目标画布失败".to_owned()),
+                    summary: Some(format!("画布 `{slug}` 自检失败: {err:#}")),
+                    diagnostics: Vec::new(),
+                    warnings: Vec::new(),
+                    error_files: Vec::new(),
+                    compile_error: Some(format!("{err:#}")),
+                    runtime_errors: Vec::new(),
+                    blank_screen: false,
+                    failed_resources: 0,
+                    render_diagnostics: None,
+                },
+            };
+            results.push(report);
+        }
+        if cancel.is_cancelled() {
+            drop(job);
+            return;
+        }
+        let st_finish = Arc::clone(&st_run);
+        let root_finish = root.clone();
+        let s_finish = s.clone();
+        let rev = plan.rev;
+        let outcome = tokio::task::spawn_blocking(move || -> Result<CanvasVerifyCompletion> {
+            let gate = st_finish.gate("session", &s_finish);
+            let _guard = gate.lock().expect("session lock poisoned");
+            st_finish.write(&root_finish, |db| {
+                finish_canvas_verify(db, &s_finish, rev, &results)
+            })
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(CanvasVerifyCompletion::Completed)) => {
+                drop(job);
+                st_run.notify("attention");
+                crate::gateway::repo_notice(&root, &s, "画布构建并自检完成", None);
+            }
+            Ok(Ok(CanvasVerifyCompletion::Failed(err_msg))) => {
+                drop(job);
+                st_run.notify("attention");
+                crate::gateway::repo_notice(&root, &s, "画布自检未通过", Some(err_msg));
+            }
+            Ok(Ok(CanvasVerifyCompletion::RepairScheduled)) => {
+                // Keep session job list non-empty across handoff while clearing CANVAS_VERIFY_JOB_KEY
+                // before the repair worker starts so a fast completion can immediately re-verify.
+                let handoff = st_run.register_job(&s, CANVAS_VERIFY_HANDOFF_JOB_KEY);
+                drop(job);
+                if !cancel.is_cancelled() {
+                    let st_sched = Arc::clone(&st_run);
+                    let root_sched = root.clone();
+                    let s_sched = s.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = schedule(&st_sched, &root_sched, &s_sched) {
+                            log::error!("画布自检返修调度失败: {err:#}");
+                        }
+                    })
+                    .await;
+                }
+                drop(handoff);
+            }
+            Ok(Ok(CanvasVerifyCompletion::Noop)) => {
+                drop(job);
+            }
+            Ok(Err(err)) => {
+                log::error!("落库画布自检结果失败: {err:#}");
+                drop(job);
+            }
+            Err(err) => {
+                log::error!("画布自检收尾任务异常退出: {err:#}");
+                drop(job);
+            }
+        }
+    });
 }
 
 pub(crate) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
@@ -820,6 +1387,7 @@ pub(crate) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
     let SchedulePlan {
         selected,
         build,
+        canvas_verify,
         completed,
         failed,
         wake_others,
@@ -842,6 +1410,9 @@ pub(crate) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
     }
     for task in selected {
         spawn_scheduled_task(st, &runtime, root, s, task);
+    }
+    if let Some(verify_plan) = canvas_verify {
+        spawn_canvas_verify(st, &runtime, root, s, verify_plan);
     }
     if build {
         candidate(st, root, s, CandidateAction::Merge)?;
@@ -977,7 +1548,12 @@ async fn prepare_task_inputs(
             let effective_skills =
                 lifecycle::effective_task_skills(&spec_skills, &source_mentions, &allowed_user_skills);
             if let Some(repair) = repair {
-                message["verificationRepair"] = repair;
+                let key = if repair["kind"] == "canvas_verify_repair" {
+                    "canvasVerifyRepair"
+                } else {
+                    "verificationRepair"
+                };
+                message[key] = repair;
             }
             Ok(PreparedTaskInputs {
                 message,
@@ -1318,7 +1894,7 @@ async fn prepare_worktree_workspace(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches workspace setup across readonly, direct, and worktree execution modes"
+    reason = "dispatches workspace setup across readonly, direct, canvas, and worktree execution modes"
 )]
 async fn prepare_workspace(
     st: &Arc<State>,
@@ -1339,6 +1915,7 @@ async fn prepare_workspace(
     is_cross_task_fork: bool,
     fresh_without_reuse: bool,
     has_handoff_from: bool,
+    is_canvas_repair: bool,
     cancel: &Cancellation,
 ) -> Result<WorkerWorkspace> {
     match spec.workspace {
@@ -1359,6 +1936,26 @@ async fn prepare_workspace(
             )
             .await?;
             Ok(WorkerWorkspace::Readonly)
+        }
+        TaskWorkspace::Canvas => {
+            lifecycle::set_task_stage_async(
+                st,
+                root,
+                s,
+                tid,
+                attempt,
+                if is_canvas_repair {
+                    "画布自检返修中"
+                } else if resuming {
+                    "恢复画布任务会话"
+                } else if is_cross_task_fork {
+                    "从上游热派生构建画布"
+                } else {
+                    "画布构建中"
+                },
+            )
+            .await?;
+            Ok(WorkerWorkspace::Canvas)
         }
         TaskWorkspace::Direct => {
             let stage_label = if resuming {
@@ -1477,7 +2074,9 @@ fn build_worker_event_saver(
     let save_attempt = attempt.to_owned();
     let save_before = match workspace {
         WorkerWorkspace::Worktree { before, .. } => before.clone(),
-        WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => String::new(),
+        WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) | WorkerWorkspace::Canvas => {
+            String::new()
+        }
     };
     let save_provider = provider.to_owned();
     let save_is_resume = matches!(active_session_plan, fork::TaskSessionPlan::Resume(_));
@@ -1754,6 +2353,7 @@ async fn handle_cross_task_fork_fallback(
         TaskWorkspace::Readonly => "降级新开只读分析",
         TaskWorkspace::Direct => "降级新开主工作区执行",
         TaskWorkspace::Worktree => "降级新开会话编写",
+        TaskWorkspace::Canvas => "降级新开画布构建",
     };
     let orphaned_agy = {
         let st = Arc::clone(st);
@@ -1958,7 +2558,9 @@ async fn execute_worker_turns(
                     };
                     let worker_commands = match workspace {
                         WorkerWorkspace::Worktree { commands, .. } => Some(commands),
-                        WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => None,
+                        WorkerWorkspace::Readonly
+                        | WorkerWorkspace::Direct(_)
+                        | WorkerWorkspace::Canvas => None,
                     };
                     st.agent.run_session_with_board_async(
                         worker.clone(),
@@ -2333,6 +2935,7 @@ async fn finalize_attempt_output(
             TaskWorkspace::Readonly => "整理摘要",
             TaskWorkspace::Direct => "整理变更快照",
             TaskWorkspace::Worktree => "整理提交",
+            TaskWorkspace::Canvas => "整理画布交付",
         };
         tokio::task::spawn_blocking(move || -> Result<_> {
             let mut reply = reply;
@@ -2377,7 +2980,7 @@ async fn finalize_attempt_output(
         return Ok(end);
     }
     match workspace {
-        WorkerWorkspace::Readonly => {
+        WorkerWorkspace::Readonly | WorkerWorkspace::Canvas => {
             let summary = reply.replace("\r\n", "\n").trim().to_owned();
             let st = Arc::clone(st);
             let root = root.to_owned();
@@ -2508,6 +3111,7 @@ async fn run_scheduled_task(
     *image_dir = Some(created_image_dir);
     let image_path = image_dir.as_ref().expect("image dir").path();
 
+    let is_canvas_repair = spec.workspace == TaskWorkspace::Canvas && repair.is_some();
     let workspace = prepare_workspace(
         st,
         root,
@@ -2527,12 +3131,13 @@ async fn run_scheduled_task(
         is_cross_task_fork,
         fresh_without_reuse,
         has_handoff_from,
+        is_canvas_repair,
         cancel,
     )
     .await?;
     let nsh_restrictions = match &workspace {
         WorkerWorkspace::Worktree { commands, .. } => commands.nsh_restrictions,
-        WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => false,
+        WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) | WorkerWorkspace::Canvas => false,
     };
     let provider = worker.provider.clone();
     let cross_task_fork_header = match &active_session_plan {

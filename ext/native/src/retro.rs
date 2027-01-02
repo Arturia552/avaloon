@@ -13,7 +13,7 @@ use std::{
 
 mod tokens;
 
-const WORKSPACE_KINDS: [&str; 3] = ["readonly", "direct", "worktree"];
+const WORKSPACE_KINDS: [&str; 4] = ["readonly", "direct", "worktree", "canvas"];
 const ACTIVE_STALL_INCIDENTS: [&str; 3] = [
     "repeated_command_failure_loop",
     "active_worker_stall",
@@ -24,6 +24,7 @@ fn normalize_workspace(raw: Option<&str>) -> &'static str {
     match raw.map(str::trim) {
         Some("readonly") => "readonly",
         Some("direct") => "direct",
+        Some("canvas") => "canvas",
         _ => "worktree",
     }
 }

@@ -85,6 +85,8 @@ function toSummary(detail:CanvasDetail):CanvasSummary{
     title:detail.title,
     kind:detail.kind,
     ...(detail.language!==undefined?{language:detail.language}:{}),
+    ...(detail.entryFile!==undefined?{entryFile:detail.entryFile}:{}),
+    ...(detail.fileCount!==undefined?{fileCount:detail.fileCount}:(detail.files?.length?{fileCount:detail.files.length}:{})),
     currentVersion:detail.currentVersion,
     pinned:detail.pinned,
     archived:detail.archived,
@@ -101,6 +103,7 @@ function toDetail(patched:CanvasPatchResponse):CanvasDetail{
     ...toSummary(patched),
     version:patched.version,
     content:patched.content,
+    ...(patched.files!==undefined?{files:patched.files}:{}),
     ...(patched.renderedSvg!==undefined?{renderedSvg:patched.renderedSvg}:{}),
     ...(patched.uiState!==undefined?{uiState:patched.uiState}:{}),
     versions:patched.versions
@@ -886,6 +889,8 @@ export function createCanvasStore(deps:CanvasStoreDeps){
   async function exportToRepo(input:CanvasExportRepoInput):Promise<CanvasExportRepoResult>{
     const root=deps.activeRepo(),rid=deps.requirement();
     const relativePath=input.relativePath.trim();
+    const filePath=input.filePath?.trim() || undefined;
+    const exportAll=!!input.exportAll;
     if(disposed || deps.isClosed() || !root || !rid || !input.canvasId || !relativePath || deps.disconnected()){
       return {status:'cancelled'};
     }
@@ -900,6 +905,7 @@ export function createCanvasStore(deps:CanvasStoreDeps){
           requirement:rid,
           canvasId:input.canvasId,
           ...(input.version!==undefined?{version:input.version}:{}),
+          ...(exportAll?{exportAll:true}:(filePath?{filePath}:{})),
           relativePath,
           ...(input.overwrite!==undefined?{overwrite:input.overwrite}:{})
         },
@@ -911,11 +917,12 @@ export function createCanvasStore(deps:CanvasStoreDeps){
     }catch(e){
       if(isAbortError(e) || disposed)return {status:'cancelled'};
       if(isExportExistsError(e)){
-        const raw=formatAccessError(e,'目标文件已存在');
-        const message=raw.replace(/^ERR_CANVAS_EXPORT_EXISTS:\s*/,'').trim() || '目标文件已存在';
+        const fallback=exportAll?'目标目录中已有同名文件':'目标文件已存在';
+        const raw=formatAccessError(e,fallback);
+        const message=raw.replace(/^ERR_CANVAS_EXPORT_EXISTS:\s*/,'').trim() || fallback;
         return {status:'exists',message};
       }
-      const msg=formatAccessError(e,'写入仓库文件失败');
+      const msg=formatAccessError(e,exportAll?'写入仓库目录失败':'写入仓库文件失败');
       lastError.set(msg);
       deps.notify?.(msg,'danger');
       return {status:'error',message:msg};

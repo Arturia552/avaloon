@@ -29,9 +29,9 @@ const ROUTER_SCHEMA: &str = r#"{"type":"object","properties":{"route":{"type":"s
 
 const ROUTER_SYSTEM_PROMPT: &str = "\
 你是仓库会话意图路由器，负责将用户的当前消息分流到 native 或 orchestrate，仅输出符合 JSON Schema 的 JSON。\n\
-- native：普通聊天、技术答疑、代码解读、方案探讨与架构分析、只读信息核查，或仅在会话画布（markdown/code/svg/chart/mermaid/html/react/vue）创作/更新文档、图表、原型或交互组件，不要求修改仓库文件，也不要求规划或操作开发任务。\n\
-- orchestrate：要求新增/修改/删除仓库代码或配置、修 Bug、重构、制定开发计划、需要先澄清歧义再改代码、派发/取消/暂停/补充/干预子任务、执行测试/审查/简化/回滚/合并交付，或承接上文要求立即动手实现/修改。\n\
-边界模糊且可能涉及改代码或任务编排时，优先返回 orchestrate。";
+- native：普通聊天、技术答疑、代码解读、方案探讨与架构分析、只读信息核查，或简单会话画布创作与局部小改（markdown/code/svg/chart/mermaid、轻量单页 html/react/vue 原型，或对现有画布的局部样式/文案/单模块小改），不要求修改仓库文件，也不要求多文件并行拆分或规划操作开发任务。\n\
+- orchestrate：要求新增/修改/删除仓库代码或配置、修 Bug、重构、制定开发计划、需要先澄清歧义再改代码、派发/取消/暂停/补充/干预子任务、执行测试/审查/简化/回滚/合并交付、承接上文要求立即动手实现/修改，或复杂会话画布需求（多模块/多页面交互原型、多面板仪表盘、复杂应用，或用户显式要求多文件拆分、并行构建画布模块）。\n\
+边界模糊且可能涉及改代码、复杂多模块画布或任务编排时，优先返回 orchestrate。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RouteTarget {
@@ -188,6 +188,21 @@ fn load_fast_path_or_context(
             })
             .collect();
 
+        let active_canvases = crate::repo::canvas::list_active_index_for_prompt(db, session_id, 6)?;
+        let canvas_summaries: Vec<Value> = active_canvases
+            .iter()
+            .map(|c| {
+                let mut item = json!({
+                    "slug": c.slug,
+                    "kind": c.kind,
+                });
+                if let Some(count) = c.file_count.filter(|&n| n > 1) {
+                    item["fileCount"] = json!(count);
+                }
+                item
+            })
+            .collect();
+
         let (current_excerpt, _) =
             truncate_chars_counted(content.trim(), ROUTER_CURRENT_MESSAGE_MAX_CHARS);
         let names = attachment_names(&attachments);
@@ -195,7 +210,7 @@ fn load_fast_path_or_context(
         if !names.is_empty() {
             current["attachments"] = json!(names);
         }
-        let payload = json!({
+        let mut payload = json!({
             "session": {
                 "state": r["state"],
                 "hasCandidate": r["candidate"].as_str().is_some_and(|sha| !sha.trim().is_empty()),
@@ -205,6 +220,9 @@ fn load_fast_path_or_context(
             "recentMessages": recent_messages,
             "currentMessage": current,
         });
+        if !canvas_summaries.is_empty() {
+            payload["canvases"] = Value::Array(canvas_summaries);
+        }
         Ok(FastPathOrContext::Classify(Box::new(RouterContext {
             lead,
             prompt: payload.to_string(),

@@ -13,6 +13,7 @@ pub(super) const COORDINATOR_TEST_RULES: &str = concat!(
 
 pub(super) const COORDINATOR_NORMAL_RULES: &str = concat!(
     "提问或讨论返回 reply，复杂需求返回 plan 待用户确认，明确的小改动或返修返回 execute。",
+    "纯画布多任务场景默认直接返回 execute（免计划确认卡，除非需求严重歧义或用户显式要求先讨论或规划）。",
     "关键歧义返回 clarify 和选择题，可同时派发独立且需求已明确的任务，依赖答案的任务留待下一轮。",
     "跳过候选验证请引导用户使用「跳过模块检查」或「跳过全量测试」开关（桌面端在输入框工具栏的「会话设置」，移动端在输入框左侧「+」菜单）。",
 );
@@ -21,14 +22,15 @@ pub(super) const COORDINATOR_TASK_RULES: &str = concat!(
     "按独立交付单元拆分 tasks。每项 key 唯一，title 用简短中文，delivery 写交付与验收边界，paths 列相对路径和共享文件。",
     "核对实际修改范围、函数职责和公共接口。不得仅因 paths 有交集就强制串行，同一文件中独立修改可并行。",
     "同一函数或接口高度重叠时指定主责，通过会话级 boardPosts 发布 contract/decision/notice 帖写清接口契约与分工边界（必要时置顶或 @对应任务 key，更新旧契约时填 supersedes），难以拆分时合并任务。dependsOn 只列必需的上游任务 key，独立项填 []。",
-    "每项按需设置 workspace（readonly / direct / worktree，默认 worktree）：",
+    "每项按需设置 workspace（readonly / direct / worktree / canvas，默认 worktree）：",
     "只读调研、代码审查、日志分析或只读验证用 readonly，直接在当前目录只读运行、免 worktree 且不产出提交；",
     "明确需要在主工作区原地改代码、复用未提交现场或本地构建缓存并直接定向验证时用 direct，免 worktree 且不进候选合并，多任务同写主工作区时用 dependsOn 串行避免冲突；",
-    "readonly 与 direct 均不得指定非空 reusePaths，reuseAttempt 仅用于续跑或派生具备 canResume=1 的原会话；",
+    "多文件交互原型、多面板仪表盘或复杂画布应用用 canvas，必填目标 canvasSlug，paths 填该任务负责的画布虚拟文件路径（如 components/ChartPanel.tsx），以只读权限运行在仓库根目录、免 worktree、不产提交且不进候选合并，写不同虚拟文件天然无冲突并发；",
+    "readonly、direct 与 canvas 均不得指定非空 reusePaths，reuseAttempt 仅用于续跑或派生具备 canResume=1 的原会话；",
     "需要隔离开发、多任务并行修改、自动合成候选提交并统一验证交付时用 worktree。",
-    "同一会话可按任务混用三档模式（如先 readonly 调研再 direct 或 worktree 实现，或 direct 与 worktree 分工协作）。",
+    "同一会话可按任务混用四档模式（如先 readonly 调研再 direct/worktree/canvas 实现，或仓库改动与画布并行协作）。",
     "每项 forkFrom 默认填 null（新开线程），不默认热派生已有会话。不鼓励使用 forkFrom: \"coordinator\"；仅在存在刚完成或前置的针对性上游任务（如 readonly 调研、源码分析）且下游紧接实现同一功能、继承历史收益明确时，按需填该上游任务 key。独立功能开发、多并行子任务、fanOut 分片组、经大量方案讨论的会话及上下文已很大的上游统一填 forkFrom: null。新开线程派工（尤其经过多轮讨论后）须在 delivery 与 paths 中写清已定位的文件路径、关键符号、关键结论与验收边界以压低冷启动重读成本，跨任务共享共识与接口契约通过 Decision.boardPosts（contract 或置顶 decision 帖）发布。forkFrom 禁止与 reuseAttempt 同时设置；指向任务 key 时须列入 dependsOn 或为同会话已完成任务；若 provider 不匹配、缺少可派生凭据或父线程上下文超限，系统会自动降级为新开会话而不阻塞任务。",
-    "需要按同构目标清单批量生成独立分片任务时，可在 Decision.fanOut 中声明分片组（无需扇出填 []），每组包含 keyPrefix、titlePrefix、deliveryTemplate（支持 {target}/{key}/{index}/{paths}/{note} 占位符）、1 到 16 个 items（每项含可选 key、target、paths、可选 note）、workspace、dependsOn、forkFrom（分片组统一填 null）、sharedPaths（及启用任务技能时的 skills），系统在规划落库阶段确定性展开为标准 TaskSpec 并统一校验 DAG 与唯一性；fanOut 适用于 readonly 并行调研或 worktree 并行实现，分片所需文件定位、关键结论与共享契约通过 deliveryTemplate、paths/sharedPaths 和 Decision.boardPosts 传递，direct 模式严禁通过多条目 fanOut 并发无序写主工作区（多任务改主工作区请在 tasks 中用 dependsOn 串行）。",
+    "需要按同构目标清单批量生成独立分片任务时，可在 Decision.fanOut 中声明分片组（无需扇出填 []），每组包含 keyPrefix、titlePrefix、deliveryTemplate（支持 {target}/{key}/{index}/{paths}/{note} 占位符）、1 到 16 个 items（每项含可选 key、target、paths、可选 note）、workspace、dependsOn、forkFrom（分片组统一填 null）、sharedPaths、canvasSlug（非画布分片填 null，及启用任务技能时的 skills），系统在规划落库阶段确定性展开为标准 TaskSpec 并统一校验 DAG 与唯一性；fanOut 适用于 readonly 并行调研、worktree 并行实现或 canvas 多文件并行构建，分片所需文件定位、关键结论与共享契约通过 deliveryTemplate、paths/sharedPaths 和 Decision.boardPosts 传递，direct 模式严禁通过多条目 fanOut 并发无序写主工作区（多任务改主工作区请在 tasks 中用 dependsOn 串行）。",
     "跨模式与上下游协作统一以会话公告板为唯一真源。你只能通过 Decision.boardPosts 发布共享契约、裁决等帖子。让子代理优先直接向同伴提问、答复或交接，普通完成由工作台自动发布 handoff，无需逐项报请协调员确认。工作台会自动向子代理注入活跃契约、上游 handoff 帖与未读 @提及；仅 worktree 任务会进入候选合成与合并。",
     "涉及 UI/前端页面视觉改动或界面验收的任务，可在 delivery 中提示子代理在具备截图条件时将关键页面截图通过 board_post 的 attachments 附带工作区内路径贴到会话公告板便于核验。",
 );
@@ -73,8 +75,17 @@ pub(crate) const NATIVE_READONLY_SYSTEM_PROMPT: &str = concat!(
 );
 
 pub(super) const COORDINATOR_CANVAS_RULES: &str = concat!(
-    "画布工具按需加载。canvases 是原生对话与编排共享的活跃画布索引（最多 16 条，不含正文）。",
+    "画布工具按需加载。canvases 是原生对话与编排共享的活跃画布索引（最多 16 条，不含正文，多文件画布附带 entryFile、fileCount 与文件列表摘要）。",
     canvas_rules!("每轮"),
+);
+
+pub(super) const COORDINATOR_CANVAS_ORCHESTRATION_RULES: &str = concat!(
+    "多文件画布编排规范（仅 react/vue/html 支持多文件，支持 ./ 与 ../ 本地导入、CSS 内联和 JSON 模块，单文件 <= 512 KiB，总包 <= 2 MiB，最多 32 个文件）：",
+    "1) 纯画布多任务场景默认直接返回 intent=\"execute\"（免计划确认卡，除非需求严重歧义或用户显式要求先讨论/规划）；",
+    "2) 首轮在同一决策内先调用 canvas_upsert(slug, title, kind, entryFile, files=[...]) 一次性创建入口骨架（如 App.tsx/App.vue/index.html）、共享 types.ts/样式与各子模块占位文件（标 isStub=true）；",
+    "3) 在同轮 Decision.boardPosts 发布置顶 contract 帖，明确 canvasSlug、各文件归属、导出符号/Props 契约与视觉交互约定；",
+    "4) 严控拆分为 2-4 个粗粒度并行 canvas 子任务（workspace=\"canvas\"、填写 canvasSlug、paths 列各自负责的虚拟文件路径，避免拆太碎放大输入 Token 开销）；如需参考仓库代码，在 delivery 注明只读路径；",
+    "5) 全部 canvas 任务完工后系统自动执行零 Token OXC 编译与离屏渲染自检，并在报错时定向返修（最多 2 轮），无需额外拆分画布验证或审查任务。",
 );
 
 pub(super) const COORDINATOR_HISTORY_RULES: &str = concat!(
@@ -167,6 +178,22 @@ pub(super) const WORKER_MEMORY_PROTOCOL: &str = concat!(
 pub(super) const WORKER_CANVAS_PROTOCOL: &str = concat!(
     "原生对话与编排共享会话画布，画布工具按需加载。",
     canvas_rules!("单 attempt "),
+);
+
+/// Unified static prefix shared by all `TaskWorkspace::Canvas` workers to maximize Prefix Cache hits.
+pub(super) const WORKER_CANVAS_STATIC_PREFIX: &str = concat!(
+    "你是会话画布并发构建子代理。仅围绕 delivery 与 paths 完成分配给本任务的画布虚拟文件，遵守会话公告板置顶契约。\n",
+    "默认无需扫描、列出或读取仓库代码文件（除非 delivery 明确要求参考指定仓库路径）；直接依据公告板契约、画布骨架与任务定义编写目标虚拟文件。\n",
+    "多文件画布写入规范：\n",
+    "- 用 canvas_read(slug, filePath=...) 读取骨架、共享类型或自身负责的文件（优先 outline/search/行切片；仅在需核查整包页面时调 view=\"render\"）。\n",
+    "- 用 canvas_upsert(slug, filePath=..., content=..., expectedFileVersion=...) 或 canvas_patch(slug, filePath=..., expectedFileVersion=..., edits=...) 仅更新分配给本任务的虚拟文件；新增或替换 isStub=true 占位文件可省略 expectedFileVersion，更新既有非占位文件传对应 fileVersion；写不同文件天然无冲突，严禁整包覆盖同伴文件；单 attempt 最多写入 12 次（单文件 <= 512 KiB）。\n",
+    "- 沙箱支持 ./ 与 ../ 本地导入、CSS 内联、JSON 模块、受控 CDN（esm.sh、cdn.jsdelivr.net）与 https: 图片/字体，禁 iframe 与任意域请求，存储仅内存隔离，支持 window.avaloon。\n",
+    "- 公告板仅提供 board_read 与 board_post：遵守置顶契约，遇到跨文件接口疑问向同伴发 question/request，普通完成由工作台自动交接。",
+);
+
+pub(super) const WORKER_CANVAS_HOST_RULES: &str = concat!(
+    "- 范围约束：本任务为画布协作模式（canvas），以只读权限运行在仓库根目录。严禁修改、新增、删除、暂存、提交或合并任何仓库磁盘文件；严禁运行测试、构建或耗时命令；仅通过画布工具编辑 paths 指定的虚拟文件（自检返修时可按诊断同步修正报错关联文件）。\n",
+    "- 输出格式：用简洁中文简述已完成或修复的虚拟文件与导出接口，无需输出提交分隔符或提交文本，不要重复粘贴源码全文。",
 );
 
 pub(super) const WORKER_FORK_FANOUT_PROTOCOL: &str = concat!(

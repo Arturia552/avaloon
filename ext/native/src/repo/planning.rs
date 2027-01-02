@@ -417,6 +417,7 @@ mod tests {
             fork_from: None,
             skills: vec![],
             workspace,
+            canvas_slug: None,
         }
     }
 
@@ -487,6 +488,7 @@ mod tests {
                 fork_from: Some("audit".into()),
                 shared_paths: vec!["src/shared.rs".into()],
                 skills: vec![],
+                canvas_slug: None,
             }];
 
             // Worktree fanOut on unborn branch requires initial commit just like explicit worktree tasks.
@@ -547,6 +549,7 @@ mod tests {
                 fork_from: None,
                 shared_paths: vec![],
                 skills: vec![],
+                canvas_slug: None,
             }];
             let dup_err = validate_schedule(db, "s", &dup_decision).unwrap_err();
             assert!(dup_err.to_string().contains("任务标识重复"));
@@ -570,6 +573,7 @@ mod tests {
                 fork_from: None,
                 shared_paths: vec![],
                 skills: vec![],
+                canvas_slug: None,
             }];
             let cyc_err = validate_schedule(db, "s", &cyc_decision).unwrap_err();
             assert!(cyc_err.to_string().contains("依赖缺失或存在循环"));

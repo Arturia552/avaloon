@@ -367,6 +367,15 @@ pub struct CanvasStageStatusInput {
     pub dismissed_reply_id: Option<i64>,
     /// Whether the current error banner has been dismissed by the user.
     pub dismissed_error: bool,
+    /// Total number of virtual modules tracked in an active multi-file canvas build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_build_total: Option<usize>,
+    /// Number of completed virtual modules in an active multi-file canvas build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_build_done: Option<usize>,
+    /// Active module path or self-check label during a multi-file canvas build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_build_active_label: Option<String>,
 }
 
 /// Pure view model rendered by `CanvasStageStatusBar.tsx`.
@@ -507,9 +516,25 @@ pub fn derive_stage_status(input: &CanvasStageStatusInput) -> CanvasStageStatusM
         };
     }
 
-    if input.stopping || input.streaming || input.session_busy || is_active_session_state(state) {
+    let is_session_running =
+        input.stopping || input.streaming || input.session_busy || is_active_session_state(state);
+    let build_total = input.canvas_build_total.unwrap_or(0);
+    let build_done = input.canvas_build_done.unwrap_or(0).min(build_total);
+    let build_active_label = compact_excerpt(input.canvas_build_active_label.as_deref(), false);
+    let has_canvas_build_progress =
+        build_total > 0 && (build_done < build_total || build_active_label.is_some());
+    let has_error_signal = is_error_session_state(state)
+        || input
+            .error_message
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
+
+    if is_session_running || (has_canvas_build_progress && !has_error_signal) {
         let label = if input.stopping {
             "正在停止...".to_owned()
+        } else if has_canvas_build_progress && !matches!(state, "planning" | "waiting" | "queued")
+        {
+            format!("构建中 {build_done}/{build_total} 模块")
         } else {
             match state {
                 "planning" => "正在规划...".to_owned(),
@@ -525,11 +550,16 @@ pub fn derive_stage_status(input: &CanvasStageStatusInput) -> CanvasStageStatusM
                 _ => "处理中...".to_owned(),
             }
         };
+        let excerpt = if has_canvas_build_progress {
+            build_active_label.or_else(|| compact_excerpt(input.live_excerpt.as_deref(), false))
+        } else {
+            compact_excerpt(input.live_excerpt.as_deref(), false)
+        };
         return CanvasStageStatusModel {
             kind: CanvasStageStatusKind::Running,
             tone: CanvasStageStatusTone::Primary,
             label,
-            excerpt: compact_excerpt(input.live_excerpt.as_deref(), false),
+            excerpt,
             can_stop: !input.stopping && input.can_stop,
             dismissible: false,
             action_label: Some("查看对话".to_owned()),

@@ -5,9 +5,9 @@ import {
 import {
   CANVAS_SANDBOX_HOST,CANVAS_SANDBOX_ORIGIN,SANDBOX_CDN_TIMEOUT_MS,canvasKindLabel,
   formatBridgeAckMessage,formatBridgeContextMessage,formatBridgeStateSyncMessage,formatBridgeThemeMessage,
-  parseSandboxPostMessage,sanitizeSvg,supportsViewportSwitch,
-  wrapHtmlSandbox,wrapMermaidSandbox,wrapReactSandbox,wrapVueSandbox,
-  type BridgeDispatchPlan,type CanvasBridgeAck,type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
+  parseSandboxPostMessage,sanitizeSvg,supportsMultiFileCanvas,supportsViewportSwitch,
+  wrapHtmlSandbox,wrapHtmlSandboxFiles,wrapMermaidSandbox,wrapReactSandbox,wrapReactSandboxFiles,wrapVueSandbox,wrapVueSandboxFiles,
+  type BridgeDispatchPlan,type CanvasBridgeAck,type CanvasTheme,type CanvasViewportMode,type CanvasVirtualFile,type SandboxCanvasProps
 } from '../../../shared/canvas';
 import {bytesToBase64} from '../../../shared/chat';
 import {
@@ -130,10 +130,33 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   const isCdnKind=computed(()=>p.kind==='react' || p.kind==='vue' || p.kind==='mermaid');
   const canSwitchViewport=computed(()=>supportsViewportSwitch(p.kind));
   const isMobileViewport=computed(()=>canSwitchViewport() && viewport()==='mobile');
-  const renderSignature=computed(()=>isAppKind()
-    ? `${p.kind}\0${p.canvasId}\0${p.version}\0${p.content}`
-    : `${p.kind}\0${p.canvasId}\0${p.version}\0${p.theme}\0${p.content}`
-  );
+  const effectiveFiles=computed<CanvasVirtualFile[]|null>(()=>{
+    if(!supportsMultiFileCanvas(p.kind))return null;
+    if(Array.isArray(p.files) && p.files.length>0)return p.files;
+    if(Array.isArray(p.pendingPaths) && p.pendingPaths.length>0){
+      const entry=p.entryFile?.trim()
+        || (p.kind==='react'?'App.tsx':p.kind==='vue'?'App.vue':'index.html');
+      return [{path:entry,content:p.content,isStub:false}];
+    }
+    return null;
+  });
+  const filesSignature=computed<string>(()=>{
+    const files=effectiveFiles();
+    if(!files)return '';
+    return `${p.entryFile??''}\0${files.map(f=>`${f.path}\u0001${f.isStub?1:0}\u0001${f.content.length}\u0001${f.content}`).join('\u0002')}`;
+  });
+  const pendingSignature=computed<string>(()=>{
+    const pending=p.pendingPaths;
+    return pending?.length?pending.join('\u0001'):'';
+  });
+  const renderSignature=computed(()=>{
+    const filesSig=filesSignature();
+    const multi=filesSig?`\0${filesSig}\0${pendingSignature()}`:'';
+    const stageFlag=p.kind==='html'?(p.mobileStage?'\0m1':'\0m0'):'';
+    return isAppKind()
+      ? `${p.kind}\0${p.canvasId}\0${p.version}\0${p.content}${multi}`
+      : `${p.kind}\0${p.canvasId}\0${p.version}\0${p.theme}${stageFlag}\0${p.content}${multi}`;
+  });
   const effectiveReload=computed(()=>(p.reloadKey??0)+internalReload());
 
   const resolvedContextJson=computed<string|null>(()=>{
@@ -249,22 +272,41 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   const sandboxDocument=computed<{ok:boolean;html:string;error:string|null;warnings:string[]}|null>(()=>{
     void renderSignature();
     void effectiveReload();
+    const files=untracked(effectiveFiles);
+    const entryFile=untracked(()=>p.entryFile);
+    const pending=untracked(()=>p.pendingPaths);
     if(p.kind==='html'){
-      lastDocTheme=p.theme;
-      const wrapped=wrapHtmlSandbox(p.content,p.theme,p.mobileStage);
+      const currentTheme=untracked(()=>p.theme);
+      const mobileStage=untracked(()=>!!p.mobileStage);
+      lastDocTheme=currentTheme;
+      if(files){
+        const wrapped=wrapHtmlSandboxFiles(files,entryFile,currentTheme,mobileStage,pending);
+        return {
+          ok:wrapped.ok,
+          html:wrapped.html,
+          error:wrapped.ok?null:(wrapped.error?.trim() || 'HTML 多文件编译失败'),
+          warnings:wrapped.warnings
+        };
+      }
+      const wrapped=wrapHtmlSandbox(untracked(()=>p.content),currentTheme,mobileStage);
       return {ok:true,html:wrapped.html,error:null,warnings:wrapped.warnings};
     }
     if(p.kind==='mermaid'){
       if(cachedMermaidSvg())return null;
-      lastDocTheme=p.theme;
-      const wrapped=wrapMermaidSandbox(p.content,p.theme);
+      const currentTheme=untracked(()=>p.theme);
+      lastDocTheme=currentTheme;
+      const wrapped=wrapMermaidSandbox(untracked(()=>p.content),currentTheme);
       return {ok:true,html:wrapped.html,error:null,warnings:[]};
     }
     const initialTheme=untracked(()=>p.theme);
     lastDocTheme=initialTheme;
-    const wrapped=p.kind==='react'
-      ? wrapReactSandbox(p.content,initialTheme)
-      : wrapVueSandbox(p.content,initialTheme);
+    const wrapped=files
+      ? (p.kind==='react'
+        ? wrapReactSandboxFiles(files,entryFile,initialTheme,pending)
+        : wrapVueSandboxFiles(files,entryFile,initialTheme,pending))
+      : (p.kind==='react'
+        ? wrapReactSandbox(untracked(()=>p.content),initialTheme)
+        : wrapVueSandbox(untracked(()=>p.content),initialTheme));
     return {
       ok:wrapped.ok,
       html:wrapped.html,

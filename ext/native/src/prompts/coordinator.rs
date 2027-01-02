@@ -4,7 +4,8 @@ use super::{
     context,
     rules::{
         COMPOSER_PREDICT_PREFIX, COORDINATOR_BOARD_ESCALATION_NOTICE, COORDINATOR_CANDIDATE_RULES,
-        COORDINATOR_CANVAS_RULES, COORDINATOR_GRILL_DISCUSSION_PROTOCOL, COORDINATOR_GRILL_PLAN,
+        COORDINATOR_CANVAS_ORCHESTRATION_RULES, COORDINATOR_CANVAS_RULES,
+        COORDINATOR_GRILL_DISCUSSION_PROTOCOL, COORDINATOR_GRILL_PLAN,
         COORDINATOR_HISTORY_RULES,
         COORDINATOR_INCREMENTAL_NOTICE, COORDINATOR_INTERVENTION_RULES,
         COORDINATOR_MEMORY_DISTILL_RULES, COORDINATOR_MEMORY_RULES,
@@ -296,6 +297,10 @@ fn coordinator_rule_sections(
         prefix_and_skills.push_str(COORDINATOR_RECALL_RULES);
         prefix_and_skills.push('\n');
         prefix_and_skills.push_str(COORDINATOR_CANVAS_RULES);
+        if scene.allows_tasks() {
+            prefix_and_skills.push('\n');
+            prefix_and_skills.push_str(COORDINATOR_CANVAS_ORCHESTRATION_RULES);
+        }
     }
 
     if incremental {
@@ -563,7 +568,7 @@ fn budget_composer_predict_context(input: &ComposerPredictPrompt<'_>) -> Value {
                 }
                 if let Some(def) = task.get("definition").and_then(Value::as_object) {
                     let mut compact_def = Map::new();
-                    for key in ["title", "delivery", "workspace"] {
+                    for key in ["title", "delivery", "workspace", "canvasSlug"] {
                         if let Some(val) = def.get(key).filter(|v| !v.is_null()) {
                             compact_def.insert(key.into(), val.clone());
                         }
