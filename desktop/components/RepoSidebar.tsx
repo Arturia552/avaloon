@@ -3,7 +3,7 @@ import {Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,
 import {formatAccessError} from '../../shared/request';
 import {
   Action,AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,AppSelect,AppTab,AppTabs,EmptyState,Glyph,IconButton,MotionScope,Spinner,StatusDot,
-  captionClass,chatLayout,chatType,color,controlMetrics,createDelayedReveal,discussionBadgeSurface,discussionPillSurface,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
+  captionClass,chatLayout,chatType,codeFont,controlMetrics,createDelayedReveal,discussionBadgeSurface,discussionPillSurface,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,mobileGlassBottomOffset,
   mobileGlassBottomPadBottom,mobileGlassBottomPadTop,mobileGlassEdgeMask,mobileGlassIslandSurface,
   mobileGlassTopFadeTail,mobileGlassTopOffset,mobileControlMetrics,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,radius,space,spring,tabular,textScale,toneTextClass,tooltip,typeClass,typeScale,type SemanticTone,type StatusDotProps
@@ -137,9 +137,9 @@ export function sidebarListRowClass(
     switch(kind){
       case 'empty-repo':
       case 'repo-trigger':
-        return `flex-1 flex-row items-center gap-1 px-2 py-1 rounded-[14px] active:bg-accent ${focusRingClass}`;
+        return `flex-1 flex-row items-center gap-2 px-2 py-1 rounded-[14px] active:bg-accent ${focusRingClass}`;
       case 'session':
-        return `flex-1 flex-row items-center py-2 pl-7 pr-1 rounded-[14px] active:bg-accent ${focusRingClass}`;
+        return `flex-1 flex-row items-center py-2 pl-10 pr-2 rounded-[14px] active:bg-accent ${focusRingClass}`;
     }
   }
   const row='flex-row items-center py-1 rounded-lg hover:bg-muted/80 active:bg-accent '+focusRingClass;
@@ -298,6 +298,7 @@ function MobileSessionRow(p:{
   hint:string;
   trailingStatus:string;
   tone:SemanticTone;
+  badge:boolean;
   activity:StatusDotProps['activity'];
   dotTestID:string;
   current:boolean;
@@ -310,18 +311,34 @@ function MobileSessionRow(p:{
   onPress:(e:PressEvent)=>void;
 }){
   const android=platform.os==='android';
-  const status=()=><View class="flex-row items-center gap-1 shrink-0">
-    <If when={p.activity}>
-      <View testID={p.dotTestID} class="shrink-0"><StatusDot tone={p.tone} activity={p.activity}/></View>
-    </If>
-    <Text class={`${typeClass.caption} font-medium ${p.tone==='danger'?'text-destructive':p.tone==='warning'?'text-warning':'text-muted-foreground'}`}>{p.trailingStatus}</Text>
-  </View>;
+  const plainStatusClass=()=>p.tone==='lead'?'text-lead-ink':'text-muted-foreground';
+  const status=()=><If when={p.badge} else={
+    <Text class={`shrink-0 ${typeClass.caption} font-normal ${plainStatusClass()}`} style={{numberOfLines:1}}>
+      {p.trailingStatus}
+    </Text>
+  }>
+    <View class="flex-row items-center gap-1 shrink-0 px-2 rounded-full"
+      style={{...discussionBadgeSurface(p.tone),minHeight:20}}>
+      <If when={p.activity}>
+        <View testID={p.dotTestID} class="shrink-0"><StatusDot tone={p.tone} activity={p.activity}/></View>
+      </If>
+      <Text class={`${typeClass.caption} font-medium ${toneTextClass(p.tone)}`} style={{numberOfLines:1}}>
+        {p.trailingStatus}
+      </Text>
+    </View>
+  </If>;
   return <View testID={p.active?'sidebar-active-req-'+p.active.req.id:undefined}
     role="button" accessible focusable
     accessibilityLabel={sessionButtonLabel([p.label,p.active?.repoName,p.hint].filter(Boolean).join('，'))}
     accessibilityState={{selected:p.current}} disabled={p.disabled} onPressDown={p.onPressDown} onPress={p.onPress}
     class={sidebarListRowClass('session',{mobile:true,compact:p.narrow})}
-    style={{minWidth:0,minHeight:mobileControlMetrics.md.minHeight,...pressTransition()}}>
+    classList={{'bg-accent':p.current}}
+    style={{
+      minWidth:0,
+      minHeight:mobileControlMetrics.md.minHeight,
+      ...(p.active?{paddingLeft:space.md,paddingRight:space.md}:{}),
+      ...pressTransition()
+    }}>
     <View
       importantForAccessibility={android?'no-hide-descendants':undefined}
       accessibilityElementsHidden={android||undefined}
@@ -334,7 +351,9 @@ function MobileSessionRow(p:{
         </Text>
         <If when={!p.narrow && !!p.trailingStatus}>{status()}</If>
       </View>
-      <If when={p.narrow && !!p.trailingStatus}>{status()}</If>
+      <If when={p.narrow && !!p.trailingStatus}>
+        <View class="flex-row items-center" style={{minWidth:0}}>{status()}</View>
+      </If>
       <If when={p.active}>
         {entry=><View class="flex-row items-center gap-1" style={{minWidth:0}}>
           <View accessible={false} class="shrink-0"><Glyph name="folder" size={12} tone="muted" animate={false}/></View>
@@ -476,14 +495,24 @@ type MobileActiveGroups={
   total:number;
   attentionTone:SemanticTone;
   attentionActivity:StatusDotProps['activity'];
+  overallTone:SemanticTone;
 };
+type MobileRepoActivitySummary={
+  attention:number;
+  attentionTone:SemanticTone;
+  running:number;
+  runningActivity:StatusDotProps['activity'];
+};
+
+const EMPTY_MOBILE_REPO_ACTIVITY:ReadonlyMap<string,MobileRepoActivitySummary>=new Map();
 
 const EMPTY_MOBILE_ACTIVE_GROUPS:MobileActiveGroups={
   running:[],
   attention:[],
   total:0,
   attentionTone:'warning',
-  attentionActivity:'static'
+  attentionActivity:'static',
+  overallTone:'primary'
 };
 
 function sameMobileActiveList(a:readonly MobileActiveItem[],b:readonly MobileActiveItem[]):boolean{
@@ -860,7 +889,7 @@ export function RepoSidebar(p:{
   const hasPhoneRemote=()=>!!(p.onRemoteSettings && p.remoteStatus?.());
   const phoneBottomKey=computed(()=>`${Math.round(mobileBottomInset())}:${mobileIslandSize()}:${fontScalePercent()}:${hasPhoneRemote()}`);
   const estimatedPhoneBottomHeight=computed(()=>mobileGlassBottomOffset(mobileBottomInset(),true,
-    hasPhoneRemote()?Math.max(0,Math.round(36*textScale())+space.lg-mobileIslandSize())+2:2));
+    hasPhoneRemote()?Math.max(0,Math.round(36*textScale())+space.sm-mobileIslandSize())+2:2));
   const phoneBottomOverlayHeight=computed(()=>{
     if(!hasPhoneBottomDock())return mobileBottomInset();
     const key=phoneBottomKey();
@@ -1532,21 +1561,31 @@ export function RepoSidebar(p:{
     running.sort((a,b)=>a.priority-b.priority);
     attention.sort((a,b)=>a.priority-b.priority);
     const total=running.length+attention.length;
-    const attentionTone:SemanticTone=attention.some(item=>item.tone==='danger')
+    const hasDanger=attention.some(item=>item.tone==='danger');
+    const hasWarning=attention.some(item=>item.tone==='warning');
+    const attentionTone:SemanticTone=hasDanger
       ? 'danger'
-      : attention.some(item=>item.tone==='warning')
+      : hasWarning
         ? 'warning'
         : 'success';
+    const overallTone:SemanticTone=hasDanger
+      ? 'danger'
+      : hasWarning
+        ? 'warning'
+        : running.length>0
+          ? 'primary'
+          : 'success';
     const attentionActivity:StatusDotProps['activity']=attentionTone==='warning'?'waiting':'static';
     if(previous && previous.total===total
       && previous.attentionTone===attentionTone
       && previous.attentionActivity===attentionActivity
+      && previous.overallTone===overallTone
       && sameMobileActiveList(previous.running,running)
       && sameMobileActiveList(previous.attention,attention)){
       return previous;
     }
     if(total===0)return EMPTY_MOBILE_ACTIVE_GROUPS;
-    return {running,attention,total,attentionTone,attentionActivity};
+    return {running,attention,total,attentionTone,attentionActivity,overallTone};
   });
   const mobileActivityByKey=computed(()=>{
     const {running,attention}=mobileActiveGroups();
@@ -1555,10 +1594,35 @@ export function RepoSidebar(p:{
     for(const item of attention)entries.set(item.key,item);
     return entries;
   });
+  const mobileRepoActivityByRoot=computed<ReadonlyMap<string,MobileRepoActivitySummary>>(()=>{
+    const {running,attention}=mobileActiveGroups();
+    if(!running.length && !attention.length)return EMPTY_MOBILE_REPO_ACTIVITY;
+    const byRoot=new Map<string,MobileRepoActivitySummary>();
+    const ensure=(root:string)=>{
+      let entry=byRoot.get(root);
+      if(!entry){
+        entry={attention:0,attentionTone:'success',running:0,runningActivity:'static'};
+        byRoot.set(root,entry);
+      }
+      return entry;
+    };
+    for(const item of attention){
+      const entry=ensure(item.root);
+      entry.attention++;
+      if(item.tone==='danger')entry.attentionTone='danger';
+      else if(item.tone==='warning' && entry.attentionTone!=='danger')entry.attentionTone='warning';
+    }
+    for(const item of running){
+      const entry=ensure(item.root);
+      entry.running++;
+      if(item.activity==='running')entry.runningActivity='running';
+    }
+    return byRoot;
+  });
 
   const separateCounts=computed(()=>isMobile && !searchOpen() && narrowMobile() && mobileActiveGroups().total>0);
   const phoneTopKey=computed(()=>`${Math.round(safeArea().top)}:${mobileIslandSize()}:${fontScalePercent()}:${searchOpen()}:${separateCounts()}`);
-  const estimatedPhoneTopHeight=computed(()=>mobileGlassTopOffset(safeArea().top,2+(separateCounts()?space.xs+typeScale.micro.lineHeight*textScale():0)));
+  const estimatedPhoneTopHeight=computed(()=>mobileGlassTopOffset(safeArea().top,2+(separateCounts()?space.xs+space.sm+typeScale.micro.lineHeight*textScale():0)));
   const phoneTopOverlayHeight=computed(()=>{
     const key=phoneTopKey();
     const measured=measuredTop();
@@ -1579,16 +1643,37 @@ export function RepoSidebar(p:{
   }
 
   function MobileActiveCounts(p:{collapsed?:boolean}){
-    return <View testID="sidebar-mobile-tab-active-count" class={p.collapsed?'items-center':narrowMobile()?'self-center flex-row items-center gap-3 px-2 rounded-full bg-sidebar':'items-start'}>
-      <If when={mobileActiveGroups().attention.length>0}>
-        <Text class={`${typeClass.micro} font-semibold ${toneTextClass(mobileActiveGroups().attentionTone)}`} style={tabular}>
-          {'待办 '+mobileActiveGroups().attention.length}
+    const inline=()=>!p.collapsed && !narrowMobile();
+    const attentionCount=()=>mobileActiveGroups().attention.length;
+    const runningCount=()=>mobileActiveGroups().running.length;
+    const overallTone=()=>mobileActiveGroups().overallTone;
+    return <If when={inline()} else={
+      <View testID="sidebar-mobile-tab-active-count"
+        class={p.collapsed
+          ? 'items-center'
+          : 'self-center flex-row items-center gap-3 px-3 py-1 rounded-full bg-sidebar'}>
+        <If when={attentionCount()>0}>
+          <Text class={`${typeClass.micro} font-semibold ${toneTextClass(mobileActiveGroups().attentionTone)}`}
+            style={{...tabular,numberOfLines:1}}>
+            {'待办 '+attentionCount()}
+          </Text>
+        </If>
+        <If when={runningCount()>0}>
+          <Text class={`${typeClass.micro} font-medium text-primary`} style={{...tabular,numberOfLines:1}}>
+            {'运行 '+runningCount()}
+          </Text>
+        </If>
+      </View>
+    }>
+      <View testID="sidebar-mobile-tab-active-count"
+        class="shrink-0 items-center justify-center px-1 rounded-full"
+        style={{...discussionBadgeSurface(overallTone()),minWidth:20,minHeight:20}}>
+        <Text class={`${typeClass.micro} font-semibold ${toneTextClass(overallTone())}`}
+          style={{...tabular,numberOfLines:1}}>
+          {String(mobileActiveGroups().total)}
         </Text>
-      </If>
-      <If when={mobileActiveGroups().running.length>0}>
-        <Text class={`${typeClass.micro} text-primary`} style={tabular}>{'运行 '+mobileActiveGroups().running.length}</Text>
-      </If>
-    </View>;
+      </View>
+    </If>;
   }
 
   function renderPhoneSessionMenu(
@@ -1601,9 +1686,11 @@ export function RepoSidebar(p:{
     const title=()=>item().goal?.trim()||'未命名会话';
     const key=computed(()=>root()+'\0'+rid());
     const entry=()=>active?.()??mobileActivityByKey().get(key());
+    const busy=()=>requirementBusyStatus(root(),item());
     const tone=()=>entry()?.tone??mobileRequirementTone(item());
-    const trailing=()=>requirementBusyStatus(root(),item()) || entry()?.statusLabel || requirementInlineStatus(item());
+    const trailing=()=>busy() || entry()?.statusLabel || requirementInlineStatus(item());
     const status=()=>entry()?trailing():requirementStatus(root(),item());
+    const hasBadge=()=>!busy() && !!entry() && (tone()==='danger' || tone()==='warning' || tone()==='primary' || tone()==='success');
     const menuOpen=linkedSignal(()=>{void key();void sessionsActive();return false;});
     const editable=()=>!r().readOnly() && !isRequirementHandedOff(item());
     function setMenuOpen(open:boolean){
@@ -1617,7 +1704,7 @@ export function RepoSidebar(p:{
     return <AppContextMenu open={menuOpen()} onOpenChange={e=>setMenuOpen(e.open)} trigger={
       <View class="flex-row items-center rounded-[14px]" style={{minWidth:0}}>
         <MobileSessionRow narrow={narrowMobile()} label={title()} hint={status()} trailingStatus={trailing()}
-          active={active?.()} tone={tone()} activity={entry()?.activity}
+          active={active?.()} tone={tone()} badge={hasBadge()} activity={hasBadge()?entry()?.activity:undefined}
           dotTestID={(active?'sidebar-active-dot-':'sidebar-req-dot-')+rid()+'-'+tone()}
           current={r().activeRepo()===root() && r().requirement()===rid()}
           disabled={!sessionsActive()} searchHit={searchHit?.()} searchTokens={searchTokens()}
@@ -1728,25 +1815,84 @@ export function RepoSidebar(p:{
   const renderAdditionalHits=()=><Each of={additionalHits()} key={g=>g.key}>
     {group=>{
       const name=()=>[group().src.pcName,repoBasename(group().root)].filter(Boolean).join(' / ');
-      return <View class="gap-1">
-        <View class={isMobile?'flex-row items-center gap-1 px-3 pt-2':'px-2 pt-2'}>
-          <If when={isMobile}><Glyph name="folder" size={16} tone="muted" animate={false}/></If>
-          <Text class={`${isMobile?typeClass.heading:typeClass.label} text-foreground`} style={{minWidth:0,flexShrink:1}}>
-            {name()}{group().src.store?'':' (缓存)'}
-          </Text>
+      if(!isMobile){
+        return <View class="gap-1">
+          <View class="px-2 pt-2">
+            <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0,flexShrink:1}}>
+              {name()}{group().src.store?'':' (缓存)'}
+            </Text>
+          </View>
+          {renderRepoSessionItems(()=>group().hits,'pl-3',()=>sessionEstimatedHeight('single'),hit=>
+            <Button class={`px-2 py-1 rounded-lg justify-center hover:bg-muted active:bg-accent ${focusRingClass}`}
+              style={{minWidth:0,minHeight:36}}
+              accessibilityLabel={`${group().src.store?'打开':'切换并打开'} ${name()} ${hit().title} ${requirementStateLabel(hit())}`}
+              onPress={()=>openSearchHit(group().src,hit())}>
+              <View class="gap-1" style={{minWidth:0}}>
+                <HighlightedText class={`${typeClass.label} text-foreground`} text={hit().title} tokens={searchTokens()}
+                  style={{minWidth:0,fontWeight:500,numberOfLines:1,textOverflow:'ellipsis'}}/>
+                <SidebarSearchSnippet hit={hit()} tokens={searchTokens()}/>
+                <Text class={captionClass}>{requirementStateLabel(hit())}{group().src.store?'':' / 切换并打开'}</Text>
+              </View>
+            </Button>)}
+        </View>;
+      }
+      return <View class="p-2" style={mobileMinimalCardSurface({radius:20})}>
+        <View class="flex-row items-center gap-2 px-2 py-1" style={{minWidth:0}}>
+          <View accessible={false} class="shrink-0 w-6 h-6 rounded-lg bg-surface-subtle items-center justify-center">
+            <Glyph name="folder" size={16} tone="muted" animate={false}/>
+          </View>
+          <View class="flex-1" style={{minWidth:0}}>
+            <Text class={`${typeClass.heading} text-foreground`}
+              style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {name()}
+            </Text>
+            <If when={!group().src.store}>
+              <Text class={captionClass}>缓存结果</Text>
+            </If>
+          </View>
+          <View class="shrink-0 items-center justify-center px-2 rounded-full"
+            style={{...discussionBadgeSurface('muted'),minWidth:20,minHeight:20}}>
+            <Text class={`${typeClass.micro} font-semibold text-muted-foreground`} style={tabular}>
+              {String(group().hits.length)}
+            </Text>
+          </View>
         </View>
-        {renderRepoSessionItems(()=>group().hits,isMobile?'pl-6':'pl-3',()=>sessionEstimatedHeight(isMobile?'phone':'single'),hit=>
-          <Button class={`px-2 py-1 rounded-lg justify-center hover:bg-muted active:bg-accent ${focusRingClass}`}
-            style={{minWidth:0,minHeight:36}}
-            accessibilityLabel={`${group().src.store?'打开':'切换并打开'} ${name()} ${hit().title} ${requirementStateLabel(hit())}`}
-            onPress={()=>openSearchHit(group().src,hit())}>
-            <View class="gap-1" style={{minWidth:0}}>
-              <HighlightedText class={`${typeClass.label} text-foreground`} text={hit().title} tokens={searchTokens()}
-                style={{minWidth:0,fontWeight:isMobile?400:500,numberOfLines:1,textOverflow:'ellipsis'}}/>
-              <SidebarSearchSnippet hit={hit()} tokens={searchTokens()}/>
-              <Text class={captionClass}>{requirementStateLabel(hit())}{group().src.store?'':' / 切换并打开'}</Text>
-            </View>
-          </Button>)}
+        <View class="pt-2" style={{minWidth:0}}>
+          <View class="pt-2 border-t border-border/60" style={{minWidth:0}}>
+            {renderRepoSessionItems(()=>group().hits,'w-full',()=>sessionEstimatedHeight('phone'),hit=>{
+              const hitTone=()=>reqStatusTone(hit().state);
+              const hitStatus=()=>requirementStateLabel(hit());
+              const hitActiveTone=()=>!MOBILE_TERMINAL_STATES.has(hit().state) && (hitTone()==='danger' || hitTone()==='warning' || hitTone()==='primary' || hitTone()==='success');
+              const hitStatusClass=()=>{
+                const t=hitTone();
+                if(MOBILE_TERMINAL_STATES.has(hit().state))return 'font-normal text-muted-foreground';
+                return (hitActiveTone()?'font-medium ':'font-normal ')+toneTextClass(t);
+              };
+              return <Button class={`w-full py-2 pl-10 pr-2 rounded-[14px] justify-center active:bg-accent ${focusRingClass}`}
+                style={{minWidth:0,minHeight:mobileControlMetrics.md.minHeight,...pressTransition()}}
+                accessibilityLabel={`${group().src.store?'打开':'切换并打开'} ${name()} ${hit().title} ${hitStatus()}`}
+                onPress={()=>openSearchHit(group().src,hit())}>
+                <View class="gap-1" style={{minWidth:0}}>
+                  <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+                    <HighlightedText class={`flex-1 ${typeClass.label} text-foreground`} text={hit().title} tokens={searchTokens()}
+                      style={{minWidth:0,fontWeight:400,numberOfLines:1,textOverflow:'ellipsis'}}/>
+                    <If when={!narrowMobile()}>
+                      <Text class={`shrink-0 ${typeClass.caption} ${hitStatusClass()}`} style={{numberOfLines:1}}>
+                        {hitStatus()}
+                      </Text>
+                    </If>
+                  </View>
+                  <SidebarSearchSnippet hit={hit()} tokens={searchTokens()}/>
+                  <If when={narrowMobile() || !group().src.store}>
+                    <Text class={captionClass}>
+                      {narrowMobile()?hitStatus()+(group().src.store?'':' · 切换并打开'):'切换并打开'}
+                    </Text>
+                  </If>
+                </View>
+              </Button>;
+            })}
+          </View>
+        </View>
       </View>;
     }}
   </Each>;
@@ -1761,6 +1907,7 @@ export function RepoSidebar(p:{
   const renderEmptySearch=()=><If when={!hasResults() && !feedback().failure}>
     <If when={sidebarSearching()} else={
       <EmptyState testID="sidebar-search-empty" compact icon="search"
+        style={isMobile?mobileMinimalCardSurface({radius:20}):undefined}
         title={feedback().limited?'已查范围内无匹配':'无匹配结果'}
         description="换个关键词，或清空输入重新搜索。"
         actionLabel="清空搜索" actionVariant={isMobile?'tonal':'secondary'}
@@ -1825,7 +1972,6 @@ export function RepoSidebar(p:{
     items:()=>MobileActiveItem[];
     dotTone:()=>SemanticTone;
     dotActivity:()=>StatusDotProps['activity'];
-    countClass:string;
   }){
     return <If when={opt.items().length>0}>
       <View testID={opt.testID} class={layoutSpace.inlineGap}>
@@ -1838,14 +1984,20 @@ export function RepoSidebar(p:{
               {opt.title}
             </Text>
           </View>
-          <Text class={`${typeClass.caption} font-semibold ${opt.countClass}`} style={tabular}>
-            {String(opt.items().length)}
-          </Text>
+          <View class="shrink-0 items-center justify-center px-2 rounded-full"
+            style={{...discussionBadgeSurface(opt.dotTone()),minWidth:20,minHeight:20}}>
+            <Text class={`${typeClass.micro} font-semibold ${toneTextClass(opt.dotTone())}`} style={tabular}>
+              {String(opt.items().length)}
+            </Text>
+          </View>
         </View>
-        <View class="p-1" style={mobileMinimalCardSurface({shadow:false})}>
-          {renderRepoSessionItems(opt.items,'w-full',()=>Math.round((narrowMobile()?76:56)*textScale()),entry=>{
-            return renderPhoneSessionMenu(()=>entry().root,()=>entry().req,undefined,entry);
-          })}
+        <View class="p-2" style={mobileMinimalCardSurface({radius:20})}>
+          {renderRepoSessionItems(
+            opt.items,
+            'w-full',
+            ()=>Math.round((narrowMobile()?76:56)*textScale()),
+            entry=>renderPhoneSessionMenu(()=>entry().root,()=>entry().req,undefined,entry)
+          )}
         </View>
       </View>
     </If>;
@@ -2352,7 +2504,7 @@ export function RepoSidebar(p:{
           scrollbarInset={isMobile?{top:phoneTopOverlayHeight(),bottom:phoneBottomOverlayHeight()}:undefined}
           keyboardShouldPersistTaps={isMobile?'handled':undefined}
           style={{minHeight:0}}>
-          <View class={isMobile?(narrowMobile()?'px-2 gap-1':'px-3 gap-1'):p.compact()?'px-2 pt-1 pb-12 gap-1':'px-3 pt-1 pb-4 gap-1'}
+          <View class={isMobile?(narrowMobile()?`px-2 ${layoutSpace.cardGap}`:`px-3 ${layoutSpace.cardGap}`):p.compact()?'px-2 pt-1 pb-12 gap-1':'px-3 pt-1 pb-4 gap-1'}
             style={isMobile?{paddingTop:phoneTopOverlayHeight()+space.sm,paddingBottom:phoneBottomOverlayHeight()+space.md}:undefined}>
             {renderSearchHeader()}
             <If when={!isMobile && (!searchOpen() || !!query())}>
@@ -2375,7 +2527,7 @@ export function RepoSidebar(p:{
                 style={reduceMotion()?undefined:{opacity:mobileViewOpacity,transform:[{translateX:mobileViewShift}]}}>
                 <If when={mobileActiveGroups().total>0} else={
                   <View testID="sidebar-mobile-active-empty"
-                    style={mobileMinimalCardSurface({radius:20,shadow:false})}>
+                    style={mobileMinimalCardSurface({radius:20})}>
                     <EmptyState
                       icon="resolveCheck"
                       title="暂无活跃会话"
@@ -2391,16 +2543,14 @@ export function RepoSidebar(p:{
                       title:'待你处理',
                       items:()=>mobileActiveGroups().attention,
                       dotTone:()=>mobileActiveGroups().attentionTone,
-                      dotActivity:()=>mobileActiveGroups().attentionActivity,
-                      countClass:'text-muted-foreground'
+                      dotActivity:()=>mobileActiveGroups().attentionActivity
                     })}
                     {renderMobileActiveSection({
                       testID:'sidebar-mobile-active-running',
                       title:'正在执行',
                       items:()=>mobileActiveGroups().running,
                       dotTone:()=>'primary',
-                      dotActivity:()=>mobileActiveGroups().running.some(item=>item.activity==='running')?'running':'static',
-                      countClass:'text-primary'
+                      dotActivity:()=>mobileActiveGroups().running.some(item=>item.activity==='running')?'running':'static'
                     })}
                   </>
                 </If>
@@ -2409,7 +2559,7 @@ export function RepoSidebar(p:{
 
             <If when={isMobile && !searchOpen() && mobileView()==='repos' && visibleRepos().length===0}>
               <View testID="sidebar-mobile-repos-empty"
-                style={mobileMinimalCardSurface({radius:20,shadow:false})}>
+                style={mobileMinimalCardSurface({radius:20})}>
                 <EmptyState
                   icon="folder"
                   title="尚未添加仓库"
@@ -2421,9 +2571,8 @@ export function RepoSidebar(p:{
             </If>
 
             <If when={isMobile && (searchOpen()?!!query():mobileView()==='repos') && visibleRepos().length>0}>
-              <View class="p-1" style={{...mobileMinimalCardSurface({shadow:false}),
-                ...(reduceMotion() || searchOpen()?{}:{opacity:mobileViewOpacity,transform:[{translateX:mobileViewShift}]})}}>
-                <Accordion multiple value={openRepoRoots()} class="gap-1"
+              <View style={reduceMotion() || searchOpen()?undefined:{opacity:mobileViewOpacity,transform:[{translateX:mobileViewShift}]}}>
+                <Accordion multiple value={openRepoRoots()} class={layoutSpace.cardGap}
                   onChange={e=>handleRepoAccordionChange(e.value)}>
                   <Each of={visibleRepos()} key={repo=>repo.root}>
                     {repo=>{
@@ -2434,11 +2583,28 @@ export function RepoSidebar(p:{
                       const reading=()=>r().repoLoading(root) && !r().repoFor(root);
                       const showReading=createDelayedReveal(reading);
                       const error=()=>openingRepo()?.root===root && !r().repoFor(root)?openingRepo()?.error:undefined;
-                      const repoLabel=()=>[name(),repo().branch,current()?'当前仓库':'',reading()?'正在读取':error()].filter(Boolean).join('，');
+                      const collapsedActivity=()=>!expanded() && !query()?mobileRepoActivityByRoot().get(root):undefined;
+                      const hasMeta=()=>!!repo().branch || repo().reqs.length>0;
+                      const showBothCollapsedBadges=()=>mobileWidth()>=360*textScale();
+                      const repoLabel=()=>{
+                        const act=collapsedActivity();
+                        return [
+                          name(),
+                          repo().branch,
+                          current()?'当前仓库':'',
+                          repo().reqs.length?repo().reqs.length+' 个会话':'',
+                          act?.attention?act.attention+' 项待办':'',
+                          act?.running?act.running+' 项运行中':'',
+                          reading()?'正在读取':error()
+                        ].filter(Boolean).join('，');
+                      };
                       const repoMeta=()=><>
-                        <View accessible={false} class="shrink-0 w-4 items-center">
-                          <If when={showReading()} else={<Glyph name="folder" size={16} navigation selected={current()} tone="muted" animate={false}/>}>
-                            <Spinner size={14} tone="muted"/>
+                        <View accessible={false}
+                          class={`shrink-0 w-6 h-6 rounded-lg items-center justify-center ${current()?'bg-action-soft':'bg-surface-subtle'}`}>
+                          <If when={showReading()} else={
+                            <Glyph name="folder" size={16} navigation selected={current()} tone={current()?'action-soft':'muted'} animate={false}/>
+                          }>
+                            <Spinner size={14} tone={current()?'action-soft':'muted'}/>
                           </If>
                         </View>
                         <View class="flex-1" style={{minWidth:0}}>
@@ -2451,25 +2617,72 @@ export function RepoSidebar(p:{
                               </View>
                             </If>
                           </View>
+                          <If when={hasMeta()}>
+                            <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+                              <If when={!!repo().branch}>
+                                <View class="flex-row items-center gap-1" style={{minWidth:0,flexShrink:1}}>
+                                  <View accessible={false} class="shrink-0">
+                                    <Glyph name="branch" size={12} tone="muted" animate={false}/>
+                                  </View>
+                                  <Text class={captionClass}
+                                    style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                                    {repo().branch}
+                                  </Text>
+                                </View>
+                              </If>
+                              <If when={repo().reqs.length>0}>
+                                <Text class={`shrink-0 ${captionClass}`} style={tabular}>
+                                  {repo().reqs.length+' 个会话'}
+                                </Text>
+                              </If>
+                            </View>
+                          </If>
                           <If when={error()}>
                             {message=><Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>{message()+'，轻点重试'}</Text>}
                           </If>
                         </View>
+                        <If when={collapsedActivity()}>
+                          {act=><View testID={'sidebar-mobile-repo-badge-'+root} class="shrink-0 flex-row items-center gap-1">
+                            <If when={act().attention>0}>
+                              <View class="flex-row items-center justify-center px-2 rounded-full"
+                                style={{...discussionBadgeSurface(act().attentionTone),minHeight:20}}>
+                                <Text class={`${typeClass.micro} font-semibold ${toneTextClass(act().attentionTone)}`}
+                                  style={{...tabular,numberOfLines:1}}>
+                                  {act().attention+' 待办'}
+                                </Text>
+                              </View>
+                            </If>
+                            <If when={act().running>0 && (act().attention===0 || showBothCollapsedBadges())}>
+                              <View class="flex-row items-center justify-center gap-1 px-2 rounded-full"
+                                style={{...discussionBadgeSurface('primary'),minHeight:20}}>
+                                <If when={act().runningActivity==='running'}>
+                                  <View accessible={false} class="shrink-0"><StatusDot tone="primary" activity="running"/></View>
+                                </If>
+                                <Text class={`${typeClass.micro} font-semibold text-primary`}
+                                  style={{...tabular,numberOfLines:1}}>
+                                  {act().running+' 运行'}
+                                </Text>
+                              </View>
+                            </If>
+                          </View>}
+                        </If>
                       </>;
                       return <If when={repo().reqs.length>0} else={
-                        <View class="flex-row items-center rounded-[14px]">
-                          <Button accessibilityLabel={repoLabel()+(r().repoFor(root)?'，新建会话':'，打开仓库')}
-                            busy={reading()} onPress={()=>void openMobileRepo(root)}
-                            class={sidebarListRowClass('empty-repo',{mobile:isMobile,compact:true})}
-                            style={{minWidth:0,minHeight:platform.desktop?44:36,...pressTransition()}}>
-                            {repoMeta()}
-                          </Button>
-                          <IconButton touch size="md" round icon="plus" label={'在 '+name()+' 新建会话'} onPress={()=>void openMobileRepo(root,true)}/>
+                        <View class="p-2" style={mobileMinimalCardSurface({radius:20})}>
+                          <View class="flex-row items-center gap-2">
+                            <Button accessibilityLabel={repoLabel()+(r().repoFor(root)?'，新建会话':'，打开仓库')}
+                              busy={reading()} onPress={()=>void openMobileRepo(root)}
+                              class={sidebarListRowClass('empty-repo',{mobile:isMobile,compact:true})}
+                              style={{minWidth:0,minHeight:platform.desktop?44:36,...pressTransition()}}>
+                              {repoMeta()}
+                            </Button>
+                            <IconButton touch size="md" round icon="plus" label={'在 '+name()+' 新建会话'} onPress={()=>void openMobileRepo(root,true)}/>
+                          </View>
                         </View>
                       }>
                         <AccordionItem value={root}>
-                          <View>
-                            <AccordionHeader class="flex-row items-center rounded-[14px]">
+                          <View class="p-2" style={mobileMinimalCardSurface({radius:20})}>
+                            <AccordionHeader class="flex-row items-center gap-2">
                               <AccordionTrigger accessibilityLabel={repoLabel()}
                                 class={sidebarListRowClass('repo-trigger',{mobile:isMobile,compact:true})}
                                 style={{minWidth:0,minHeight:platform.desktop?44:36,...pressTransition()}}>
@@ -2478,10 +2691,19 @@ export function RepoSidebar(p:{
                               <IconButton touch size="md" round icon="plus" label={'在 '+name()+' 新建会话'} onPress={()=>openNewReq(root)}/>
                             </AccordionHeader>
                             <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel={name()}>
-                              {renderRepoSessionItems(()=>repo().reqs,'w-full',()=>sessionEstimatedHeight('phone'),item=>{
-                                const hit=()=>localSearchHits()?.get(root+'\0'+item().id);
-                                return renderPhoneSessionMenu(()=>root,item,hit);
-                              })}
+                              <View class="pt-2" style={{minWidth:0}}>
+                                <View class="pt-2 border-t border-border/60" style={{minWidth:0}}>
+                                  {renderRepoSessionItems(
+                                    ()=>repo().reqs,
+                                    'w-full',
+                                    ()=>sessionEstimatedHeight('phone'),
+                                    item=>{
+                                      const hit=()=>localSearchHits()?.get(root+'\0'+item().id);
+                                      return renderPhoneSessionMenu(()=>root,item,hit);
+                                    }
+                                  )}
+                                </View>
+                              </View>
                             </AccordionPanel>
                           </View>
                         </AccordionItem>
@@ -2626,24 +2848,22 @@ export function RepoSidebar(p:{
                   <If when={p.onRemoteSettings ? p.remoteStatus?.() : undefined} else={<SettingsButton/>}>
                     {remote=><View class="flex-row items-center gap-2" style={{pointerEvents:'box-none'}}>
                       <Button accessibilityLabel={'切换 PC，'+remote().name+'，'+remote().status} onPress={p.onRemoteSettings}
-                        class={`flex-1 flex-row items-center justify-between ${layoutSpace.inlineGap} px-3 py-2 rounded-[20px] overflow-hidden ${focusRingClass}`}
+                        class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} ${narrowMobile()?'px-3':'px-4'} overflow-hidden ${focusRingClass}`}
                         activeStyle={{opacity:0.78}}
-                        style={{minWidth:0,minHeight:mobileIslandSize(),borderRadius:20,...mobileGlassIslandSurface(),...pressTransition()}}>
+                        style={{minWidth:0,minHeight:mobileIslandSize(),paddingVertical:space.xs,borderRadius:radius.composerPill,...mobileGlassIslandSurface(),...pressTransition()}}>
+                        <View class="shrink-0"><StatusDot tone={remote().tone} pulse={remote().tone==='warning'}/></View>
                         <View class="flex-1" style={{minWidth:0}}>
-                          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-                            <View class="shrink-0"><StatusDot tone={remote().tone} pulse={remote().tone==='warning'}/></View>
-                            <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-                              {remote().name}
-                            </Text>
-                          </View>
-                          <Text class={`${typeClass.micro} pl-4 ${remote().tone==='danger'?'text-destructive':remote().tone==='warning'?'text-warning':'text-muted-foreground'}`}
-                            style={{numberOfLines:1,textOverflow:'ellipsis'}}>
+                          <Text class="text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                            {remote().name}
+                          </Text>
+                          <Text class={`${typeClass.micro} ${remote().tone==='danger'?'text-destructive':remote().tone==='warning'?'text-warning':'text-muted-foreground'}`}
+                            style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                             {remote().status}
                           </Text>
                         </View>
                         <View class="shrink-0"><Glyph name="chevronRight" size={12} tone="muted"/></View>
                       </Button>
-                      <SettingsButton/>
+                      <View class="shrink-0"><SettingsButton/></View>
                     </View>}
                   </If>
                 </View>

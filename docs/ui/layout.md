@@ -32,7 +32,7 @@
 
 ## 工作台专用布局
 
-- **侧栏** 按 [HIG 侧栏](https://developer.apple.com/design/human-interface-guidelines/sidebars) 保持层级浅、分组名简短。桌面 `RepoSidebar` 用 `bg-sidebar`，按仓库和会话两级缩进，当前行用 `bg-accent`。标题可截断，保留状态点和关键计数。收窄时沿用折叠导航或抽屉，避免再加一级任务树。手机侧栏用文件夹和 `heading` 标出仓库分组，展开箭头跟在仓库名后。会话标题与仓库名左对齐，使用常规字重。搜索摘要和活跃会话的附属信息与会话标题对齐。当前会话用强调文字和字重区分。运行中和待处理的状态点紧邻状态文字，其余状态只显示文字，不预留圆点位置。
+- **侧栏** 按 [HIG 侧栏](https://developer.apple.com/design/human-interface-guidelines/sidebars) 保持层级浅、分组名简短。桌面 `RepoSidebar` 用 `bg-sidebar`，按仓库和会话两级缩进，当前行用 `bg-accent`。标题可截断，保留状态点和关键计数。收窄时沿用折叠导航或抽屉，避免再加一级任务树。手机侧栏按仓库独立使用实底 `mobileMinimalCardSurface({radius:20})` 浮卡分组，卡片间留 `layoutSpace.cardGap`，活跃视图、搜索结果与空态沿用同规格实底浮卡；顶部与底部悬浮操作岛保留 `mobileGlassIslandSurface()`，顶部活跃页签在常规宽度显示单数字总数胶囊并通过无障碍名称播报明细，窄屏保留带文字标签的独立汇总条，底部 PC 浮岛以动态 `minHeight` 与 `radius.composerPill` 对齐右侧设置按钮。仓库头采用 24pt 无框圆角文件夹微底、`heading` 标题与后置展开箭头，右侧直接放置透明无框 `+` 按钮，标题下方按需展示分支与会话数，折叠且存在活跃或待处理会话时显示柔和徽标，展开区由内部顶部轻分隔线承接会话列表。仓库视图会话行按 40pt 左缩进与仓库名对齐，活跃视图覆盖为 12pt 均衡水平内边距；当前会话仅用 `bg-accent` 无框底色、强调文字与加粗区分。仅 `danger`、`warning`、`primary`、`success` 活跃或待处理项使用柔和语义胶囊并紧邻文字保留状态点，普通草稿与终态保持常规字重纯文字，不加胶囊也不预留圆点位置。
 - **工具栏** 按[操作范围和频率分组](https://developer.apple.com/design/human-interface-guidelines/toolbars)。导航入口靠前，标题占可收缩区，高频命令靠后，低频命令归入更多。桌面 `RepositoryWorkbench` 使用实色顶栏和 `Toolbar`。手机的检查器和更多入口可共用 `mobile-header-actions-island`。只影响一行的工具留在该行。
 - **任务行** 优先展示阶段、耗时、结果和追问入口。长命令和日志留在详情，低频操作收进菜单。
 - **候选卡** 会话区保留一个候选处理入口。先排状态与结论，再排分支、摘要、查看改动和主操作。审查建议、冲突列表、错误详情和次要操作放在卡内展开区（开合与状态隔离见[渐进披露](./components.md#渐进披露)）。检查器的任务记录承载执行与合成记录，避免重复铺设交付卡。
