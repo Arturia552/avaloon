@@ -2466,9 +2466,46 @@ impl PageTelemetry {
     }
 }
 
+struct PendingCdpCall {
+    session_id: Option<String>,
+    tx: oneshot::Sender<Result<Value>>,
+}
+
+#[derive(Default)]
+struct CdpPendingState {
+    disconnected: bool,
+    detached_sessions: HashSet<String>,
+    calls: HashMap<u64, PendingCdpCall>,
+}
+
+impl CdpPendingState {
+    fn fail_session(&mut self, session_id: &str, reason: &str) {
+        self.detached_sessions.insert(session_id.to_owned());
+        let failed_ids: Vec<u64> = self
+            .calls
+            .iter()
+            .filter_map(|(&id, call)| {
+                (call.session_id.as_deref() == Some(session_id)).then_some(id)
+            })
+            .collect();
+        for id in failed_ids {
+            if let Some(call) = self.calls.remove(&id) {
+                let _ = call.tx.send(Err(anyhow!("{reason}")));
+            }
+        }
+    }
+
+    fn fail_all_disconnected(&mut self) {
+        self.disconnected = true;
+        for (_, call) in self.calls.drain() {
+            let _ = call.tx.send(Err(anyhow!("CDP WebSocket 连接已断开")));
+        }
+    }
+}
+
 struct CdpClient {
     outbound_tx: mpsc::UnboundedSender<Message>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
+    pending: Arc<Mutex<CdpPendingState>>,
     next_id: Arc<AtomicU64>,
     telemetry: Arc<Mutex<PageTelemetry>>,
     notify_rx: watch::Receiver<u64>,
@@ -2500,8 +2537,7 @@ impl CdpClient {
 
         let (mut ws_sink, mut ws_stream) = ws_stream.split();
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Message>();
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(Mutex::new(CdpPendingState::default()));
         let next_id = Arc::new(AtomicU64::new(1));
         let telemetry = Arc::new(Mutex::new(PageTelemetry::new(interactive, initial_ui_state)));
         let (notify_tx, notify_rx) = watch::channel(0u64);
@@ -2531,7 +2567,9 @@ impl CdpClient {
                             let sender = reader_pending
                                 .lock()
                                 .expect("cdp pending lock poisoned")
-                                .remove(&id);
+                                .calls
+                                .remove(&id)
+                                .map(|call| call.tx);
                             if let Some(tx) = sender {
                                 let reply = if let Some(err) = val.get("error") {
                                     let msg = err
@@ -2573,10 +2611,10 @@ impl CdpClient {
                 .lock()
                 .expect("telemetry lock poisoned")
                 .disconnected = true;
-            let mut map = reader_pending.lock().expect("cdp pending lock poisoned");
-            for (_, tx) in map.drain() {
-                let _ = tx.send(Err(anyhow!("CDP WebSocket 连接已断开")));
-            }
+            reader_pending
+                .lock()
+                .expect("cdp pending lock poisoned")
+                .fail_all_disconnected();
             notify_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
         });
 
@@ -2591,10 +2629,17 @@ impl CdpClient {
         })
     }
 
+    fn set_primary_target_id(&self, target_id: &str) {
+        let mut guard = self.telemetry.lock().expect("telemetry lock poisoned");
+        guard.primary_target_id = Some(target_id.to_owned());
+        guard.primary_session_id = None;
+    }
+
     fn set_primary_target(&self, target_id: &str, session_id: &str) {
         let mut guard = self.telemetry.lock().expect("telemetry lock poisoned");
         guard.primary_target_id = Some(target_id.to_owned());
         guard.primary_session_id = Some(session_id.to_owned());
+        guard.blocked_sessions.remove(session_id);
     }
 
     async fn call(
@@ -2614,8 +2659,7 @@ impl CdpClient {
             session_id,
             method,
             params,
-        )
-        .ok_or_else(|| anyhow!("CDP WebSocket 发送通道已关闭"))?;
+        )?;
 
         match time::timeout(remaining, rx).await {
             Ok(Ok(result)) => result,
@@ -2624,6 +2668,7 @@ impl CdpClient {
                 self.pending
                     .lock()
                     .expect("cdp pending lock poisoned")
+                    .calls
                     .remove(&id);
                 bail!("CDP 命令 {method} 超时");
             }
@@ -2635,8 +2680,8 @@ impl Drop for CdpClient {
     fn drop(&mut self) {
         self.reader_task.abort();
         self.writer_task.abort();
-        if let Ok(mut map) = self.pending.lock() {
-            map.clear();
+        if let Ok(mut state) = self.pending.lock() {
+            state.calls.clear();
         }
     }
 }
@@ -2676,17 +2721,31 @@ fn send_cdp_command_fire_and_forget(
 fn send_cdp_command_with_reply(
     next_id: &AtomicU64,
     outbound_tx: &mpsc::UnboundedSender<Message>,
-    pending: &Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
+    pending: &Mutex<CdpPendingState>,
     session_id: Option<&str>,
     method: &str,
     params: Value,
-) -> Option<(u64, oneshot::Receiver<Result<Value>>)> {
+) -> Result<(u64, oneshot::Receiver<Result<Value>>)> {
     let id = next_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
-    pending
-        .lock()
-        .expect("cdp pending lock poisoned")
-        .insert(id, tx);
+    {
+        let mut state = pending.lock().expect("cdp pending lock poisoned");
+        if state.disconnected {
+            bail!("CDP WebSocket 连接已断开");
+        }
+        if let Some(sid) = session_id
+            && state.detached_sessions.contains(sid)
+        {
+            bail!("CDP 目标会话已断开");
+        }
+        state.calls.insert(
+            id,
+            PendingCdpCall {
+                session_id: session_id.map(str::to_owned),
+                tx,
+            },
+        );
+    }
     if outbound_tx
         .send(build_cdp_command_message(id, session_id, method, params))
         .is_err()
@@ -2694,10 +2753,17 @@ fn send_cdp_command_with_reply(
         pending
             .lock()
             .expect("cdp pending lock poisoned")
+            .calls
             .remove(&id);
-        return None;
+        bail!("CDP WebSocket 发送通道已关闭");
     }
-    Some((id, rx))
+    Ok((id, rx))
+}
+
+enum PrimaryAttachDisposition {
+    PrimarySession,
+    DuplicatePrimarySession,
+    OtherTarget,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2708,7 +2774,7 @@ fn handle_cdp_event(
     sandbox_html_b64: &str,
     next_id: &Arc<AtomicU64>,
     outbound_tx: &mpsc::UnboundedSender<Message>,
-    pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
+    pending: &Arc<Mutex<CdpPendingState>>,
     telemetry: &Mutex<PageTelemetry>,
     notify_tx: &watch::Sender<u64>,
 ) {
@@ -2730,35 +2796,58 @@ fn handle_cdp_event(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let (is_primary_sid, is_primary_tid) = {
-                let guard = telemetry.lock().expect("telemetry lock poisoned");
-                (
-                    guard.primary_session_id.as_deref() == Some(attached_sid),
-                    target_id.is_some() && guard.primary_target_id.as_deref() == target_id,
-                )
+            let disposition = {
+                let mut guard = telemetry.lock().expect("telemetry lock poisoned");
+                if guard.primary_session_id.as_deref() == Some(attached_sid) {
+                    PrimaryAttachDisposition::PrimarySession
+                } else if target_id.is_some() && guard.primary_target_id.as_deref() == target_id {
+                    if guard.primary_session_id.is_none() {
+                        // Chromium emits Target.attachedToTarget before the Target.attachToTarget
+                        // reply; record the first session for our primary target instead of
+                        // treating it as a popup or duplicate attachment.
+                        guard.primary_session_id = Some(attached_sid.to_owned());
+                        PrimaryAttachDisposition::PrimarySession
+                    } else {
+                        PrimaryAttachDisposition::DuplicatePrimarySession
+                    }
+                } else {
+                    PrimaryAttachDisposition::OtherTarget
+                }
             };
 
-            if is_primary_sid {
-                return;
-            }
-            if is_primary_tid {
-                if waiting_for_debugger {
+            match disposition {
+                PrimaryAttachDisposition::PrimarySession => {
+                    if waiting_for_debugger {
+                        send_cdp_command_fire_and_forget(
+                            next_id,
+                            outbound_tx,
+                            Some(attached_sid),
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                        );
+                    }
+                    return;
+                }
+                PrimaryAttachDisposition::DuplicatePrimarySession => {
+                    if waiting_for_debugger {
+                        send_cdp_command_fire_and_forget(
+                            next_id,
+                            outbound_tx,
+                            Some(attached_sid),
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                        );
+                    }
                     send_cdp_command_fire_and_forget(
                         next_id,
                         outbound_tx,
-                        Some(attached_sid),
-                        "Runtime.runIfWaitingForDebugger",
-                        json!({}),
+                        None,
+                        "Target.detachFromTarget",
+                        json!({ "sessionId": attached_sid }),
                     );
+                    return;
                 }
-                send_cdp_command_fire_and_forget(
-                    next_id,
-                    outbound_tx,
-                    None,
-                    "Target.detachFromTarget",
-                    json!({ "sessionId": attached_sid }),
-                );
-                return;
+                PrimaryAttachDisposition::OtherTarget => {}
             }
 
             if target_type == "page" {
@@ -2788,7 +2877,7 @@ fn handle_cdp_event(
                 return;
             }
 
-            if let Some((fetch_cmd_id, fetch_rx)) = send_cdp_command_with_reply(
+            if let Ok((fetch_cmd_id, fetch_rx)) = send_cdp_command_with_reply(
                 next_id,
                 outbound_tx,
                 pending,
@@ -2807,8 +2896,8 @@ fn handle_cdp_event(
                         Ok(Ok(Ok(_))) => true,
                         Ok(Ok(Err(_))) | Ok(Err(_)) => false,
                         Err(_) => {
-                            if let Ok(mut map) = pending.lock() {
-                                map.remove(&fetch_cmd_id);
+                            if let Ok(mut state) = pending.lock() {
+                                state.calls.remove(&fetch_cmd_id);
                             }
                             false
                         }
@@ -2816,7 +2905,7 @@ fn handle_cdp_event(
                     if !fetch_ok {
                         return;
                     }
-                    if let Some((auto_id, auto_rx)) = send_cdp_command_with_reply(
+                    if let Ok((auto_id, auto_rx)) = send_cdp_command_with_reply(
                         &next_id,
                         &outbound_tx,
                         &pending,
@@ -2830,9 +2919,9 @@ fn handle_cdp_event(
                     ) && time::timeout(Duration::from_millis(500), auto_rx)
                         .await
                         .is_err()
-                        && let Ok(mut map) = pending.lock()
+                        && let Ok(mut state) = pending.lock()
                     {
-                        map.remove(&auto_id);
+                        state.calls.remove(&auto_id);
                     }
                     if waiting_for_debugger {
                         send_cdp_command_fire_and_forget(
@@ -2848,11 +2937,51 @@ fn handle_cdp_event(
         }
         "Target.detachedFromTarget" => {
             if let Some(detached_sid) = params.get("sessionId").and_then(Value::as_str) {
-                telemetry
+                let is_primary = {
+                    let mut guard = telemetry.lock().expect("telemetry lock poisoned");
+                    guard.blocked_sessions.remove(detached_sid);
+                    let primary = guard.is_primary_session(Some(detached_sid));
+                    if primary {
+                        guard.disconnected = true;
+                    }
+                    primary
+                };
+                pending
                     .lock()
-                    .expect("telemetry lock poisoned")
-                    .blocked_sessions
-                    .remove(detached_sid);
+                    .expect("cdp pending lock poisoned")
+                    .fail_session(detached_sid, "CDP 目标会话已断开");
+                if is_primary {
+                    signal_telemetry(notify_tx);
+                }
+            }
+        }
+        "Inspector.detached" => {
+            if let Some(detached_sid) = session_id {
+                let reason = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let err_msg = match reason {
+                    Some(r) => format!("CDP 目标会话已断开 ({r})"),
+                    None => "CDP 目标会话已断开".to_owned(),
+                };
+                let is_primary = {
+                    let mut guard = telemetry.lock().expect("telemetry lock poisoned");
+                    guard.blocked_sessions.remove(detached_sid);
+                    let primary = guard.is_primary_session(Some(detached_sid));
+                    if primary {
+                        guard.disconnected = true;
+                    }
+                    primary
+                };
+                pending
+                    .lock()
+                    .expect("cdp pending lock poisoned")
+                    .fail_session(detached_sid, &err_msg);
+                if is_primary {
+                    signal_telemetry(notify_tx);
+                }
             }
         }
         "Fetch.requestPaused" => {
@@ -4208,6 +4337,8 @@ async fn run_cdp_render_session(
         .context("CDP 未返回 targetId")?
         .to_owned();
 
+    client.set_primary_target_id(&target_id);
+
     let attach_res = client
         .call(
             None,
@@ -4436,13 +4567,6 @@ async fn run_cdp_render_session(
         .decode(png_b64.as_bytes())
         .context("解码 CDP 截图 base64 失败")?;
 
-    let close_deadline = (Instant::now() + Duration::from_millis(150)).min(deadline);
-    if close_deadline > Instant::now() {
-        let _ = client
-            .call(None, "Browser.close", json!({}), close_deadline)
-            .await;
-    }
-
     let (
         runtime_errors,
         failed_resources,
@@ -4470,6 +4594,13 @@ async fn run_cdp_render_session(
             guard.disconnected,
         )
     };
+
+    let close_deadline = (Instant::now() + Duration::from_millis(150)).min(deadline);
+    if close_deadline > Instant::now() {
+        let _ = client
+            .call(None, "Browser.close", json!({}), close_deadline)
+            .await;
+    }
 
     let fatal_runtime_error = ready_outcome.fatal_runtime_error || telemetry_fatal_runtime_error;
     let page_ready = if wait_for_bridge_ready {
@@ -6329,4 +6460,278 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
         return raw.to_owned();
     }
     raw.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain_outbound(rx: &mut mpsc::UnboundedReceiver<Message>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Message::Text(text) = msg {
+                out.push(serde_json::from_str(text.as_str()).expect("valid JSON command"));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn primary_target_attached_event_before_reply_captures_primary_session() {
+        let next_id = Arc::new(AtomicU64::new(1));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pending = Arc::new(Mutex::new(CdpPendingState::default()));
+        let telemetry = Mutex::new(PageTelemetry::new(false, None));
+        telemetry
+            .lock()
+            .expect("telemetry lock")
+            .primary_target_id = Some("target-primary".to_owned());
+        let (notify_tx, _notify_rx) = watch::channel(0u64);
+
+        handle_cdp_event(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "session-primary",
+                "targetInfo": { "targetId": "target-primary", "type": "page" },
+                "waitingForDebugger": false,
+            }),
+            None,
+            "",
+            &next_id,
+            &tx,
+            &pending,
+            &telemetry,
+            &notify_tx,
+        );
+
+        let sent = drain_outbound(&mut rx);
+        assert!(sent.is_empty(), "primary attach must not emit close/detach: {sent:?}");
+        let guard = telemetry.lock().expect("telemetry lock");
+        assert_eq!(guard.primary_session_id.as_deref(), Some("session-primary"));
+        assert!(!guard.blocked_sessions.contains("session-primary"));
+    }
+
+    #[test]
+    fn duplicate_primary_target_attach_detaches_without_closing_target() {
+        let next_id = Arc::new(AtomicU64::new(1));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pending = Arc::new(Mutex::new(CdpPendingState::default()));
+        let telemetry = Mutex::new(PageTelemetry::new(false, None));
+        {
+            let mut guard = telemetry.lock().expect("telemetry lock");
+            guard.primary_target_id = Some("target-primary".to_owned());
+            guard.primary_session_id = Some("session-primary".to_owned());
+        }
+        let (notify_tx, _notify_rx) = watch::channel(0u64);
+
+        handle_cdp_event(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "session-dup",
+                "targetInfo": { "targetId": "target-primary", "type": "page" },
+                "waitingForDebugger": true,
+            }),
+            None,
+            "",
+            &next_id,
+            &tx,
+            &pending,
+            &telemetry,
+            &notify_tx,
+        );
+
+        let sent = drain_outbound(&mut rx);
+        assert_eq!(sent.len(), 2, "expected resume + detach, got {sent:?}");
+        assert_eq!(sent[0]["method"], "Runtime.runIfWaitingForDebugger");
+        assert_eq!(sent[0]["sessionId"], "session-dup");
+        assert_eq!(sent[1]["method"], "Target.detachFromTarget");
+        assert_eq!(sent[1]["params"]["sessionId"], "session-dup");
+        let guard = telemetry.lock().expect("telemetry lock");
+        assert_eq!(guard.primary_session_id.as_deref(), Some("session-primary"));
+        assert!(!guard.blocked_sessions.contains("session-dup"));
+    }
+
+    #[test]
+    fn foreign_page_target_is_blocked_and_closed() {
+        let next_id = Arc::new(AtomicU64::new(1));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pending = Arc::new(Mutex::new(CdpPendingState::default()));
+        let telemetry = Mutex::new(PageTelemetry::new(false, None));
+        {
+            let mut guard = telemetry.lock().expect("telemetry lock");
+            guard.primary_target_id = Some("target-primary".to_owned());
+            guard.primary_session_id = Some("session-primary".to_owned());
+        }
+        let (notify_tx, _notify_rx) = watch::channel(0u64);
+
+        handle_cdp_event(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "session-popup",
+                "targetInfo": { "targetId": "target-popup", "type": "page" },
+                "waitingForDebugger": false,
+            }),
+            None,
+            "",
+            &next_id,
+            &tx,
+            &pending,
+            &telemetry,
+            &notify_tx,
+        );
+
+        let sent = drain_outbound(&mut rx);
+        assert_eq!(sent.len(), 2, "expected Fetch.enable + Target.closeTarget: {sent:?}");
+        assert_eq!(sent[0]["method"], "Fetch.enable");
+        assert_eq!(sent[0]["sessionId"], "session-popup");
+        assert_eq!(sent[1]["method"], "Target.closeTarget");
+        assert_eq!(sent[1]["params"]["targetId"], "target-popup");
+        assert!(
+            telemetry
+                .lock()
+                .expect("telemetry lock")
+                .blocked_sessions
+                .contains("session-popup")
+        );
+    }
+
+    #[test]
+    fn primary_session_detach_fails_pending_calls_immediately() {
+        let next_id = Arc::new(AtomicU64::new(1));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let pending = Arc::new(Mutex::new(CdpPendingState::default()));
+        let telemetry = Mutex::new(PageTelemetry::new(false, None));
+        {
+            let mut guard = telemetry.lock().expect("telemetry lock");
+            guard.primary_target_id = Some("target-primary".to_owned());
+            guard.primary_session_id = Some("session-primary".to_owned());
+        }
+        let (notify_tx, notify_rx) = watch::channel(0u64);
+
+        let (_id1, mut rx1) = send_cdp_command_with_reply(
+            &next_id,
+            &tx,
+            &pending,
+            Some("session-primary"),
+            "Emulation.setDeviceMetricsOverride",
+            json!({}),
+        )
+        .expect("enqueue primary command");
+        let (_id2, mut rx2) = send_cdp_command_with_reply(
+            &next_id,
+            &tx,
+            &pending,
+            None,
+            "Target.getTargets",
+            json!({}),
+        )
+        .expect("enqueue browser command");
+
+        handle_cdp_event(
+            "Inspector.detached",
+            &json!({ "reason": "Render process gone." }),
+            Some("session-primary"),
+            "",
+            &next_id,
+            &tx,
+            &pending,
+            &telemetry,
+            &notify_tx,
+        );
+
+        let err = rx1
+            .try_recv()
+            .expect("primary call must fail immediately")
+            .expect_err("expected detach error");
+        assert!(
+            err.to_string().contains("Render process gone."),
+            "unexpected error: {err}"
+        );
+        assert!(rx2.try_recv().is_err(), "browser-level call should remain pending");
+        assert!(telemetry.lock().expect("telemetry lock").disconnected);
+        assert_ne!(*notify_rx.borrow(), 0);
+
+        let follow_up = send_cdp_command_with_reply(
+            &next_id,
+            &tx,
+            &pending,
+            Some("session-primary"),
+            "Page.navigate",
+            json!({}),
+        );
+        assert!(follow_up.is_err(), "detached session must reject new calls");
+    }
+
+    #[tokio::test]
+    async fn headless_browser_renders_desktop_mobile_and_full_page() {
+        let Ok(browser_path) = resolve_headless_browser_path() else {
+            return;
+        };
+        let html = r#"<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><style>
+body { margin: 0; font-family: sans-serif; background: #f6f5f1; color: #1e201f; }
+.card { margin: 24px; padding: 24px; border-radius: 12px; background: #ffffff; border: 1px solid #d4d3cb; }
+.tall { height: 1400px; background: linear-gradient(#e3efef, #f6f5f1); }
+</style></head>
+<body>
+  <div class="card"><h1>Prototype Render Check</h1><button id="act">Apply</button></div>
+  <div class="tall"></div>
+</body>
+</html>"#;
+
+        let mut bridge_context = CanvasBridgeContext::default();
+        bridge_context.canvas_id = "test-canvas".to_owned();
+        bridge_context.slug = "render-smoke".to_owned();
+        bridge_context.title = "Render Smoke".to_owned();
+        bridge_context.kind = CanvasKind::Html;
+        bridge_context.version = 1;
+        bridge_context.theme = CanvasTheme::Light;
+        bridge_context.view_mode = CanvasViewSurface::Stage;
+        bridge_context.read_only = true;
+
+        for (viewport, full_page) in [
+            (CanvasRenderViewport::Desktop, true),
+            (CanvasRenderViewport::Mobile, true),
+            (CanvasRenderViewport::Desktop, false),
+        ] {
+            let SandboxPreparation::Ready(doc) = prepare_sandbox_document(
+                CanvasKind::Html,
+                html,
+                None,
+                CanvasTheme::Light,
+                viewport,
+            ) else {
+                panic!("expected ready HTML sandbox document");
+            };
+            let deadline = Instant::now() + RENDER_TOTAL_TIMEOUT;
+            let out = render_with_headless_browser(
+                &browser_path,
+                doc,
+                &bridge_context,
+                None,
+                CanvasTheme::Light,
+                viewport,
+                full_page,
+                CdpRenderMode::ReadOnly,
+                RENDER_TOTAL_TIMEOUT,
+                deadline,
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("render failed for viewport={viewport}, full_page={full_page}: {err:#}")
+            });
+
+            let encoded =
+                compress_screenshot_png(&out.png_bytes, CanvasTheme::Light).expect("compress png");
+            let (expected_w, expected_h) = viewport.dimensions();
+            assert_eq!(out.diagnostics.viewport_width, expected_w);
+            assert_eq!(out.diagnostics.viewport_height, expected_h);
+            assert!(!out.diagnostics.timed_out, "viewport={viewport} full_page={full_page}");
+            assert_eq!(out.diagnostics.failed_resources, 0, "viewport={viewport} full_page={full_page}");
+            assert!(out.page_ready, "page_ready must remain true after render");
+            assert!(!encoded.pixel_blank, "rendered prototype should not be blank");
+            assert!(!encoded.jpeg_bytes.is_empty());
+        }
+    }
 }
