@@ -862,12 +862,34 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const keyboardOpen=computed(()=>r.mobile && keyboardFrame().height>0);
   const composerBottomInset=computed(()=>r.mobile && !keyboardOpen()?safeArea().bottom:0);
   const measuredComposerHeight=signal(0);
+  const fixedComposerHeight=signal(0);
+  let rawComposerHeight=0;
+  let taskDrawerBodyHeight=0;
+  let taskDrawerBodyOpen:(()=>boolean)|undefined;
+  let taskDrawerDragging:(()=>boolean)|undefined;
+  let taskDrawerSettling=false;
+  const updateFixedComposerHeight=()=>{
+    if(rawComposerHeight<=0 || taskDrawerSettling || (taskDrawerDragging && untracked(taskDrawerDragging)))return;
+    const open=!!taskDrawerBodyOpen && untracked(taskDrawerBodyOpen);
+    if(open && taskDrawerBodyHeight<=0)return;
+    const next=open?Math.max(0,rawComposerHeight-taskDrawerBodyHeight):rawComposerHeight;
+    const prev=untracked(fixedComposerHeight);
+    if(prev<=0 || Math.abs(next-prev)>1)fixedComposerHeight.set(next);
+  };
+  const onComposerDockLayout=(e:{bounds:{size:{height:number}}})=>{
+    const h=e.bounds.size.height;
+    if(h<=0)return;
+    rawComposerHeight=h;
+    if(Math.abs(h-untracked(measuredComposerHeight))>0.5)measuredComposerHeight.set(h);
+    updateFixedComposerHeight();
+  };
   const panelWidth=signal(0);
   const boardWidth=signal(0);
   const narrowTaskRow=computed(()=>r.mobile || boardWidth()<=540*textScale());
   const taskRowHeight=()=>Math.ceil((r.mobile?48:narrowTaskRow()?56:48)*textScale());
   const threadHeight=signal(0);
   const composerDockHeight=computed(()=>measuredComposerHeight() || ((r.mobile?104:124)+composerBottomInset()));
+  const fixedDockHeight=computed(()=>fixedComposerHeight() || ((r.mobile?104:124)+composerBottomInset()));
   const composerBreathingGap=space.md;
   const threadPaddingTop=computed(()=>(hasHandedOffBanner()?0:topOffset())+space.sm);
   const threadPaddingBottom=computed(()=>composerDockHeight()+composerBreathingGap);
@@ -1377,19 +1399,30 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
 
   function TaskDrawer(){
     const tiny=()=>boardWidth()<=340*textScale();
-    const bodyHeight=signal(0);
     const rowsHeight=signal(0);
-    const limit=computed(()=>{
+    const maxHeight=computed(()=>{
       const height=threadHeight() || windowSize().height;
-      // The dock measurement includes the open list. Reserve only its fixed part.
-      const fixed=composerDockHeight()-bodyHeight();
-      const spare=height-threadPaddingTop()-fixed-76;
+      const spare=height-threadPaddingTop()-fixedDockHeight()-76;
       const row=taskRowHeight();
-      const content=Math.max(row*work().length,rowsHeight());
-      return Math.floor(Math.min(content,(r.mobile?5:4)*row,height*0.42,Math.max(row,spare)));
+      return Math.floor(Math.min((r.mobile?5:4)*row,height*0.42,Math.max(row,spare)));
     });
+    const limit=computed(()=>Math.min(rowsHeight() || taskRowHeight()*work().length,maxHeight()));
     const expanded=computed(()=>boardOpen() && !keyboardOpen());
     const drag=linkedSignal<number|null>(()=>{void expanded();void keyboardOpen();void boardPhase();return null;});
+    const bodyOpen=()=>expanded() || drag()!==null;
+    const dragging=()=>drag()!==null;
+    taskDrawerBodyOpen=bodyOpen;
+    taskDrawerDragging=dragging;
+    taskDrawerBodyHeight=0;
+    taskDrawerSettling=false;
+    cleanup(()=>{
+      if(taskDrawerBodyOpen===bodyOpen){
+        taskDrawerBodyOpen=undefined;
+        taskDrawerDragging=undefined;
+        taskDrawerBodyHeight=0;
+        taskDrawerSettling=false;
+      }
+    });
     let start=0;
     let clip:ViewRef|undefined;
     const preview=(y:number)=>Math.max(0,Math.min(limit(),start-y));
@@ -1399,13 +1432,20 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     }
     function settle(open?:boolean){
       if(drag()===null)return;
-      if(!reduceMotion())clip?.animateLayout({type:'spring',...spring.fluid});
+      const nextOpen=open??expanded();
+      if(nextOpen){
+        if(untracked(rowsHeight)>0 && Math.abs(taskDrawerBodyHeight-untracked(limit))>0.5)taskDrawerSettling=true;
+        if(!reduceMotion())clip?.animateLayout({type:'spring',...spring.fluid});
+      }
       batch(()=>{
         drag.set(null);
         if(open!==undefined && open!==expanded())choose(open);
       });
     }
-    return <View onLayout={e=>boardWidth.set(e.bounds.size.width)}>
+    return <View onLayout={e=>{
+      const w=e.bounds.size.width;
+      if(w>0 && Math.abs(w-untracked(boardWidth))>0.5)boardWidth.set(w);
+    }}>
       <View testID="repo-task-board" class="bg-card border border-border overflow-hidden"
         style={{
           marginHorizontal:narrowTaskRow()?2:5,marginBottom:-(space.xl+1),paddingBottom:space.xl,
@@ -1457,11 +1497,15 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             </View>
           </Button>
         </View>
-        <Collapsible open={expanded() || drag()!==null} reveal={drag()===null && !keyboardOpen()} revealSpring={spring.fluid}
-          onLayout={e=>bodyHeight.set(e.bounds.size.height)} content={
-            <View ref={v=>{clip=v;}} class="overflow-hidden" style={{height:drag()??limit()}}>
+        <Collapsible open={bodyOpen()} reveal revealSpring={spring.fluid}
+          onLayout={e=>{
+            taskDrawerBodyHeight=e.bounds.size.height;
+            taskDrawerSettling=false;
+            updateFixedComposerHeight();
+          }} content={
+            <View ref={v=>{clip=v;}} class="overflow-hidden" style={{height:drag()??undefined,flexShrink:0}}>
               <AppScroll testID="repo-task-list" keyboardShouldPersistTaps="handled" bounces={false}
-                scrollbar={r.mobile?rowsHeight()>limit():undefined} style={{height:limit(),flexShrink:0}}>
+                scrollbar={r.mobile?rowsHeight()>maxHeight()+0.5:undefined} style={{maxHeight:maxHeight(),flexShrink:0}}>
                 <View onLayout={syncLayoutHeight(rowsHeight)} style={{paddingHorizontal:narrowTaskRow()?space.xs:space.sm}}>
                   <Each of={work()} key={task=>task.id}>
                     {task=><View style={{minWidth:0,minHeight:taskRowHeight()}}>
@@ -1790,7 +1834,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           </View>
         </If>
         <View testID="floating-composer-dock" class="absolute" {...drop.refs}
-          onLayout={syncLayoutHeight(measuredComposerHeight)}
+          onLayout={onComposerDockLayout}
           style={{left:0,right:0,bottom:0,zIndex:16,pointerEvents:'box-none'}}>
           <View accessible={false} class="absolute" style={{
             top:-floatingBottomFadeTail,

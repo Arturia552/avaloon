@@ -1,5 +1,5 @@
 import {
-  batch,cleanup,computed,effect,Image,linkedSignal,List,localeSettings,platform,reduceMotion,
+  cleanup,computed,effect,Image,linkedSignal,List,localeSettings,platform,reduceMotion,
   signal,Text,untracked,View,type ListRef
 } from 'nsh';
 import {Button} from 'nsh/base';
@@ -489,7 +489,6 @@ export function RepoInspectorBoard(p:{
   });
   const pendingMem=()=>Math.max(0,Math.trunc(p.pendingMemoryCount?.()??0));
   const expanded=linkedSignal(()=>{void r.draftKey();return true;});
-  const overviewToggled=linkedSignal(()=>{void r.draftKey();return false;});
   const mobileSurface=()=>!!p.mobileGlass || !platform.desktop;
 
   function PostLink(p:{id:number;label:string;excerpt?:string|null}){
@@ -515,7 +514,7 @@ export function RepoInspectorBoard(p:{
       <View class="flex-row flex-wrap items-center justify-between gap-1">
         <Text role="header" accessibilityLevel={2} class={headingClass}>协作概览</Text>
         <Action variant="ghost" size="sm" compact={!r.mobile} touch={r.mobile} expanded={expanded()}
-          label={expanded()?'收起':'展开'} onPress={()=>batch(()=>{overviewToggled.set(true);expanded.set(!expanded());})}/>
+          label={expanded()?'收起':'展开'} onPress={()=>expanded.set(!expanded())}/>
       </View>
       <View class="flex-row flex-wrap items-center gap-2">
         <Text class={`${typeClass.caption} `+(data().blockers.length?'font-semibold text-destructive':'text-muted-foreground')} style={tabular}>
@@ -524,53 +523,55 @@ export function RepoInspectorBoard(p:{
         <Text class={captionClass} style={tabular}>{'等待 '+data().waiting.length}</Text>
         <Text class={captionClass} style={tabular}>{'明确返工 '+data().reworks.reduce((sum,item)=>sum+item.count,0)+' 次'}</Text>
       </View>
-      <Collapsible open={expanded()} reveal={!reduceMotion() && overviewToggled()} revealSpring={spring.fluid} content={
-        <View class="gap-1" style={{minWidth:0}}>
-          <Each of={data().blockers} key={item=>item.id}>{item=>
-            <PostLink id={item().id} label={'#'+item().id+'  '+formatBoardMentionKey(item().authorKey)}
-              excerpt={item().excerpt}/>
-          }</Each>
-          <Each of={data().waiting} key={item=>item.taskId}>{item=>{
-            const sleep=()=>item().sleep;
-            const targets=()=>sleep()?.waitFor.map(formatBoardMentionKey).join('、') || '协作消息';
-            return <View class="gap-1 pt-2 border-t border-border/70" style={{minWidth:0}}>
-              <Text class={`${typeClass.caption} font-medium text-primary`}>
-                {formatBoardMentionKey(item().taskKey)+' 等待 '+targets()}
-              </Text>
-              <If when={sleep()?.reason}>
-                <Text class={captionClass} style={{numberOfLines:2,textOverflow:'ellipsis'}}>{sleep()?.reason}</Text>
-              </If>
-              <View class="flex-row flex-wrap items-center gap-1">
-                <If when={(sleep()?.sincePostId??0)>0}>
-                  <PostLink id={sleep()!.sincePostId} label={'水位线 #'+sleep()!.sincePostId}/>
+      <Each of={[r.draftKey()]}>{()=>
+        <Collapsible open={expanded()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
+          <View class="gap-1" style={{minWidth:0}}>
+            <Each of={data().blockers} key={item=>item.id}>{item=>
+              <PostLink id={item().id} label={'#'+item().id+'  '+formatBoardMentionKey(item().authorKey)}
+                excerpt={item().excerpt}/>
+            }</Each>
+            <Each of={data().waiting} key={item=>item.taskId}>{item=>{
+              const sleep=()=>item().sleep;
+              const targets=()=>sleep()?.waitFor.map(formatBoardMentionKey).join('、') || '协作消息';
+              return <View class="gap-1 pt-2 border-t border-border/70" style={{minWidth:0}}>
+                <Text class={`${typeClass.caption} font-medium text-primary`}>
+                  {formatBoardMentionKey(item().taskKey)+' 等待 '+targets()}
+                </Text>
+                <If when={sleep()?.reason}>
+                  <Text class={captionClass} style={{numberOfLines:2,textOverflow:'ellipsis'}}>{sleep()?.reason}</Text>
                 </If>
-                <If when={canWake() && canWakeSleepingTask(r.sessionTasksById().get(item().taskId),req())}>
-                  <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="唤醒"
-                    busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),item().taskId)}
-                    busyLabel="唤醒中" onPress={()=>void r.wakeTask(item().taskId)}/>
-                </If>
+                <View class="flex-row flex-wrap items-center gap-1">
+                  <If when={(sleep()?.sincePostId??0)>0}>
+                    <PostLink id={sleep()!.sincePostId} label={'水位线 #'+sleep()!.sincePostId}/>
+                  </If>
+                  <If when={canWake() && canWakeSleepingTask(r.sessionTasksById().get(item().taskId),req())}>
+                    <Action variant="tonal" size={r.mobile?'md':'sm'} compact={!r.mobile} touch={r.mobile} label="唤醒"
+                      busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),item().taskId)}
+                      busyLabel="唤醒中" onPress={()=>void r.wakeTask(item().taskId)}/>
+                  </If>
+                </View>
+              </View>;
+            }}</Each>
+            <If when={data().contracts.length>0}>
+              <View class="pt-2 border-t border-border/70" style={{minWidth:0}}>
+                <Text class={`${typeClass.caption} font-semibold text-foreground`}>近期契约与裁决</Text>
+                <Each of={data().contracts} key={item=>item.id}>{item=>
+                  <PostLink id={item().id} excerpt={item().excerpt}
+                    label={'#'+item().id+'  '+boardPostKindLabel(item().kind)+(item().supersedes?'  替代 #'+item().supersedes:'')}/>
+                }</Each>
               </View>
-            </View>;
-          }}</Each>
-          <If when={data().contracts.length>0}>
-            <View class="pt-2 border-t border-border/70" style={{minWidth:0}}>
-              <Text class={`${typeClass.caption} font-semibold text-foreground`}>近期契约与裁决</Text>
-              <Each of={data().contracts} key={item=>item.id}>{item=>
-                <PostLink id={item().id} excerpt={item().excerpt}
-                  label={'#'+item().id+'  '+boardPostKindLabel(item().kind)+(item().supersedes?'  替代 #'+item().supersedes:'')}/>
-              }</Each>
-            </View>
-          </If>
-          <If when={data().reworks.length>0}>
-            <View class="gap-1 pt-2 border-t border-border/70">
-              <Text class={`${typeClass.caption} font-semibold text-foreground`}>明确返工</Text>
-              <Each of={data().reworks} key={item=>item.taskId}>{item=>
-                <Text class={captionClass} style={tabular}>{formatBoardMentionKey(item().taskKey)+'  '+item().count+' 次'}</Text>
-              }</Each>
-            </View>
-          </If>
-        </View>
-      }/>
+            </If>
+            <If when={data().reworks.length>0}>
+              <View class="gap-1 pt-2 border-t border-border/70">
+                <Text class={`${typeClass.caption} font-semibold text-foreground`}>明确返工</Text>
+                <Each of={data().reworks} key={item=>item.taskId}>{item=>
+                  <Text class={captionClass} style={tabular}>{formatBoardMentionKey(item().taskKey)+'  '+item().count+' 次'}</Text>
+                }</Each>
+              </View>
+            </If>
+          </View>
+        }/>
+      }</Each>
     </View>
   }</If>;
 

@@ -281,7 +281,6 @@ function OperationGroupRow(p:{
   isLive:()=>boolean;
   compact:boolean;
   open:()=>boolean;
-  userToggled:()=>boolean;
   expandedDetails:()=>Set<string>;
   expandedOutputs:()=>Set<string>;
   onToggleGroup:(group:OperationGroupEntry)=>void;
@@ -353,7 +352,7 @@ function OperationGroupRow(p:{
         <Glyph name="chevronRight" size={11} tone="muted"/>
       </View>
     </Button>
-    <Collapsible open={p.open()} reveal={!reduceMotion() && p.userToggled()} revealSpring={spring.fluid} content={
+    <Collapsible open={p.open()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
       <View class={detailContainerClass()} style={{minWidth:0}}>
         <Each of={p.group().items} key={item=>item.key}>
           {item=><OperationItemRow item={item} isLive={p.isLive} compact={p.compact}
@@ -846,7 +845,6 @@ function buildSummary(state:string|undefined,steps:BuildStep[]):BuildStatus{
 function BuildStepRow(p:{step:()=>BuildStep;last:boolean;running:boolean;now:()=>number}){
   const step=p.step;
   const expanded=signal(false);
-  const userToggled=signal(false);
   const status=computed(()=>buildStepStatus(step(),p.running && p.last));
   const active=()=>status().tone==='primary';
   const timestamp=computed(()=>{
@@ -904,14 +902,14 @@ function BuildStepRow(p:{step:()=>BuildStep;last:boolean;running:boolean;now:()=
               accessibilityLabel={(expanded()?'收起':'查看')+detailLabel()+' '+title().slice(0,48)}
               class={'flex-row items-center gap-1 rounded-md px-1 hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
               style={{minHeight:24,...pressTransition()}}
-              onPress={()=>{hapticImpact('light');batch(()=>{userToggled.set(true);expanded.set(!expanded());});}}>
+              onPress={()=>{hapticImpact('light');expanded.set(!expanded());}}>
               <Text class={`${typeClass.caption} text-lead-ink`}>{expanded()?'收起':detailLabel()}</Text>
               <Glyph name={expanded()?'chevronDown':'chevronRight'} size={11} tone="muted"/>
             </Button>
           </If>
         </View>
       </If>
-      <Collapsible open={expanded()} reveal={!reduceMotion() && userToggled()} revealSpring={spring.fluid} content={
+      <Collapsible open={expanded()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
         <View class="rounded-md bg-sidebar/55 px-2 py-1 gap-1" style={{minWidth:0}}>
           <If when={longText()}>
             <Text class={`${typeClass.caption} text-foreground`} style={{minWidth:0,userSelect:'text'}}>{title()}</Text>
@@ -1210,8 +1208,6 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   const showCmds=()=>operationReading().open;
   const expandedDetails=computed(()=>operationReading().details);
   const expandedOutputs=computed(()=>operationReading().outputs);
-  const cmdPanelToggled=linkedSignal(()=>{void detailScope();return false;});
-  const cmdGroupToggled=linkedSignal<string|null>(()=>{void detailScope();return null;});
   const reading=computed<DetailReadingState>(()=>{
     const scope=detailScope(),entry=r.activeInspector();
     const saved=entry && detailReadingByEntry.get(entry);
@@ -1222,7 +1218,6 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   });
   let detailScroll:ScrollRef|undefined;
   function DetailDisclosure(s:{name:DetailSection;title:string;preview?:string;children:JSX.Element}){
-    const userToggled=signal(false);
     const open=linkedSignal(()=>{
       const state=reading();
       const sameError=s.name!=='error' || state.error===failure();
@@ -1233,7 +1228,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
       if(open())state.expanded.delete(s.name);
       else state.expanded.add(s.name);
       if(s.name==='error')state.error=open()?undefined:failure()??undefined;
-      batch(()=>{userToggled.set(true);open.set(!open());});
+      open.set(!open());
     }
     return <View class="gap-1" style={{minWidth:0}}>
       <Button testID={'task-detail-'+s.name+'-toggle'} expanded={open()} accessibilityLabel={(open()?'收起':'展开')+s.title}
@@ -1250,7 +1245,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           <Glyph name="chevronDown" size={12} tone="muted"/>
         </View>
       </Button>
-      <Collapsible open={open()} reveal={!reduceMotion() && userToggled()} revealSpring={spring.fluid} content={s.children}/>
+      <Collapsible open={open()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={s.children}/>
     </View>;
   }
   const detailOpacity=createAnimatedValue(1);
@@ -1419,10 +1414,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
     return reading.groups.get(group.key)??group.items.some(item=>reading.details.has(item.key) || reading.outputs.has(item.key));
   }
   function toggleGroup(group:OperationGroupEntry){
-    batch(()=>{
-      cmdGroupToggled.set(group.key);
-      saveOperationReading({groups:new Map(operationReading().groups).set(group.key,!groupOpen(group))});
-    });
+    saveOperationReading({groups:new Map(operationReading().groups).set(group.key,!groupOpen(group))});
   }
   const operationSummary=computed(()=>summarizeTaskOperations(commands()));
   const cmdFilter=computed<OperationFilterMode>(()=>{
@@ -1481,7 +1473,6 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
     return <If when={singleItem()} else={
       <If when={groupEntry()}>{group=><OperationGroupRow group={group} isLive={isLive} compact={compact()}
         open={()=>groupOpen(group())}
-        userToggled={()=>cmdGroupToggled()===group().key}
         expandedDetails={expandedDetails}
         expandedOutputs={expandedOutputs}
         onToggleGroup={toggleGroup}
@@ -1904,7 +1895,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
         <If when={operationSummary().totalCount>0}>
           <View class={platform.desktop?'gap-1':'gap-2'} onLayout={e=>trackOperations(state(),e.bounds.origin.y,e.bounds.size.height)}>
             <Button testID="task-operations-toggle" accessibilityLabel={cmdsHeaderLabel()} expanded={showCmds()}
-              onPress={()=>{hapticImpact('light');batch(()=>{cmdPanelToggled.set(true);saveOperationReading({open:!showCmds()});});}}
+              onPress={()=>{hapticImpact('light');saveOperationReading({open:!showCmds()});}}
               class={'flex-row items-center justify-between gap-2 '+layoutSpace.compactRowPad+' rounded-lg hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
               style={{marginHorizontal:-space.sm,minHeight:28,...pressTransition()}}>
               <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,flexShrink:1}}>
@@ -1928,7 +1919,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 <Glyph name="chevronDown" size={12} tone="muted"/>
               </View>
             </Button>
-            <Collapsible open={showCmds()} reveal={!reduceMotion() && cmdPanelToggled()} revealSpring={spring.fluid} content={
+            <Collapsible open={showCmds()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
               <View style={{minWidth:0}}>
                 <View testID="task-operations-panel"
                   class={(mobileSurface()?'p-3':'rounded-lg bg-sidebar/60 p-2')+' gap-2'}
@@ -2045,7 +2036,6 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
 
   function TaskList(){
     const entry=untracked(r.activeInspector);
-    const listUserToggled=linkedSignal(()=>{void session();return false;});
     let pending=untracked(()=>{
       if(!entry)return;
       const state=taskListReturns.get(entry);
@@ -2124,7 +2114,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
             <If when={steps().length>0}>
               <View class="gap-1">
                 <Button accessibilityLabel={(showSteps()?'收起':'展开')+'候选合成记录 '+summaryText()} expanded={showSteps()} selected={showSteps()}
-                  onPress={()=>{hapticImpact('light');batch(()=>{listUserToggled.set(true);stepsExpanded.set(!showSteps());});}}
+                  onPress={()=>{hapticImpact('light');stepsExpanded.set(!showSteps());}}
                   class={`flex-row items-center justify-between gap-2 ${layoutSpace.rowPad} rounded-lg hover:bg-muted/55 active:bg-accent/65 `+focusRingClass}
                   style={{minHeight:32,...pressTransition()}}>
                   <View class={'flex-1 gap-1'+(stacked()?'':' flex-row flex-wrap items-center justify-between')} style={{minWidth:0}}>
@@ -2136,7 +2126,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
                     <Glyph name="chevronDown" size={13} tone="muted"/>
                   </View>
                 </Button>
-                <Collapsible open={showSteps()} reveal={!reduceMotion() && listUserToggled()} revealSpring={spring.fluid} content={
+                <Collapsible open={showSteps()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
                   <View class={layoutSpace.rowPad+(mobileSurface()?'':' rounded-[10px] bg-sidebar/45 border border-border/70')}
                     style={mobileSurface()?mobileMinimalCardSurface({level:'inset'}):undefined}>
                     <Each of={steps()} key={e=>e.id}>{(row,idx)=>
@@ -2150,7 +2140,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
             <If when={replacedTasks().length>0}>
               <View class="gap-1">
                 <Button accessibilityLabel={(showReplaced()?'收起':'展开')+'已替换任务 ('+replacedTasks().length+')'} expanded={showReplaced()} selected={showReplaced()}
-                  onPress={()=>{batch(()=>{listUserToggled.set(true);showReplaced.set(!showReplaced());});}}
+                  onPress={()=>showReplaced.set(!showReplaced())}
                   class={`flex-row items-center justify-between gap-2 ${layoutSpace.rowPad} rounded-lg hover:bg-muted/55 active:bg-accent/65 `+focusRingClass}
                   style={{minHeight:32,...pressTransition()}}>
                   <Text class={`flex-1 ${typeClass.caption} font-medium text-muted-foreground`} style={{minWidth:0,...tabular}}>{'已替换任务 ('+replacedTasks().length+')'}</Text>
@@ -2159,7 +2149,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
                     <Glyph name="chevronDown" size={13} tone="muted"/>
                   </View>
                 </Button>
-                <Collapsible open={showReplaced()} reveal={!reduceMotion() && listUserToggled()} revealSpring={spring.fluid} content={
+                <Collapsible open={showReplaced()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
                   <View class="gap-1">
                     <Each of={replacedTasks()} key={t=>t.id}>
                       {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} mobileGlass={p.mobileGlass} mixedWorkspace={mixedWorkspace}
@@ -2175,7 +2165,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
     </AppScroll>;
   }
 
-  return <If when={selectedTask()} else={<TaskList/>}>
+  return <If when={selectedTask()} else={<Each of={[session()]}>{()=><TaskList/>}</Each>}>
     {task=><TaskDetailView repo={r} task={task} docked={p.docked} now={p.now} mixedWorkspace={mixedWorkspace}
       mobileGlass={p.mobileGlass} topInset={p.topInset} bottomInset={p.bottomInset} onOpenPreview={p.onOpenPreview}/>}
   </If>;
