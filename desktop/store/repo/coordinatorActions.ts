@@ -270,7 +270,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
       const wireAttachments=attachments?.length
         ? attachments.map(p=>isReusableRepoFile(p)?canonicalRepoFilePath(p):p)
         : undefined;
-      const agentDraft=isDiscuss?agentDrafts()[key]:undefined;
+      const agentDraft=isDiscuss || actionName==='start'?agentDrafts()[key]:undefined;
       const wireAgents=newDiscussion
         ? (agentDraft?.selection??defaultAgents)
         : agentDraft?.selection;

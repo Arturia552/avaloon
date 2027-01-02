@@ -162,6 +162,7 @@ export function ComposerSettingsBar(p:{
             quietBar
             embedded={r.mobile}
             existing={!!r.requirement()}
+            hasSessionTasks={r.hasSessionTasks()}
             root={r.activeRepo()}
             agentCatalog={r.agentCatalog}
             value={r.agents()}

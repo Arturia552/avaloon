@@ -918,16 +918,16 @@ impl AgentSelection {
         std::iter::once(&self.lead).chain(self.worker.as_ref())
     }
 
-    pub(crate) fn check_providers(&self, stored: &crate::SessionAgents) -> Result<()> {
-        for (next, previous) in [
-            (&self.lead, &stored.lead),
-            (self.effective_worker(), &stored.worker),
-        ] {
-            ensure!(
-                next.provider == previous.provider,
-                "已有会话不能切换代理引擎"
-            );
-        }
+    pub(crate) fn check_providers(
+        &self,
+        stored: &crate::SessionAgents,
+        has_tasks: bool,
+    ) -> Result<()> {
+        ensure!(
+            self.lead.provider == stored.lead.provider
+                && (!has_tasks || self.effective_worker().provider == stored.worker.provider),
+            "已有会话不能切换代理引擎"
+        );
         Ok(())
     }
 }

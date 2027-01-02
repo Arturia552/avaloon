@@ -34,6 +34,7 @@ type SessionRole='主代理'|'子代理'|'审查员';
 /** Popover/sheet picker for lead, worker and reviewer configurations. */
 export function SessionAgentFields(p:OptionSource & {
   value:AgentSelection;
+  hasSessionTasks:boolean;
   reviewer?:AgentConfig|null;
   onReviewerChange?:(config:AgentConfig|null)=>void;
   reviewerBusy?:boolean;
@@ -89,7 +90,6 @@ export function SessionAgentFields(p:OptionSource & {
 
   const showReviewer=()=>!!p.onReviewerChange;
   const reviewerDisabled=()=>p.disabled || !!p.reviewerDisabled || !!p.reviewerBusy;
-  const inheritDisabled=()=>!!p.value.worker && !!p.existing && p.value.worker.provider!==p.value.lead.provider;
   const summary=computed(()=>{
     const lead=p.value.lead;
     const cached=p.agentCatalog(p.root,lead.provider,lead.model).options();
@@ -103,14 +103,14 @@ export function SessionAgentFields(p:OptionSource & {
   const isReviewer=()=>role()==='审查员';
   const busy=()=>isReviewer() && !!p.reviewerBusy;
   const disabled=()=>isReviewer()?reviewerDisabled():p.disabled;
-  const providerLocked=()=>!!p.existing && !isReviewer();
-  const canInherit=()=>!isLead() && (isReviewer() || !inheritDisabled());
+  const providerLocked=()=>isLead()?!!p.existing:!isReviewer() && p.hasSessionTasks;
   const config=()=>{
     if(isLead())return p.value.lead;
     if(!isReviewer())return p.value.worker;
     return (busy()?pendingReviewer():null)??p.reviewer??null;
   };
   const effective=()=>config()??p.value.lead;
+  const canInherit=()=>!isLead() && (!providerLocked() || effective().provider===p.value.lead.provider);
   const choosing=()=>browsing()!==null || !config();
   const provider=()=>providerLocked()?effective().provider:browsing()??effective().provider;
   const catalog=createAgentModelCatalog({

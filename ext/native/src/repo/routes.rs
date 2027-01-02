@@ -79,15 +79,21 @@ pub(super) fn queued_message_target(
         .optional()?)
 }
 
-fn check_agent_baseline(
-    stored: &crate::SessionAgents,
+fn check_agent_edit(
+    db: &Connection,
+    s: &str,
+    selection: &process::AgentSelection,
     expected: &crate::SessionAgents,
 ) -> Result<()> {
+    let stored = crate::SessionRef::Repository(s).read_agents(db)?;
     ensure!(
-        stored == expected,
+        &stored == expected,
         "角色配置已由其他设备更新，请重新载入后编辑"
     );
-    Ok(())
+    let has_tasks = db
+        .prepare_cached("SELECT 1 FROM tasks WHERE requirement=?")?
+        .exists([s])?;
+    selection.check_providers(&stored, has_tasks)
 }
 
 fn latest_verification_is_full(
@@ -919,7 +925,7 @@ pub(crate) fn request_for(
             }
         }
     }
-    let agents = if action == "discuss" {
+    let agents = if matches!(action, "discuss" | "start") {
         b.get("agents")
             .map(process::AgentSelection::deserialize)
             .transpose()?
@@ -944,31 +950,26 @@ pub(crate) fn request_for(
         _ => None,
     };
     let session_ref = crate::SessionRef::Repository(&s);
-    let mut edit_baseline = None;
-    if action == "discuss" && !rid.is_empty() {
+    let edit_baseline = if !rid.is_empty()
+        && let Some(selection) = &agents
+    {
+        let expected = crate::SessionAgents::deserialize(&b["expectedAgents"])
+            .context("缺少有效的角色配置编辑基线")?;
+        st.read(|db| check_agent_edit(db, &s, selection, &expected))?;
+        Some(expected)
+    } else {
+        None
+    };
+    if action == "discuss" && !rid.is_empty() && agents.is_none() {
         let stored = st.read(|db| session_ref.read_agents(db))?;
-        if let Some(selection) = &agents {
-            let expected = crate::SessionAgents::deserialize(&b["expectedAgents"])
-                .context("缺少有效的角色配置编辑基线")?;
-            check_agent_baseline(&stored, &expected)?;
-            selection.check_providers(&stored)?;
-            edit_baseline = Some(expected);
-        }
-        let saved = process::AgentSelection {
-            lead: stored.lead,
-            worker: Some(stored.worker),
-        };
-        let roles = agents.as_ref().unwrap_or(&saved).roles();
-        st.agent.validate_roles(Path::new(&root), roles)?;
-    } else if action == "discuss" {
+        st.agent
+            .validate_roles(Path::new(&root), [&stored.lead, &stored.worker].into_iter())?;
+    } else if agents.is_some() || reviewer_config.is_some() {
         let roles = agents
             .iter()
             .flat_map(process::AgentSelection::roles)
             .chain(reviewer_config.as_ref());
         st.agent.validate_roles(Path::new(&root), roles)?;
-    } else if let Some(reviewer) = &reviewer_config {
-        st.agent
-            .validate_roles(Path::new(&root), std::iter::once(reviewer))?;
     }
     st.write(&root, |db| {
         if rid.is_empty() {
@@ -990,7 +991,7 @@ pub(crate) fn request_for(
         }
         if let Some(selection) = &agents {
             if let Some(expected) = &edit_baseline {
-                check_agent_baseline(&session_ref.read_agents(db)?, expected)?;
+                check_agent_edit(db, &s, selection, expected)?;
             }
             session_ref.write_agents(db, &selection.lead, selection.worker.as_ref())?;
         }
