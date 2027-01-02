@@ -1143,6 +1143,7 @@ pub fn request_response_with_conn(
                                 | "test-and-merge"
                                 | "skip-test-and-merge"
                                 | "set-skip-verification"
+                                | "set-conflict-delivery-policy"
                                 | "set-reviewer-enabled"
                                 | "set-reviewer-config"
                                 | "rebase"

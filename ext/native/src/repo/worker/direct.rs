@@ -219,6 +219,7 @@ pub(super) fn wake_repo_direct_waiters(st: &Arc<State>, root: &str, exclude_sess
 pub(super) struct DirectBaseline {
     pub(super) snapshot_id: i64,
     pub(super) before_tree: String,
+    initial_tree: Option<String>,
     pub(super) paths: Option<Vec<String>>,
     pub(super) clip_paths: Option<Vec<String>>,
     pub(super) persist_clip_paths: bool,
@@ -381,6 +382,7 @@ pub(super) fn load_direct_baseline_for_attempt(
     Ok(Some(DirectBaseline {
         snapshot_id,
         before_tree: before_tree.to_owned(),
+        initial_tree: None,
         paths,
         clip_paths,
         persist_clip_paths,
@@ -631,18 +633,18 @@ pub(super) async fn capture_direct_baseline(
             }
             Ok(snapshot_id)
         })?;
-        if let Some(current_tree) = current_tree {
+        if let Some(ref current_tree) = current_tree {
             ensure!(!cancel.is_cancelled(), "任务已停止");
             let initial_scope = expand_direct_turn_scope(
                 repo_root,
                 paths.clone(),
                 turn_before_tree.as_deref(),
-                &current_tree,
+                current_tree,
             )?;
             let initial_files = project::diff_trees_name_status(
                 repo_root,
                 &before_tree,
-                &current_tree,
+                current_tree,
                 initial_scope.as_deref(),
             )?;
             if !initial_files.is_empty()
@@ -662,6 +664,7 @@ pub(super) async fn capture_direct_baseline(
                                 "kind": "files",
                                 "files": initial_files,
                                 "replace": true,
+                                "fileChanges": {"inherited": initial_files.len()},
                             }),
                         )?;
                     }
@@ -671,6 +674,7 @@ pub(super) async fn capture_direct_baseline(
         }
         Ok(DirectBaseline {
             before_tree,
+            initial_tree: current_tree,
             snapshot_id,
             paths,
             clip_paths,
@@ -700,6 +704,7 @@ pub(super) async fn finalize_direct_attempt(
 ) -> Result<()> {
     let DirectBaseline {
         before_tree,
+        initial_tree,
         snapshot_id,
         paths,
         clip_paths,
@@ -740,6 +745,15 @@ pub(super) async fn finalize_direct_attempt(
             &after_tree,
             scope_paths.as_deref(),
         )?;
+        let file_changes = lifecycle::file_changes(
+            repo_root,
+            &before_tree,
+            initial_tree.as_deref().unwrap_or(&before_tree),
+            &after_tree,
+            scope_paths.as_deref(),
+            "",
+            changed_files.iter().map(|file| file.path.as_str()),
+        );
         let (summary, draft) = commit::split_reply(&reply);
         st.write(&root, |db| {
             ensure!(!cancel.is_cancelled(), "任务已停止");
@@ -783,7 +797,7 @@ pub(super) async fn finalize_direct_attempt(
                 &s,
                 Some(&tid),
                 Some(&attempt),
-                &json!({"kind": "summary", "text": summary}),
+                &json!({"kind": "summary", "text": summary, "fileChanges": file_changes}),
             )?;
             Ok(())
         })?;

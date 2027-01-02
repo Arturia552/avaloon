@@ -70,11 +70,10 @@ pub(crate) use worker::{
     candidate_merge_review_prompt, candidate_review_prompt, candidate_simplify_prompt,
     format_canvas_index_line, format_cross_task_fork_header, format_memory_item_line,
     format_review_board_posts, format_worker_handoff_summary, format_worker_rollover_section,
-    merge_conflict_prompt, merge_review_prompt, squash_commit_prompt, test_review_prompt,
-    trim_worker_board_mentions, verification_failure_prompt, worker_board_mention_cost,
-    worker_board_mention_prompt, worker_board_upper_post_ids, worker_correction_prompt,
-    worker_handoff_extract_prompt, worker_handoff_schema, worker_invocation_prompt,
-    worker_rollover_summary_budget,
+    merge_conflict_prompt, squash_commit_prompt, test_review_prompt, trim_worker_board_mentions,
+    verification_failure_prompt, worker_board_mention_cost, worker_board_mention_prompt,
+    worker_board_upper_post_ids, worker_correction_prompt, worker_handoff_extract_prompt,
+    worker_handoff_schema, worker_invocation_prompt, worker_rollover_summary_budget,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

@@ -23,16 +23,6 @@ const RESOLUTION_REF: &str = "refs/worktree/workbench-resolution-v2";
 const MAX_CORRECTIONS: usize = 2;
 const DIFF_CHARS_PER_SIDE: usize = 4_000;
 
-/// 协调员对冲突文件暂存结果的只读复核结论。
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct CandidateMergeReview {
-    /// 本次解决是否正确保留双方需求。
-    approved: bool,
-    /// 拒绝时说明具体问题、路径及纠正要求。
-    reason: String,
-}
-
 fn rejection(
     db: &Connection,
     session: &str,
@@ -137,6 +127,7 @@ struct Merge<'a> {
     cancel: &'a Cancellation,
     candidate: Option<&'a Candidate>,
     conflict: Value,
+    round: usize,
 }
 
 enum Resolution {
@@ -311,8 +302,18 @@ pub(crate) struct Resolver<'a> {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ReviewDecision {
+    Approved,
+    Rejected,
+    Uncertain,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MergeReview {
+    decision: ReviewDecision,
+    reason: String,
     files: Vec<FileReview>,
 }
 
@@ -456,7 +457,8 @@ struct Pick {
     sha: String,
     parent: String,
     origin: String,
-    metadata: Vec<u8>,
+    headers: Vec<u8>,
+    message: Vec<u8>,
 }
 
 fn commit_bytes(dir: &Path, sha: &str, cancel: &Cancellation) -> Result<Vec<u8>> {
@@ -476,7 +478,7 @@ impl Pick {
             .context("提交头无效")?;
         let mut parent = None;
         let mut origin = sha;
-        let mut metadata = Vec::new();
+        let mut headers = Vec::new();
         for line in raw[..split].split(|b| *b == b'\n') {
             if let Some(id) = line.strip_prefix(b"parent ") {
                 ensure!(parent.is_none(), "无法线性重放多父提交 {sha}");
@@ -488,25 +490,26 @@ impl Pick {
                 || line.starts_with(b"committer ")
                 || line.starts_with(b"encoding ")
             {
-                metadata.extend_from_slice(line);
-                metadata.push(b'\n');
+                headers.extend_from_slice(line);
+                headers.push(b'\n');
             }
         }
-        // Keep provenance across bundles without changing a single byte of the message.
-        metadata.extend_from_slice(format!("workbench-origin {origin}").as_bytes());
-        metadata.extend_from_slice(&raw[split..]);
         Ok(Self {
             input,
             sha: sha.to_owned(),
             parent: parent.context("输入与基线没有共同历史")?,
             origin: origin.to_owned(),
-            metadata,
+            headers,
+            message: raw[split..].to_owned(),
         })
     }
 
     fn object(&self, before: &str, tree: &str) -> Vec<u8> {
         let mut raw = format!("tree {tree}\nparent {before}\n").into_bytes();
-        raw.extend_from_slice(&self.metadata);
+        raw.extend_from_slice(&self.headers);
+        // Keep provenance across bundles without changing a single byte of the message.
+        raw.extend_from_slice(format!("workbench-origin {}", self.origin).as_bytes());
+        raw.extend_from_slice(&self.message);
         raw
     }
 
@@ -658,6 +661,45 @@ impl Pick {
     }
 }
 
+fn raw_history(dir: &Path, head: &str, exclude: &str, cancel: &Cancellation) -> Result<Vec<u8>> {
+    project::git_bytes_cancellable(
+        dir,
+        &[
+            "--no-replace-objects",
+            "log",
+            "--format=raw",
+            "--no-color",
+            "--no-notes",
+            "--no-show-signature",
+            "--no-decorate",
+            "--no-patch",
+            head,
+            "--not",
+            exclude,
+        ],
+        cancel,
+    )
+}
+
+fn collect_sources(
+    dir: &Path,
+    head: &str,
+    exclude: &str,
+    seen: &mut HashSet<String>,
+    cancel: &Cancellation,
+) -> Result<()> {
+    let log = raw_history(dir, head, exclude, cancel)?;
+    for line in log.split(|b| *b == b'\n') {
+        if let Some(id) = line
+            .strip_prefix(b"commit ")
+            .or_else(|| line.strip_prefix(b"workbench-origin "))
+        {
+            seen.insert(std::str::from_utf8(id)?.to_owned());
+        }
+    }
+    Ok(())
+}
+
 fn plan(dir: &Path, base: &str, inputs: &[String], cancel: &Cancellation) -> Result<Vec<Pick>> {
     let mut seen = HashSet::new();
     let mut picks = Vec::new();
@@ -681,31 +723,7 @@ fn plan(dir: &Path, base: &str, inputs: &[String], cancel: &Cancellation) -> Res
             continue;
         }
         // The target can already contain a rewritten copy of a dependency.
-        let target = project::git_bytes_cancellable(
-            dir,
-            &[
-                "--no-replace-objects",
-                "log",
-                "--format=raw",
-                "--no-color",
-                "--no-notes",
-                "--no-show-signature",
-                "--no-decorate",
-                "--no-patch",
-                base,
-                "--not",
-                input,
-            ],
-            cancel,
-        )?;
-        for line in target.split(|b| *b == b'\n') {
-            if let Some(id) = line
-                .strip_prefix(b"commit ")
-                .or_else(|| line.strip_prefix(b"workbench-origin "))
-            {
-                seen.insert(std::str::from_utf8(id)?.to_owned());
-            }
-        }
+        collect_sources(dir, base, input, &mut seen, cancel)?;
         for sha in commits.lines() {
             if seen.contains(sha) {
                 continue;
@@ -977,23 +995,311 @@ fn replay(
     })
 }
 
-pub(crate) fn paused_conflict(
+fn tree_id(dir: &Path, sha: &str, cancel: &Cancellation) -> Result<String> {
+    git_cancellable(
+        dir,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            &format!("{sha}^{{tree}}"),
+        ],
+        cancel,
+    )
+}
+
+fn source_records(st: &State, root: &str) -> Result<Vec<Value>> {
+    st.read_snapshot(|db| {
+        rows(
+            db,
+            "SELECT e.requirement,e.event AS 'event:json'
+             FROM timeline e JOIN sessions s ON s.id=e.requirement
+             WHERE s.root=? AND e.task IS NULL
+               AND e.event->>'$.kind' IN ('delivery_squash','integration_result')
+             ORDER BY e.id DESC",
+            [root],
+        )
+    })
+}
+
+// A squash or a previous integration represents its original inputs only when
+// the resulting commit actually made it onto the target branch.
+fn delivered_sources(
     dir: &Path,
+    records: &[Value],
+    head: &str,
     base: &str,
-    inputs: &[String],
     cancel: &Cancellation,
-) -> Result<Vec<String>> {
-    let head = git_cancellable(dir, &["rev-parse", "HEAD"], cancel)?;
-    let history = linear_history(dir, base, &head, cancel)?;
-    let picks = plan(dir, base, inputs, cancel)?;
-    let pick = picks.get(history.len()).context("没有待重放提交")?;
-    let admin = git_cancellable(dir, &["rev-parse", "--absolute-git-dir"], cancel)?;
-    check_admin(Path::new(&admin), &head, Some(&pick.sha))?;
-    verify_prefix(dir, base, &picks, &history, true, cancel)?;
-    let paths = conflict_paths(dir, cancel)?;
-    let (_, expected) = pick.apply(dir, &head, cancel)?;
-    ensure!(!paths.is_empty() && paths == expected, "冲突列表已改变");
-    Ok(paths)
+) -> Result<HashSet<String>> {
+    let mut seen = HashSet::new();
+    collect_sources(dir, head, base, &mut seen, cancel)?;
+    for record in records {
+        let event = &record["event"];
+        let (result, original) = if event["kind"] == "delivery_squash" {
+            (&event["squash"], &event["candidate"])
+        } else if event["candidate"] == event["head"] {
+            continue;
+        } else {
+            (&event["candidate"], &event["original"])
+        };
+        if let (Some(result), Some(original), Some(base)) =
+            (result.as_str(), original.as_str(), event["base"].as_str())
+            && seen.contains(result)
+            && is_oid(original)
+            && is_oid(base)
+        {
+            seen.insert(original.to_owned());
+            // Cleanup may have pruned the old candidate object.
+            if git_cancellable(
+                dir,
+                &["--no-replace-objects", "cat-file", "-e", original],
+                cancel,
+            )
+            .is_ok()
+            {
+                collect_sources(dir, original, base, &mut seen, cancel)?;
+            }
+        }
+    }
+    ensure!(!cancel.is_cancelled(), "整合已取消");
+    Ok(seen)
+}
+
+pub(super) struct FinalTree {
+    pub(super) head: String,
+    pick: Option<Pick>,
+}
+
+impl FinalTree {
+    pub(super) fn new(
+        st: &State,
+        root: &str,
+        session: &str,
+        base: &str,
+        candidate: &str,
+        head: &str,
+        cancel: &Cancellation,
+    ) -> Result<Self> {
+        let dir = Path::new(root);
+        let mut history = linear_history(dir, base, candidate, cancel)?;
+        let existing = |sha: &str| Self {
+            head: sha.to_owned(),
+            pick: None,
+        };
+        if head == base || history.iter().any(|sha| sha == head) {
+            return Ok(existing(candidate));
+        }
+        let records = source_records(st, root)?;
+        let mut shared = delivered_sources(dir, &records, head, base, cancel)?;
+        if history.is_empty() || (history.len() == 1 && shared.contains(candidate)) {
+            return Ok(existing(head));
+        }
+        // Follow adoptions newest first for provenance only. The reviewed
+        // candidate remains the incoming tree, even across multiple retries.
+        let (mut source_base, mut source) = (base, candidate);
+        for record in &records {
+            let event = &record["event"];
+            if record["requirement"] == session
+                && event["kind"] == "integration_result"
+                && event["head"] == source_base
+                && event["candidate"] == source
+                && let (Some(previous), Some(original)) =
+                    (event["base"].as_str(), event["original"].as_str())
+            {
+                (source_base, source) = (previous, original);
+            }
+        }
+        let mut previous = HashSet::new();
+        if (source_base, source) != (base, candidate) {
+            history = linear_history(dir, source_base, source, cancel)
+                .context("无法确认原候选的依赖来源，候选已保留")?;
+            previous = delivered_sources(dir, &records, base, source_base, cancel)?;
+        }
+        let log = raw_history(dir, source, source_base, cancel)?;
+        let mut commit = None;
+        for line in log.split(|b| *b == b'\n') {
+            if let Some(id) = line.strip_prefix(b"commit ") {
+                commit = Some(std::str::from_utf8(id)?);
+            } else if let Some(id) = line.strip_prefix(b"workbench-origin ")
+                && let Some(sha) = commit
+            {
+                let origin = std::str::from_utf8(id)?;
+                ensure!(is_oid(origin), "提交来源无效 {sha}");
+                for sources in [&mut shared, &mut previous] {
+                    if sources.contains(origin) {
+                        sources.insert(sha.to_owned());
+                    }
+                }
+            }
+        }
+        // Project only newly shared ranges from the original history onto
+        // the current base, which already includes earlier target changes.
+        shared.retain(|sha| !previous.contains(sha));
+        let mut common = base.to_owned();
+        let mut parent = source_base;
+        for group in history.chunk_by(|a, b| shared.contains(a) == shared.contains(b)) {
+            let last = group.last().expect("nonempty history group");
+            if !shared.contains(last) {
+                parent = last;
+                continue;
+            }
+            if parent == common {
+                common = last.clone();
+            } else {
+                // A shared dependency can follow an unrelated task. Project
+                // only the shared delta onto the base, never onto target HEAD.
+                let mut pick = Pick::read(dir, 0, last, cancel)?;
+                pick.parent = parent.to_owned();
+                let (tree, paths) = pick.apply(dir, &common, cancel)?;
+                ensure!(
+                    paths.is_empty(),
+                    "无法安全分离已交付的依赖 {last}，候选已保留"
+                );
+                common = pick.write(dir, &common, &tree, cancel)?;
+            }
+            parent = last;
+        }
+        if common == candidate {
+            return Ok(existing(head));
+        }
+        let tree = tree_id(dir, candidate, cancel)?;
+        if tree == tree_id(dir, &common, cancel)? {
+            return Ok(existing(head));
+        }
+        // One deterministic single-parent input lets the resolver reproduce
+        // exactly the same three trees, including after a restart.
+        let mut pick = Pick::read(dir, 0, candidate, cancel)?;
+        if pick.parent != common {
+            // The combined delta represents the candidate, not its last task.
+            pick.origin = candidate.to_owned();
+            pick.sha = pick.write(dir, &common, &tree, cancel)?;
+            pick.parent = common;
+        }
+        Ok(Self {
+            head: head.to_owned(),
+            pick: Some(pick),
+        })
+    }
+
+    pub(super) fn incoming(&self) -> Option<&str> {
+        self.pick.as_ref().map(|p| p.sha.as_str())
+    }
+
+    pub(super) fn integrate(
+        &self,
+        dir: &Path,
+        resolver: &Resolver<'_>,
+        cancel: &Cancellation,
+    ) -> Result<MergeOutcome> {
+        check_workspace(dir, &self.head, cancel)?;
+        if self.pick.is_none() {
+            return Ok(MergeOutcome {
+                head: self.head.clone(),
+                resolved_paths: Vec::new(),
+            });
+        }
+        let outcome = replay(
+            dir,
+            self.head.clone(),
+            self.pick.as_slice(),
+            cancel,
+            |_| Ok(()),
+            Some(resolver),
+        )?;
+        self.check(dir, outcome, cancel)
+    }
+
+    pub(super) fn paused_conflict(&self, dir: &Path, cancel: &Cancellation) -> Result<Vec<String>> {
+        let pick = self.pick.as_ref().context("没有待整合提交")?;
+        let admin = git_cancellable(dir, &["rev-parse", "--absolute-git-dir"], cancel)?;
+        check_admin(Path::new(&admin), &self.head, Some(&pick.sha))?;
+        let paths = conflict_paths(dir, cancel)?;
+        let (_, expected) = pick.apply(dir, &self.head, cancel)?;
+        ensure!(!paths.is_empty() && paths == expected, "冲突列表已改变");
+        Ok(paths)
+    }
+
+    pub(super) fn resume(
+        &self,
+        dir: &Path,
+        incoming: &str,
+        paths: Vec<String>,
+        resolver: &Resolver<'_>,
+        cancel: &Cancellation,
+    ) -> Result<MergeOutcome> {
+        ensure!(
+            self.incoming() == Some(incoming) && !paths.is_empty(),
+            "整合来源已改变"
+        );
+        let mut head = git_cancellable(dir, &["rev-parse", "HEAD"], cancel)?;
+        let admin = git_cancellable(dir, &["rev-parse", "--absolute-git-dir"], cancel)?;
+        if head == self.head && Path::new(&admin).join("CHERRY_PICK_HEAD").try_exists()? {
+            ensure!(
+                self.paused_conflict(dir, cancel)? == paths,
+                "冲突列表已改变"
+            );
+            head = resolver.resolve_pick(dir, &self.head, incoming, &paths, cancel)?;
+        }
+        self.check(
+            dir,
+            MergeOutcome {
+                head,
+                resolved_paths: paths,
+            },
+            cancel,
+        )
+    }
+
+    fn check(
+        &self,
+        dir: &Path,
+        outcome: MergeOutcome,
+        cancel: &Cancellation,
+    ) -> Result<MergeOutcome> {
+        // An interrupted adoption may have already checked out the target for an empty result.
+        let reviewed;
+        let result = if outcome.head == self.head && outcome.resolved() {
+            let incoming = self.incoming().context("没有待整合提交")?;
+            reviewed = resolution_head(dir, incoming, cancel)?;
+            ensure!(
+                tree_id(dir, &reviewed, cancel)? == tree_id(dir, &self.head, cancel)?,
+                "已复核的冲突结果与目标树不一致"
+            );
+            &reviewed
+        } else {
+            &outcome.head
+        };
+        let history = linear_history(dir, &self.head, result, cancel)?;
+        let picks = self.pick.as_slice();
+        ensure!(
+            history.len() == picks.len()
+                && verify_prefix(dir, &self.head, picks, &history, true, cancel)?
+                    == outcome.resolved_paths,
+            "最终整合结果不匹配"
+        );
+        check_workspace(dir, &outcome.head, cancel)?;
+        if outcome.head != self.head
+            && tree_id(dir, &outcome.head, cancel)? == tree_id(dir, &self.head, cancel)?
+        {
+            git_cancellable(
+                dir,
+                &[
+                    "--no-replace-objects",
+                    "checkout",
+                    "--detach",
+                    "--no-overwrite-ignore",
+                    &self.head,
+                ],
+                cancel,
+            )?;
+            check_workspace(dir, &self.head, cancel)?;
+            return Ok(MergeOutcome {
+                head: self.head.clone(),
+                ..outcome
+            });
+        }
+        Ok(outcome)
+    }
 }
 
 pub(crate) fn resume(
@@ -1123,8 +1429,8 @@ pub(crate) fn ordered(
     let identity = digest(json!([common, base, inputs]));
     let policy = if let Some(r) = resolver {
         Some(match Candidate::load(r.st, dir, r.candidate)? {
-            Some(c) => digest(json!([r.worker, r.contracts, c.lead, c.goal])),
-            None => digest(json!([r.worker, r.contracts])),
+            Some(c) => digest(json!(["review-v2", r.worker, r.contracts, c.lead, c.goal])),
+            None => digest(json!(["review-v2", r.worker, r.contracts])),
         })
     } else {
         None
@@ -1309,7 +1615,7 @@ impl Resolver<'_> {
             "冲突列表已改变"
         );
         let candidate = Candidate::load(self.st, dir, self.candidate)?;
-        let merge = Merge {
+        let mut merge = Merge {
             before,
             incoming,
             paths,
@@ -1317,6 +1623,7 @@ impl Resolver<'_> {
             cancel,
             candidate: candidate.as_ref(),
             conflict: json!({"head":before,"incoming":incoming,"paths":paths}),
+            round: 0,
         };
         let mut feedback = match &candidate {
             Some(c) => self
@@ -1324,16 +1631,23 @@ impl Resolver<'_> {
                 .read_snapshot(|db| rejection(db, &c.session, &merge.conflict, None))?,
             None => None,
         };
-        let mut round = 0;
         let head = loop {
             ensure!(!cancel.is_cancelled(), "合并已取消");
-            if round > 0 {
-                (self.stage)(&format!("正在纠正冲突解决结果 {round}/{MAX_CORRECTIONS}"))?;
-            } else if feedback.is_some() {
-                (self.stage)("正在解决合并冲突，已恢复上次失败反馈")?;
+            let round = merge.round;
+            let phase = if round > 0 {
+                "merge_correct"
             } else {
-                (self.stage)(&format!("正在解决合并冲突（{} 个文件）", paths.len()))?;
-            }
+                "merge_resolve"
+            };
+            let text = if round > 0 {
+                format!("正在纠正冲突解决结果 {round}/{MAX_CORRECTIONS}")
+            } else if feedback.is_some() {
+                "正在解决合并冲突，已恢复上次失败反馈".to_owned()
+            } else {
+                format!("正在解决合并冲突（{} 个文件）", paths.len())
+            };
+            let reason = feedback.as_ref().and_then(|f| f["reason"].as_str());
+            self.progress(&merge, phase, &text, reason)?;
             let prompt = prompts::merge_conflict_prompt(
                 paths,
                 before,
@@ -1357,9 +1671,20 @@ impl Resolver<'_> {
             ])?;
             let result = self.run_agent(&scratch, &merge, &prompt);
             let _ = project::git(dir, &["worktree", "remove", "--force", path]);
-            let (tree, rejected) = match result? {
-                Resolution::Accepted(head) => break head,
-                Resolution::Rejected { tree, feedback } => (tree, feedback),
+            let (tree, rejected) = match result {
+                Ok(Resolution::Accepted(head)) => break head,
+                Ok(Resolution::Rejected { tree, feedback }) => (tree, feedback),
+                Err(err) => {
+                    if candidate.is_some() && !cancel.is_cancelled() {
+                        self.progress(
+                            &merge,
+                            "merge_rejected",
+                            "冲突处理已暂停",
+                            Some(&format!("{err:#}")),
+                        )?;
+                    }
+                    return Err(err);
+                }
             };
             let c = candidate.as_ref().context("缺少候选会话")?;
             let reason = crate::state::field(&rejected, "reason")?;
@@ -1372,7 +1697,8 @@ impl Resolver<'_> {
                     Some(&format!("build:{}", c.run)),
                     &json!({
                         "kind":"merge_rejected","conflict":merge.conflict,"tree":tree,
-                        "round":round,"feedback":rejected,"text":reason
+                        "phase":"merge_rejected","paths":paths,"round":round,
+                        "feedback":rejected,"text":reason,"reason":reason
                     }),
                 )
             })?;
@@ -1381,7 +1707,7 @@ impl Resolver<'_> {
                 "已自动纠正 {MAX_CORRECTIONS} 次，仍未通过。{reason}"
             );
             feedback = Some(rejected);
-            round += 1;
+            merge.round += 1;
         };
         if let Some(c) = &candidate {
             self.st.read_snapshot(|db| c.check(db, dir, cancel))?;
@@ -1401,6 +1727,23 @@ impl Resolver<'_> {
         project::git(dir, &["--no-replace-objects", "reset", "--merge", &head])?;
         check_workspace(dir, &head, cancel)?;
         Ok(head)
+    }
+
+    fn progress(
+        &self,
+        merge: &Merge<'_>,
+        phase: &str,
+        text: &str,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        if merge.candidate.is_none() {
+            return (self.stage)(text);
+        }
+        (self.event)(json!({
+            "kind":"stage","text":text,"phase":phase,"paths":merge.paths,
+            "round":merge.round,"reason":reason
+        }));
+        Ok(())
     }
 
     fn run_agent(
@@ -1438,7 +1781,7 @@ impl Resolver<'_> {
             self.metering_report(self.worker, MergeEventMode::WithProgress, "merge_resolve"),
         )?;
         ensure!(!cancel.is_cancelled(), "合并已取消");
-        (self.stage)("正在校验冲突解决结果")?;
+        self.progress(merge, "merge_validate", "正在校验冲突解决结果", None)?;
         let end = Snapshot::read(dir, before, incoming, paths, cancel)?;
         ensure!(start.state == end.state, "代理改变了合并状态或提交历史");
         check_unchanged(&start.untracked, &end.untracked, "未跟踪文件")?;
@@ -1488,58 +1831,27 @@ impl Resolver<'_> {
                 crate::state::field(&previous, "reason")?
             );
         }
-        let staged = Snapshot::read(dir, before, incoming, paths, cancel)?;
-        let check_review = || -> Result<()> {
-            ensure!(git(&["write-tree"])? == tree, "复核期间暂存内容已改变");
-            ensure!(
-                Snapshot::read(dir, before, incoming, paths, cancel)? == staged,
-                "复核期间工作区已改变"
-            );
-            Ok(())
+        let validation = match unfinished {
+            Some(path) => Err(anyhow::anyhow!("冲突文件尚未解决: {path}")),
+            None => self.validate(dir, merge, &index),
         };
-        let mut reason = if let Some(path) = unfinished {
-            Some(format!("冲突文件尚未解决: {path}"))
-        } else {
-            match self.validate(dir, merge, &index) {
-                Err(error) => Some(format!("{error:#}")),
-                Ok(single_side) if !single_side.is_empty() => {
-                    let reason =
-                        self.review_resolution(dir, before, incoming, &single_side, cancel)?;
-                    check_review()?;
-                    reason
-                }
-                Ok(_) => None,
-            }
+        let (risks, mut reason) = match validation {
+            Ok(risks) => (risks, None),
+            Err(err) if merge.candidate.is_some() => (BTreeMap::new(), Some(format!("{err:#}"))),
+            Err(err) => return Err(err),
         };
-        if let Some(c) = merge.candidate {
+        if merge.candidate.is_some() || !risks.is_empty() {
             let diff = json!({
                 "head": merge.diff_from(dir, before, &tree)?,
                 "incoming": merge.diff_from(dir, incoming, &tree)?,
             });
             if reason.is_none() {
-                (self.stage)("协调员正在复核冲突解决结果")?;
-                let context = json!({
-                    "goal":c.goal,"conflict":merge.conflict,"tasks":self.contracts
-                });
-                let prompt = prompts::candidate_merge_review_prompt(&context, &diff);
-                let answer = self.st.agent.call(
-                    c.lead.clone(),
-                    process::Invocation {
-                        dir,
-                        system_prompt: None,
-                        prompt: &prompt,
-                        schema: Some(&super::schema::<CandidateMergeReview>()?),
-                        images: &[],
-                    },
-                    cancel,
-                    self.metering_report(&c.lead, MergeEventMode::WithProgress, "merge_review"),
-                )?;
-                check_review()?;
-                let review: CandidateMergeReview = serde_json::from_str(&answer)?;
-                reason = (!review.approved).then_some(review.reason);
+                reason = self.review_resolution(dir, merge, &tree, risks, &diff)?;
             }
             if let Some(reason) = reason {
-                ensure!(!reason.trim().is_empty(), "协调员未说明拒绝原因");
+                if merge.candidate.is_none() {
+                    bail!("{reason}");
+                }
                 let reason = prompts::truncate_verification_log(
                     &reason,
                     prompts::VERIFICATION_LOG_MAX_CHARS,
@@ -1549,8 +1861,6 @@ impl Resolver<'_> {
                     feedback: json!({"reason":reason,"diff":diff}),
                 });
             }
-        } else if let Some(reason) = reason {
-            bail!("{reason}");
         }
         ensure!(!cancel.is_cancelled(), "合并已取消");
         let pick = Pick::read(dir, 0, incoming, cancel)?;
@@ -1567,11 +1877,11 @@ impl Resolver<'_> {
         dir: &Path,
         merge: &Merge<'a>,
         index: &Index,
-    ) -> Result<Vec<&'a str>> {
+    ) -> Result<BTreeMap<&'a str, Value>> {
         let (before, paths) = (merge.before, merge.paths);
         let (expected, cancel) = (&merge.original.index, merge.cancel);
         let git = |args: &[&str]| git_cancellable(dir, args, cancel);
-        let mut single_side = Vec::new();
+        let mut risks = BTreeMap::new();
         for path in paths {
             let result = index.resolved.get(path);
             let [base, ours, theirs] = &expected.conflicts[path];
@@ -1586,15 +1896,24 @@ impl Resolver<'_> {
                     result != base.as_ref(),
                     "冲突文件被还原到共同基线: {path}"
                 );
-                if (result == ours.as_ref() && theirs != base)
-                    || (result == theirs.as_ref() && ours != base)
-                {
-                    ensure!(
-                        base.is_some() && (ours.is_some() || theirs.is_some()),
-                        "整份单侧覆盖会丢失另一方成果: {path}"
-                    );
-                    single_side.push(path.as_str());
-                }
+            }
+            let single_side = ours != theirs
+                && ((result == ours.as_ref() && theirs != base)
+                    || (result == theirs.as_ref() && ours != base));
+            ensure!(
+                !single_side || base.is_some(),
+                "整份单侧覆盖会丢失另一方成果: {path}"
+            );
+            if single_side || ours.is_none() || theirs.is_none() {
+                risks.insert(
+                    path.as_str(),
+                    json!({
+                        "matchesHead":result == ours.as_ref(),
+                        "matchesIncoming":result == theirs.as_ref(),
+                        "headDeleted":ours.is_none(),"incomingDeleted":theirs.is_none(),
+                        "resultDeleted":result.is_none()
+                    }),
+                );
             }
             let added = project::git_bytes_cancellable(
                 dir,
@@ -1628,21 +1947,40 @@ impl Resolver<'_> {
         ];
         check.extend(paths.iter().map(String::as_str));
         git(&check).context("冲突解决结果未通过检查")?;
-        Ok(single_side)
+        Ok(risks)
     }
 
     fn review_resolution(
         &self,
         dir: &Path,
-        before: &str,
-        incoming: &str,
-        paths: &[&str],
-        cancel: &Cancellation,
+        merge: &Merge<'_>,
+        tree: &str,
+        mut risks: BTreeMap<&str, Value>,
+        diff: &Value,
     ) -> Result<Option<String>> {
-        (self.stage)("正在复核单侧文件是否保留双方改动")?;
-        let prompt = crate::prompts::merge_review_prompt(paths, before, incoming, self.contracts);
+        let (reviewer, mode, text) = match merge.candidate {
+            Some(c) => (
+                &c.lead,
+                MergeEventMode::WithProgress,
+                "协调员正在复核冲突解决结果",
+            ),
+            None => (
+                self.worker,
+                MergeEventMode::UsageOnly,
+                "正在复核单侧覆盖和删除风险",
+            ),
+        };
+        self.progress(merge, "merge_review", text, None)?;
+        let context = json!({
+            "goal":merge.candidate.map(|c| &c.goal),"conflict":merge.conflict,
+            "tasks":self.contracts,"highRisk":risks
+        });
+        let prompt = prompts::candidate_merge_review_prompt(&context, diff);
+        let snapshot =
+            || Snapshot::read(dir, merge.before, merge.incoming, merge.paths, merge.cancel);
+        let staged = snapshot()?;
         let answer = self.st.agent.call(
-            self.worker.clone(),
+            reviewer.clone(),
             process::Invocation {
                 dir,
                 system_prompt: None,
@@ -1650,29 +1988,47 @@ impl Resolver<'_> {
                 schema: Some(&super::schema::<MergeReview>()?),
                 images: &[],
             },
-            cancel,
-            self.metering_report(self.worker, MergeEventMode::UsageOnly, "merge_review"),
+            merge.cancel,
+            self.metering_report(reviewer, mode, "merge_review"),
         )?;
-        let review: MergeReview = serde_json::from_str(&answer).context("单侧文件复核结果无效")?;
-        ensure!(review.files.len() == paths.len(), "单侧文件复核数量不符");
-        for path in paths {
-            let file = review
-                .files
-                .iter()
-                .find(|f| f.path == *path)
-                .with_context(|| format!("单侧文件未复核: {path}"))?;
+        ensure!(
+            git_cancellable(dir, &["write-tree"], merge.cancel)? == tree,
+            "复核期间暂存内容已改变"
+        );
+        ensure!(snapshot()? == staged, "复核期间工作区已改变");
+        let mut review: MergeReview =
+            serde_json::from_str(&answer).context("单侧覆盖和冲突复核结果无效")?;
+        ensure!(
+            matches!(review.decision, ReviewDecision::Approved) || !review.reason.trim().is_empty(),
+            "复核未说明拒绝或暂停原因"
+        );
+        ensure!(review.files.len() == risks.len(), "高风险文件复核数量不符");
+        for file in review.files {
+            let path = file.path.as_str();
+            ensure!(
+                risks.remove(path).is_some(),
+                "复核路径重复或不在高风险清单中: {path}"
+            );
             ensure!(
                 !file.reason.trim().is_empty(),
-                "单侧文件缺少复核依据: {path}"
+                "高风险文件缺少复核依据: {path}"
             );
             if !file.preserved {
-                return Ok(Some(format!(
-                    "整份单侧覆盖会丢失另一方成果: {path}\n{}",
+                ensure!(
+                    !matches!(review.decision, ReviewDecision::Approved),
+                    "复核结论矛盾，单侧覆盖或删除会丢失另一方成果: {path}\n{}",
                     file.reason
-                )));
+                );
+                review
+                    .reason
+                    .push_str(&format!("\n单侧覆盖或删除风险: {path}\n{}", file.reason));
             }
         }
-        Ok(None)
+        match review.decision {
+            ReviewDecision::Approved => Ok(None),
+            ReviewDecision::Uncertain => bail!("无法确定冲突语义，已暂停: {}", review.reason),
+            ReviewDecision::Rejected => Ok(Some(review.reason)),
+        }
     }
 
     fn metering_report(
@@ -1979,7 +2335,11 @@ mod tests {
                 &inputs,
                 Box::new(move |_, inv, cancel| {
                     if inv.schema.is_some() && mode == "ours" {
-                        return Ok(json!({"files":[{"path":SHARED,"preserved":false,"reason":"缺失待合并内容"}]}).to_string());
+                        return Ok(json!({
+                            "decision":"rejected","reason":"缺失待合并内容",
+                            "files":[{"path":SHARED,"preserved":false,"reason":"缺失待合并内容"}]
+                        })
+                        .to_string());
                     }
                     let dir = inv.dir;
                     match mode {

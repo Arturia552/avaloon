@@ -330,6 +330,32 @@ pub(crate) fn parse_name_status(output: &str) -> Vec<Value> {
     files
 }
 
+pub(super) fn file_changes<'a>(
+    dir: &Path,
+    base: &str,
+    start: &str,
+    end: &str,
+    scope: Option<&[String]>,
+    excluded: &str,
+    paths: impl Iterator<Item = &'a str>,
+) -> Option<Value> {
+    let total: HashSet<_> = paths.collect();
+    if start == base {
+        return Some(json!({"current": total.len(), "inherited": 0}));
+    }
+    let changes = project::diff_trees_name_status(dir, start, end, scope)
+        .inspect_err(|err| log::warn!("无法统计本轮改动: {err:#}"))
+        .ok()?;
+    let excluded: HashSet<_> = excluded.split_terminator('\0').collect();
+    let current: HashSet<_> = changes
+        .iter()
+        .map(|file| file.path.as_str())
+        .filter(|path| !excluded.contains(path) || total.contains(path))
+        .collect();
+    // A path restored to the task base changed this turn but has no cumulative diff.
+    Some(json!({"current": current.len(), "inherited": total.difference(&current).count()}))
+}
+
 pub(super) fn has_attempt_files_event(
     db: &Connection,
     s: &str,

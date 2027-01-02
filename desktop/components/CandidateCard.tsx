@@ -7,7 +7,7 @@ import {
   spring,tabular,typeClass,type SemanticTone
 } from '../../shared/ui';
 import {
-  candidateReviewLabel,canReviewCandidate,canSimplifyCandidate,deliveryGuidance,extractCandidateVisualEvidence,
+  buildStepTitle,candidateReviewLabel,canReviewCandidate,canSimplifyCandidate,deliveryGuidance,extractCandidateVisualEvidence,
   hasCandidateConflict,parseDeliveryError,parseWorkspaceChanges,reqStateLabels,
   type AutoResolvedConflicts,type DiffSide,type RepoStore
 } from '../store/repoStore';
@@ -67,18 +67,22 @@ export type CandidateCardProps={
   deliveredCheckScale?:AnimatedValue;
 };
 
-function ConflictFiles(p:{paths:string[];resolved?:boolean;openDiff:CandidateCardProps['openDiff']}){
+function ConflictFiles(p:{paths:string[];resolved?:boolean;openDiff?:CandidateCardProps['openDiff']}){
   const label=()=>p.resolved?'已自动解决冲突的文件':'冲突文件';
   return <View testID={p.resolved?'candidate-auto-resolved-conflicts':undefined} class="gap-1" style={{minWidth:0}}>
     <Text class={captionClass}>{label()}</Text>
     <View class="flex-row flex-wrap gap-2" style={{minWidth:0}}>
       <Each of={p.paths} key={path=>path}>{path=>
-        <Button accessibilityLabel={'查看'+label()+' '+path()} onPress={()=>p.openDiff(path())}
-          class={`flex-row items-center gap-1 px-2 py-1 rounded-md hover:bg-muted active:bg-accent ${focusRingClass}`}
-          style={{minHeight:platform.desktop?controlMetrics.sm.minHeight:mobileControlMetrics.sm.minHeight,minWidth:0,maxWidth:'100%',...pressTransition()}}>
-          <Glyph name="fileDiff" size={12} tone="link"/>
-          <Text class={`${typeClass.caption} text-link`} style={{...codeFont,flexShrink:1,minWidth:0}}>{path()}</Text>
-        </Button>
+        <If when={!!p.openDiff} else={
+          <Text class={captionClass} style={{...codeFont,userSelect:'text',maxWidth:'100%'}}>{path()}</Text>
+        }>
+          <Button accessibilityLabel={'查看'+label()+' '+path()} onPress={()=>p.openDiff?.(path())}
+            class={`flex-row items-center gap-1 px-2 py-1 rounded-md hover:bg-muted active:bg-accent ${focusRingClass}`}
+            style={{minHeight:platform.desktop?controlMetrics.sm.minHeight:mobileControlMetrics.sm.minHeight,minWidth:0,maxWidth:'100%',...pressTransition()}}>
+            <Glyph name="fileDiff" size={12} tone="link"/>
+            <Text class={`${typeClass.caption} text-link`} style={{...codeFont,flexShrink:1,minWidth:0}}>{path()}</Text>
+          </Button>
+        </If>
       }</Each>
     </View>
   </View>;
@@ -87,7 +91,8 @@ function ConflictFiles(p:{paths:string[];resolved?:boolean;openDiff:CandidateCar
 export function CandidateCard(p:CandidateCardProps){
   const r=p.repo;
   const req=r.selectedRequirement;
-  const snap=r.snapshot;
+  const build=r.selectedBuild;
+  const stage=computed(()=>build()?.steps.findLast(s=>s.kind==='stage'));
   const rid=r.requirement;
   const cardKey=computed(()=>{
     const id=rid();
@@ -112,8 +117,17 @@ export function CandidateCard(p:CandidateCardProps){
   const verifyFailed=computed(()=>req()?.state==='failed' && !!req()?.candidate);
   const isDeliveryInterrupted=computed(()=>execution()==='delivery_interrupted' || req()?.state==='delivery_interrupted');
   const guidance=computed(()=>deliveryGuidance(req(),r.repo()));
+  const blocked=computed(()=>!guidance().primary && !!guidance().reason);
   const canRefreshWorkspace=computed(()=>req()?.state==='artifact_ready' && !!req()?.candidate);
   const ready=computed(()=>canRefreshWorkspace() && execution()==='artifact_ready');
+  const manualConfirm=computed(()=>ready() && build()?.phase==='manual_confirm');
+  const targetBranch=()=>build()?.targetBranch || req()?.branch;
+  const progressValue=computed(()=>{
+    const view=build();
+    if(view?.phase!=='candidate_build')return;
+    const {current,total}=view;
+    if(current && total && current>0 && current<=total)return (current-1)*100/total;
+  });
   const changes=computed(()=>parseWorkspaceChanges(r.repo()));
   const canCommitWorkspace=computed(()=>
     ready() && !!req()?.branch && r.repo()?.branch===req()?.branch
@@ -157,9 +171,13 @@ export function CandidateCard(p:CandidateCardProps){
     return first.length>120?first.slice(0,120)+'...':first;
   });
   const hasHandoffActions=computed(()=>!hasConflict() && !r.mobile && r.canHandoff() && !r.sessionHandedOff());
+  const conflictStep=computed(()=>{
+    if(isDelivered() || autoResolved() || activeDeliveryErr()?.conflicts.length)return;
+    return build()?.steps.findLast(s=>s.paths?.length);
+  });
   const canExpand=computed(()=>{
     if(isDelivered())return false;
-    if(visibleReview() || evidence().items.length)return true;
+    if(visibleReview() || evidence().items.length || conflictStep())return true;
     if(isProcessing())return false;
     const error=activeDeliveryErr();
     return settledReqError()!==errorSummary() || !!error?.detail || !!error?.conflicts.length || !!autoResolved()
@@ -168,23 +186,15 @@ export function CandidateCard(p:CandidateCardProps){
   const expanded=computed(()=>detailsExpanded() && canExpand());
   const expandLabel=computed(()=>{
     const rev=visibleReview();
+    if(conflictStep())return expanded()?'收起详情':'冲突文件 ('+conflictStep()?.paths?.length+')';
     if(rev?.status==='succeeded' && rev.findings.length && !rev.submission)return `${expanded()?'收起':'查看'}审查建议 (${rev.findings.length})`;
     if(rev?.submission || rev?.status==='running')return expanded()?'收起记录':'审查记录';
     if(isProcessing() || guidance().reason || settledReqError() || activeDeliveryErr() || hasConflict())return expanded()?'收起详情':'处理详情';
     return expanded()?'收起':'详情';
   });
 
-  const buildEvents=computed(()=>{
-    const current=req();
-    if(current?.buildView!==undefined || (!current?.candidateRun && execution()!=='building'))return [];
-    const all=(snap()?.timeline??[]).filter(e=>e.requirement===rid() && !e.task && !!e.attempt?.startsWith('build:'));
-    const latestAttempt=current?.candidateRun?'build:'+current.candidateRun:all.at(-1)?.attempt;
-    return latestAttempt?all.filter(e=>e.attempt===latestAttempt):[];
-  });
   const buildStages=computed(()=>{
-    const view=req()?.buildView;
-    if(view===undefined)return buildEvents().filter(e=>['stage','delivery_reason'].includes(e.event.kind))
-      .map(e=>e.event.text?.trim() || '').filter(Boolean);
+    const view=build();
     const stages=(view?.steps??[]).filter(step=>step.kind==='stage').map(step=>step.text.trim());
     const stage=view?.stage?.trim();
     if(stage && stage!==stages.at(-1))stages.push(stage);
@@ -210,24 +220,31 @@ export function CandidateCard(p:CandidateCardProps){
     }
     return skippedResult();
   });
-  const buildStartedAt=computed(()=>{
-    if(execution()!=='building')return 0;
-    const view=req()?.buildView;
-    if(view!==undefined)return view?.startedAt??0;
-    return buildEvents()[0]?.at??0;
-  });
   const primaryElapsedText=computed(()=>{
-    if(showProgress() && buildStartedAt()>0){
-      return formatDuration(Math.max(0,p.now()-buildStartedAt()),true);
-    }
-    return '';
+    const view=build();
+    if(!isProcessing())return view?.duration!=null?formatDuration(view.duration):'';
+    return showProgress() && view?.startedAt?formatDuration(Math.max(0,p.now()-view.startedAt),true):'';
   });
   const processingTitle=computed(()=>{
     const rev=review();
-    if(req()?.stopping)return '正在停止整合';
-    if(execution()==='delivering')return reqStateLabels.delivering;
+    if(req()?.stopping)return '正在停止处理';
+    if(execution()==='delivering')return '正在写入目标分支';
+    const step=stage();
+    if(step?.phase)return buildStepTitle(step);
     if(execution()==='building')return explicitBuildStage() || (rev?.status==='running'?candidateReviewLabel(rev):'正在整合改动');
     return reqStateLabels.building;
+  });
+  const progressReason=computed(()=>{
+    if(!isProcessing() && !manualConfirm() && !hasConflict())return '';
+    const reason=build()?.reason?.trim() || '';
+    if(!reason || reason===settledReqError() || reason===errorSummary())return '';
+    return reason.length>120?reason.slice(0,120)+'...':reason;
+  });
+  const nextAction=computed(()=>{
+    if(req()?.stopping || blocked() || activeDeliveryErr() || settledReqError())return '';
+    if(manualConfirm())return build()?.next || '请核对改动后合并到目标分支。';
+    if(!isProcessing() || stoppingCheck() || skippedCheck() || build()?.phase==='merge_rejected')return '';
+    return build()?.next || (build()?.phase?'正在自动处理，无需操作。':'');
   });
   const processingHint=computed(()=>{
     if(stoppingCheck() || skippedCheck())return '';
@@ -235,19 +252,12 @@ export function CandidateCard(p:CandidateCardProps){
     const rev=review();
     const revRunning=rev?.status==='running';
     const revStep=rev?.status==='running'?(rev.step?.trim()||''):'';
-    if(execution()==='delivering'){
-      const stage=req()?.buildView?.stage?.trim()||'';
-      return stage && stage!==processingTitle()?stage:'';
-    }
     if(execution()==='building'){
       let stepText='';
-      let stageAt=0;
-      const view=req()?.buildView;
-      const row=view===undefined?buildEvents().at(-1):undefined;
-      const last=view?.lastEvent??row?.event;
-      if(req()?.candidate && last?.kind==='stage')stageAt=view?.lastEvent?.at??row?.at??0;
-      else if(last && isAgentOperation(last.kind) && last.exit==null)stepText=last.command??last.text??'';
-      else if(last?.text){
+      const stageAt=stage()?.at??0;
+      const last=build()?.lastEvent;
+      if(last && isAgentOperation(last.kind) && last.exit==null)stepText=last.command??last.text??'';
+      else if(last?.text && last.kind!=='stage'){
         const title=activityTitle(last.kind);
         if(title || last.kind==='reasoning')stepText=((title?title+' ':'')+last.text).replace(/\s+/g,' ').trim();
       }
@@ -267,11 +277,10 @@ export function CandidateCard(p:CandidateCardProps){
   });
 
   const hasCandidate=()=>!!req()?.candidate;
-  const blocked=computed(()=>!guidance().primary && !!guidance().reason);
   const settledTone=computed<SemanticTone>(()=>{
     if(hasConflict() || verifyFailed() || isDeliveryInterrupted())return 'danger';
     if(isStopped() || !ready())return 'muted';
-    if(blocked() || activeDeliveryErr() || req()?.error)return 'warning';
+    if(blocked() || activeDeliveryErr() || req()?.error || manualConfirm())return 'warning';
     return 'success';
   });
   const settledTitle=computed(()=>{
@@ -286,6 +295,7 @@ export function CandidateCard(p:CandidateCardProps){
       return `工作区有 ${changes().length} 项未提交改动`;
     }
     if(req()?.error || activeDeliveryErr())return '候选已保留';
+    if(manualConfirm())return '等待人工确认交付';
     return '候选已就绪';
   });
   const workspaceHint=computed(()=>{
@@ -293,7 +303,7 @@ export function CandidateCard(p:CandidateCardProps){
     if(changes().some(entry=>entry.status==='U'))return '请先解决工作区冲突，再刷新工作区。';
     return canCommitWorkspace()?'请先提交本地改动，或处理后刷新工作区。':'请处理本地改动后刷新工作区。';
   });
-  const title=()=>isDelivered()?(execution()==='merged'?'已合并到分支':'已应用到工作区')
+  const title=()=>isDelivered()?(execution()==='merged'?'已交付到目标分支':'已应用到工作区')
     :isProcessing()?processingTitle():settledTitle();
   const canMerge=()=>ready() && guidance().primary==='merge';
   const showActions=()=>canExpand() || (isProcessing()?execution()==='building':
@@ -322,23 +332,38 @@ export function CandidateCard(p:CandidateCardProps){
             {title()}
           </Text>
         </View>
-        <If when={isProcessing() && !!primaryElapsedText()}>
+        <If when={!!primaryElapsedText()}>
           <Text class={captionClass} style={tabular}>{primaryElapsedText()}</Text>
         </If>
-        <If when={hasCandidate()}>
-          <Action variant={r.mobile?'ghost':'chip'} size="sm" compact={!r.mobile} centered touch={r.mobile}
-            leadingIcon="fileDiff" label="查看改动" hint={p.compact?undefined:'宽屏查看改动'}
-            onPress={()=>p.openDiff()}/>
+        <If when={!!build()?.steps.length || hasCandidate()}>
+          <View class="flex-row flex-wrap items-center gap-1" style={{maxWidth:'100%'}}>
+            <If when={!!build()?.steps.length}>
+              <Action variant={r.mobile?'ghost':'chip'} size="sm" compact={!r.mobile} centered touch={r.mobile}
+                label="详细日志" hint="在检查器中查看本次处理记录"
+                onPress={()=>r.openInspector({kind:'tasks',buildLog:true},{replace:true})}/>
+            </If>
+            <If when={hasCandidate()}>
+              <Action variant={r.mobile?'ghost':'chip'} size="sm" compact={!r.mobile} centered touch={r.mobile}
+                leadingIcon="fileDiff" label="查看改动" hint={p.compact?undefined:'宽屏查看改动'}
+                onPress={()=>p.openDiff()}/>
+            </If>
+          </View>
         </If>
       </View>
-      <If when={!!req()?.branch || (!p.compact && hasCandidate()) || !!skipBadge()}>
+      <If when={!!targetBranch() || (!p.compact && hasCandidate()) || !!skipBadge()}>
         <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
-          <BranchShaPill branch={req()?.branch} sha={p.compact?null:req()?.candidate}/>
+          <BranchShaPill branch={targetBranch()} sha={p.compact?null:req()?.candidate}/>
           <If when={skipBadge()}>{label=><SkipVerificationBadge label={label()}/>}</If>
         </View>
       </If>
 
       <If when={!isDelivered()}>
+        <If when={progressReason()}>{reason=>
+          <Text class={captionClass} style={{minWidth:0,userSelect:'text'}}>{reason()}</Text>
+        }</If>
+        <If when={nextAction()}>{next=>
+          <Text class={manualConfirm()?`${typeClass.caption} text-warning`:captionClass}>{next()}</Text>
+        }</If>
         <If when={!isProcessing()}>
           <If when={workspaceHint()}>{reason=>
             <Text testID="candidate-conversation-summary" class={`${typeClass.caption} text-warning`}
@@ -366,7 +391,8 @@ export function CandidateCard(p:CandidateCardProps){
         </If>
         <If when={isProcessing()}>
           <If when={showProgress()}>
-            <AppProgress indeterminate tone="primary" accessibilityLabel="候选处理进度" class="w-full"/>
+            <AppProgress value={progressValue()} indeterminate={progressValue()==null} tone="primary"
+              accessibilityLabel={progressValue()==null?'候选处理进度':'已合成的任务比例'} class="w-full"/>
           </If>
           <If when={processingHint()}>{hint=>
             <Text class={captionClass} style={{...tabular,minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>{hint()}</Text>
@@ -391,7 +417,7 @@ export function CandidateCard(p:CandidateCardProps){
             }>
               <If when={execution()==='building'}>
                 <CoordinatorAction repo={r} action="stop" variant="danger-text" size="md" centered
-                  leadingIcon="stop" label="停止整合"/>
+                  leadingIcon="stop" label="停止处理" disabled={r.disconnected()}/>
               </If>
             </If>
           </View>
@@ -399,13 +425,16 @@ export function CandidateCard(p:CandidateCardProps){
 
         <If when={expanded()}>
           <View class={layoutSpace.cardGap} style={{minWidth:0}}>
+            <If when={conflictStep()?.paths}>{paths=>
+              <ConflictFiles paths={paths()} resolved={conflictStep()?.phase==='conflict_resolved'} openDiff={hasCandidate()?p.openDiff:undefined}/>
+            }</If>
             <If when={!isProcessing()}>
               <If when={settledReqError() && settledReqError()!==errorSummary()}>
                 <Text class={captionClass} style={{...codeFont,userSelect:'text'}}>{settledReqError()}</Text>
               </If>
               <If when={activeDeliveryErr()}>{err=><>
                 <If when={err().conflicts.length>0}>
-                  <ConflictFiles paths={err().conflicts} openDiff={p.openDiff}/>
+                  <ConflictFiles paths={err().conflicts} openDiff={hasCandidate()?p.openDiff:undefined}/>
                 </If>
                 <If when={!!err().detail}>
                   <Collapsible open={showDeliveryDetail()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={

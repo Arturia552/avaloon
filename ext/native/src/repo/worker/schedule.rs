@@ -24,6 +24,7 @@ pub(super) enum WorkerWorkspace {
         before: String,
         start_head: String,
         task_base_head: String,
+        initial_tree: Option<String>,
     },
 }
 
@@ -1180,6 +1181,8 @@ async fn prepare_worktree_workspace(
         .await
         .context("变基工作区输入任务异常退出")??;
     }
+    let snapshot_start =
+        restore.is_some() || matches!(active_session_plan, fork::TaskSessionPlan::Resume(_));
     if let Some(sha) = restore {
         let mut args = vec![
             "--literal-pathspecs",
@@ -1236,7 +1239,7 @@ async fn prepare_worktree_workspace(
             .await?
         }
     };
-    let task_base_head = {
+    let (task_base_head, initial_tree) = {
         let st = Arc::clone(st);
         let root = root.to_owned();
         let s = s.to_owned();
@@ -1248,7 +1251,7 @@ async fn prepare_worktree_workspace(
         let start_head = start_head.clone();
         let before = before.clone();
         let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || -> Result<String> {
+        tokio::task::spawn_blocking(move || -> Result<_> {
             let task_base_head = merge::inputs_head(&dir, &base, &inputs, &start_head, &cancel)?;
             ensure!(!cancel.is_cancelled(), "任务已停止");
             let raw = project::diff_worktree_name_status(&dir, &task_base_head)?;
@@ -1265,6 +1268,16 @@ async fn prepare_worktree_workspace(
                         .is_none_or(|p| !pre_untracked.contains(p))
                 });
             }
+            // Partial restores and interrupted turns can have changes outside HEAD.
+            let initial_tree = if initial_files.is_empty() {
+                Some(task_base_head.clone())
+            } else if snapshot_start {
+                project::snapshot_working_tree(&dir)
+                    .inspect_err(|err| log::warn!("无法捕获本轮改动基线: {err:#}"))
+                    .ok()
+            } else {
+                Some(start_head)
+            };
             if !initial_files.is_empty()
                 || st.read(|db| lifecycle::has_attempt_files_event(db, &s, &tid, &attempt))?
             {
@@ -1282,13 +1295,14 @@ async fn prepare_worktree_workspace(
                                 "kind": "files",
                                 "files": initial_files,
                                 "replace": true,
+                                "fileChanges": {"inherited": initial_files.len()},
                             }),
                         )?;
                     }
                     Ok(())
                 })?;
             }
-            Ok(task_base_head)
+            Ok((task_base_head, initial_tree))
         })
         .await
         .context("同步工作区初始改动文件任务异常退出")??
@@ -1298,6 +1312,7 @@ async fn prepare_worktree_workspace(
         before,
         start_head,
         task_base_head,
+        initial_tree,
     })
 }
 
@@ -2137,6 +2152,7 @@ async fn finalize_worktree_attempt(
     before: String,
     start_head: String,
     task_base_head: String,
+    initial_tree: Option<String>,
     fresh_without_reuse: bool,
     reply: String,
     cancel: &Cancellation,
@@ -2146,12 +2162,14 @@ async fn finalize_worktree_attempt(
     } else {
         base
     };
-    let summary = {
+    let (summary, before) = {
         let dir = dir.to_path_buf();
         let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || commit::finish_task(&dir, &before, &reply, &cancel))
-            .await
-            .context("提交任务改动任务异常退出")??
+        tokio::task::spawn_blocking(move || {
+            commit::finish_task(&dir, &before, &reply, &cancel).map(|summary| (summary, before))
+        })
+        .await
+        .context("提交任务改动任务异常退出")??
     };
     let sha = project::git_cancellable_async(dir, &["rev-parse", "HEAD"], cancel).await?;
     {
@@ -2225,6 +2243,17 @@ async fn finalize_worktree_attempt(
         let sha = sha.clone();
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let file_changes = initial_tree.as_deref().and_then(|start| {
+                lifecycle::file_changes(
+                    &dir,
+                    &task_base_head,
+                    start,
+                    &sha,
+                    None,
+                    &before,
+                    changed_files.iter().filter_map(|file| file["path"].as_str()),
+                )
+            });
             let check_slice = check_files.as_deref().unwrap_or(&changed_files);
             let mut cache = typecheck::DeclarationCache::new(&dir, &cancel);
             for app in typecheck::projects(&dir, check_slice)? {
@@ -2261,7 +2290,7 @@ async fn finalize_worktree_attempt(
                     &s,
                     Some(&tid),
                     Some(&attempt),
-                    &json!({"kind":"summary","text":summary}),
+                    &json!({"kind":"summary","text":summary,"fileChanges":file_changes}),
                 )?;
                 Ok(())
             })
@@ -2382,6 +2411,7 @@ async fn finalize_attempt_output(
             before,
             start_head,
             task_base_head,
+            initial_tree,
         } => {
             let sha = finalize_worktree_attempt(
                 st,
@@ -2394,6 +2424,7 @@ async fn finalize_attempt_output(
                 before,
                 start_head,
                 task_base_head,
+                initial_tree,
                 fresh_without_reuse,
                 reply,
                 cancel,

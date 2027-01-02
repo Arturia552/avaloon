@@ -2947,7 +2947,7 @@ pub(super) async fn maybe_run_proactive_rollover(
                 extract_session,
                 None,
                 None,
-                process::CodexPolicy::SourceQuestion,
+                process::CodexPolicy::HandoffExtract,
                 None,
                 None,
                 cancel,

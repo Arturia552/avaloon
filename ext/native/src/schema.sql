@@ -14,7 +14,8 @@ CREATE TABLE sessions(
     analysis_started_at INTEGER,
     reviewer_config TEXT,
     skip_module_verification INTEGER NOT NULL DEFAULT 0,
-    skip_full_verification INTEGER NOT NULL DEFAULT 0
+    skip_full_verification INTEGER NOT NULL DEFAULT 0,
+    conflict_delivery_policy TEXT NOT NULL DEFAULT 'manual' CHECK(conflict_delivery_policy IN ('manual','auto'))
 ) STRICT;
 CREATE INDEX sessions_root ON sessions(root);
 

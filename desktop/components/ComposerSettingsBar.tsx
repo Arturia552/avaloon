@@ -3,7 +3,7 @@ import {mobileControlMetrics,space} from '../../shared/ui';
 import type {RepoStore} from '../store/repoStore';
 import {SessionAgentFields} from './SessionAgentFields';
 import {
-  createSessionSettingsControls,ExecutionOptionsTrigger,resolveExecutionOptionsSummary,
+  createSessionSettingsControls,ExecutionOptionsTrigger,
   type ExecutionOptionsSummary,type SessionSettingsControls
 } from './SessionSettingsPopover';
 
@@ -36,13 +36,6 @@ export function createComposerSettingsBarState(r:RepoStore):ComposerSettingsBarS
   const agentReviewerBusy=computed(()=>r.actionBusy('set-reviewer-config',r.activeRepo(),r.requirement()));
   const agentReviewerDisabled=computed(()=>controls.isDelivered() || r.readOnly() || r.disconnected() || agentReviewerBusy());
 
-  const executionOptionsSummary=computed(()=>resolveExecutionOptionsSummary({
-    hasRequirement:controls.hasRequirement(),
-    skipModuleVerification:controls.skipModuleVerification(),
-    skipFullVerification:controls.skipFullVerification(),
-    reviewerEnabled:controls.reviewerEnabled()
-  }));
-
   function toggleReviewer(){
     if(controls.reviewerDisabled())return false;
     controls.setReviewer(!controls.reviewerEnabled());
@@ -65,7 +58,7 @@ export function createComposerSettingsBarState(r:RepoStore):ComposerSettingsBarS
     controls,
     hasRepo,showAgent,showExecutionOptions,showBar,
     agentDisabled,agentReviewerBusy,agentReviewerDisabled,
-    executionOptionsSummary,
+    executionOptionsSummary:controls.executionOptionsSummary,
     toggleReviewer,toggleSkipModule,toggleSkipFull
   };
 }

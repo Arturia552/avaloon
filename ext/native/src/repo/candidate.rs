@@ -1029,23 +1029,32 @@ pub(super) fn deliver_locked(
     root: &str,
     s: &str,
     r: &Value,
+    target: &Value,
 ) -> Result<DeliveredCommit> {
     st.write(root, |db| {
         review::require_finished(&review::current(db, r)?)?;
-        ensure!(db.execute("UPDATE sessions SET state='delivering' WHERE id=? AND state=? AND rev=? AND base=? AND candidate=?",
-            params![s,r["state"].as_str(),r["rev"].as_i64(),field(r,"base")?,field(r,"candidate")?])? == 1, "候选已更新");
+        ensure!(db.execute("UPDATE sessions SET state='delivering' WHERE id=? AND state=? AND rev=? AND base=? AND candidate=?
+            AND candidate_run=? AND branch=? AND dir IS ? AND analyzing=0 AND plan IS NULL AND question IS NULL",
+            params![s,r["state"].as_str(),r["rev"].as_i64(),field(r,"base")?,field(r,"candidate")?,
+                field(r,"candidate_run")?,field(r,"branch")?,r["dir"].as_str()])? == 1, "候选已更新");
         Ok(())
     })?;
     st.cancel(s, Some("candidate-review"));
-    let result = merge_target(st, root, s, r);
-    if result.is_err() {
+    let result = merge_target(st, root, s, r, target);
+    if let Err(error) = &result {
         st.write(root, |db| {
             db.execute(
-                "UPDATE sessions SET state=? WHERE id=? AND state='delivering'",
-                params![r["state"].as_str(), s],
+                "UPDATE sessions SET state=? WHERE id=? AND state='delivering' AND candidate_run=?",
+                params![r["state"].as_str(), s, r["candidate_run"].as_str()],
             )?;
             Ok(())
         })?;
+        // Git can reject a fast-forward if another writer advances HEAD after inspection.
+        if !error.is::<delivery::TargetMoved>()
+            && git(Path::new(root), &["rev-parse", "HEAD"]).is_ok_and(|head| target["head"] != head)
+        {
+            return Err(delivery::TargetMoved.into());
+        }
     }
     result
 }
@@ -1115,6 +1124,129 @@ pub(super) fn task_analysis_paused(r: &Value) -> bool {
     r["state"] == "paused" && !awaiting_merge_command(r)
 }
 
+fn delivery_messages(
+    st: &State,
+    s: &str,
+    root: &Path,
+    head: &str,
+    sha: &str,
+    cancel: Option<&Cancellation>,
+) -> Result<String> {
+    // 整合可能多次把原候选压成单提交，只有提示词和回退文案需要回溯原提交。
+    let (base, original) = st.read_snapshot(|db| {
+        let mut stmt = db.prepare(
+            "SELECT id,json_extract(event,'$.base'),json_extract(event,'$.original')
+             FROM timeline WHERE requirement=? AND task IS NULL AND id<?
+               AND json_extract(event,'$.kind')='integration_result'
+               AND json_extract(event,'$.head')=? AND json_extract(event,'$.candidate')=?
+             ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut range = (i64::MAX, head.to_owned(), sha.to_owned());
+        while let Some(previous) = stmt
+            .query_row(params![s, range.0, range.1, range.2], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?
+        {
+            range = previous;
+        }
+        Ok((range.1, range.2))
+    })?;
+    let args = [
+        "--no-replace-objects",
+        "log",
+        "--reverse",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "--format=%B",
+        "-z",
+        "--end-of-options",
+        &format!("{base}..{original}"),
+        "--",
+    ];
+    let bytes = match cancel {
+        Some(cancel) => project::git_bytes_cancellable(root, &args, cancel),
+        None => project::git_bytes(root, &args, None),
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(_) if original != sha && cancel.is_none() => return Ok(String::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(String::from_utf8_lossy(&bytes)
+        .strip_suffix('\0')
+        .context("缺少候选提交")?
+        .to_owned())
+}
+
+fn squash_key(head: &str, sha: &str) -> String {
+    // 两个提交共同确定净差异，重验和交付会更换 build attempt。
+    format!("squash:{head}:{sha}")
+}
+
+fn cached_squash(db: &Connection, s: &str, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT coalesce(json_extract(event,'$.message'),'') FROM timeline
+             WHERE requirement=? AND task IS NULL AND attempt=?
+               AND json_extract(event,'$.kind')='squash_draft' ORDER BY id DESC LIMIT 1",
+            params![s, key],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(super) fn prepare_squash(
+    st: &Arc<State>,
+    root: &str,
+    s: &str,
+    attempt: &str,
+    head: &str,
+    sha: &str,
+    parent: &Cancellation,
+) {
+    if head == sha {
+        return;
+    }
+    let key = squash_key(head, sha);
+    let job = st.read(|db| {
+        let r = session(db, s)?;
+        if parent.is_cancelled()
+            || !matches!(r["state"].as_str(), Some("building" | "artifact_ready"))
+            || r["base"] != head
+            || r["candidate"] != sha
+            || cached_squash(db, s, &key)?.is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(st.register_job(s, "squash-draft")))
+    });
+    let Ok(Some(job)) = job else { return };
+    let [root, s, attempt, head, sha] = [root, s, attempt, head, sha].map(str::to_owned);
+    let parent = parent.clone();
+    job.start(move |st, cancel| {
+        let Ok(runtime) = process::runtime() else {
+            return;
+        };
+        let deadline = cancel.clone();
+        let timer = runtime.spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => (),
+                _ = parent.cancelled() => (),
+                _ = deadline.cancelled() => return,
+            }
+            deadline.cancel();
+        });
+        let result = squash_draft(&st, &s, &attempt, Path::new(&root), &head, &sha, &cancel);
+        timer.abort();
+        if let Err(e) = result
+            && !cancel.is_cancelled()
+        {
+            log::warn!("未能预生成交付提交信息: {e:#}");
+        }
+    });
+}
+
 fn squash_draft(
     st: &State,
     s: &str,
@@ -1122,9 +1254,19 @@ fn squash_draft(
     root: &Path,
     head: &str,
     sha: &str,
-    messages: &str,
-) -> Result<String> {
-    let diff = project::git_bytes(
+    cancel: &Cancellation,
+) -> Result<()> {
+    let messages = delivery_messages(st, s, root, head, sha, Some(cancel))?;
+    if !messages.contains('\0') {
+        return Ok(());
+    }
+    let key = squash_key(head, sha);
+    // 先登记请求，失败或超时也不对同一候选重复调用。
+    st.write_silent(|db| {
+        ensure!(!cancel.is_cancelled(), "候选已替换");
+        log(db, s, None, Some(&key), &json!({"kind":"squash_draft"}))
+    })?;
+    let diff = project::git_bytes_cancellable(
         root,
         &[
             "--no-replace-objects",
@@ -1137,18 +1279,15 @@ fn squash_draft(
             sha,
             "--",
         ],
-        None,
+        cancel,
     )?;
-    let prompt = crate::prompts::squash_commit_prompt(&String::from_utf8_lossy(&diff), messages);
+    if diff.is_empty() {
+        return Ok(());
+    }
+    let prompt = crate::prompts::squash_commit_prompt(&String::from_utf8_lossy(&diff), &messages);
     let agents = st.read_snapshot(|db| crate::SessionRef::Repository(s).read_agents(db))?;
     let mut capture = process::UsageCapture::from_agent_config(&agents.lead).with_purpose("merge");
     let scratch = tempfile::tempdir()?;
-    let cancel = Cancellation::default();
-    let deadline = cancel.clone();
-    let timer = process::runtime()?.spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        deadline.cancel();
-    });
     let result = st.agent.call(
         agents.lead,
         process::Invocation {
@@ -1158,12 +1297,11 @@ fn squash_draft(
             schema: None,
             images: &[],
         },
-        &cancel,
+        cancel,
         |event| {
             capture.observe_raw(event);
         },
     );
-    timer.abort();
     timeline::persist_usage_capture(
         st,
         s,
@@ -1172,16 +1310,56 @@ fn squash_draft(
         result.is_ok(),
         cancel.is_cancelled(),
     );
-    result
+    let reply = result?.replace("\r\n", "\n");
+    let message = commit::validate(&reply)?;
+    st.write_silent(|db| {
+        let r = session(db, s)?;
+        if !cancel.is_cancelled() && r["base"] == head && r["candidate"] == sha {
+            log(
+                db,
+                s,
+                None,
+                Some(&key),
+                &json!({"kind":"squash_draft","message":message}),
+            )?;
+        }
+        Ok(())
+    })
 }
 
-fn merge_target(st: &State, root: &str, s: &str, r: &Value) -> Result<DeliveredCommit> {
+fn task_summaries(db: &Connection, s: &str) -> Result<Vec<String>> {
+    let mut stmt = db.prepare(
+        "WITH latest AS (
+             SELECT task,attempt,substr(json_extract(event,'$.text'),1,256) AS summary,
+                    row_number() OVER (PARTITION BY task,attempt ORDER BY id DESC) AS rn
+             FROM timeline WHERE requirement=?1 AND task IS NOT NULL AND json_extract(event,'$.kind')='summary'
+         )
+         SELECT summary FROM tasks t JOIN latest ON task=t.id AND attempt=t.current_attempt
+         WHERE t.requirement=?1 AND t.enabled=1 AND t.artifact<>'' AND rn=1
+         ORDER BY t.ordinal,t.rowid",
+    )?;
+    Ok(stmt
+        .query_map([s], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn merge_target(
+    st: &State,
+    root: &str,
+    s: &str,
+    r: &Value,
+    target: &Value,
+) -> Result<DeliveredCommit> {
     let meta = refresh_meta(st, root)?;
     st.notify(root);
     ensure!(
-        r["branch"] == meta["branch"] && !field(r, "branch")?.is_empty(),
+        r["branch"] == meta["branch"]
+            && r["branch"] == target["branch"]
+            && !field(r, "branch")?.is_empty()
+            && meta["commonDir"] == target["commonDir"],
         "当前不是目标分支"
     );
+    ensure!(meta["head"] == target["head"], delivery::TargetMoved);
     let repo_root = Path::new(root);
     let head = field(&meta, "head")?;
     let sha = field(r, "candidate")?;
@@ -1193,9 +1371,9 @@ fn merge_target(st: &State, root: &str, s: &str, r: &Value) -> Result<DeliveredC
             });
         }
         delivery::Relation::Diverged => {
-            if let Some(delivered) =
-                st.read(|db| delivery::delivered_commit_on_head(db, repo_root, s, head, sha))?
-            {
+            if let Some(delivered) = st.read_snapshot(|db| {
+                delivery::delivered_commit_on_head(db, repo_root, s, head, sha)
+            })? {
                 return Ok(delivered);
             }
             let commits = git(
@@ -1219,29 +1397,11 @@ fn merge_target(st: &State, root: &str, s: &str, r: &Value) -> Result<DeliveredC
         meta["changes"].as_array().is_some_and(Vec::is_empty),
         "工作区有未提交改动"
     );
-    let range = format!("{head}..{sha}");
     let rev = r["rev"].as_i64().context("缺少候选版本")?;
     let attempt = r["candidate_run"]
         .as_str()
         .filter(|run| !run.is_empty())
         .map(|run| format!("build:{run}"));
-    let log_bytes = project::git_bytes(
-        repo_root,
-        &[
-            "--no-replace-objects",
-            "log",
-            "--reverse",
-            "--no-show-signature",
-            "--encoding=UTF-8",
-            "--format=%B",
-            "-z",
-            &range,
-            "--",
-        ],
-        None,
-    )?;
-    let messages = String::from_utf8_lossy(&log_bytes);
-    let messages = messages.strip_suffix('\0').context("缺少候选提交")?;
     let files = project::git_bytes(
         repo_root,
         &[
@@ -1258,38 +1418,40 @@ fn merge_target(st: &State, root: &str, s: &str, r: &Value) -> Result<DeliveredC
         None,
     )?;
     let files = String::from_utf8_lossy(&files);
-    let message = if messages.contains('\0') {
-        let draft = squash_draft(
-            st,
-            s,
-            attempt.as_deref().unwrap_or("merge"),
-            repo_root,
-            head,
-            sha,
-            messages,
-        )
-        .unwrap_or_default();
-        let current = refresh_meta(st, root)?;
-        ensure!(
-            current["branch"] == meta["branch"]
-                && current["head"] == head
-                && current["changes"].as_array().is_some_and(Vec::is_empty),
-            "生成提交信息期间目标分支或工作区已变化，请重新交付"
-        );
-        commit::message_from_diff(&draft, &files)
+    let cached = st
+        .read(|db| cached_squash(db, s, &squash_key(head, sha)))
+        .ok()
+        .flatten();
+    let draft = cached.as_deref().and_then(|msg| commit::validate(msg).ok());
+    let message = if let Some(draft) = draft {
+        Some(commit::message_from_diff(draft, &files))
     } else {
-        let message = commit::message_from_diff(messages, &files);
-        if message == messages.trim_end_matches('\n') {
-            git(
-                repo_root,
-                &["--no-replace-objects", "merge", "--ff-only", sha],
-            )?;
-            return Ok(DeliveredCommit {
-                base: Some(head.to_owned()),
-                sha: sha.to_owned(),
-            });
+        let messages = delivery_messages(st, s, repo_root, head, sha, None)?;
+        if messages.contains('\0') || messages.is_empty() {
+            Some(commit::squash_fallback(&messages, &files, || {
+                st.read_snapshot(|db| task_summaries(db, s)).unwrap_or_default()
+            }))
+        } else {
+            let message = commit::message_from_diff(&messages, &files);
+            (message != messages.trim_end_matches('\n')).then_some(message)
         }
-        message
+    };
+    let current = refresh_meta(st, root)?;
+    ensure!(
+        current["branch"] == meta["branch"]
+            && current["head"] == head
+            && current["changes"].as_array().is_some_and(Vec::is_empty),
+        "目标分支或工作区已变化，请重新交付"
+    );
+    let Some(message) = message else {
+        git(
+            repo_root,
+            &["--no-replace-objects", "merge", "--ff-only", sha],
+        )?;
+        return Ok(DeliveredCommit {
+            base: Some(head.to_owned()),
+            sha: sha.to_owned(),
+        });
     };
     let tree = git(
         repo_root,
@@ -1332,6 +1494,7 @@ pub(crate) fn cleanup_delivery(
     s: &str,
     finished: Option<&str>,
 ) -> Result<()> {
+    st.cancel(s, Some("squash-draft"));
     st.cancel(s, Some("candidate-review"));
     st.drain_key(s, "candidate-review");
     let trees = st.read_snapshot(|db| {
@@ -1614,7 +1777,7 @@ impl CandidateRun<'_> {
                 None,
                 Some(self.attempt),
                 &json!({
-                    "kind":"stage","text":format!("已跳过{}",kind.label())
+                    "kind":"stage","phase":"verify","status":"skipped","text":format!("已跳过{}",kind.label())
                 }),
             )
         })
@@ -1826,7 +1989,7 @@ pub(super) fn candidate(
                     params![wid, s],
                 )?;
             }
-            log(db, s, None, Some(&build_attempt), &json!({"kind":"stage","text":stage}))?;
+            log(db, s, None, Some(&build_attempt), &json!({"kind":"stage","phase":"verify","text":stage}))?;
             let source = if missing_dir {
                 CandidateSource::Restore(sha)
             } else {
@@ -1870,7 +2033,7 @@ pub(super) fn candidate(
                 "INSERT INTO worktrees(id,requirement,dir,base) VALUES(?,?,?,?)",
                 params![wid, s, dir.to_str(), base],
             )?;
-            log(db, s, None, Some(&build_attempt), &json!({"kind":"stage","text":"创建候选工作区"}))?;
+            log(db, s, None, Some(&build_attempt), &json!({"kind":"stage","phase":"candidate_build","text":"创建候选工作区"}))?;
             dir
         };
         db.execute(
@@ -1881,9 +2044,9 @@ pub(super) fn candidate(
     })?;
     let (s, root) = (s.to_owned(), root.to_owned());
     job.start(move |st, cancel| {
-        let step = |text: String| {
+        let step = |event: Value| {
             let _ = st.write(&root, |db| {
-                log(db, &s, None, Some(&build_attempt), &json!({"kind":"stage","text":text}))
+                log(db, &s, None, Some(&build_attempt), &event)
             });
         };
         let run = CandidateRun { st: &st, root: &root, session: &s, token: &wid, attempt: &build_attempt, cancel: &cancel };
@@ -1898,13 +2061,20 @@ pub(super) fn candidate(
             fs::create_dir_all(dir.parent().expect("worktrees parent"))?;
             git(Path::new(&root), &["worktree", "add", "--detach", dir.to_str().context("工作区路径无效")?, &base])?;
             let progress = |i: usize| {
-                step(format!("正在变基子任务 {}/{}: {}", i + 1, titles.len(), titles[i]));
+                step(json!({
+                    "kind":"stage","phase":"candidate_build","source":"synthesis",
+                    "current":i + 1,"total":titles.len(),
+                    "text":format!("正在合成候选 {}/{}: {}", i + 1, titles.len(), titles[i])
+                }));
                 Ok(())
             };
             let integration = merge::Integration {
                 st: &st,
                 worktree: Some(&wid),
-                stage: &|text| { step(text.to_owned()); Ok(()) },
+                stage: &|text| {
+                    step(json!({"kind":"stage","phase":"candidate_build","text":text}));
+                    Ok(())
+                },
             };
             with_candidate_resolver(run, |resolver| {
                 merge::ordered(integration, &dir, &inputs, &cancel, progress, Some(resolver))
@@ -1919,7 +2089,7 @@ pub(super) fn candidate(
                 verification_requested(db, &s, rev, "test_review_requested")
             })?;
             if !requested { return Ok(head); }
-            step("协调员正在判断候选测试用例".into());
+            step(json!({"kind":"stage","phase":"test_review","text":"协调员正在判断候选测试用例"}));
             let (agents, goal, requests, tasks) = st.read_snapshot(|db| {
                 let goal = session(db, &s)?["goal"]
                     .as_str()
@@ -2044,6 +2214,9 @@ pub(super) fn candidate(
                     &resolved_paths,
                 )
             })?;
+            if !matches!(action, CandidateAction::Rebase { .. }) {
+                prepare_squash(&st, &root, &s, &build_attempt, &base, &sha, &cancel);
+            }
             let skip_module_verification = st.read_snapshot(|db| {
                 let r = session(db, &s)?;
                 ensure!(current_build(&r), "候选已替换");
@@ -2071,7 +2244,8 @@ pub(super) fn candidate(
                 return Ok(VerificationOutcome::Ready(CandidateTests::new(None, false, false)));
             };
             if let VerificationOutcome::Ready(tests) = &result {
-                step(if tests.passed() { "候选合成完成" } else { "候选合成完成，尚未验证" }.to_owned());
+                step(json!({"kind":"stage","phase":"candidate_ready",
+                    "text":if tests.passed() { "候选合成完成" } else { "候选合成完成，尚未验证" }}));
             }
             Ok(result)
         });
@@ -2089,6 +2263,7 @@ pub(super) fn candidate(
         let outcome = match result {
             _ if stopping => Ok("stopped"),
             Ok(VerificationOutcome::Repair { failure, reason }) => {
+                st.cancel(&s, Some("squash-draft"));
                 st.cancel(&s, Some("candidate-review"));
                 let dispatched = st.write(&root, |db| {
                     let r = session(db, &s)?;

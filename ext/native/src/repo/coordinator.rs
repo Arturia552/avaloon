@@ -1709,7 +1709,7 @@ impl Analysis {
             db.execute("UPDATE sessions SET state='artifact_ready' WHERE id=?", [s])?;
         }
         let message = if pending.is_some() {
-            "候选已加入目标分支交付队列"
+            "已开始准备候选交付"
         } else {
             &d.message
         };

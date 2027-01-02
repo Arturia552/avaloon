@@ -57,7 +57,10 @@ fn merge_squashes_multi_commit_candidate_including_simplification_into_single_co
     assert_eq!(git(&repo, &["rev-parse", "HEAD^{tree}"])?, cand_tree);
     assert_eq!(fs::read_to_string(repo.join("a.txt"))?, "v2-simplified\n");
     assert_eq!(fs::read_to_string(repo.join("b.txt"))?, "b1\n");
-    assert_eq!(git(&repo, &["log", "-1", "--format=%B", "HEAD"])?, MESSAGE);
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%B", "HEAD"])?,
+        "chore: 新增 a.txt、b.txt"
+    );
 
     st.read(|db| {
         let r = session(db, "s_multi")?;

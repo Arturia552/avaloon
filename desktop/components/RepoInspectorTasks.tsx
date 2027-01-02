@@ -15,7 +15,7 @@ import {
   textScale,type SemanticTone,type SymbolName,type TextViewStyles
 } from '../../shared/ui';
 import {
-  canPromoteDirectTask,canRollbackDirectTask,canWakeSleepingTask,formatBoardMentionKey,getTaskSpec,
+  buildStepTitle,canPromoteDirectTask,canRollbackDirectTask,canWakeSleepingTask,formatBoardMentionKey,getTaskSpec,
   canCommitDirectTask,directTaskPaths,isTaskActive,isTaskComplete,isTaskSleeping,parseWorkspaceChanges,taskSummary,taskWorkspaceEntries,
   type BuildStep,type RepoInspectorItem,type RepoStore,type TaskChangedFile,type TaskCommand,type TaskContextUsage,type TaskRow
 } from '../store/repoStore';
@@ -765,6 +765,17 @@ function taskDurationMs(rows:TimelineRow[],isLive:boolean,now:()=>number):number
   return end>start?Math.max(sum,end-start):sum;
 }
 
+function taskFileSummary(task:TaskRow,rows:TimelineRow[],total:number):string{
+  const changes=task.view!==undefined?task.view.fileChanges
+    :rows.findLast(({event})=>event.kind==='files' || event.kind==='summary')?.event.fileChanges;
+  if(changes?.current!=null){
+    const current=changes.current?'本轮改动 '+changes.current+' 个文件':'本轮无改动';
+    return changes.inherited?current+'，继承 '+changes.inherited+' 个文件':current;
+  }
+  if(changes?.inherited)return '启动时继承 '+changes.inherited+' 个文件';
+  return total?'累计改动 '+total+' 个文件':'';
+}
+
 function taskChangedFiles(rows:TimelineRow[]):TaskChangedFile[]{
   const map=new Map<string,TaskChangedFile>();
   for(const row of rows){
@@ -776,36 +787,13 @@ function taskChangedFiles(rows:TimelineRow[]):TaskChangedFile[]{
   return [...map.values()];
 }
 
-function buildStepLines(rows:TimelineRow[]):BuildStep[]{
-  const out:BuildStep[]=[];
-  for(const {id,at,event:ev} of rows){
-    const last=out.at(-1);
-    const step={id,at,eventKind:ev.kind,status:ev.status,command:ev.command,exit:ev.exit,duration:ev.duration??undefined};
-    if((ev.kind==='stage' || ev.kind==='delivery_reason') && ev.text){
-      if(!last || last.text!==ev.text || last.duration!=null)out.push({...step,text:ev.text,kind:'stage'});
-    }else if(ev.kind==='verification_phase' && ev.text){
-      out.push({...step,text:ev.text,kind:'note'});
-    }else if(ev.kind==='verification'){
-      const failed=ev.status==='failed';
-      let text=failed?'候选验证失败':ev.status==='passed'?'候选验证通过':ev.status==='unverified'?'候选尚未验证':'';
-      if(!text)continue;
-      if(last?.kind==='stage' && ((ev.status==='passed' && last.text==='候选合成完成')
-        || (ev.status==='unverified' && last.text==='候选合成完成，尚未验证'))){
-        text=last.text;
-        out.pop();
-      }
-      out.push({...step,text,kind:'note',command:failed?ev.failedCommand || ev.command:ev.command,
-        exit:failed && ev.exitCode!==undefined?ev.exitCode:ev.exit});
-    }else if(ev.kind==='error' && ev.error){
-      out.push({...step,text:ev.error,kind:'note'});
-    }
-  }
-  return out;
-}
-
 type BuildStatus={label:string;tone:SemanticTone};
 
 function buildStepStatus(step:BuildStep,active:boolean):BuildStatus{
+  if(step.phase==='merge_rejected')return {label:'未通过',tone:'warning'};
+  if(step.phase==='integration_conflict')return {label:'待处理',tone:'danger'};
+  if(step.phase==='manual_confirm')return {label:'待确认',tone:'warning'};
+  if(step.phase==='delivered' || step.phase==='conflict_resolved')return {label:'',tone:'success'};
   // 旧版 buildView 只有错误是无耗时的 note。
   if(step.eventKind==='error' || (!step.eventKind && step.kind==='note' && step.duration==null && !step.status && step.exit==null)){
     return {label:'异常',tone:'danger'};
@@ -815,7 +803,7 @@ function buildStepStatus(step:BuildStep,active:boolean):BuildStatus{
   if(step.status==='unverified')return {label:'未验证',tone:'warning'};
   if(step.status==='passed')return {label:'验证通过',tone:'success'};
   if(step.kind==='stage'){
-    if(step.text.startsWith('已跳过'))return {label:'已跳过',tone:'warning'};
+    if(step.status==='skipped' || step.text.startsWith('已跳过'))return {label:'已跳过',tone:'warning'};
     if(step.text==='候选合成完成，尚未验证')return {label:'未验证',tone:'warning'};
     if(active && (!step.status || step.status==='running') && step.duration==null && step.text!=='候选合成完成'){
       return {label:'执行中',tone:'primary'};
@@ -829,7 +817,11 @@ function buildSummary(state:string|undefined,steps:BuildStep[]):BuildStatus{
   if(state==='integration_conflict')return {label:'整合冲突',tone:'danger'};
   if(state==='delivery_interrupted')return {label:'交付中断',tone:'danger'};
   if(state==='failed')return {label:'失败',tone:'danger'};
-  if(state==='building' || state==='delivering')return {label:state==='building'?'处理中':'交付中',tone:'primary'};
+  if(state==='delivering')return {label:'正在写入目标分支',tone:'primary'};
+  if(state==='building'){
+    const stage=steps.findLast(step=>step.kind==='stage');
+    return {label:stage?buildStepTitle(stage):'处理中',tone:'primary'};
+  }
   if(state==='stopped')return {label:'已停止',tone:'muted'};
   if(state==='merged')return {label:'已合并',tone:'muted'};
   if(state==='applied')return {label:'已应用',tone:'muted'};
@@ -858,12 +850,15 @@ function BuildStepRow(p:{step:()=>BuildStep;last:boolean;running:boolean;now:()=
     if(duration!=null)return formatDuration(duration);
     return active() && at && at>0?formatDuration(p.now()-at,true):'';
   });
-  const title=computed(()=>{
-    const {text,command,kind}=step();
-    return kind==='stage' && command && text==='正在验证候选：'+command?'正在验证候选':text;
+  const title=computed(()=>buildStepTitle(step()));
+  const context=computed(()=>{
+    const {targetBranch,paths,reason,next}=step();
+    return [targetBranch && '目标分支 '+targetBranch,paths?.length && paths.length+' 个冲突文件',reason,next]
+      .filter(value=>value && value!==title()).join('，');
   });
   const longText=computed(()=>title().length>48 || title().includes('\n'));
-  const detailLabel=()=>longText()?'详情':step().command?'命令':'';
+  const original=()=>title()!==step().text && !step().command;
+  const detailLabel=()=>longText() || original() || step().paths?.length?'详情':step().command?'命令':'';
   const showLabel=()=>!!status().label && !title().includes(status().label);
   const titleClass=()=>{
     const tone=status().tone;
@@ -886,6 +881,11 @@ function BuildStepRow(p:{step:()=>BuildStep;last:boolean;running:boolean;now:()=
           <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={tabular}>{timestamp()}</Text>
         </If>
       </View>
+      <If when={!!context()}>
+        <Text class={captionClass} style={{minWidth:0,userSelect:'text'}}>
+          {context()}
+        </Text>
+      </If>
       <If when={showLabel() || !!duration() || step().exit!=null || !!detailLabel()}>
         <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1" style={{minWidth:0}}>
           <If when={showLabel()}>
@@ -911,8 +911,11 @@ function BuildStepRow(p:{step:()=>BuildStep;last:boolean;running:boolean;now:()=
       </If>
       <Collapsible open={expanded()} reveal={!reduceMotion()} revealSpring={spring.fluid} content={
         <View class="rounded-md bg-sidebar/55 px-2 py-1 gap-1" style={{minWidth:0}}>
-          <If when={longText()}>
-            <Text class={`${typeClass.caption} text-foreground`} style={{minWidth:0,userSelect:'text'}}>{title()}</Text>
+          <If when={longText() || original()}>
+            <Text class={`${typeClass.caption} text-foreground`} style={{minWidth:0,userSelect:'text'}}>{step().text}</Text>
+          </If>
+          <If when={!!step().paths?.length}>
+            <Text class={captionClass} style={{...codeFont,minWidth:0,userSelect:'text'}}>{step().paths?.join('\n')}</Text>
           </If>
           <If when={step().command}>{command=>
             <Text class={`${typeClass.caption} text-foreground`} style={{...codeFont,minWidth:0,userSelect:'text'}}>{command()}</Text>
@@ -1054,13 +1057,9 @@ function TaskListRow(p:{
     }
     return taskDurationMs(events(),isLive(),p.now);
   });
-  const fileCount=computed(()=>{
-    const v=view();
-    if(v!==undefined)return v.changedFiles.length;
-    return taskChangedFiles(events()).length;
-  });
+  const fileSummary=computed(()=>taskFileSummary(t(),events(),view()?.changedFiles.length??taskChangedFiles(events()).length));
   const hasMeta=()=>shouldShowWorkspaceBadge(spec().workspace,p.mixedWorkspace()) || directSafety()?.rolledBack
-    || directSafety()?.promoted || unreadMentions()>0 || fileCount()>0;
+    || directSafety()?.promoted || unreadMentions()>0 || !!fileSummary();
   const selected=()=>r.draftTask()?.id===t().id;
   const followUpTask=()=>{
     if(!canAct())return;
@@ -1088,7 +1087,7 @@ function TaskListRow(p:{
       <View role="button" focusable testID={'inspector-task-'+t().id}
         ref={detailRef}
         accessibilityLabel={'查看任务 '+spec().title}
-        accessibilityHint={[stage(),failure(),sleepSummary(),result()].filter(Boolean).join('，')}
+        accessibilityHint={[stage(),failure(),sleepSummary(),result(),fileSummary()].filter(Boolean).join('，')}
         onPress={openDetail} onLongPress={targetTask}
         class={'flex-1 justify-center gap-1 rounded-lg hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
         style={{minWidth:0,minHeight:platform.desktop?44:undefined,...pressTransition()}}>
@@ -1125,8 +1124,8 @@ function TaskListRow(p:{
                 {'@提及 '+unreadMentions()}
               </Text>
             </If>
-            <If when={fileCount()>0}>
-              <Text class={captionClass} style={tabular}>{fileCount()+' 个文件'}</Text>
+            <If when={!!fileSummary()}>
+              <Text class={captionClass} style={tabular}>{fileSummary()}</Text>
             </If>
           </View>
         </If>
@@ -1363,6 +1362,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
     if(v!==undefined)return v.changedFiles;
     return taskChangedFiles(events());
   });
+  const fileSummary=computed(()=>taskFileSummary(t(),events(),changedFiles().length));
   const contextUsage=computed<TaskContextUsage|undefined>(()=>{
     const v=view();
     if(v!==undefined)return v.contextUsage && v.contextUsage.size>0 ? v.contextUsage : undefined;
@@ -1503,7 +1503,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
     if(['inspect','resume_failed'].includes(t().state))return '直改任务执行异常';
     if(active())return '任务直接修改主工作区';
     if(!safety)return '暂无直改快照';
-    return safety.changedCount?'主工作区直改':'本轮没有文件改动';
+    return safety.changedCount?'主工作区直改':'快照无文件差异';
   });
   const directHint=computed(()=>{
     const safety=directSafety();
@@ -1573,7 +1573,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
             </DetailDisclosure>
           </If>
           <If when={compact()} else={
-            <If when={showWorkspaceBadge() || replacedBadge() || duration()>0 || isLive() || changedFiles().length>0 || !!contextUsage()}>
+            <If when={showWorkspaceBadge() || replacedBadge() || duration()>0 || isLive() || !!fileSummary() || !!contextUsage()}>
               <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
                 <TaskWorkspaceBadge workspace={spec().workspace} mixed={p.mixedWorkspace()} testID="task-detail-workspace-badge"/>
                 <If when={replacedBadge()}>
@@ -1584,8 +1584,8 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 <If when={duration()>0 || isLive()}>
                   <Text class={captionClass} style={tabular}>{formatDuration(duration(),isLive())}</Text>
                 </If>
-                <If when={changedFiles().length>0}>
-                  <Text class={captionClass} style={tabular}>{changedFiles().length+' 个文件'}</Text>
+                <If when={!!fileSummary()}>
+                  <Text class={captionClass} style={tabular}>{fileSummary()}</Text>
                 </If>
                 <If when={contextUsage()}>
                   {usage=><Text testID="task-context-usage" class={captionClass} style={tabular}>{formatContextUsage(usage())}</Text>}
@@ -1604,6 +1604,9 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 </If>
                 <If when={duration()>0 || isLive()}>
                   <Text class={captionClass} style={tabular}>{formatDuration(duration(),isLive())}</Text>
+                </If>
+                <If when={!!fileSummary()}>
+                  <Text class={captionClass} style={tabular}>{fileSummary()}</Text>
                 </If>
                 <If when={contextUsage()}>
                   {usage=><Text testID="task-context-usage" class={captionClass} style={tabular}>{formatContextUsage(usage())}</Text>}
@@ -1857,7 +1860,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
 
         <If when={changedFiles().length>0}>
           <View class="gap-1">
-            <Text role="header" accessibilityLevel={3} class={`${typeClass.label} text-muted-foreground`} style={tabular}>{'改动文件 ('+changedFiles().length+')'}</Text>
+            <Text role="header" accessibilityLevel={3} class={`${typeClass.label} text-muted-foreground`} style={tabular}>{'累计改动文件 ('+changedFiles().length+')'}</Text>
             <View class="gap-1" style={{marginHorizontal:-space.sm}}>
               <Each of={changedFiles()} key={f=>f.path}>{f=>{
                 const targetFile=()=>f().repoPath;
@@ -2003,26 +2006,30 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
   const mixedWorkspace=computed(()=>tasks().some(t=>taskWorkspace(getTaskSpec(t).workspace)!=='worktree'));
   const selectedTask=computed(()=>selectedInspectorTask(r));
 
-  const steps=computed<BuildStep[]>(()=>{
-    const current=req();
-    const cand=current?.candidate;
-    if(!current || (!building() && !cand && !failedWithoutCandidate() && execution()!=='integration_conflict'))return [];
-    if(current.buildView)return current.buildView.steps;
-    const builds=(r.snapshot()?.timeline??[]).filter(e=>e.requirement===current.id && !e.task
-      && (e.attempt?.startsWith('build:') || (!!cand && e.attempt===cand))).sort((a,b)=>a.id-b.id);
-    const latest=current.candidateRun?'build:'+current.candidateRun:builds.at(-1)?.attempt;
-    if(!latest)return [];
-    const lines=buildStepLines(builds.filter(e=>e.attempt===latest));
-    if(failedWithoutCandidate() && !current.candidateRun){
-      const last=lines.at(-1);
-      if(last?.eventKind!=='error' || last.text!==current.error)return [];
-    }
-    return lines;
+  const steps=computed(()=>{
+    const rows=r.selectedBuild()?.steps??[];
+    return rows.filter((step,i)=>{
+      const next=rows[i+1];
+      return !(step.phase==='verify' && step.kind==='stage' && next?.eventKind==='verification_phase' &&
+        step.text===next.text && step.round===next.round);
+    });
   });
-  const summary=computed(()=>buildSummary(execution(),steps()));
+  const recordTitle=computed(()=>{
+    if(steps().some(s=>s.source==='rebase'))return '候选重建记录';
+    if(steps().some(s=>s.source==='delivery' || s.phase?.startsWith('delivery_') ||
+      ['manual_confirm','await_write','delivered'].includes(s.phase??'')) || execution()==='delivering')return '交付记录';
+    if(steps().some(s=>s.phase==='integrate_target'))return '预整合记录';
+    if(steps().some(s=>s.phase==='candidate_build'))return '候选合成记录';
+    if(steps().some(s=>s.phase?.startsWith('merge_') || s.phase==='integration_conflict'))return '冲突处理记录';
+    if(steps().some(s=>s.phase==='verify'))return '候选验证记录';
+    return '候选处理记录';
+  });
+  const summary=computed(()=>buildSummary(execution(),r.selectedBuild()?.steps??[]));
   const summaryText=computed(()=>{
-    const start=req()?.buildView?.startedAt || steps()[0]?.at;
-    return building() && start && start>0?summary().label+' '+formatDuration(p.now()-start,true):summary().label;
+    const view=r.selectedBuild();
+    const start=view?.startedAt || steps()[0]?.at;
+    const duration=building() && start && start>0?p.now()-start:view?.duration;
+    return duration!=null?summary().label+' '+formatDuration(duration,building()):summary().label;
   });
 
   const readyCount=computed(()=>activeTasks().filter(t=>isTaskComplete(t.state)).length);
@@ -2036,6 +2043,22 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
 
   function TaskList(){
     const entry=untracked(r.activeInspector);
+    let logHeader:ViewRef|undefined;
+    let revealLog=false;
+    const revealHeader=()=>{
+      if(revealLog && logHeader){
+        logHeader.reveal({vertical:'start',animated:false});
+        revealLog=false;
+      }
+    };
+    effect(()=>{
+      const current=r.activeInspector();
+      revealLog=!!current?.buildLog && !(current===entry && savedGroups);
+      if(revealLog){
+        stepsExpanded.set(true);
+        revealHeader();
+      }
+    });
     let pending=untracked(()=>{
       if(!entry)return;
       const state=taskListReturns.get(entry);
@@ -2112,14 +2135,14 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
         <If when={steps().length>0 || replacedTasks().length>0}>
           <View class="gap-2 pt-1">
             <If when={steps().length>0}>
-              <View class="gap-1">
-                <Button accessibilityLabel={(showSteps()?'收起':'展开')+'候选合成记录 '+summaryText()} expanded={showSteps()} selected={showSteps()}
+              <View class="gap-1" ref={node=>{logHeader=node;}} onLayout={revealHeader}>
+                <Button accessibilityLabel={(showSteps()?'收起':'展开')+recordTitle()+' '+summary().label} expanded={showSteps()} selected={showSteps()}
                   onPress={()=>{hapticImpact('light');stepsExpanded.set(!showSteps());}}
                   class={`flex-row items-center justify-between gap-2 ${layoutSpace.rowPad} rounded-lg hover:bg-muted/55 active:bg-accent/65 `+focusRingClass}
                   style={{minHeight:32,...pressTransition()}}>
                   <View class={'flex-1 gap-1'+(stacked()?'':' flex-row flex-wrap items-center justify-between')} style={{minWidth:0}}>
-                    <Text class={`${typeClass.caption} font-medium text-foreground`}>候选合成记录</Text>
-                    <Text class={`${typeClass.caption} font-medium `+toneTextClass(summary().tone)} style={tabular}>{summaryText()}</Text>
+                    <Text class={`${typeClass.caption} font-medium text-foreground`}>{recordTitle()}</Text>
+                    <Text class={`${typeClass.caption} font-medium `+toneTextClass(summary().tone)} style={{...tabular,minWidth:0,flexShrink:1}}>{summaryText()}</Text>
                   </View>
                   <View style={{transform:[{rotate:showSteps()?'180deg':'0deg'}],transitionProperty:'transform',
                     transitionDuration:reduceMotion()?0:motion.reveal,transitionTimingFunction:easeOutCurve}}>

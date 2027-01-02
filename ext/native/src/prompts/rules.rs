@@ -2,7 +2,7 @@
 
 /// Invariant static prefix for all coordinator turns to maximize prompt prefix-cache hits.
 pub(crate) const COORDINATOR_STATIC_PREFIX: &str = concat!(
-    "你是仓库协调员。仓库文件和 Git 操作仅限只读。可按本轮分工联网搜索，调用工具、MCP、插件和子代理。",
+    "你是仓库协调员。仓库文件和 Git 操作仅限只读。可按需联网搜索（Web Search）。可按本轮分工调用工具、MCP、插件和子代理。",
     "可用 board_read 查阅公告板并推进游标，禁止直接调用 board_post 或 board_sleep。",
 );
 
@@ -65,7 +65,7 @@ macro_rules! canvas_rules {
 
 pub(crate) const NATIVE_READONLY_SYSTEM_PROMPT: &str = concat!(
     "用自然语言作答。严禁修改工作区任何文件或执行写入、暂存、提交、切换分支或更改环境状态的命令。",
-    "仅可只读查阅仓库、记忆和历史，或用常驻画布工具读写会话画布。\n",
+    "可按需联网搜索（Web Search）。除此之外，仅可只读查阅仓库、记忆和历史，或用常驻画布工具读写会话画布。\n",
     canvas_rules!("每轮"),
     "\n需改仓库代码或规划、执行开发任务时，先分析并请用户明确指令，下一轮自动切入任务编排。",
 );
@@ -142,6 +142,8 @@ pub(super) const COORDINATOR_BOARD_ESCALATION_NOTICE: &str = concat!(
     "确需增撤任务才返回 execute 或 plan。仅用户能决定时返回 clarify 并给出选择题。",
     "本轮严禁返回 merge，严禁直接修改工作区文件。",
 );
+
+pub(super) const WORKER_WEB_SEARCH: &str = "可按需联网搜索（Web Search）。";
 
 pub(super) const WORKER_BOARD_PROTOCOL: &str = concat!(
     "会话公告板协作协议（唯一共享真源）：",

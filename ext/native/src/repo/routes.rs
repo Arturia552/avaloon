@@ -867,6 +867,7 @@ pub(crate) fn request_for(
                             | "resume"
                             | "rename"
                             | "set-skip-verification"
+                            | "set-conflict-delivery-policy"
                             | "set-reviewer-enabled"
                             | "set-reviewer-config"
                     )),
@@ -1391,6 +1392,15 @@ pub(crate) fn request_for(
             "set-reviewer-config" => {
                 ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
                 session_ref.write_reviewer_config(db, reviewer_config.as_ref())?;
+            }
+            "set-conflict-delivery-policy" => {
+                let policy = field(b, "conflictDeliveryPolicy")?;
+                ensure!(matches!(policy, "manual" | "auto"), "冲突交付设置无效");
+                ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
+                db.execute(
+                    "UPDATE sessions SET conflict_delivery_policy=? WHERE id=?",
+                    params![policy, s],
+                )?;
             }
             "set-skip-verification" => {
                 let parse_flag = |key: &str| -> Result<Option<bool>> {

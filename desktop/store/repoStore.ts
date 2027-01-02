@@ -10,7 +10,7 @@ import {createComposerPredictConfigStore} from './composerPredictStore';
 import {askSourceQuestion,type CodeReference,type SourceSelection} from './diffReference';
 import {createGitStore,type GitStore} from './gitStore';
 import {
-  canWakeSleepingTask,getSessionBoardAttention,getTaskSpec,isControlAction,isRequirementHandedOff,isTaskAction,isTaskActive,type TaskAction
+  canWakeSleepingTask,getSessionBoardAttention,getTaskSpec,isControlAction,isRequirementHandedOff,isTaskAction,isTaskActive,selectBuildView,type TaskAction
 } from './repoSelectors';
 import {messageDelta} from './repoSnapshot';
 import type {
@@ -423,6 +423,7 @@ export function createRepoStore(options:{
     const rid=requirement();
     return rid?snapshot()?.requirements.find(r=>r.id===rid):undefined;
   });
+  const selectedBuild=computed(()=>selectBuildView(selectedRequirement(),snapshot()?.timeline));
   const reviewerEnabled=()=>selectedRequirement()?.reviewerEnabled??(!requirement() && !!draftReviewers()[activeRepo()]);
   const setAgents=(selection:AgentSelection)=>{
     const key=currentDraftKey(),draft=agentDrafts()[key];
@@ -954,7 +955,7 @@ export function createRepoStore(options:{
       snapshotSync.getFederation()?.onJumpToPeer?.(targetPcId,root,rid),
     repos,expandedRepos,activeRepo,snapshots,repoFor,searchSessions,messageSearch:nav.messageSearch,agentCatalog,predictConfig,git,
     askSourceQuestion:(input:SourceSelection & {question:string})=>askSourceQuestion(request,input),
-    snapshot,repo,requirement,selectedRequirement,messages,liveStream:stream.activeLiveStream,liveStreamFor:stream.liveStreamFor,wasStreamedMessage:stream.wasStreamedMessage,queuedMessages,interrupting,activeQuestion,questionKey,
+    snapshot,repo,requirement,selectedRequirement,selectedBuild,messages,liveStream:stream.activeLiveStream,liveStreamFor:stream.liveStreamFor,wasStreamedMessage:stream.wasStreamedMessage,queuedMessages,interrupting,activeQuestion,questionKey,
     sessionTasks,enabledSessionTasks,sessionTasksById,canRunTaskAction,taskAccessIssue,taskActionError,
     candidateCardState,setCandidateCardState,candidateReviewState,setCandidateReviewState,
     sessionHandedOff,reclaimSession:coordinatorActions.reclaimSession,
@@ -982,6 +983,7 @@ export function createRepoStore(options:{
     rollbackDirectTask:directOps.rollbackDirectTask,promoteDirectTasks:directOps.promoteDirectTasks,directRollbackConflict:directOps.directRollbackConflict,clearDirectRollbackConflict:directOps.clearDirectRollbackConflict,directPromoteError:directOps.directPromoteError,clearDirectPromoteError:directOps.clearDirectPromoteError,
     commitWorkspaceDialog:directOps.commitWorkspaceDialog,commitWorkspaceError:directOps.commitWorkspaceError,clearCommitWorkspaceError:directOps.clearCommitWorkspaceError,commitWorkspaceMode:directOps.commitWorkspaceMode,openCommitWorkspaceDialog:directOps.openCommitWorkspaceDialog,closeCommitWorkspaceDialog:directOps.closeCommitWorkspaceDialog,commitWorkspace:directOps.commitWorkspace,
     setSkipVerification:coordinatorActions.setSkipVerification,reviewerEnabled,setReviewerEnabled:coordinatorActions.setReviewerEnabled,reviewerConfig,setReviewerConfig:coordinatorActions.setReviewerConfig,manage:coordinatorActions.manage,diff:coordinatorActions.diff,reveal:coordinatorActions.reveal,removeWorktree:coordinatorActions.removeWorktree,pruneWorktrees:coordinatorActions.pruneWorktrees,
+    setConflictDeliveryPolicy:coordinatorActions.setConflictDeliveryPolicy,
     failedDraft,setFailedDraft,
     canAppendDraftText:draftsController.canAppendDraftText,appendDraftText:draftsController.appendDraftText,
     draftKey:draftsController.draftKey,draftValue:draftsController.draftValue,setDraftValue:draftsController.setDraftValue,fillDraft:draftsController.fillDraft,focusComposer:draftsController.focusComposer,blurComposer:draftsController.blurComposer,insertComposerNewline:draftsController.insertComposerNewline,bindComposer:draftsController.bindComposer,unbindComposer:draftsController.unbindComposer,

@@ -366,11 +366,13 @@ struct RetroDraft {
     sleep_wall_ms: i64,
     sleep_rel_intervals: Vec<(i64, i64)>,
     lead_ms: i64,
+    lead_wall_ms: i64,
     worker_sum_ms: i64,
     worker_wall_ms: i64,
     worker_run_count: usize,
     wait_ms: i64,
     build_ms: i64,
+    build_wall_ms: i64,
     task_count: usize,
     succeeded_tasks: usize,
     failed_tasks: usize,
@@ -536,11 +538,41 @@ fn span_window(group: &[&Value], origin: i64) -> (i64, i64, i64) {
         .unwrap_or(first_at);
     let cmd_sum: i64 = group
         .iter()
-        .filter(|r| r["event"]["kind"] != "verification_phase")
+        .filter(|r| {
+            r["event"]["kind"] != "verification_phase" && r["event"]["phase"] != "await_write"
+        })
         .filter_map(|r| r["event"]["duration"].as_i64())
         .sum();
     let dur = (last_row_at - first_at).max(cmd_sum);
     (first_at, first_at + dur, dur)
+}
+
+fn build_activity(group: &[&Value], first_at: i64, end_at: i64, queued: bool) -> Vec<(i64, i64)> {
+    // Older deliveries queued before delivery_start. Retries can now queue after each verification.
+    let mut active_from = (!queued).then_some(first_at);
+    let mut intervals = Vec::new();
+    for row in group {
+        let at = row["at"].as_i64().unwrap_or(first_at);
+        match row["event"]["phase"].as_str() {
+            Some("delivery_queue") => {
+                if let Some(start) = active_from.take()
+                    && start < at
+                {
+                    intervals.push((start, at));
+                }
+            }
+            Some("delivery_start" | "await_write") => {
+                active_from.get_or_insert(at);
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = active_from
+        && start < end_at
+    {
+        intervals.push((start, end_at));
+    }
+    intervals
 }
 
 fn finalize_retro(mut d: RetroDraft) -> Value {
@@ -552,15 +584,6 @@ fn finalize_retro(mut d: RetroDraft) -> Value {
         .collect();
     observed_intervals.extend_from_slice(&d.sleep_rel_intervals);
     let observed = union_span_ms(&observed_intervals);
-    let role_wall = |role| {
-        let intervals: Vec<(i64, i64)> = d
-            .spans
-            .iter()
-            .filter(|s| s.role == role)
-            .map(|s| (s.exec_start_ms, s.end_ms))
-            .collect();
-        union_span_ms(&intervals)
-    };
     let speedup = if d.worker_wall_ms > 0 && d.worker_run_count > 1 {
         ((d.worker_sum_ms as f64 / d.worker_wall_ms as f64) * 100.0).round() / 100.0
     } else {
@@ -595,8 +618,8 @@ fn finalize_retro(mut d: RetroDraft) -> Value {
         "metrics": {
             "wallMs": d.wall_ms,
             "activeWallMs": d.active_wall_ms,
-            "leadWallMs": role_wall("lead"),
-            "buildWallMs": role_wall("build"),
+            "leadWallMs": d.lead_wall_ms,
+            "buildWallMs": d.build_wall_ms,
             "waitOnlyWallMs": wait_only_wall_ms,
             "sleepOnlyWallMs": sleep_only_wall_ms,
             "sleepMs": d.sleep_ms,
@@ -770,6 +793,14 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
     let mut deterministic_count = 0_usize;
 
     for row in &timeline {
+        if row["event"]["kind"] == "squash_draft"
+            && row["task"].is_null()
+            && row["attempt"]
+                .as_str()
+                .is_some_and(|a| a.starts_with("squash:"))
+        {
+            continue;
+        }
         let at = row["at"].as_i64().unwrap_or(0);
         let is_aux = row["task"].is_null()
             && row["attempt"]
@@ -996,7 +1027,8 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
     }
 
     let mut spans: Vec<TimelineSpan> = Vec::new();
-    let mut active_intervals: Vec<(i64, i64)> = Vec::new();
+    let mut lead_intervals = Vec::new();
+    let mut build_intervals = Vec::new();
     let mut lead_ms = 0_i64;
     let mut build_ms = 0_i64;
     let mut analysis_round = 0_usize;
@@ -1012,25 +1044,24 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
     sys_ordered.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
     let mut calls_by_attempt = HashMap::new();
-    for (attempt, group, first_at, end_at, dur) in sys_ordered {
+    for (attempt, group, first_at, end_at, elapsed) in sys_ordered {
         last_at = last_at.max(end_at);
         let reason = group
             .iter()
             .map(|row| &row["event"])
             .find(|e| e["kind"] == "delivery_reason");
-        let exec_start = if reason.is_some_and(|e| e["queued"] == true) {
-            group
-                .iter()
-                .find(|row| row["event"]["phase"] == "delivery_start")
-                .and_then(|row| row["at"].as_i64())
-                .unwrap_or(end_at)
-        } else {
-            first_at
-        };
-        let queue_wait = (exec_start - first_at).clamp(0, dur);
-        let dur = dur - queue_wait;
-        active_intervals.push((exec_start, end_at));
         let is_build = build_attempts.contains(&attempt);
+        let (exec_start, dur) = if is_build {
+            let queued = reason.is_some_and(|e| e["queued"] == true);
+            let intervals = build_activity(&group, first_at, end_at, queued);
+            let start = intervals.first().map_or(end_at, |&(start, _)| start);
+            let active: i64 = intervals.iter().map(|(s, e)| e - s).sum();
+            build_intervals.extend(intervals);
+            (start, active)
+        } else {
+            lead_intervals.push((first_at, end_at));
+            (first_at, elapsed)
+        };
         let (id, role, label, span_state) = if is_build {
             build_round += 1;
             build_ms += dur;
@@ -1076,7 +1107,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             label,
             state: span_state,
             start_ms: (first_at - origin).max(0),
-            wait_ms: queue_wait,
+            wait_ms: elapsed - dur,
             exec_start_ms: (exec_start - origin).max(0),
             end_ms: (end_at - origin).max(0),
             duration_ms: dur,
@@ -1141,6 +1172,10 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         }
     }
 
+    let lead_wall_ms = union_span_ms(&lead_intervals);
+    let build_wall_ms = union_span_ms(&build_intervals);
+    let mut active_intervals = lead_intervals;
+    active_intervals.extend(build_intervals);
     let mut worker_times: HashMap<String, (i64, i64, i64)> = HashMap::new();
     let mut round_earliest_worker_at: HashMap<i64, i64> = HashMap::new();
     let mut task_retries = 0_usize;
@@ -1629,11 +1664,13 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         sleep_wall_ms,
         sleep_rel_intervals,
         lead_ms,
+        lead_wall_ms,
         worker_sum_ms,
         worker_wall_ms,
         worker_run_count: run_count,
         wait_ms: wait_ms_total,
         build_ms,
+        build_wall_ms,
         task_count: enabled_tasks.len(),
         succeeded_tasks,
         failed_tasks,

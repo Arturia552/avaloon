@@ -98,6 +98,7 @@ export type TaskDirectSafety={
 };
 export type TaskAutoReview={status?:string;escalated?:boolean;trigger?:string;reason?:string};
 export type TaskChangedFile={path:string;repoPath:string;kind:string};
+export type TaskFileChanges={current?:number;inherited:number};
 export type CommandOutcome='success'|'no_match'|'cancelled'|'declined'|'failed';
 export type TaskCommand={
   key:string;label:string;raw:string;running:boolean;failed:boolean;duration?:number;error?:string;
@@ -107,6 +108,7 @@ export type TaskView={
   durationSum:number;startedAt:number;endedAt:number;stages:string[];summary:string;latestReasoning:string;
   activity?:TaskActivity[];
   changedFiles:TaskChangedFile[];commands:TaskCommand[];failedCommandCount:number;liveChangeSeq:number;
+  fileChanges?:TaskFileChanges;
   contextUsage?:TaskContextUsage;
   sleep?:TaskSleepView|null;
   unreadMentions?:number;
@@ -150,11 +152,17 @@ export type AnalysisGroup={
   key:string;index:number;kind:string;summary:string;running:boolean;error?:string;details:AnalysisDetail[];
 };
 export type BuildLastEvent={at:number;kind:string;text?:string;command?:string;exit?:number|null};
-export type BuildStep={
+export type BuildProgress={
+  phase?:string;targetBranch?:string;source?:string;paths?:string[];round?:number;
+  current?:number;total?:number;reason?:string;next?:string;
+};
+export type BuildStep=BuildProgress & {
   id:number;text:string;kind:'stage'|'note';duration?:number;
   at?:number;eventKind?:string;status?:string;command?:string;exit?:number|null;
 };
-export type BuildView={startedAt:number;stage:string|null;lastEvent:BuildLastEvent|null;steps:BuildStep[]};
+export type BuildView=BuildProgress & {
+  startedAt:number;duration?:number;stage:string|null;lastEvent:BuildLastEvent|null;steps:BuildStep[];
+};
 export type AutoResolvedConflicts={source:'synthesis'|'delivery'|'rebase';paths:string[]};
 
 export type NativeDiscussMode='queue'|'interrupt';
@@ -174,6 +182,7 @@ export type RecalledNativeMessage={
   targetTaskId?:string|null;
 };
 
+export type ConflictDeliveryPolicy='manual'|'auto';
 export type Requirement={
   agents?:SessionAgents;
   nativeLive?:boolean;
@@ -185,6 +194,7 @@ export type Requirement={
   sleepingCount?:number;restartSleepingRecovery?:boolean;
   boardOverview?:BoardOverview;
   skipVerification?:boolean;skipModuleVerification?:boolean;skipFullVerification?:boolean;
+  conflictDeliveryPolicy?:ConflictDeliveryPolicy;
   reviewerEnabled?:boolean;reviewerConfig?:AgentConfig|null;
   handoffToPc?:string|null;handoffFromPc?:string|null;
   candidateReview?:{version:string;rev:number;base:string;candidate:string;status:'running'|'succeeded'|'failed';
@@ -216,12 +226,14 @@ export type RepoSnapshot={
   boardPosts?:BoardPost[];boardPostsTruncated?:boolean;
   canvases?:CanvasSummary[];
   pendingMemoryCount?:number;activeMemoryCount?:number;
-  timeline:{id:number;requirement:string;task:string|null;attempt:string|null;at:number;event:{
+  timeline:{id:number;requirement:string;task:string|null;attempt:string|null;at:number;event:BuildProgress & {
+    state?:string;
     kind:string;text?:string;op?:string;command?:string;exit?:number|null;duration?:number|null;error?:string;
     failedCommand?:string;exitCode?:number|null;
     outcome?:CommandOutcome;rawStatus?:string;rawExitCode?:number;output?:number|string;
     thread?:string;turnId?:string;status?:string;input?:number;cached?:number;used?:number;size?:number;
     autoReview?:TaskAutoReview;files?:{path:string;kind:string}[];replace?:boolean;
+    fileChanges?:TaskFileChanges|null;
   }}[];
 };
 export type RepoSnapshotUnchanged={
@@ -247,7 +259,7 @@ export type SessionSearchHit={
 };
 
 export type RepoInspectorTab='tasks'|'board'|'diff'|'git'|'canvas';
-export type RepoInspectorItem={kind:RepoInspectorTab;task?:string;file?:string;line?:number;side?:DiffSide;postId?:number;canvasId?:string;gitSection?:GitInspectorSection};
+export type RepoInspectorItem={kind:RepoInspectorTab;task?:string;buildLog?:boolean;file?:string;line?:number;side?:DiffSide;postId?:number;canvasId?:string;gitSection?:GitInspectorSection};
 export type FilePreviewTarget={root:string;path:string;line?:number;workspaceOnly?:boolean};
 export type DiffFileStat={path:string;added:number;removed:number;binary?:boolean};
 export type DiffOptions={file?:string;indexOnly?:boolean};

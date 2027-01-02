@@ -40,6 +40,13 @@ struct ChangedFile {
     kind: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct TaskFileChanges {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<usize>,
+    inherited: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ContextUsage {
@@ -116,6 +123,8 @@ struct TaskView<'a> {
     #[serde(skip_serializing_if = "<[AnalysisStep]>::is_empty")]
     activity: &'a [AnalysisStep],
     changed_files: &'a [ChangedFile],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_changes: Option<TaskFileChanges>,
     commands: &'a [TaskCommand],
     failed_command_count: usize,
     live_change_seq: usize,
@@ -481,9 +490,34 @@ struct BuildLastEvent {
     exit: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildProgress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    round: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BuildStep {
+    #[serde(flatten)]
+    progress: BuildProgress,
     id: i64,
     at: i64,
     text: String,
@@ -501,11 +535,15 @@ struct BuildStep {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BuildView {
+struct BuildView<'a> {
     started_at: i64,
-    stage: Option<String>,
-    last_event: Option<BuildLastEvent>,
-    steps: Vec<BuildStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration: Option<i64>,
+    #[serde(flatten)]
+    progress: BuildProgress,
+    stage: Option<&'a str>,
+    last_event: Option<&'a BuildLastEvent>,
+    steps: &'a [BuildStep],
 }
 
 #[derive(Default)]
@@ -549,6 +587,7 @@ struct TaskViewAcc {
     latest_reasoning: String,
     activity: AnalysisAcc,
     changed_files: Vec<ChangedFile>,
+    file_changes: Option<TaskFileChanges>,
     changed_file_idx: HashMap<String, usize>,
     commands: Vec<TaskCommand>,
     command_by_op: HashMap<String, usize>,
@@ -661,6 +700,9 @@ impl TaskViewAcc {
             _ => {}
         }
 
+        if matches!(kind, "summary" | "files") {
+            self.file_changes = TaskFileChanges::deserialize(&ev["fileChanges"]).ok();
+        }
         if kind == "files" && ev.get("replace").and_then(Value::as_bool) == Some(true) {
             self.changed_files.clear();
             self.changed_file_idx.clear();
@@ -871,6 +913,7 @@ impl TaskViewAcc {
             latest_reasoning: &self.latest_reasoning,
             activity: &self.activity.steps,
             changed_files: &self.changed_files,
+            file_changes: self.file_changes,
             commands: &self.commands,
             failed_command_count,
             live_change_seq: self.live_change_seq,
@@ -1001,7 +1044,6 @@ pub(crate) fn completed_analysis_steps(
 struct BuildViewAcc {
     has_events: bool,
     started_at: i64,
-    stage: Option<String>,
     last_event: Option<BuildLastEvent>,
     steps: Vec<BuildStep>,
 }
@@ -1031,19 +1073,22 @@ impl BuildViewAcc {
         });
 
         let status = field("status");
-        let (step_kind, step_text) = match (kind, text) {
-            ("stage" | "delivery_reason", Some(t)) => {
-                self.stage = Some(t.to_owned());
-                if self
-                    .steps
-                    .last()
-                    .is_some_and(|prev| prev.duration.is_none() && prev.text == t)
-                {
-                    return;
-                }
-                ("stage", t)
+        let phase = field("phase").or(match kind {
+            "verification" | "verification_phase" | "verification_decision" => Some("verify"),
+            "integration_conflict" | "merge_rejected" | "conflict_resolved" => Some(kind),
+            "delivery_finished" if matches!(field("state"), Some("merged" | "applied")) => {
+                Some("delivered")
             }
-            ("verification_phase", Some(t)) => ("note", t),
+            _ => None,
+        });
+        let (step_kind, step_text) = match (kind, text) {
+            ("stage" | "delivery_reason", Some(t)) => ("stage", t),
+            ("merge_rejected", _) => ("stage", text.unwrap_or("冲突解决未通过")),
+            ("integration_conflict", _) => ("stage", text.unwrap_or("整合冲突待处理")),
+            ("conflict_resolved", _) => ("stage", text.unwrap_or("已解决冲突")),
+            ("delivery_finished", _) if phase == Some("delivered") => ("stage", "已交付"),
+            ("delivery_finished", Some(t)) if phase.is_some() => ("stage", t),
+            ("verification_decision" | "verification_phase", Some(t)) => ("note", t),
             ("verification", _) => {
                 let (label, completion) = match status {
                     Some("passed") => ("候选验证通过", Some("候选合成完成")),
@@ -1056,16 +1101,17 @@ impl BuildViewAcc {
                     _ => return,
                 };
                 if let Some(completion) = completion
-                    && self
-                        .steps
-                        .last()
-                        .is_some_and(|prev| prev.event_kind == "stage" && prev.text == completion)
+                    && let Some(prev) = self.steps.last_mut()
+                    && prev.event_kind == "stage"
+                    && (prev.progress.phase.as_deref() == Some("candidate_ready")
+                        || (prev.progress.phase.is_none() && prev.text == completion))
                 {
-                    self.steps.pop();
-                    ("note", completion)
-                } else {
-                    ("note", label)
+                    prev.status = status.map(str::to_owned);
+                    prev.command = command.map(str::to_owned);
+                    prev.event_kind = kind.to_owned();
+                    return;
                 }
+                ("note", label)
             }
             ("error", _) => {
                 let Some(error) = field("error") else { return };
@@ -1073,7 +1119,58 @@ impl BuildViewAcc {
             }
             _ => return,
         };
+        let mut progress = BuildProgress {
+            phase: phase.map(str::to_owned),
+            target_branch: field("targetBranch").map(str::to_owned),
+            source: field("source").map(str::to_owned),
+            paths: ev["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            round: ev["round"].as_u64(),
+            current: ev["current"].as_u64(),
+            total: ev["total"].as_u64(),
+            reason: field("reason").map(str::to_owned),
+            next: field("next").map(str::to_owned),
+        };
+        if let Some(prev) = self.steps.last_mut() {
+            // A changed target is announced before integration starts on the new HEAD.
+            if phase == Some("integrate_target")
+                && prev.progress.phase.as_deref() == phase
+                && prev.progress.reason.is_some()
+                && progress.reason.is_none()
+            {
+                prev.progress.source = progress.source.or(prev.progress.source.take());
+                prev.progress.target_branch = progress
+                    .target_branch
+                    .or(prev.progress.target_branch.take());
+                return;
+            }
+            if phase == Some("merge_correct")
+                && prev.progress.phase.as_deref() == Some("merge_rejected")
+                && progress.reason.is_none()
+            {
+                progress.reason.clone_from(&prev.progress.reason);
+            }
+            if prev.kind == "stage" && prev.duration.is_none() {
+                if step_kind == "stage"
+                    && prev.text == step_text
+                    && prev.progress == progress
+                    && prev.status.as_deref() == status
+                {
+                    return;
+                }
+                if prev.progress.phase.as_deref().is_some_and(|p| p != "verify") {
+                    prev.duration = Some((at - prev.at).max(0));
+                }
+            }
+        }
         self.steps.push(BuildStep {
+            progress,
             id: row_id,
             at,
             text: step_text.to_owned(),
@@ -1082,19 +1179,38 @@ impl BuildViewAcc {
             status: status.map(str::to_owned),
             command: command.map(str::to_owned),
             exit: exit.map(json_i64),
-            duration: ev.get("duration").and_then(json_i64),
+            // Older await_write events carried the preceding queue's duration.
+            duration: if phase == Some("await_write") {
+                None
+            } else {
+                ev.get("duration").and_then(json_i64)
+            },
         });
     }
 
-    fn finish(self) -> Option<BuildView> {
+    fn finish(&self, req: &Value) -> Option<BuildView<'_>> {
         if !self.has_events {
             return None;
         }
+        let stage = self.steps.iter().rev().find(|s| s.kind == "stage");
+        let mut progress = stage.map(|s| s.progress.clone()).unwrap_or_default();
+        if progress.target_branch.is_none() {
+            progress.target_branch = req["branch"].as_str().map(str::to_owned);
+        }
+        let duration = match execution_state(req) {
+            Some("building" | "delivering") => None,
+            _ => self
+                .last_event
+                .as_ref()
+                .map(|e| (e.at - self.started_at).max(0)),
+        };
         Some(BuildView {
             started_at: self.started_at,
-            stage: self.stage,
-            last_event: self.last_event,
-            steps: self.steps,
+            duration,
+            progress,
+            stage: stage.map(|s| s.text.as_str()),
+            last_event: self.last_event.as_ref(),
+            steps: &self.steps,
         })
     }
 }
@@ -1115,6 +1231,15 @@ fn execution_state(req: &Value) -> Option<&str> {
         .or_else(|| req["state"].as_str())
 }
 
+fn wants_build_view(req: &Value) -> bool {
+    req["candidate"].is_string()
+        || matches!(
+            execution_state(req),
+            Some("building" | "delivering" | "failed" | "integration_conflict")
+        )
+        || (execution_state(req) == Some("stopped") && req["buildRun"].is_string())
+}
+
 impl ReqAcc {
     fn from_row(req: &Value) -> Self {
         let analysis = req
@@ -1131,14 +1256,12 @@ impl ReqAcc {
             .get("candidateRun")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        let wants_build_view =
-            matches!(execution_state(req), Some("building" | "failed")) || candidate.is_some();
         let target_build_attempt = candidate_run.map(|run| format!("build:{run}"));
         Self {
             analysis,
             candidate,
             target_build_attempt,
-            wants_build_view,
+            wants_build_view: wants_build_view(req),
             analysis_acc: AnalysisAcc::default(),
             latest_build_attempt: None,
             builds: HashMap::new(),
@@ -1163,12 +1286,15 @@ impl ReqAcc {
         }
     }
 
-    fn finish_build(&self, req: &Value) -> Option<BuildView> {
-        let key = self
-            .target_build_attempt
-            .as_ref()
-            .or(self.latest_build_attempt.as_ref())?;
-        let build = self.builds.get(key)?;
+    fn finish_build(&self, req: &Value) -> Option<BuildView<'_>> {
+        let build = if let Some(key) = &self.target_build_attempt {
+            self.builds.get(key)?
+        } else {
+            req["buildRun"]
+                .as_str()
+                .and_then(|run| self.builds.get(&format!("build:{run}")))
+                .or_else(|| self.builds.get(self.latest_build_attempt.as_ref()?))?
+        };
         // A failed task can leave a previous build in the same session.
         if self.candidate.is_none()
             && self.target_build_attempt.is_none()
@@ -1180,7 +1306,7 @@ impl ReqAcc {
         {
             return None;
         }
-        build.clone().finish()
+        build.finish(req)
     }
 }
 
@@ -1457,7 +1583,7 @@ pub(super) fn attach_snapshot_views(
                 &r["analysis"],
                 &r["candidate"],
                 &r["candidateRun"],
-                matches!(execution_state(r), Some("building" | "failed"))
+                wants_build_view(r)
             ))
             .collect::<Vec<_>>(),
         tasks
@@ -1584,6 +1710,9 @@ pub(super) fn attach_snapshot_views(
         req["analysisGroups"] =
             serde_json::to_value(group_analysis_steps(&acc.analysis_acc.steps))?;
         req["buildView"] = serde_json::to_value(acc.finish_build(req))?;
+        if let Some(obj) = req.as_object_mut() {
+            obj.remove("buildRun");
+        }
     }
     if !stale {
         views.seq = seq;

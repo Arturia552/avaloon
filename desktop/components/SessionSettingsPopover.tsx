@@ -1,12 +1,15 @@
 import {computed,effect,lifecycle,linkedSignal,platform,Text,View,windowSize,type ComponentHostProps,type JSX,type PressEvent} from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,Glyph,Spinner,StatusDot,
+  APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,Glyph,RadioGroup,RadioOption,Spinner,StatusDot,
   chatType,color,controlMetrics,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,
   pressScale,pressTransition,radius,space,tooltip,typeClass,typeScale,type SymbolName
 } from '../../shared/ui';
 import {effectiveReviewer} from '../../shared/agents';
-import {canResumeRequirement,skipFullVerificationOf,skipModuleVerificationOf,type RepoStore} from '../store/repoStore';
+import {
+  canResumeRequirement,conflictDeliveryPolicyOf,skipFullVerificationOf,skipModuleVerificationOf,
+  type ConflictDeliveryPolicy,type RepoStore
+} from '../store/repoStore';
 import {formatAgentModelShort} from './SessionAgentFields';
 
 function reviewerDescription(r:RepoStore){
@@ -66,7 +69,30 @@ export function createSessionSettingsControls(r:RepoStore){
   const reviewerBusy=computed(()=>r.actionBusy('set-reviewer-enabled',r.activeRepo(),r.requirement()));
   const reviewerDisabled=computed(()=>base.isDelivered() || (!base.hasRequirement() && r.busy()) || r.readOnly() ||
     (base.hasRequirement() && r.disconnected()) || reviewerBusy() || (r.mobile && lifecycle()!=='active'));
+  const conflictDeliveryPolicy=computed(()=>conflictDeliveryPolicyOf(r.selectedRequirement()));
+  const executionOptionsSummary=computed(()=>resolveExecutionOptionsSummary({
+    hasRequirement:base.hasRequirement(),
+    skipModuleVerification:base.skipModuleVerification(),
+    skipFullVerification:base.skipFullVerification(),
+    reviewerEnabled:reviewerEnabled(),
+    conflictDeliveryPolicy:conflictDeliveryPolicy()
+  }));
+  const policyBusy=computed(()=>r.actionBusy('set-conflict-delivery-policy'));
+  const policyDisabled=computed(()=>!r.selectedRequirement() || base.isDelivered() || base.execution()==='delivering' ||
+    base.execution()==='deleting' || r.readOnly() || r.disconnected() || policyBusy() || (r.mobile && lifecycle()!=='active'));
+  const policyFailed=linkedSignal(()=>{
+    void r.draftKey();
+    void conflictDeliveryPolicy();
+    return false;
+  });
 
+  async function setConflictDeliveryPolicy(next:ConflictDeliveryPolicy){
+    if(policyDisabled() || next===conflictDeliveryPolicy())return;
+    const key=r.draftKey();
+    policyFailed.set(false);
+    const saved=await r.setConflictDeliveryPolicy(next);
+    if(!saved && key===r.draftKey() && next!==conflictDeliveryPolicy())policyFailed.set(true);
+  }
   function setReviewer(next:boolean){
     if(reviewerDisabled())return;
     void r.setReviewerEnabled(next);
@@ -101,8 +127,9 @@ export function createSessionSettingsControls(r:RepoStore){
 
   return {
     ...base,
-    canPause,canResume,executionDisabled,
+    canPause,canResume,executionDisabled,executionOptionsSummary,
     reviewerEnabled,reviewerBusy,reviewerDisabled,
+    conflictDeliveryPolicy,policyBusy,policyDisabled,policyFailed,setConflictDeliveryPolicy,
     setReviewer,setSkipModuleVerification,setSkipFullVerification,setSkipVerification
   };
 }
@@ -114,8 +141,10 @@ export function resolveExecutionOptionsSummary(input:{
   skipModuleVerification:boolean;
   skipFullVerification:boolean;
   reviewerEnabled:boolean;
+  conflictDeliveryPolicy?:ConflictDeliveryPolicy;
 }):ExecutionOptionsSummary{
   const {hasRequirement,skipModuleVerification,skipFullVerification,reviewerEnabled}=input;
+  const autoDelivery=hasRequirement && input.conflictDeliveryPolicy==='auto';
   const details:string[]=[];
   let label='';
   let tone:ExecutionOptionsTone='muted';
@@ -136,19 +165,20 @@ export function resolveExecutionOptionsSummary(input:{
     tone='warning';
     active=true;
     details.push('已开启跳过全量测试');
-  }else if(reviewerEnabled){
-    label='AI 审查';
+  }else if(reviewerEnabled || autoDelivery){
+    label=reviewerEnabled?'AI 审查':'冲突后自动交付';
     tone='lead';
     active=true;
   }
 
   if(reviewerEnabled)details.push('已启用 AI 代码审查');
+  if(autoDelivery)details.push('冲突解决后自动交付');
 
   const accessibilityLabel=active?'执行选项，'+label:'执行选项';
   const hint=details.length
     ? '执行选项 · '+details.join(' · ')
     : hasRequirement
-      ? '执行选项 · 配置 AI 代码审查与验证控制'
+      ? '执行选项 · 配置 AI 代码审查、冲突交付与验证控制'
       : '执行选项 · 配置 AI 代码审查';
 
   return {label,tone,active,accessibilityLabel,hint};
@@ -327,13 +357,8 @@ export function ExecutionOptionsTrigger(p:{
     if(p.open===undefined)localOpen.set(next);
     p.onOpenChange?.(next);
   };
-  const summary=computed(()=>resolveExecutionOptionsSummary({
-    hasRequirement:s.hasRequirement(),
-    skipModuleVerification:s.skipModuleVerification(),
-    skipFullVerification:s.skipFullVerification(),
-    reviewerEnabled:s.reviewerEnabled()
-  }));
-  const busy=computed(()=>s.skipBusy() || s.reviewerBusy());
+  const summary=s.executionOptionsSummary;
+  const busy=computed(()=>s.skipBusy() || s.reviewerBusy() || s.policyBusy());
   const embeddedHeight=mobileControlMetrics.md.minHeight;
   const visualHeight=()=>p.embedded?embeddedHeight:touch?mobileControlMetrics.sm.minHeight:controlMetrics.sm.minHeight;
   const popoverWidth=()=>Math.min(DESKTOP_OPTIONS_POPOVER_WIDTH,Math.max(0,windowSize().width-space.md*2));
@@ -444,6 +469,33 @@ export function ExecutionOptionsTrigger(p:{
     </Trigger>;
   }
 
+  function conflictDeliveryOptions(inSheet:boolean){
+    return <View testID="execution-option-conflict-delivery" class={`${layoutSpace.rowPad} ${layoutSpace.tightGap}`}
+      style={inSheet?mobileMinimalCardSurface({level:'row'}):{borderRadius:radius.md,borderWidth:1,borderColor:color.line}}>
+      <View class="flex-row items-center gap-2">
+        <Text class="flex-1 text-foreground" style={inSheet?typeScale.heading:chatType.role}>冲突解决后</Text>
+        <If when={s.policyBusy()}>
+          <View accessibilityLiveRegion="polite" class="shrink-0 flex-row items-center gap-1">
+            <Spinner size={12} tone="lead"/>
+            <Text class={`${typeClass.micro} text-muted-foreground`}>保存中</Text>
+          </View>
+        </If>
+      </View>
+      <Text class="text-muted-foreground" style={typeScale.caption}>
+        仅在你发起交付时生效。冲突解决并通过复核后，可等待你确认，或在所需验证通过后自动合并到目标分支。
+      </Text>
+      <RadioGroup axis="horizontal" accessibilityLabel="冲突解决后的交付方式" class="flex-row flex-wrap items-center gap-3">
+        <RadioOption compact={!inSheet} label="人工确认" checked={s.conflictDeliveryPolicy()==='manual'}
+          disabled={s.policyDisabled()} onSelect={()=>void s.setConflictDeliveryPolicy('manual')}/>
+        <RadioOption compact={!inSheet} label="自动交付" checked={s.conflictDeliveryPolicy()==='auto'}
+          disabled={s.policyDisabled()} onSelect={()=>void s.setConflictDeliveryPolicy('auto')}/>
+      </RadioGroup>
+      <If when={s.policyFailed()}>
+        <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>未能确认保存结果，请核对后重试。</Text>
+      </If>
+    </View>;
+  }
+
   function desktopBody(){
     return <View class={layoutSpace.inlineGap}>
       <If when={s.canPause()}>
@@ -470,6 +522,7 @@ export function ExecutionOptionsTrigger(p:{
         onChange={checked=>s.setReviewer(checked)}/>
       <If when={s.hasRequirement()}>
         <View class={layoutSpace.inlineGap}>
+          {conflictDeliveryOptions(false)}
           <Text role="header" accessibilityLevel={3} class={`${typeClass.micro} font-medium text-muted-foreground px-1 pt-1`}>验证控制</Text>
           <OptionSettingSwitch
             testID="execution-option-skip-module"
@@ -507,6 +560,7 @@ export function ExecutionOptionsTrigger(p:{
         onChange={checked=>s.setReviewer(checked)}/>
       <If when={s.hasRequirement()}>
         <View class={layoutSpace.cardGap}>
+          {conflictDeliveryOptions(true)}
           <Text role="header" accessibilityLevel={3} class={`${typeClass.caption} font-medium text-muted-foreground px-1 pt-1`}>验证控制</Text>
           <OptionSettingSwitch
             testID="execution-option-skip-module"
@@ -543,7 +597,9 @@ export function ExecutionOptionsTrigger(p:{
       margin={space.md}
       width={popoverWidth()}
       trigger={triggerButton()}>
-      {desktopBody()}
+      <AppScroll style={{minHeight:0,flexShrink:1,maxHeight:windowSize().height*0.7}}>
+        {desktopBody()}
+      </AppScroll>
     </AppPopover>
   }>
     <>

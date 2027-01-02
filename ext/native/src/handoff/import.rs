@@ -473,6 +473,11 @@ pub(crate) fn receive_session(
     let legacy_skip = read_flag("skip_verification").unwrap_or(0);
     let skip_module_verification = read_flag("skip_module_verification").unwrap_or(legacy_skip);
     let skip_full_verification = read_flag("skip_full_verification").unwrap_or(legacy_skip);
+    let conflict_delivery_policy = if sess["conflict_delivery_policy"] == "auto" {
+        "auto"
+    } else {
+        "manual"
+    };
     let reviewer_enabled = sess["reviewer_enabled"].as_i64().unwrap_or(0);
     let lead_config = sess["lead_config"]
         .as_str()
@@ -528,8 +533,8 @@ pub(crate) fn receive_session(
             "INSERT INTO sessions(
                id,root,goal,state,rev,analyzing,analysis,plan,question,error,branch,base,candidate,dir,
                skip_module_verification,skip_full_verification,reviewer_enabled,lead_config,worker_config,reviewer_config,
-               handoff_to_pc,handoff_from_pc
-             ) VALUES(?,?,?,?,?,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?)
+               handoff_to_pc,handoff_from_pc,conflict_delivery_policy
+             ) VALUES(?,?,?,?,?,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)
              ON CONFLICT(id) DO UPDATE SET
                root=excluded.root,
                goal=excluded.goal,
@@ -552,7 +557,8 @@ pub(crate) fn receive_session(
                worker_config=excluded.worker_config,
                reviewer_config=excluded.reviewer_config,
                handoff_to_pc=NULL,
-               handoff_from_pc=excluded.handoff_from_pc",
+               handoff_from_pc=excluded.handoff_from_pc,
+               conflict_delivery_policy=excluded.conflict_delivery_policy",
             params![
                 requirement,
                 target_root,
@@ -573,6 +579,7 @@ pub(crate) fn receive_session(
                 worker_config,
                 reviewer_config,
                 source_pc_id,
+                conflict_delivery_policy,
             ],
         )?;
 

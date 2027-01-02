@@ -176,6 +176,49 @@ pub(super) fn message_from_diff(draft: &str, name_status: &str) -> String {
     message(draft, &paths, operation)
 }
 
+pub(super) fn squash_fallback(
+    messages: &str,
+    files: &str,
+    load_summaries: impl FnOnce() -> Vec<String>,
+) -> String {
+    let title = message_from_diff("", files);
+    if files.is_empty() {
+        return title;
+    }
+    let mut details = Vec::new();
+    for message in messages.split('\0') {
+        let subject = message.lines().next().unwrap_or_default();
+        if let Ok(valid) = validate(subject)
+            && let Some((_, text)) = valid.split_once(": ")
+            && valid != title
+            && !details.contains(&text)
+        {
+            details.push(text);
+            if details.len() == 4 {
+                break;
+            }
+        }
+    }
+    let summaries;
+    if details.is_empty() {
+        summaries = load_summaries();
+        for summary in &summaries {
+            let text = summary.trim().lines().next().unwrap_or_default();
+            let text = trim_trailing_punct(text.trim_start_matches("- "));
+            if validate(&format!("chore: {text}")).is_ok() && !details.contains(&text) {
+                details.push(text);
+                if details.len() == 4 {
+                    break;
+                }
+            }
+        }
+    }
+    if details.is_empty() {
+        return title;
+    }
+    message_from_diff(&format!("{title}\n\n- {}", details.join("\n- ")), files)
+}
+
 pub(super) fn split_reply(reply: &str) -> (&str, &str) {
     split_section(reply, SEPARATOR)
 }

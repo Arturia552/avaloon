@@ -284,12 +284,34 @@ pub(crate) enum VerificationScope {
 }
 
 struct CandidateRun {
-    queue: Option<String>,
+    queue: Option<(String, usize)>,
     root: String,
     token: String,
     verification: Option<(VerificationScope, Cancellation)>,
     stopping: bool,
     finishing: bool,
+}
+
+pub(crate) struct DeliveryTurn<'a> {
+    state: &'a State,
+    cancel: &'a Cancellation,
+    ticket: usize,
+    pub(crate) committed: bool,
+}
+
+impl Drop for DeliveryTurn<'_> {
+    fn drop(&mut self) {
+        let mut jobs = self.state.jobs.lock().expect("job lock poisoned");
+        if let Some(run) = jobs
+            .iter_mut()
+            .find(|job| job.cancel.same_channel(self.cancel))
+            .and_then(|job| job.candidate.as_mut())
+        {
+            run.queue = None;
+            run.finishing = self.committed;
+        }
+        self.state.finished.notify_all();
+    }
 }
 
 struct Job {
@@ -1308,6 +1330,12 @@ impl State {
                 tx.execute_batch(GITHUB_SCHEMA_137_SQL)?;
             }
         }
+        if !tx.column_exists(None, "sessions", "conflict_delivery_policy")? {
+            tx.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN conflict_delivery_policy TEXT NOT NULL DEFAULT 'manual'
+                 CHECK(conflict_delivery_policy IN ('manual','auto'))",
+            )?;
+        }
         if !tx.column_exists(None, "board_cursors", "last_delivered_post_id")? {
             tx.execute_batch(
                 "ALTER TABLE board_cursors ADD COLUMN last_delivered_post_id INTEGER NOT NULL DEFAULT 0 CHECK(last_delivered_post_id>=0)",
@@ -2321,18 +2349,8 @@ impl State {
         owner: &str,
         token: &str,
     ) -> RegisteredJob {
-        self.register_delivery(root, owner, token, None)
-    }
-
-    pub fn register_delivery(
-        self: &Arc<Self>,
-        root: &str,
-        owner: &str,
-        token: &str,
-        queue: Option<String>,
-    ) -> RegisteredJob {
         let run = CandidateRun {
-            queue,
+            queue: None,
             root: root.to_owned(),
             token: token.to_owned(),
             verification: None,
@@ -2343,26 +2361,51 @@ impl State {
         job.candidate = Some(run);
         self.register(job)
     }
-    pub fn wait_delivery_turn(
-        &self,
+
+    pub(crate) fn register_delivery<'a>(
+        &'a self,
         queue: &str,
-        token: &str,
-        cancel: &Cancellation,
-    ) -> Result<()> {
+        cancel: &'a Cancellation,
+    ) -> Result<DeliveryTurn<'a>> {
+        let mut jobs = self.jobs.lock().expect("job lock poisoned");
+        ensure!(!cancel.is_cancelled(), "候选已停止");
+        // Order by readiness to write, independently of candidate registration.
+        let ticket = jobs
+            .iter()
+            .filter_map(|job| job.candidate.as_ref()?.queue.as_ref())
+            .filter(|(key, _)| key == queue)
+            .map(|(_, n)| n + 1)
+            .max()
+            .unwrap_or(0);
+        let run = jobs
+            .iter_mut()
+            .find(|job| job.cancel.same_channel(cancel))
+            .and_then(|job| job.candidate.as_mut())
+            .context("候选已替换")?;
+        ensure!(!run.finishing && run.queue.is_none(), "候选正在提交结果");
+        run.queue = Some((queue.to_owned(), ticket));
+        Ok(DeliveryTurn {
+            state: self,
+            cancel,
+            ticket,
+            committed: false,
+        })
+    }
+
+    pub(crate) fn wait_delivery_turn(&self, queue: &str, turn: &DeliveryTurn<'_>) -> Result<()> {
         let jobs = self.jobs.lock().expect("job lock poisoned");
         drop(
             self.finished
                 .wait_while(jobs, |jobs| {
-                    !cancel.is_cancelled()
+                    !turn.cancel.is_cancelled()
                         && jobs
                             .iter()
-                            .filter_map(|job| job.candidate.as_ref())
-                            .find(|run| run.queue.as_deref() == Some(queue))
-                            .is_some_and(|first| first.token != token)
+                            .filter_map(|job| job.candidate.as_ref()?.queue.as_ref())
+                            .any(|(key, ticket)| key == queue && *ticket < turn.ticket)
                 })
                 .expect("job lock poisoned"),
         );
-        ensure!(!cancel.is_cancelled(), "候选已停止");
+        ensure!(!turn.cancel.is_cancelled(), "候选已停止");
         Ok(())
     }
 

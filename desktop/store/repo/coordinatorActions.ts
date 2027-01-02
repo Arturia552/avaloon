@@ -9,7 +9,7 @@ import {formatAccessError,type CandidateReviewTarget,type RequestFn} from '../..
 import {canonicalAttachmentPath,isBoardFilePath} from '../boardAttachments';
 import {createDeliveryError,getMessageAttachments,getTaskSpec,parseDeliveryError,reviewBlocksMerge,type TaskAction} from '../repoSelectors';
 import type {
-  BoardPost,DeliveryError,DiffOptions,DiffResponse,NativeDiscussMode,QueuedNativeMessage,
+  BoardPost,ConflictDeliveryPolicy,DeliveryError,DiffOptions,DiffResponse,NativeDiscussMode,QueuedNativeMessage,
   RecalledNativeMessage,RepoInspectorItem,RepoMessage,RepoMessageAttachment,RepoSnapshot,RepoSnapshotResponse,
   Requirement,StoreConfirmFn,StoreNotifyFn,TaskRow
 } from '../repoTypes';
@@ -737,9 +737,13 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
         : undefined;
     return setSessionOption('set-skip-verification',setting,scope);
   }
+  function setConflictDeliveryPolicy(conflictDeliveryPolicy:ConflictDeliveryPolicy){
+    if(readOnly() || isDisconnected())return Promise.resolve(false);
+    return setSessionOption('set-conflict-delivery-policy',{conflictDeliveryPolicy});
+  }
   function setSessionOption(
-    action:'set-skip-verification'|'set-reviewer-enabled'|'set-reviewer-config',
-    setting:{module?:boolean;full?:boolean}|{enabled:boolean}|{reviewerConfig:AgentConfig|null},
+    action:'set-skip-verification'|'set-reviewer-enabled'|'set-reviewer-config'|'set-conflict-delivery-policy',
+    setting:{module?:boolean;full?:boolean}|{enabled:boolean}|{reviewerConfig:AgentConfig|null}|{conflictDeliveryPolicy:ConflictDeliveryPolicy},
     task?:string
   ){
     const root=activeRepo(),rid=requirement();
@@ -762,7 +766,11 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
           if(visit===getNavigation() && activeRepo()===root && requirement()===rid)setStatus('');
         });
       }catch(e){
-        if(optimisticConflictPattern.test(formatAccessError(e)))void refresh(root);
+        if('conflictDeliveryPolicy' in setting){
+          await refresh(root);
+          const current=snapshots()[root]?.requirements.find(row=>row.id===rid);
+          if(current?.conflictDeliveryPolicy===setting.conflictDeliveryPolicy)return;
+        }else if(optimisticConflictPattern.test(formatAccessError(e)))void refresh(root);
         throw e;
       }
     },message=>{
@@ -890,6 +898,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     setReviewerEnabled,
     setReviewerConfig,
     setSkipVerification,
+    setConflictDeliveryPolicy,
     manage,
     diff,
     reveal,

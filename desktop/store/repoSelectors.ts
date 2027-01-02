@@ -2,7 +2,7 @@ import {isImageFilename} from '../../shared/chat';
 import {errorCode,formatAccessError} from '../../shared/request';
 import {isTaskWorkspace,taskWorkspace,type TaskSpec} from '../../shared/tasks';
 import type {
-  BoardAuthorKind,BoardPost,BoardPostAttachment,BoardPostKind,DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,
+  BoardAuthorKind,BoardPost,BoardPostAttachment,BoardPostKind,BuildStep,BuildView,ConflictDeliveryPolicy,DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,
   RepoMessageAttachment,RepoSnapshot,Requirement,StoreNoticeTone,TaskRow,WorkspaceChangeEntry,WorkspaceChangeStatus
 } from './repoTypes';
 
@@ -431,6 +431,10 @@ export function candidateReviewLabel(review:NonNullable<Requirement['candidateRe
   return review.findings.length?'AI 审查给出 '+review.findings.length+' 项建议':'审查完成，未发现问题';
 }
 
+export function conflictDeliveryPolicyOf(req:Pick<Requirement,'conflictDeliveryPolicy'>|null|undefined):ConflictDeliveryPolicy{
+  return req?.conflictDeliveryPolicy==='auto'?'auto':'manual';
+}
+
 export function skipModuleVerificationOf(
   req:Pick<Requirement,'skipModuleVerification'|'skipVerification'>|null|undefined
 ):boolean{
@@ -633,6 +637,92 @@ export function defaultWorkspaceCommitMessage(
 export function uncommittedChangesHint(repo:RepoInfo|null):string{
   const count=parseWorkspaceChanges(repo).length;
   return count?`工作区有 ${count} 项未提交改动。可直接提交本地改动，或处理后刷新工作区再合并。`:'';
+}
+
+export function selectBuildView(req:Requirement|undefined,timeline:RepoSnapshot['timeline']|undefined):BuildView|null{
+  if(req?.buildView)return req.buildView;
+  if(!req || !timeline)return null;
+  const state=req.executionState??req.state;
+  if(!req.candidate && !req.candidateRun && !['building','delivering','failed','integration_conflict'].includes(state))return null;
+  const builds=timeline.filter(row=>row.requirement===req.id && !row.task &&
+    (row.attempt?.startsWith('build:') || (!!req.candidate && row.attempt===req.candidate))).sort((a,b)=>a.id-b.id);
+  const attempt=req.candidateRun?'build:'+req.candidateRun:builds.at(-1)?.attempt;
+  if(!attempt)return null;
+  const rows=builds.filter(row=>row.attempt===attempt);
+  const latest=rows.at(-1);
+  if(!latest)return null;
+  const steps:BuildStep[]=[];
+  for(const {id,at,event:ev} of rows){
+    const last=steps.at(-1);
+    const {phase,targetBranch,source,paths,round,current,total,reason,next,status,command,exit}=ev;
+    const step={id,at,eventKind:ev.kind,phase,targetBranch,source,paths:Array.isArray(paths)?paths:undefined,round,current,total,reason,next,
+      status,command,exit,duration:ev.duration??undefined};
+    if((ev.kind==='stage' || ev.kind==='delivery_reason') && ev.text){
+      if(!phase && last?.text===ev.text && last.duration==null)continue;
+      if(phase==='integrate_target' && last?.phase===phase && last.reason && !reason){
+        last.source=source??last.source;
+        last.targetBranch=targetBranch??last.targetBranch;
+        continue;
+      }
+      if(phase==='merge_correct' && last?.phase==='merge_rejected')step.reason??=last.reason;
+      steps.push({...step,text:ev.text,kind:'stage'});
+    }else if(ev.kind==='merge_rejected' || ev.kind==='integration_conflict' || ev.kind==='conflict_resolved'){
+      steps.push({...step,phase:phase??ev.kind,kind:'stage',text:ev.text ||
+        (ev.kind==='conflict_resolved'?'已解决冲突':ev.kind==='merge_rejected'?'冲突解决未通过':'整合冲突待处理')});
+    }else if(ev.kind==='delivery_finished' && (phase==='delivered' || ev.state==='merged' || ev.state==='applied')){
+      steps.push({...step,phase:'delivered',kind:'stage',text:'已交付'});
+    }else if((ev.kind==='verification_phase' || ev.kind==='verification_decision') && ev.text){
+      steps.push({...step,text:ev.text,kind:'note'});
+    }else if(ev.kind==='verification'){
+      const failed=status==='failed';
+      const text=failed?'候选验证失败':status==='passed'?'候选验证通过':status==='unverified'?'候选尚未验证':'';
+      if(!text)continue;
+      const completion=status==='passed'?'候选合成完成':'候选合成完成，尚未验证';
+      if(!failed && last?.kind==='stage' && (last.phase==='candidate_ready' || (!last.phase && last.text===completion))){
+        Object.assign(last,{status,command,eventKind:ev.kind});
+        continue;
+      }
+      steps.push({...step,text,kind:'note',command:failed?ev.failedCommand || command:command,
+        exit:failed && ev.exitCode!==undefined?ev.exitCode:exit});
+    }else if(ev.kind==='error' && ev.error){
+      steps.push({...step,text:ev.error,kind:'note'});
+    }
+  }
+  if(state==='failed' && !req.candidate && !req.candidateRun){
+    const last=steps.at(-1);
+    if(last?.eventKind!=='error' || last.text!==req.error)return null;
+  }
+  const {kind,text,command,exit}=latest.event;
+  const stage=steps.findLast(step=>step.kind==='stage');
+  return {startedAt:rows[0].at,lastEvent:{at:latest.at,kind,text,command,exit},stage:stage?.text??null,steps,
+    phase:stage?.phase,targetBranch:stage?.targetBranch || req.branch,source:stage?.source,paths:stage?.paths,
+    round:stage?.round,current:stage?.current,total:stage?.total,reason:stage?.reason,next:stage?.next};
+}
+
+export function buildStepTitle(step:BuildStep){
+  const {phase,text,round,current,total,command}=step;
+  if(phase==='verify'){
+    const label=step.kind==='stage' && command?'正在验证候选':text;
+    return round?label+' (第 '+round+' 次重试)':label;
+  }
+  if(step.kind!=='stage')return text;
+  const correction=round?' (第 '+round+' 次纠正)':'';
+  switch(phase){
+    case 'candidate_build':return current && total && !text.includes(current+'/'+total)?text+' '+current+'/'+total:text;
+    case 'delivery_queue':return '等待交付';
+    case 'delivery_start':return '准备交付候选';
+    case 'integrate_target':return step.source==='rebase'?'基于目标分支重建候选':step.reason?'重新整合候选与目标分支':'预整合候选与目标分支';
+    case 'merge_resolve':return '解决合并冲突';
+    case 'merge_validate':return '本地校验冲突解决结果'+correction;
+    case 'merge_review':return '协调员复核冲突解决结果'+correction;
+    case 'merge_correct':return round?'第 '+round+' 次纠正冲突解决结果':text;
+    case 'merge_rejected':return text+correction;
+    case 'verify_retry':return round?'准备第 '+round+' 次重试验证':text;
+    case 'await_write':return '等待写入目标分支';
+    case 'manual_confirm':return '等待人工确认交付';
+    case 'delivered':return '已交付';
+    default:return command && text==='正在验证候选：'+command?'正在验证候选':text;
+  }
 }
 
 export function deliveryGuidance(req:Requirement|undefined,repo:RepoInfo|null):{primary:'merge'|null;reason:string}{
@@ -990,7 +1080,7 @@ export function getSessionBoardAttention(
 
 export const CONTROL_ACTIONS=[
   'stop','pause','stop-task','stop-analysis','stop-review','set-skip-verification','set-reviewer-enabled','set-reviewer-config',
-  'wake-task'
+  'set-conflict-delivery-policy','wake-task'
 ] as const;
 
 export const isControlAction=(action:string)=>(CONTROL_ACTIONS as readonly string[]).includes(action);

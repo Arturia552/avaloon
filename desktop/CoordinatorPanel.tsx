@@ -760,6 +760,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const hasLiveTimer=computed(()=>
     (showLiveStatus() && analysisStartedAt()!=null)
     || execution()==='building'
+    || execution()==='delivering'
     || req()?.candidateReview?.status==='running'
     || r.enabledSessionTasks().some(t=>t.state==='running')
   );

@@ -28,6 +28,7 @@ pub(crate) enum CodexPolicy {
     NativeDirect,
     Worker(Subagents),
     SourceQuestion,
+    HandoffExtract,
     ComposerPredict,
 }
 
@@ -70,20 +71,26 @@ const SOURCE_DISABLED: &[&str] = &["plugins", "apps", "hooks", "shell_tool", "un
 impl CodexPolicy {
     fn disabled_features(self) -> &'static [&'static str] {
         match self {
-            Self::SourceQuestion | Self::ComposerPredict => SOURCE_DISABLED,
+            Self::SourceQuestion | Self::HandoffExtract | Self::ComposerPredict => SOURCE_DISABLED,
             Self::Coordinator | Self::NativeDirect | Self::ReadOnly | Self::Worker(_) => &[],
         }
     }
 
     pub(super) fn restricts_mcp(self) -> bool {
-        matches!(self, Self::SourceQuestion | Self::ComposerPredict)
+        matches!(
+            self,
+            Self::SourceQuestion | Self::HandoffExtract | Self::ComposerPredict
+        )
     }
 
     fn subagent_override(self) -> Option<bool> {
         match self {
             Self::Coordinator | Self::NativeDirect => None,
             Self::Worker(subagents) => Some(subagents == Subagents::Enabled),
-            Self::ReadOnly | Self::SourceQuestion | Self::ComposerPredict => Some(false),
+            Self::ReadOnly
+            | Self::SourceQuestion
+            | Self::HandoffExtract
+            | Self::ComposerPredict => Some(false),
         }
     }
 
@@ -121,9 +128,11 @@ impl CodexPolicy {
                 config[format!("shell_environment_policy.set.{key}")] = json!(value);
             }
         }
+        if matches!(self, Self::HandoffExtract | Self::ComposerPredict) {
+            config["web_search"] = json!("disabled");
+        }
         if self.restricts_mcp() {
             config["mcp_servers"] = json!({});
-            config["web_search"] = json!("disabled");
             for feature in self.disabled_features() {
                 config[format!("features.{feature}")] = json!(false);
             }
@@ -193,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn other_read_only_roles_keep_network_and_tool_restrictions() -> Result<()> {
+    fn read_only_and_source_question_inherit_search_and_keep_tool_restrictions() -> Result<()> {
         for policy in [CodexPolicy::ReadOnly, CodexPolicy::SourceQuestion] {
             let mut request = policy.request(
                 &RoleConfig::default(),
@@ -220,13 +229,13 @@ mod tests {
                     .get("tool_output_token_limit")
                     .is_none()
             );
+            assert!(request.thread["config"].get("web_search").is_none());
             if policy != CodexPolicy::ReadOnly {
                 assert!(policy.restricts_mcp());
                 request.disable_inherited_mcp(
                     &json!({"config":{"mcp_servers":{"local.api":{}, "docs":{}}}}),
                 )?;
                 let config = &request.thread["config"];
-                assert_eq!(config["web_search"], "disabled");
                 assert_eq!(
                     config["mcp_servers"],
                     json!({"local.api":{"enabled":false},"docs":{"enabled":false}})

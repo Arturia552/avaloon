@@ -1187,12 +1187,6 @@ where
     } else {
         None
     };
-    let save = |event: Value| {
-        st.write(root, |db| {
-            ensure!(!cancel.is_cancelled(), "验证已停止");
-            log(db, s, None, Some(run), &event)
-        })
-    };
     let meta = PhaseMetadata {
         sha,
         rev,
@@ -1203,6 +1197,21 @@ where
     let mut retries = 0usize;
     loop {
         ensure!(!cancel.is_cancelled(), "候选已替换");
+        let round = retries;
+        let save = |mut event: Value| {
+            if matches!(event["kind"].as_str(), Some("stage" | "verification_phase")) {
+                if event["phase"].is_null() {
+                    event["phase"] = json!("verify");
+                }
+                if event["round"].is_null() {
+                    event["round"] = json!(round);
+                }
+            }
+            st.write(root, |db| {
+                ensure!(!cancel.is_cancelled(), "验证已停止");
+                log(db, s, None, Some(run), &event)
+            })
+        };
         save(
             json!({"kind":"stage","text":format!("正在验证候选：{}",command.unwrap_or("补验子任务类型")),"candidate":sha,"rev":rev,"command":command,
             "complete":tests.complete,"full":tests.full,"focusedOnly":tests.focused_only,"failedCases":tests.failed_cases}),
@@ -1341,6 +1350,8 @@ where
             .collect::<Vec<_>>();
         let mut failure = json!({
             "kind": "verification",
+            "phase": "verify",
+            "round": retries,
             "scope": scope,
             "candidate": sha,
             "rev": rev,
@@ -1470,7 +1481,10 @@ where
             FailureResolution::Retry { reason } => {
                 retries += 1;
                 project::check_candidate(dir, sha, cancel).with_context(|| compact_error)?;
-                save(json!({"kind":"stage","text":format!("按原命令重试: {reason}")}))?;
+                save(json!({
+                    "kind":"stage","phase":"verify_retry","round":retries,
+                    "text":format!("按原命令重试: {reason}"),"reason":reason
+                }))?;
             }
             FailureResolution::Repair { reason } => {
                 if !cancel.is_cancelled() {

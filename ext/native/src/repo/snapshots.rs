@@ -296,6 +296,8 @@ pub(crate) fn snapshot_response(
         let mut requirements = rows(
             db,
             "SELECT id,goal,rev,state AS executionState,CASE WHEN state IN ('handed_off','handing_off') THEN state WHEN analyzing THEN 'planning' WHEN plan IS NOT NULL THEN 'ready' ELSE state END state,analyzing,analysis,CASE WHEN analyzing THEN analysis_started_at END AS analysisStartedAt,plan,error,question AS 'question:json',candidate,CASE WHEN state='building' THEN candidate_run END AS candidateRun,dir,branch,base,skip_module_verification AS skipModuleVerification,skip_full_verification AS skipFullVerification,reviewer_enabled AS reviewerEnabled,reviewer_config AS 'reviewerConfig:json',handoff_to_pc AS handoffToPc,handoff_from_pc AS handoffFromPc,
+             conflict_delivery_policy AS conflictDeliveryPolicy,
+             candidate_run AS buildRun,
              json_object('lead',json(lead_config),'worker',json(worker_config)) AS 'agents:json' FROM sessions WHERE root=? ORDER BY rowid",
             [root],
         )?;
