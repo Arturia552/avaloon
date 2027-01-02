@@ -24,10 +24,10 @@ pub const CANVAS_MAX_WRITES_PER_TURN: usize = 6;
 pub const CANVAS_SANDBOX_ORIGIN: &str = "https://canvas.avaloon.invalid/";
 /// Virtual unroutable host allowed in `capabilities.webview.hosts`.
 pub const CANVAS_SANDBOX_HOST: &str = "canvas.avaloon.invalid";
-/// Mandatory strict offline Content-Security-Policy injected into HTML sandbox documents.
-pub const CANVAS_SANDBOX_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
+/// Mandatory controlled-network Content-Security-Policy injected into HTML sandbox documents.
+pub const CANVAS_SANDBOX_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://esm.sh https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://esm.sh https://cdn.jsdelivr.net; img-src data: blob: https:; font-src data: https:; connect-src https://esm.sh https://cdn.jsdelivr.net; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
 /// Content-Security-Policy injected into CDN-backed Mermaid, React, and Vue 3 sandbox documents.
-pub const CANVAS_APP_SANDBOX_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://esm.sh https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://esm.sh https://cdn.jsdelivr.net; img-src data: blob: https:; font-src data: https:; connect-src https://esm.sh https://cdn.jsdelivr.net; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
+pub const CANVAS_APP_SANDBOX_CSP: &str = CANVAS_SANDBOX_CSP;
 /// Maximum rendered points per chart series before deterministic downsampling applies.
 pub const CHART_DOWNSAMPLE_THRESHOLD: usize = 500;
 /// Maximum UTF-8 byte length of runtime error / link click bridge payloads.
@@ -64,7 +64,7 @@ pub enum CanvasKind {
     Chart,
     /// Mermaid diagram rendered via CDN WebView shell with SVG cache.
     Mermaid,
-    /// Self-contained interactive HTML/CSS/JS prototype in a strict offline WebView sandbox.
+    /// Interactive HTML/CSS/JS prototype in a controlled-network WebView sandbox.
     Html,
     /// Single-file React 19 TSX/JSX interactive component compiled via OXC.
     React,
@@ -294,7 +294,7 @@ pub struct SanitizedSvg {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct WrappedHtmlSandbox {
-    /// Complete HTML document with mandatory strict CSP and rate-limited bridge script.
+    /// Complete HTML document with controlled-network CSP and rate-limited bridge script.
     pub html: String,
     /// Deduplicated warnings describing stripped `<meta>` or `<base>` directives.
     pub warnings: Vec<String>,

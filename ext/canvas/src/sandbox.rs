@@ -78,7 +78,8 @@ window.__avaloonReportHeight=reportHeight;\
 window.__avaloonWatchResize=watchResize;\
 document.addEventListener('DOMContentLoaded',function(){if(pendingErr)showErr(pendingErr);});"
     } else {
-        "function onReady(){post({type:'ready'});watchResize();}\
+        "if(document.documentElement){if(INIT_THEME==='dark')document.documentElement.classList.add('dark');document.documentElement.setAttribute('data-avaloon-theme',INIT_THEME);}\
+function onReady(){post({type:'ready'});watchResize();}\
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',onReady);else onReady();\
 window.addEventListener('load',reportHeight);"
     };
@@ -156,15 +157,20 @@ fn assemble_wrapped_html(
         out.push_str(&cleaned[pos..]);
         out
     } else {
+        let dark_class = match theme {
+            CanvasTheme::Light => "",
+            CanvasTheme::Dark => " class=\"dark\"",
+        };
         let theme_attr = theme.as_str();
         format!(
-            "<!doctype html><html lang=\"zh-CN\" data-avaloon-theme=\"{theme_attr}\"><head>{preamble}</head><body>{cleaned}</body></html>"
+            "<!doctype html><html lang=\"zh-CN\"{dark_class} data-avaloon-theme=\"{theme_attr}\"><head>{preamble}</head><body>{cleaned}</body></html>"
         )
     }
 }
 
-/// Strips dangerous `<meta>`/`<base>` directives from `raw` HTML and wraps it with the mandatory
-/// strict CSP (`connect-src 'none'`) and rate-limited `window.nsh.postMessage` monitor bridge.
+/// Strips dangerous `<meta>`/`<base>` directives from `raw` HTML and wraps it with the
+/// controlled-network whitelist CSP ([`CANVAS_SANDBOX_CSP`]), in-memory storage isolation,
+/// and rate-limited `window.nsh.postMessage` monitor bridge.
 #[must_use]
 pub fn wrap_html_sandbox(raw: &str, theme: CanvasTheme) -> WrappedHtmlSandbox {
     wrap_html_sandbox_for_view(raw, theme, false)

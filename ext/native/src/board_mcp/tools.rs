@@ -13,7 +13,12 @@ use crate::{
             BoardSleepInput, MAX_BOARD_ATTACHMENTS, MAX_POST_BODY_CHARS, MAX_READ_LIMIT,
             MAX_SLEEP_REASON_CHARS,
         },
-        canvas::{self, CanvasKind, CanvasPatchEdit, PatchCanvasInput, UpsertCanvasInput},
+        canvas::{
+            self, CanvasKind, CanvasPatchEdit, CanvasReadHeader, CanvasReadOptions, CanvasReadView,
+            CanvasRenderAction, CanvasRenderActionKind, CanvasRenderOutcome, CanvasRenderSnapshot,
+            CanvasRenderViewport, CanvasTheme, PatchCanvasInput, PreparedCanvasRender,
+            UpsertCanvasInput,
+        },
         context_recall::{
             self, ContextReadRequest, ContextSearchQuery, RecallItemSource, RecallScope,
             RecallSearchScope, RecallSearchSource,
@@ -97,6 +102,15 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
     let all_recall_item_sources: Vec<&str> =
         RecallItemSource::ALL.iter().map(|s| s.as_str()).collect();
     let all_canvas_kinds: Vec<&str> = CanvasKind::ALL.iter().map(|k| k.as_str()).collect();
+    let all_canvas_read_views: Vec<&str> = CanvasReadView::ALL.iter().map(|v| v.as_str()).collect();
+    let all_canvas_render_viewports: Vec<&str> = CanvasRenderViewport::ALL
+        .iter()
+        .map(|v| v.as_str())
+        .collect();
+    let all_canvas_render_action_kinds: Vec<&str> = CanvasRenderActionKind::ALL
+        .iter()
+        .map(|k| k.as_str())
+        .collect();
 
     let mut read_props = serde_json::Map::new();
     read_props.insert(
@@ -561,7 +575,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
 
     tools.push(json!({
         "name": "canvas_read",
-        "description": "Read a session canvas by canvasId or slug with 1-based line-range slicing (startLine/endLine/lineNumbers) or UTF-8 character pagination (offsetChars), version history metadata, and optional read-only persisted uiState (cross-version JSON object up to 64 KiB saved by interactive html/react/vue canvases via window.avaloon.setState).",
+        "description": "Read a session canvas by canvasId or slug. Prefer low-token views first: view=\"render\" (screenshot + runtime diagnostics, optional interactive actions), \"outline\" (line-numbered structure), \"search\" (case-insensitive line matches), or \"diff\" (version hunks); default \"source\" supports startLine/endLine or offsetChars pagination. Always returns versionCount, omits versions unless includeVersions=true, and omits uiState on continuation pages unless includeUiState=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -580,33 +594,149 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                     "minimum": 1,
                     "description": "Optional historical version number. Defaults to currentVersion."
                 },
+                "view": {
+                    "type": "string",
+                    "enum": all_canvas_read_views,
+                    "description": "Read view: \"source\" (default), \"render\" (offscreen screenshot + diagnostics), \"outline\" (line-numbered structure), \"search\" (keyword line matches), or \"diff\" (line diff hunks)."
+                },
+                "viewport": {
+                    "type": "string",
+                    "enum": all_canvas_render_viewports,
+                    "description": "Viewport preset when view=\"render\" or includeRender=true. Defaults to \"desktop\"."
+                },
+                "theme": {
+                    "type": "string",
+                    "enum": ["light", "dark"],
+                    "description": "Appearance theme when view=\"render\" or includeRender=true. Defaults to \"light\"."
+                },
+                "fullPage": {
+                    "type": "boolean",
+                    "description": "Capture full scrollable height (capped at 2400px) when rendering. Defaults to false."
+                },
+                "includeRender": {
+                    "type": "boolean",
+                    "description": "Attach an offscreen render image block and render diagnostics alongside non-render views. Defaults to false (implicit for view=\"render\")."
+                },
+                "actions": {
+                    "type": "array",
+                    "maxItems": canvas::MAX_RENDER_ACTIONS,
+                    "description": format!(
+                        "Optional interactive replay steps (1..={}) for html/react/vue when view=\"render\" or includeRender=true. Skips snapshot cache and simulates window.avaloon in memory.",
+                        canvas::MAX_RENDER_ACTIONS
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "type": {
+                                "type": "string",
+                                "enum": all_canvas_render_action_kinds,
+                                "description": "Action type."
+                            },
+                            "ref": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Element ref from interactiveElements (e.g. \"e1\")."
+                            },
+                            "text": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Visible text match or wait target."
+                            },
+                            "selector": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "CSS selector or wait target."
+                            },
+                            "nth": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "description": "0-based match index for text/selector."
+                            },
+                            "value": {
+                                "type": "string",
+                                "maxLength": canvas::MAX_ACTION_VALUE_CHARS,
+                                "description": "Text or option value for fill/select."
+                            },
+                            "key": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Key spec for press (e.g. \"Enter\", \"Escape\", \"Control+a\")."
+                            },
+                            "deltaX": {
+                                "type": "integer",
+                                "description": "Horizontal scroll delta in px."
+                            },
+                            "deltaY": {
+                                "type": "integer",
+                                "description": "Vertical scroll delta in px."
+                            },
+                            "position": {
+                                "type": "string",
+                                "enum": ["top", "bottom", "left", "right"],
+                                "description": "Scroll shortcut position."
+                            },
+                            "ms": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": canvas::MAX_ACTION_WAIT_MS,
+                                "description": format!(
+                                    "Wait duration or condition timeout in ms (1..={}, total <= {}).",
+                                    canvas::MAX_ACTION_WAIT_MS,
+                                    canvas::MAX_TOTAL_ACTION_WAIT_MS
+                                )
+                            }
+                        },
+                        "required": ["type"],
+                        "additionalProperties": false
+                    }
+                },
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": canvas::MAX_SEARCH_QUERY_CHARS,
+                    "description": "Case-insensitive search substring required when view=\"search\"."
+                },
+                "compareVersion": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional base version to compare against when view=\"diff\". Defaults to the previous retained version."
+                },
+                "includeVersions": {
+                    "type": "boolean",
+                    "description": "Include full versions history array alongside versionCount. Defaults to false."
+                },
+                "includeUiState": {
+                    "type": "boolean",
+                    "description": "Include read-only persisted uiState. Defaults to true on first page/non-source views and false on continuation pages (offsetChars > 0 or startLine > 1)."
+                },
                 "offsetChars": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Zero-based UTF-8 character offset into the canvas content. Defaults to 0. Mutually exclusive with startLine/endLine/lineNumbers when > 0."
+                    "description": "Zero-based UTF-8 character offset for view=\"source\". Defaults to 0. Mutually exclusive with startLine/endLine/lineNumbers when > 0."
                 },
                 "startLine": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optional 1-based inclusive starting line number for line-range slicing. Mutually exclusive with offsetChars > 0."
+                    "description": "Optional 1-based inclusive starting line for view=\"source\". Mutually exclusive with offsetChars > 0."
                 },
                 "endLine": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optional 1-based inclusive ending line number for line-range slicing (must be >= startLine when both are set). Mutually exclusive with offsetChars > 0."
+                    "description": "Optional 1-based inclusive ending line for view=\"source\" (>= startLine). Mutually exclusive with offsetChars > 0."
                 },
                 "lineNumbers": {
                     "type": "boolean",
-                    "description": "Whether to prefix each line with \"{n}| \" in line-range mode. Defaults to true when slicing by lines; setting it enables line-range mode."
+                    "description": "Prefix each line with \"{n}| \" in view=\"source\" line-range mode. Defaults to true when slicing by lines."
                 },
                 "maxChars": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": canvas::MAX_READ_PAGE_CHARS,
                     "description": format!(
-                        "Maximum UTF-8 characters to return per page or line slice (1..={}, defaults to {}).",
+                        "Maximum UTF-8 characters to return in source or diff view (1..={}, defaults to {} for source and {} for diff).",
                         canvas::MAX_READ_PAGE_CHARS,
-                        canvas::DEFAULT_READ_PAGE_CHARS
+                        canvas::DEFAULT_READ_PAGE_CHARS,
+                        canvas::DEFAULT_DIFF_READ_CHARS
                     )
                 }
             },
@@ -616,7 +746,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
             "readOnlyHint": true,
             "destructiveHint": false,
             "idempotentHint": true,
-            "openWorldHint": false
+            "openWorldHint": true
         }
     }));
 
@@ -624,12 +754,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         tools.push(json!({
             "name": "canvas_upsert",
             "description": format!(
-                "Create a session canvas with a stable slug and omit expectedVersion. For updates, call canvas_read first and pass currentVersion as expectedVersion. Reuse the slug for full rewrites. Use canvas_patch for local edits. On ERR_CANVAS_VERSION_CONFLICT, reread and merge before retrying. \
-Send raw content ({} KiB max, {} writes per attempt/turn shared with canvas_patch). \
-Use GFM for markdown, source for code or mermaid, and static svg (scripts, events, foreignObject, SMIL and external assets stripped). \
-chart requires custom JSON like {{\"chartType\":\"bar\",\"data\":[{{\"x\":\"A\",\"y\":1}}]}}. Use nonempty data with x/y for bar/line/area, label/value for pie, source/target/value for acyclic sankey, id/parent/value for treemap. \
-html runs offline with inline CSS/JS only (no CDN, fetch or frames). react requires single-file TSX/JSX with export default. Use a Vue 3 SFC for vue (plain global CSS, runtime defineProps or withDefaults). Both support Tailwind v4 and npm via esm.sh/jsDelivr. No local imports or dynamic import expressions. \
-In html/react/vue, storage is ephemeral. Use window.avaloon.getState()/setState() for persistent JSON state (64 KiB). sendPrompt/emitAction require a trusted user gesture (1s cooldown).",
+                "Create or rewrite a session canvas ({} KiB max; {} writes/turn with canvas_patch). Omit expectedVersion to create; pass currentVersion from canvas_read to update (prefer canvas_patch for local edits).",
                 avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
                 avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN
             ),
@@ -660,16 +785,7 @@ In html/react/vue, storage is ephemeral. Use window.avaloon.getState()/setState(
                     },
                     "content": {
                         "type": "string",
-                        "description": "Full UTF-8 canvas body (max 512 KiB). Format specs and hard sandbox limits by kind: \
-(1) markdown: GFM Markdown with math formulas (native rendered, no HTML/JS execution). \
-(2) code: standalone source code or config template (syntax highlighted via `language`, not executed). \
-(3) chart: custom declarative JSON spec (NOT Vega-Lite/Chart.js/ECharts; invalid specs fail with ERR_CANVAS_CHART_INVALID). Top-level object requires `chartType` ('bar'|'line'|'area'|'pie'|'sankey'|'treemap') and non-empty `data` array, plus optional `title`, `subtitle`, and `options` (`{stacked?: boolean, curve?: 'linear'|'natural'|'stepAfter', innerRadius?: number|'45%'}`). Per-type fields: bar/line/area use `xField` (default 'x'), `yField` (default 'y', finite number), optional `seriesField`; pie uses `labelField` (default 'label') and `valueField` (default 'value', positive number); sankey requires acyclic positive flows via node `data` (`labelField`, default 'name') + `links` (`[{source, target, value}]`, optional `sourceField`/`targetField`/`valueField`) or flat `data` (`[{source, target, value}]`); treemap uses `idField` (default 'id'), `parentField` (default 'parent'), `valueField` (default 'value', >=0), optional `labelField`. Minimal examples: bar `{\"chartType\":\"bar\",\"title\":\"Q1\",\"xField\":\"month\",\"yField\":\"rev\",\"seriesField\":\"region\",\"data\":[{\"month\":\"Jan\",\"rev\":120,\"region\":\"CN\"}],\"options\":{\"stacked\":false}}`; pie `{\"chartType\":\"pie\",\"labelField\":\"name\",\"valueField\":\"val\",\"data\":[{\"name\":\"A\",\"val\":60}],\"options\":{\"innerRadius\":\"45%\"}}`; sankey `{\"chartType\":\"sankey\",\"data\":[{\"name\":\"In\"},{\"name\":\"Out\"}],\"links\":[{\"source\":\"In\",\"target\":\"Out\",\"value\":10}]}`; treemap `{\"chartType\":\"treemap\",\"idField\":\"id\",\"parentField\":\"parent\",\"valueField\":\"size\",\"data\":[{\"id\":\"root\"},{\"id\":\"a\",\"parent\":\"root\",\"size\":40}]}`. \
-(4) svg: single-pass whitelist sanitizer strips `<script>`, `<foreignObject>`, `<iframe>`/`<object>`/`<embed>`/media/forms, SMIL animations (`<animate*>`/`<set>`), `on*` event attrs, `<!DOCTYPE>`/entities, external `href`/`xlink:href`, and non-local CSS `url()`/`@import` (only local `#id` fragments and raster `data:image/(png|jpeg|gif|webp);base64,...` on `<image>` allowed). \
-(5) mermaid: Mermaid diagram source rendered in a CDN-backed WebView (`cdn.jsdelivr.net`, `securityLevel: 'strict'`, 12s CDN load timeout, in-memory ephemeral storage, SVG render cache). \
-(6) html: self-contained HTML/CSS/JS document in a strict offline WebView (`connect-src 'none'`; NO external CDN, Tailwind CDN, network fetches, or frames; strips `<base>` and restricted `<meta http-equiv>`; ephemeral in-memory `localStorage`/`sessionStorage` only; `indexedDB`/`caches`/`document.cookie` disabled). Inline all CSS and JS. Supports the frozen `window.avaloon` bidirectional bridge (see below). \
-(7) react: single-file React 19 TSX/JSX component compiled via OXC. MUST include a default export (`export default`, else ERR_CANVAS_COMPILE). CDN sandbox (`esm.sh`/`cdn.jsdelivr.net`, 12s timeout) with Tailwind CSS v4 and core import map (`react`, `react-dom/client`, `lucide-react`, `recharts`, `framer-motion`, `clsx`, `tailwind-merge`; other valid bare npm specifiers resolve via `esm.sh`). NO local relative/absolute imports (`./`, `../`, `/`) and NO dynamic expression `import(...)`. Ephemeral in-memory storage only (no persistent `indexedDB`/`caches`/`cookie`). Supports `window.avaloon` (see below). \
-(8) vue: single-file Vue 3 SFC (`<template>`, `<script setup lang=\"ts\">` or `<script>`, optional `<style>`) compiled via OXC. Same CDN + Tailwind v4 + core map (`vue`, `lucide-vue-next`, `@vueuse/core`, `clsx`, `tailwind-merge`) + no relative/absolute/dynamic imports + ephemeral in-memory storage only. Hard limits: `<style scoped>` is NOT isolated (injected as global CSS with warning), CSS preprocessors (`scss`/`less`/etc.) are NOT precompiled, and bare generic `defineProps<T>()` without `withDefaults(defineProps<T>(), {...})` fails with ERR_CANVAS_COMPILE (use runtime object/array `defineProps` or `withDefaults`). Prefer `react` or `html` unless Vue is explicitly requested. Supports `window.avaloon` (see below). \
-Interactive bridge (`window.avaloon` in `html`/`react`/`vue` only; NOT `mermaid`, without relaxing CSP or ephemeral storage): `sendPrompt(text, opts?)` and `emitAction(action, payload?, opts?)` (`opts?: {mode?: 'queue'|'interrupt'}`, <=16 KiB UTF-8) dispatch to the active session ONLY inside a trusted user gesture (`isTrusted` pointerdown/click/keydown/submit within 1.5s, NEVER on mount/effect/timer), subject to a 1s per-canvas host cooldown, resolving `{ok, status, reason?, state?}`; `fillDraft(text)` prefills composer draft (<=16 KiB); `getContext()`/`onContextChange(cb)` reads/subscribes to `{canvasId, slug, title, kind, version, theme, viewMode, sessionBusy, sessionState, readOnly, lastReplyExcerpt?}`; `getState()`/`setState(objOrNull, {replace?}?)`/`onStateChange(cb)` silently persists cross-version JSON object state (<=64 KiB, shallow merge by default, `null` clears, does not increment `currentVersion`; Agents read it read-only as `uiState` via `canvas_read`); `toast(message, tone?)` and `copyText(text)` (<=16 KiB)."
+                        "description": "UTF-8 body (<=512 KiB). markdown: GFM+math. code: source. svg: static (strips script/event/SMIL/foreignObject/external refs). mermaid: diagram. chart: JSON {chartType:'bar'|'line'|'area'|'pie'|'sankey'|'treemap',data:[...]} (x/y, label/value, acyclic links, or id/parent/value). html/react/vue: CSP allows esm.sh, cdn.jsdelivr.net, https: img/font; no iframe/arbitrary fetch; ephemeral storage; window.avaloon (getState/setState <=64 KiB, gesture-gated sendPrompt/emitAction, fillDraft, getContext, toast, copyText). react: single-file TSX/JSX with export default + Tailwind v4. vue: Vue 3 SFC, plain CSS, runtime defineProps/withDefaults. No local/dynamic imports in react/vue."
                     },
                     "changeNote": {
                         "type": "string",
@@ -941,6 +1057,26 @@ struct CanvasReadToolArgs {
     #[serde(default)]
     slug: Option<String>,
     version: Option<i64>,
+    #[serde(default)]
+    view: CanvasReadView,
+    #[serde(default)]
+    viewport: Option<CanvasRenderViewport>,
+    #[serde(default)]
+    theme: Option<CanvasTheme>,
+    #[serde(default, alias = "full_page")]
+    full_page: Option<bool>,
+    #[serde(default, alias = "include_render")]
+    include_render: Option<bool>,
+    #[serde(default)]
+    actions: Option<Vec<CanvasRenderAction>>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default, alias = "compare_version")]
+    compare_version: Option<i64>,
+    #[serde(default, alias = "include_versions")]
+    include_versions: bool,
+    #[serde(default, alias = "include_ui_state")]
+    include_ui_state: Option<bool>,
     #[serde(default, alias = "offset_chars")]
     offset_chars: usize,
     #[serde(alias = "max_chars")]
@@ -1034,6 +1170,19 @@ pub(super) async fn handle_tools_call(
         );
     }
 
+    if name == "canvas_read" {
+        return match exec_canvas_read(st, record, arguments).await {
+            Ok(value) => jsonrpc_ok(id, value),
+            Err(err) => jsonrpc_err(
+                200,
+                "OK",
+                id,
+                JSONRPC_INTERNAL_ERROR,
+                format!("Internal error: {err}"),
+            ),
+        };
+    }
+
     let st = Arc::clone(st);
     let record = Arc::clone(record);
     let tool_name = name.to_owned();
@@ -1046,7 +1195,6 @@ pub(super) async fn handle_tools_call(
         "context_search" => exec_context_search(&st, &record, arguments),
         "context_read" => exec_context_read(&st, &record, arguments),
         "canvas_list" => exec_canvas_list(&st, &record, arguments),
-        "canvas_read" => exec_canvas_read(&st, &record, arguments),
         "canvas_upsert" => exec_canvas_upsert(&st, &record, token_hash, arguments),
         "canvas_patch" => exec_canvas_patch(&st, &record, token_hash, arguments),
         _ => unreachable!(),
@@ -1719,90 +1867,404 @@ fn exec_canvas_list(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) 
     }
 }
 
-fn exec_canvas_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
-    let args: CanvasReadToolArgs = match serde_json::from_value(arguments) {
-        Ok(args) => args,
-        Err(err) => return Ok(tool_err(format!("canvas_read 参数无效: {err}"))),
-    };
+fn validate_canvas_read_args(args: &CanvasReadToolArgs) -> std::result::Result<(), String> {
     if args
         .canvas_id
         .as_deref()
         .is_some_and(|s| s.trim().is_empty())
     {
-        return Ok(tool_err("canvas_read 参数无效: canvasId 不能为空字符串"));
+        return Err("canvas_read 参数无效: canvasId 不能为空字符串".to_owned());
     }
     if args.slug.as_deref().is_some_and(|s| s.trim().is_empty()) {
-        return Ok(tool_err("canvas_read 参数无效: slug 不能为空字符串"));
+        return Err("canvas_read 参数无效: slug 不能为空字符串".to_owned());
     }
-    let Some(id_or_slug) = args.canvas_id.as_deref().or(args.slug.as_deref()) else {
-        return Ok(tool_err("canvas_read 参数无效: 必须提供 canvasId 或 slug"));
-    };
+    if args.canvas_id.is_none() && args.slug.is_none() {
+        return Err("canvas_read 参数无效: 必须提供 canvasId 或 slug".to_owned());
+    }
     if let Some(version) = args.version
         && version < 1
     {
-        return Ok(tool_err("canvas_read 参数无效: version 必须 >= 1"));
+        return Err("canvas_read 参数无效: version 必须 >= 1".to_owned());
     }
     if let Some(max_chars) = args.max_chars
         && !(1..=canvas::MAX_READ_PAGE_CHARS).contains(&max_chars)
     {
-        return Ok(tool_err(format!(
+        return Err(format!(
             "canvas_read 参数无效: maxChars 必须在 1..={} 之间",
             canvas::MAX_READ_PAGE_CHARS
-        )));
+        ));
     }
+    if args.view == CanvasReadView::Render && args.include_render == Some(false) {
+        return Err("canvas_read 参数无效: view=\"render\" 时不能设置 includeRender=false".to_owned());
+    }
+    let wants_render =
+        args.view == CanvasReadView::Render || args.include_render.unwrap_or(false);
+    if !wants_render
+        && (args.viewport.is_some() || args.theme.is_some() || args.full_page.is_some())
+    {
+        return Err(
+            "canvas_read 参数无效: viewport/theme/fullPage 仅在 view=\"render\" 或 includeRender=true 时使用"
+                .to_owned(),
+        );
+    }
+    if let Some(actions) = args.actions.as_deref()
+        && !actions.is_empty()
+    {
+        if !wants_render {
+            return Err(
+                "canvas_read 参数无效: actions 仅在 view=\"render\" 或 includeRender=true 时使用"
+                    .to_owned(),
+            );
+        }
+        canvas::validate_render_actions(actions)
+            .map_err(|err| format!("canvas_read 参数无效: {err}"))?;
+    }
+    match args.view {
+        CanvasReadView::Search => {
+            let Some(raw) = args.query.as_deref() else {
+                return Err("canvas_read 参数无效: view=\"search\" 必须提供 query".to_owned());
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("canvas_read 参数无效: query 不能为空".to_owned());
+            }
+            if trimmed.contains('\0') {
+                return Err("canvas_read 参数无效: query 包含非法空字符".to_owned());
+            }
+            if trimmed.chars().count() > canvas::MAX_SEARCH_QUERY_CHARS {
+                return Err(format!(
+                    "canvas_read 参数无效: query 超过字数上限 ({})",
+                    canvas::MAX_SEARCH_QUERY_CHARS
+                ));
+            }
+        }
+        _ if args.query.is_some() => {
+            return Err("canvas_read 参数无效: query 仅支持在 view=\"search\" 时使用".to_owned());
+        }
+        _ => {}
+    }
+    if let Some(cmp_ver) = args.compare_version {
+        if args.view != CanvasReadView::Diff {
+            return Err(
+                "canvas_read 参数无效: compareVersion 仅支持在 view=\"diff\" 时使用".to_owned(),
+            );
+        }
+        if cmp_ver < 1 {
+            return Err("canvas_read 参数无效: compareVersion 必须 >= 1".to_owned());
+        }
+    }
+
     let use_line_range =
         args.start_line.is_some() || args.end_line.is_some() || args.line_numbers.is_some();
+    if args.view != CanvasReadView::Source && (use_line_range || args.offset_chars > 0) {
+        return Err(
+            "canvas_read 参数无效: offsetChars/startLine/endLine/lineNumbers 仅支持在 view=\"source\" 时使用"
+                .to_owned(),
+        );
+    }
     if use_line_range && args.offset_chars > 0 {
-        return Ok(tool_err(
-            "canvas_read 参数无效: offsetChars > 0 不能与 startLine/endLine/lineNumbers 同时使用",
-        ));
+        return Err(
+            "canvas_read 参数无效: offsetChars > 0 不能与 startLine/endLine/lineNumbers 同时使用"
+                .to_owned(),
+        );
     }
     if let Some(start_line) = args.start_line
         && start_line < 1
     {
-        return Ok(tool_err("canvas_read 参数无效: startLine 必须 >= 1"));
+        return Err("canvas_read 参数无效: startLine 必须 >= 1".to_owned());
     }
     if let Some(end_line) = args.end_line
         && end_line < 1
     {
-        return Ok(tool_err("canvas_read 参数无效: endLine 必须 >= 1"));
+        return Err("canvas_read 参数无效: endLine 必须 >= 1".to_owned());
     }
     if let (Some(start_line), Some(end_line)) = (args.start_line, args.end_line)
         && end_line < start_line
     {
-        return Ok(tool_err(format!(
+        return Err(format!(
             "canvas_read 参数无效: endLine ({end_line}) 不能小于 startLine ({start_line})"
-        )));
+        ));
     }
-    let read_result = st.read_snapshot(|db| {
-        if use_line_range {
-            canvas::read_canvas_lines(
-                db,
-                &record.root,
-                &record.requirement,
-                id_or_slug,
-                args.version,
-                args.start_line,
-                args.end_line,
-                args.line_numbers,
-                args.max_chars,
-            )
+    Ok(())
+}
+
+fn read_canvas_view_payload(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+    id_or_slug: &str,
+    args: &CanvasReadToolArgs,
+) -> Result<(CanvasReadHeader, String, String, bool, Value)> {
+    let use_line_range =
+        args.start_line.is_some() || args.end_line.is_some() || args.line_numbers.is_some();
+    let is_continuation = args.view == CanvasReadView::Source
+        && if use_line_range {
+            args.start_line.is_some_and(|line| line > 1)
         } else {
-            canvas::read_canvas_page(
-                db,
-                &record.root,
-                &record.requirement,
-                id_or_slug,
-                args.version,
-                args.offset_chars,
-                args.max_chars,
-            )
+            args.offset_chars > 0
+        };
+    let options = CanvasReadOptions {
+        include_versions: args.include_versions,
+        include_ui_state: args.include_ui_state,
+    };
+    let target = canvas::load_canvas_read_target(
+        db,
+        root,
+        requirement,
+        id_or_slug,
+        args.version,
+        options,
+        is_continuation,
+    )?;
+    let (header, content, content_sha256, ui_state_loaded) = target.into_parts(args.view);
+    let (header, payload) = match args.view {
+        CanvasReadView::Source => {
+            let page = if use_line_range {
+                canvas::build_canvas_lines(
+                    header,
+                    &content,
+                    args.start_line,
+                    args.end_line,
+                    args.line_numbers,
+                    args.max_chars,
+                )?
+            } else {
+                canvas::build_canvas_page(header, &content, args.offset_chars, args.max_chars)
+            };
+            let payload = serde_json::to_value(&page)?;
+            (page.header, payload)
         }
-    });
-    match read_result {
-        Ok(page) => tool_ok(serde_json::to_value(page)?),
-        Err(err) => Ok(tool_err(err.to_string())),
+        CanvasReadView::Render => {
+            let payload = serde_json::to_value(&header)?;
+            (header, payload)
+        }
+        CanvasReadView::Outline => {
+            let outline = canvas::build_canvas_outline(header, &content);
+            let payload = serde_json::to_value(&outline)?;
+            (outline.header, payload)
+        }
+        CanvasReadView::Search => {
+            let query = args.query.as_deref().unwrap_or("");
+            let search = canvas::build_canvas_search(header, &content, query)?;
+            let payload = serde_json::to_value(&search)?;
+            (search.header, payload)
+        }
+        CanvasReadView::Diff => {
+            let diff = canvas::build_canvas_diff(
+                db,
+                header,
+                &content,
+                args.compare_version,
+                args.max_chars,
+            )?;
+            let payload = serde_json::to_value(&diff)?;
+            (diff.header, payload)
+        }
+    };
+    Ok((header, content, content_sha256, ui_state_loaded, payload))
+}
+
+fn build_canvas_render_snapshot_meta(
+    snapshot: CanvasRenderSnapshot,
+    viewport: CanvasRenderViewport,
+    theme: CanvasTheme,
+    full_page: bool,
+) -> (Value, Vec<Value>) {
+    let mut blocks = Vec::new();
+    let has_image = !snapshot.image_base64.is_empty() && !snapshot.mime.is_empty();
+    let render_meta = if has_image {
+        let mut image_block = serde_json::Map::with_capacity(3);
+        image_block.insert("type".into(), Value::String("image".into()));
+        image_block.insert("data".into(), Value::String(snapshot.image_base64));
+        image_block.insert("mimeType".into(), Value::String(snapshot.mime.clone()));
+        blocks.push(Value::Object(image_block));
+        json!({
+            "status": "rendered",
+            "viewport": viewport.as_str(),
+            "theme": theme.as_str(),
+            "fullPage": full_page,
+            "cached": snapshot.cached,
+            "mime": snapshot.mime,
+            "width": snapshot.width,
+            "height": snapshot.height,
+            "bytes": snapshot.bytes,
+            "imageAttached": true,
+            "diagnostics": snapshot.diagnostics,
+        })
+    } else {
+        let status = if snapshot.diagnostics.compile_error.is_some() {
+            "compile_error"
+        } else {
+            "unavailable"
+        };
+        let reason = snapshot
+            .diagnostics
+            .compile_error
+            .clone()
+            .unwrap_or_else(|| "画布离屏渲染未生成有效图像".to_owned());
+        json!({
+            "status": status,
+            "reason": reason,
+            "viewport": viewport.as_str(),
+            "theme": theme.as_str(),
+            "fullPage": full_page,
+            "cached": snapshot.cached,
+            "imageAttached": false,
+            "diagnostics": snapshot.diagnostics,
+        })
+    };
+    (render_meta, blocks)
+}
+
+fn build_canvas_render_fallback_meta(
+    status: &str,
+    reason: String,
+    viewport: CanvasRenderViewport,
+    theme: CanvasTheme,
+    full_page: bool,
+) -> Value {
+    json!({
+        "status": status,
+        "reason": reason,
+        "viewport": viewport.as_str(),
+        "theme": theme.as_str(),
+        "fullPage": full_page,
+        "imageAttached": false,
+    })
+}
+
+fn apply_canvas_render_outcome(
+    payload: &mut Value,
+    outcome: CanvasRenderOutcome,
+    viewport: CanvasRenderViewport,
+    theme: CanvasTheme,
+    full_page: bool,
+) -> Vec<Value> {
+    let (render_meta, blocks) = match outcome {
+        CanvasRenderOutcome::Rendered {
+            snapshot,
+            interactive,
+        } => {
+            let (mut meta, blocks) =
+                build_canvas_render_snapshot_meta(snapshot, viewport, theme, full_page);
+            if let Some(replay) = interactive
+                && let Some(obj) = meta.as_object_mut()
+            {
+                obj.insert("actionResults".into(), json!(replay.action_results));
+                if !replay.bridge_events.is_empty() {
+                    obj.insert("bridgeEvents".into(), json!(replay.bridge_events));
+                }
+                if let Some(simulated_ui_state) = replay.simulated_ui_state {
+                    obj.insert("simulatedUiState".into(), simulated_ui_state);
+                }
+            }
+            (meta, blocks)
+        }
+        CanvasRenderOutcome::Unsupported { reason } => (
+            build_canvas_render_fallback_meta("unsupported", reason, viewport, theme, full_page),
+            Vec::new(),
+        ),
+        CanvasRenderOutcome::Unavailable { reason } => (
+            build_canvas_render_fallback_meta("unavailable", reason, viewport, theme, full_page),
+            Vec::new(),
+        ),
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("render".into(), render_meta);
     }
+    blocks
+}
+
+async fn exec_canvas_read(
+    st: &Arc<State>,
+    record: &Arc<BoardTokenSpec>,
+    arguments: Value,
+) -> Result<Value> {
+    let mut args: CanvasReadToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("canvas_read 参数无效: {err}"))),
+    };
+    if let Err(msg) = validate_canvas_read_args(&args) {
+        return Ok(tool_err(msg));
+    }
+    let wants_render =
+        args.view == CanvasReadView::Render || args.include_render.unwrap_or(false);
+    let viewport = args.viewport.unwrap_or(CanvasRenderViewport::Desktop);
+    let theme = args.theme.unwrap_or(CanvasTheme::Light);
+    let full_page = args.full_page.unwrap_or(false);
+    let actions = args.actions.take().unwrap_or_default();
+    let is_interactive = !actions.is_empty();
+
+    let read_result = {
+        let st = Arc::clone(st);
+        let root = record.root.clone();
+        let requirement = record.requirement.clone();
+        tokio::task::spawn_blocking(move || {
+            let id_or_slug = args
+                .canvas_id
+                .as_deref()
+                .or(args.slug.as_deref())
+                .unwrap_or("");
+            st.read_snapshot(|db| {
+                let (header, content, content_sha256, ui_state_loaded, payload) =
+                    read_canvas_view_payload(db, &root, &requirement, id_or_slug, &args)?;
+                let render_prep = wants_render.then(|| {
+                    canvas::prepare_canvas_render_from_loaded(
+                        db,
+                        header.summary,
+                        header.version,
+                        content,
+                        content_sha256,
+                        header.ui_state,
+                        ui_state_loaded,
+                        theme,
+                        viewport,
+                        full_page,
+                        is_interactive,
+                    )
+                });
+                Ok((payload, render_prep))
+            })
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("canvas_read 读取任务异常: {err}"))?
+    };
+
+    let (mut payload, render_prep) = match read_result {
+        Ok(data) => data,
+        Err(err) => return Ok(tool_err(err.to_string())),
+    };
+
+    let Some(render_prep) = render_prep else {
+        return tool_ok(payload);
+    };
+
+    let render_err_prefix = if is_interactive {
+        "画布离屏交互渲染失败"
+    } else {
+        "画布离屏渲染失败"
+    };
+    let outcome = match render_prep {
+        Ok(PreparedCanvasRender::Immediate(outcome)) => outcome,
+        Ok(PreparedCanvasRender::NeedsRender { source, cache_key }) => {
+            match canvas::render_canvas_uncached(
+                st, source, cache_key, theme, viewport, full_page, &actions,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => CanvasRenderOutcome::Unavailable {
+                    reason: format!("{render_err_prefix}: {err}"),
+                },
+            }
+        }
+        Err(err) => CanvasRenderOutcome::Unavailable {
+            reason: format!("{render_err_prefix}: {err}"),
+        },
+    };
+    let extra_blocks =
+        apply_canvas_render_outcome(&mut payload, outcome, viewport, theme, full_page);
+    tool_ok_with_blocks(payload, extra_blocks)
 }
 
 fn exec_canvas_upsert(

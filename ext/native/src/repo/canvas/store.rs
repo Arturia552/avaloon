@@ -1,8 +1,10 @@
 //! SQLite CRUD, version retention/compression, SVG sanitization, render caching, and handoff sync.
 
 use super::types::{
-    CanvasAction, CanvasActionResult, CanvasAuthorKind, CanvasDetail, CanvasExportRepoResult,
-    CanvasKind, CanvasPatchResult, CanvasReadPage, CanvasStateResult, CanvasSummary, CanvasTheme,
+    CanvasAction, CanvasActionResult, CanvasAuthorKind, CanvasDetail, CanvasDiffHunk,
+    CanvasDiffRead, CanvasExportRepoResult, CanvasKind, CanvasOutlineEntry, CanvasOutlineRead,
+    CanvasPatchResult, CanvasReadHeader, CanvasReadOptions, CanvasReadPage, CanvasReadView,
+    CanvasSearchMatch, CanvasSearchRead, CanvasStateResult, CanvasSummary, CanvasTheme,
     CanvasVersionMeta, ExportedCanvas, ExportedCanvasVersion, PatchCanvasInput, UpsertCanvasInput,
 };
 use crate::{
@@ -11,12 +13,14 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use avaloon_canvas::{
-    CANVAS_CONTENT_ENCODING_PLAIN, CANVAS_MAX_ACTIVE_PER_SESSION, CANVAS_MAX_CONTENT_BYTES,
-    CANVAS_MAX_VERSIONS_PER_CANVAS, CANVAS_UI_STATE_MAX_BYTES, apply_canvas_patch_edits,
-    canvas_render_cache_key, compress_canvas_content, compute_line_diff_hunks, count_canvas_lines,
+    CANVAS_CONTENT_ENCODING_PLAIN, CANVAS_DEFAULT_READ_CHARS, CANVAS_MAX_ACTIVE_PER_SESSION,
+    CANVAS_MAX_CONTENT_BYTES, CANVAS_MAX_READ_CHARS, CANVAS_MAX_VERSIONS_PER_CANVAS,
+    CANVAS_UI_STATE_MAX_BYTES, apply_canvas_patch_edits, canvas_render_cache_key,
+    compress_canvas_content, compute_line_diff_hunks, count_canvas_lines,
     decompress_canvas_content, merge_canvas_ui_state, sanitize_svg, sha256_hex, slice_canvas_lines,
     validate_canvas_ui_state, validate_chart_canvas, validate_react_canvas, validate_vue_canvas,
 };
+use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 use std::{
@@ -25,16 +29,22 @@ use std::{
     io::{self, Write as _},
     path::{Component, Path, PathBuf},
     str::FromStr,
+    sync::LazyLock,
 };
 
 const MAX_SLUG_CHARS: usize = 128;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_LANGUAGE_CHARS: usize = 64;
 const MAX_CHANGE_NOTE_CHARS: usize = 500;
-#[allow(dead_code)]
-pub(crate) const DEFAULT_READ_PAGE_CHARS: usize = 4_000;
-#[allow(dead_code)]
-pub(crate) const MAX_READ_PAGE_CHARS: usize = 12_000;
+pub(crate) const DEFAULT_READ_PAGE_CHARS: usize = CANVAS_DEFAULT_READ_CHARS;
+pub(crate) const MAX_READ_PAGE_CHARS: usize = CANVAS_MAX_READ_CHARS;
+pub(crate) const MAX_SEARCH_QUERY_CHARS: usize = 200;
+const MAX_OUTLINE_ENTRIES: usize = 80;
+const MAX_OUTLINE_LABEL_CHARS: usize = 120;
+const MAX_SEARCH_MATCHES: usize = 50;
+const MAX_SEARCH_LINE_CHARS: usize = 200;
+const MAX_DIFF_HUNKS: usize = 32;
+pub(crate) const DEFAULT_DIFF_READ_CHARS: usize = 8_000;
 
 const SUMMARY_COLUMNS: &str = "id, requirement, slug, title, kind, language, current_version, pinned, archived, created_by_kind, created_by_key, source_message_id, created_at, updated_at";
 
@@ -166,6 +176,18 @@ fn load_summary_by_slug(
         .optional()?)
 }
 
+fn load_summary_by_id_or_slug(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+    needle: &str,
+) -> Result<Option<CanvasSummary>> {
+    match load_summary_by_id(db, root, requirement, needle)? {
+        Some(found) => Ok(Some(found)),
+        None => load_summary_by_slug(db, root, requirement, needle),
+    }
+}
+
 fn load_version_metas(db: &Connection, canvas_id: &str) -> Result<Vec<CanvasVersionMeta>> {
     let mut stmt = db.prepare_cached(
         "SELECT version, content_sha256, change_note, author_kind, author_key, author_attempt, created_at
@@ -201,7 +223,7 @@ fn load_version_content(
     Ok(Some((plain, sha)))
 }
 
-fn load_cached_svg(
+pub(super) fn load_cached_svg(
     db: &Connection,
     kind: CanvasKind,
     source_content: &str,
@@ -229,7 +251,7 @@ fn parse_stored_ui_state(raw: Option<String>) -> Option<Value> {
         .and_then(|value| validate_canvas_ui_state(&value).ok().flatten())
 }
 
-fn load_ui_state_by_id(db: &Connection, canvas_id: &str) -> Result<Option<Value>> {
+pub(super) fn load_ui_state_by_id(db: &Connection, canvas_id: &str) -> Result<Option<Value>> {
     let raw: Option<String> = db
         .prepare_cached("SELECT ui_state FROM session_canvases WHERE id = ?1")?
         .query_row([canvas_id], |r| r.get(0))
@@ -319,6 +341,7 @@ fn prune_old_versions(db: &Connection, canvas_id: &str, current_version: i64) ->
            )",
         [canvas_id],
     )?;
+    super::render::prune_snapshot_cache(db, canvas_id)?;
     Ok(())
 }
 
@@ -410,120 +433,1443 @@ pub(crate) fn get_canvas_by_id_or_slug(
     ensure_session_in_root(db, root, requirement)?;
     let needle = id_or_slug.trim();
     ensure!(!needle.is_empty(), "必须提供 canvasId 或 slug");
-    let summary = match load_summary_by_id(db, root, requirement, needle)? {
-        Some(found) => Some(found),
-        None => load_summary_by_slug(db, root, requirement, needle)?,
-    };
-    let Some(summary) = summary else {
+    let Some(summary) = load_summary_by_id_or_slug(db, root, requirement, needle)? else {
         return Ok(None);
     };
     load_detail(db, summary, version, theme)
 }
 
-/// Reads a UTF-8 character-paginated slice of a canvas version (for MCP `canvas_read`).
-#[allow(dead_code)]
-pub(crate) fn read_canvas_page(
+/// Preloaded single-version canvas snapshot shared across MCP view builders and offscreen rendering.
+pub(crate) struct CanvasReadTarget {
+    summary: CanvasSummary,
+    version: i64,
+    content: String,
+    content_sha256: String,
+    version_count: usize,
+    versions: Option<Vec<CanvasVersionMeta>>,
+    ui_state: Option<Value>,
+    ui_state_loaded: bool,
+}
+
+impl CanvasReadTarget {
+    pub(crate) fn into_parts(
+        self,
+        view: CanvasReadView,
+    ) -> (CanvasReadHeader, String, String, bool) {
+        let total_chars = self.content.chars().count();
+        let total_lines = count_canvas_lines(&self.content);
+        let header = CanvasReadHeader {
+            summary: self.summary,
+            view,
+            version: self.version,
+            version_count: self.version_count,
+            total_chars,
+            total_lines,
+            ui_state: self.ui_state,
+            versions: self.versions,
+        };
+        (header, self.content, self.content_sha256, self.ui_state_loaded)
+    }
+}
+
+fn count_canvas_versions(db: &Connection, canvas_id: &str) -> Result<usize> {
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM session_canvas_versions WHERE canvas_id = ?1",
+        [canvas_id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+/// Loads one canvas version and optional metadata once for consistent view projection and rendering.
+pub(crate) fn load_canvas_read_target(
     db: &Connection,
     root: &str,
     requirement: &str,
     id_or_slug: &str,
     version: Option<i64>,
+    options: CanvasReadOptions,
+    is_continuation: bool,
+) -> Result<CanvasReadTarget> {
+    ensure_session_in_root(db, root, requirement)?;
+    let needle = id_or_slug.trim();
+    ensure!(!needle.is_empty(), "必须提供 canvasId 或 slug");
+    let summary = load_summary_by_id_or_slug(db, root, requirement, needle)?
+        .context("目标画布或指定版本不存在")?;
+    let target_version = version.unwrap_or(summary.current_version);
+    let (content, content_sha256) = load_version_content(db, &summary.id, target_version)?
+        .context("目标画布或指定版本不存在")?;
+    let (version_count, versions) = if options.include_versions {
+        let metas = load_version_metas(db, &summary.id)?;
+        (metas.len(), Some(metas))
+    } else {
+        (count_canvas_versions(db, &summary.id)?, None)
+    };
+    let ui_state_loaded = options.include_ui_state.unwrap_or(!is_continuation);
+    let ui_state = if ui_state_loaded {
+        load_ui_state_by_id(db, &summary.id)?
+    } else {
+        None
+    };
+    Ok(CanvasReadTarget {
+        summary,
+        version: target_version,
+        content,
+        content_sha256,
+        version_count,
+        versions,
+        ui_state,
+        ui_state_loaded,
+    })
+}
+
+/// Builds a UTF-8 character-paginated slice from a preloaded canvas version (for MCP `canvas_read`).
+pub(crate) fn build_canvas_page(
+    header: CanvasReadHeader,
+    content: &str,
     offset_chars: usize,
     max_chars: Option<usize>,
-) -> Result<CanvasReadPage> {
-    let detail = get_canvas_by_id_or_slug(db, root, requirement, id_or_slug, version, None)?
-        .context("目标画布或指定版本不存在")?;
+) -> CanvasReadPage {
     let window = max_chars
         .unwrap_or(DEFAULT_READ_PAGE_CHARS)
         .clamp(1, MAX_READ_PAGE_CHARS);
-    let total_chars = detail.content.chars().count();
+    let total_chars = header.total_chars;
     let start_char = offset_chars.min(total_chars);
     let end_char = start_char.saturating_add(window).min(total_chars);
 
-    let start_byte = detail
-        .content
+    let start_byte = content
         .char_indices()
         .nth(start_char)
-        .map_or(detail.content.len(), |(idx, _)| idx);
-    let end_byte = detail
-        .content
+        .map_or(content.len(), |(idx, _)| idx);
+    let end_byte = content
         .char_indices()
         .nth(end_char)
-        .map_or(detail.content.len(), |(idx, _)| idx);
+        .map_or(content.len(), |(idx, _)| idx);
 
-    let slice = detail.content[start_byte..end_byte].to_owned();
+    let slice = content[start_byte..end_byte].to_owned();
     let returned_chars = end_char - start_char;
     let has_more = end_char < total_chars;
-    let total_lines = count_canvas_lines(&detail.content);
-    Ok(CanvasReadPage {
-        summary: detail.summary,
-        version: detail.version,
+    CanvasReadPage {
+        header,
         content: slice,
-        ui_state: detail.ui_state,
         offset_chars: start_char,
         returned_chars,
-        total_chars,
-        total_lines,
         start_line: None,
         end_line: None,
         next_line: None,
         line_numbers: None,
         next_offset: has_more.then_some(end_char),
         has_more,
-        versions: detail.versions,
-    })
+    }
 }
 
-/// Reads a 1-based line-range slice of a canvas version with optional `"{n}| "` line prefixes.
-#[allow(dead_code)]
-pub(crate) fn read_canvas_lines(
-    db: &Connection,
-    root: &str,
-    requirement: &str,
-    id_or_slug: &str,
-    version: Option<i64>,
+/// Builds a 1-based line-range slice with optional `"{n}| "` line prefixes from a preloaded version.
+pub(crate) fn build_canvas_lines(
+    header: CanvasReadHeader,
+    content: &str,
     start_line: Option<usize>,
     end_line: Option<usize>,
     line_numbers: Option<bool>,
     max_chars: Option<usize>,
 ) -> Result<CanvasReadPage> {
-    let detail = get_canvas_by_id_or_slug(db, root, requirement, id_or_slug, version, None)?
-        .context("目标画布或指定版本不存在")?;
-    let slice = slice_canvas_lines(
-        &detail.content,
-        start_line,
-        end_line,
-        line_numbers,
-        max_chars,
-    )?;
-    let total_chars = detail.content.chars().count();
+    let slice = slice_canvas_lines(content, start_line, end_line, line_numbers, max_chars)?;
     let offset_chars = match slice.start_line {
-        Some(start) if start >= 1 => detail
-            .content
+        Some(start) if start >= 1 => content
             .split('\n')
             .take(start - 1)
             .map(|line| line.chars().count() + 1)
             .sum(),
-        _ => total_chars,
+        _ => header.total_chars,
     };
 
     Ok(CanvasReadPage {
-        summary: detail.summary,
-        version: detail.version,
+        header,
         content: slice.content,
-        ui_state: detail.ui_state,
         offset_chars,
         returned_chars: slice.returned_chars,
-        total_chars,
-        total_lines: slice.total_lines,
         start_line: slice.start_line,
         end_line: slice.end_line,
         next_line: slice.next_line,
         line_numbers: Some(slice.line_numbers),
         next_offset: None,
         has_more: slice.has_more,
-        versions: detail.versions,
     })
+}
+
+/// Extracts a compact line-numbered structural outline from a preloaded canvas version (`view="outline"`).
+pub(crate) fn build_canvas_outline(header: CanvasReadHeader, content: &str) -> CanvasOutlineRead {
+    let mut collector = OutlineCollector::new();
+    match header.summary.kind {
+        CanvasKind::Markdown => extract_markdown_outline(content, &mut collector),
+        CanvasKind::Html => extract_html_outline(content, &mut collector),
+        CanvasKind::React => extract_react_outline(content, &mut collector),
+        CanvasKind::Vue => extract_vue_outline(content, &mut collector),
+        CanvasKind::Code => extract_code_outline(content, &mut collector),
+        CanvasKind::Svg => extract_svg_outline(content, &mut collector),
+        CanvasKind::Chart => extract_chart_outline(content, &mut collector),
+        CanvasKind::Mermaid => extract_mermaid_outline(content, &mut collector),
+    }
+    let truncated = collector.total > collector.entries.len();
+    CanvasOutlineRead {
+        header,
+        outline: collector.entries,
+        total_entries: collector.total,
+        truncated,
+    }
+}
+
+/// Performs a bounded case-insensitive line search on a preloaded canvas version (`view="search"`).
+pub(crate) fn build_canvas_search(
+    header: CanvasReadHeader,
+    content: &str,
+    query: &str,
+) -> Result<CanvasSearchRead> {
+    let trimmed = query.trim();
+    ensure!(!trimmed.is_empty(), "query 不能为空");
+    ensure!(!trimmed.contains('\0'), "query 不能包含空字符");
+    ensure!(
+        trimmed.chars().count() <= MAX_SEARCH_QUERY_CHARS,
+        "query 超过 {MAX_SEARCH_QUERY_CHARS} 字符上限"
+    );
+    let query_lower = trimmed.to_lowercase();
+    let query_chars = query_lower.chars().count();
+
+    let mut matches = Vec::new();
+    let mut total_matches = 0usize;
+    if !content.is_empty() {
+        for (idx, raw_line) in content.split('\n').enumerate() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let lower = line.to_lowercase();
+            let mut found = lower.match_indices(&query_lower);
+            let Some((first_byte, _)) = found.next() else {
+                continue;
+            };
+            total_matches += 1;
+            if matches.len() < MAX_SEARCH_MATCHES {
+                let match_count = 1 + found.count();
+                let first_char = lower[..first_byte].chars().count();
+                let text = format_search_snippet(line, first_char, query_chars);
+                matches.push(CanvasSearchMatch {
+                    line: idx + 1,
+                    text,
+                    match_count,
+                });
+            }
+        }
+    }
+
+    let truncated = total_matches > matches.len();
+    Ok(CanvasSearchRead {
+        header,
+        query: trimmed.to_owned(),
+        matches,
+        total_matches,
+        truncated,
+    })
+}
+
+/// Computes bounded line-level diff hunks against `compare_version` or the immediately preceding
+/// retained version (`view="diff"`).
+pub(crate) fn build_canvas_diff(
+    db: &Connection,
+    header: CanvasReadHeader,
+    content: &str,
+    compare_version: Option<i64>,
+    max_chars: Option<usize>,
+) -> Result<CanvasDiffRead> {
+    if let Some(cmp_ver) = compare_version {
+        ensure!(cmp_ver >= 1, "compareVersion 必须 >= 1");
+    }
+
+    let (base_version, base_content) = match compare_version {
+        Some(cmp_ver) => {
+            let (base, _) = load_version_content(db, &header.summary.id, cmp_ver)?
+                .with_context(|| format!("找不到用于对比的画布版本 v{cmp_ver}"))?;
+            (Some(cmp_ver), base)
+        }
+        None => {
+            let prev_ver: Option<i64> = db
+                .prepare_cached(
+                    "SELECT version FROM session_canvas_versions
+                     WHERE canvas_id = ?1 AND version < ?2
+                     ORDER BY version DESC
+                     LIMIT 1",
+                )?
+                .query_row(params![header.summary.id, header.version], |r| r.get(0))
+                .optional()?;
+            match prev_ver {
+                Some(prev) => {
+                    let (base, _) = load_version_content(db, &header.summary.id, prev)?
+                        .with_context(|| format!("找不到画布历史版本 v{prev}"))?;
+                    (Some(prev), base)
+                }
+                None => (None, String::new()),
+            }
+        }
+    };
+
+    let all_hunks = compute_line_diff_hunks(&base_content, content);
+    let total_hunks = all_hunks.len();
+    let changed = !all_hunks.is_empty();
+    let budget = max_chars
+        .unwrap_or(DEFAULT_DIFF_READ_CHARS)
+        .clamp(1, MAX_READ_PAGE_CHARS);
+    let (hunks, truncated) = bound_diff_hunks(all_hunks, budget);
+
+    Ok(CanvasDiffRead {
+        header,
+        base_version,
+        changed,
+        hunks,
+        total_hunks,
+        truncated,
+    })
+}
+
+fn bound_diff_hunks(all_hunks: Vec<CanvasDiffHunk>, char_budget: usize) -> (Vec<CanvasDiffHunk>, bool) {
+    let total = all_hunks.len();
+    let mut kept = Vec::new();
+    let mut used_chars = 0usize;
+    let mut truncated = false;
+
+    for mut hunk in all_hunks.into_iter().take(MAX_DIFF_HUNKS) {
+        let hunk_chars: usize = hunk
+            .removed_lines
+            .iter()
+            .chain(hunk.added_lines.iter())
+            .map(|line| line.chars().count() + 1)
+            .sum();
+        if !kept.is_empty() && used_chars.saturating_add(hunk_chars) > char_budget {
+            truncated = true;
+            break;
+        }
+        if kept.is_empty() && hunk_chars > char_budget {
+            let mut rem_budget = char_budget;
+            hunk.removed_lines = trim_diff_side(hunk.removed_lines, &mut rem_budget);
+            hunk.added_lines = trim_diff_side(hunk.added_lines, &mut rem_budget);
+            kept.push(hunk);
+            truncated = true;
+            break;
+        }
+        used_chars = used_chars.saturating_add(hunk_chars);
+        kept.push(hunk);
+    }
+
+    if total > kept.len() {
+        truncated = true;
+    }
+    (kept, truncated)
+}
+
+fn trim_diff_side(lines: Vec<String>, rem_budget: &mut usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines {
+        if *rem_budget == 0 {
+            break;
+        }
+        let chars = line.chars().count();
+        if chars <= *rem_budget {
+            *rem_budget = rem_budget.saturating_sub(chars.saturating_add(1));
+            out.push(line);
+        } else {
+            out.push(truncate_single_line(&line, *rem_budget));
+            *rem_budget = 0;
+            break;
+        }
+    }
+    out
+}
+
+fn truncate_single_line(raw: &str, max_chars: usize) -> String {
+    let total = raw.chars().count();
+    if total <= max_chars {
+        return raw.to_owned();
+    }
+    if max_chars <= 3 {
+        return raw.chars().take(max_chars).collect();
+    }
+    let mut out: String = raw.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn collapse_and_truncate(raw: &str, max_chars: usize) -> String {
+    let mut compact = String::new();
+    for part in raw.split_whitespace() {
+        if !compact.is_empty() {
+            compact.push(' ');
+        }
+        compact.push_str(part);
+    }
+    truncate_single_line(&compact, max_chars)
+}
+
+fn format_search_snippet(line: &str, match_char_pos: usize, query_chars: usize) -> String {
+    let trimmed = line.trim();
+    let trimmed_chars = trimmed.chars().count();
+    if trimmed_chars <= MAX_SEARCH_LINE_CHARS {
+        return trimmed.to_owned();
+    }
+    let leading_ws = line.len().saturating_sub(line.trim_start().len());
+    let leading_ws_chars = line[..leading_ws].chars().count();
+    let rel_pos = match_char_pos
+        .saturating_sub(leading_ws_chars)
+        .min(trimmed_chars);
+    let window = MAX_SEARCH_LINE_CHARS.saturating_sub(6);
+    let half = window / 2;
+    let start = rel_pos
+        .saturating_sub(half.saturating_sub(query_chars / 2))
+        .min(trimmed_chars.saturating_sub(window));
+    let end = start.saturating_add(window).min(trimmed_chars);
+
+    let slice: String = trimmed.chars().skip(start).take(end - start).collect();
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str("...");
+    }
+    out.push_str(slice.trim());
+    if end < trimmed_chars {
+        out.push_str("...");
+    }
+    out
+}
+
+struct OutlineCollector {
+    entries: Vec<CanvasOutlineEntry>,
+    total: usize,
+}
+
+impl OutlineCollector {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total: 0,
+        }
+    }
+
+    fn push(&mut self, line: usize, kind: &str, label: &str, depth: Option<u8>) {
+        if self.entries.len() >= MAX_OUTLINE_ENTRIES {
+            if !label.trim().is_empty() {
+                self.total += 1;
+            }
+            return;
+        }
+        let clean = collapse_and_truncate(label, MAX_OUTLINE_LABEL_CHARS);
+        if clean.is_empty() {
+            return;
+        }
+        self.total += 1;
+        self.entries.push(CanvasOutlineEntry {
+            line,
+            kind: kind.to_owned(),
+            label: clean,
+            depth,
+        });
+    }
+
+    fn push_with(
+        &mut self,
+        line: usize,
+        kind: &str,
+        depth: Option<u8>,
+        make_label: impl FnOnce() -> String,
+    ) {
+        if self.entries.len() >= MAX_OUTLINE_ENTRIES {
+            self.total += 1;
+            return;
+        }
+        let label = make_label();
+        self.push(line, kind, &label, depth);
+    }
+}
+
+fn strip_inline_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn extract_tag_attr<'a>(attrs_raw: &'a str, target_name: &str) -> Option<&'a str> {
+    let bytes = attrs_raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        let name = &attrs_raw[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = None;
+        if bytes.get(i) == Some(&b'=') {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = Some(&attrs_raw[val_start..i]);
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let val_start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'>' | b'/')
+                {
+                    i += 1;
+                }
+                value = Some(&attrs_raw[val_start..i]);
+            }
+        }
+        if name.eq_ignore_ascii_case(target_name) {
+            return value.filter(|v| !v.trim().is_empty());
+        }
+        if name.is_empty() {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn format_markup_label(tag: &str, attrs_raw: &str) -> String {
+    let mut label = format!("<{tag}");
+    if let Some(id) = extract_tag_attr(attrs_raw, "id") {
+        label.push('#');
+        label.push_str(id.trim());
+    }
+    if let Some(class) = extract_tag_attr(attrs_raw, "class") {
+        let mut classes = class.split_whitespace().take(2);
+        if let Some(first) = classes.next() {
+            label.push('.');
+            label.push_str(first);
+            if let Some(second) = classes.next() {
+                label.push('.');
+                label.push_str(second);
+            }
+        }
+    }
+    if let Some(aria) = extract_tag_attr(attrs_raw, "aria-label") {
+        label.push_str(" \"");
+        label.push_str(aria.trim());
+        label.push('"');
+    } else if let Some(role) = extract_tag_attr(attrs_raw, "role") {
+        label.push_str(" role=");
+        label.push_str(role.trim());
+    }
+    label.push('>');
+    label
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len())
+        .position(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+fn extract_markdown_outline(content: &str, out: &mut OutlineCollector) {
+    let mut fence: Option<(char, usize)> = None;
+    let mut prev_plain: Option<(usize, &str)> = None;
+
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+
+        let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if lead_spaces <= 3
+            && let Some(first) = trimmed.chars().next()
+            && matches!(first, '`' | '~')
+        {
+            let run = trimmed.chars().take_while(|&c| c == first).count();
+            if run >= 3 {
+                if let Some((f_ch, f_len)) = fence {
+                    if f_ch == first && run >= f_len && trimmed[run..].trim().is_empty() {
+                        fence = None;
+                    }
+                } else {
+                    fence = Some((first, run));
+                    let info = trimmed[run..].trim();
+                    let label = if info.is_empty() {
+                        "```".to_owned()
+                    } else {
+                        format!("```{info}")
+                    };
+                    out.push(line_no, "code", &label, None);
+                }
+                prev_plain = None;
+                continue;
+            }
+        }
+        if fence.is_some() {
+            continue;
+        }
+
+        if trimmed.starts_with('#') {
+            let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&level) {
+                let rest = &trimmed[level..];
+                if rest.is_empty() || rest.starts_with([' ', '\t']) {
+                    let heading = rest.trim().trim_end_matches('#').trim();
+                    if !heading.is_empty() {
+                        out.push(line_no, "heading", heading, Some(level as u8));
+                    }
+                    prev_plain = None;
+                    continue;
+                }
+            }
+        }
+
+        if trimmed.len() >= 3
+            && (trimmed.bytes().all(|b| b == b'=') || trimmed.bytes().all(|b| b == b'-'))
+            && let Some((prev_no, prev_text)) = prev_plain
+        {
+            let depth = if trimmed.starts_with('=') { 1 } else { 2 };
+            out.push(prev_no, "heading", prev_text, Some(depth));
+            prev_plain = None;
+            continue;
+        }
+
+        let is_plain = !trimmed.is_empty()
+            && !trimmed.starts_with(['-', '*', '+', '>', '|'])
+            && !trimmed
+                .split_once(". ")
+                .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()));
+        prev_plain = is_plain.then_some((line_no, trimmed));
+    }
+}
+
+fn extract_css_outline_line(line_no: usize, line: &str, out: &mut OutlineCollector) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return;
+    }
+    if trimmed.starts_with(":root")
+        || trimmed.starts_with("@media")
+        || trimmed.starts_with("@keyframes")
+        || trimmed.starts_with("@layer")
+        || trimmed.starts_with("@container")
+    {
+        let label = trimmed.trim_end_matches('{').trim();
+        out.push(line_no, "style", label, Some(2));
+    }
+}
+
+fn extract_js_outline_line(line_no: usize, line: &str, out: &mut OutlineCollector) {
+    static JS_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+[A-Za-z_$][\w$]*")
+            .expect("valid JS function regex")
+    });
+    static JS_CLASS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:export\s+)?(?:default\s+)?class\s+[A-Za-z_$][\w$]*")
+            .expect("valid JS class regex")
+    });
+    static JS_ARROW_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s+)?function\b",
+        )
+        .expect("valid JS arrow regex")
+    });
+
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return;
+    }
+    if JS_CLASS_RE.is_match(trimmed) {
+        out.push(line_no, "class", trimmed.trim_end_matches('{').trim(), Some(2));
+    } else if JS_FN_RE.is_match(trimmed) || JS_ARROW_RE.is_match(trimmed) {
+        out.push(
+            line_no,
+            "function",
+            trimmed.trim_end_matches('{').trim(),
+            Some(2),
+        );
+    } else if trimmed.contains("window.avaloon.") {
+        out.push(line_no, "bridge", trimmed, Some(2));
+    }
+}
+
+fn is_html_landmark(tag: &str) -> bool {
+    matches!(
+        tag,
+        "header"
+            | "nav"
+            | "main"
+            | "section"
+            | "article"
+            | "aside"
+            | "footer"
+            | "form"
+            | "dialog"
+            | "table"
+            | "canvas"
+    )
+}
+
+fn heading_level(tag: &str) -> Option<u8> {
+    match tag {
+        "h1" => Some(1),
+        "h2" => Some(2),
+        "h3" => Some(3),
+        "h4" => Some(4),
+        "h5" => Some(5),
+        "h6" => Some(6),
+        _ => None,
+    }
+}
+
+enum NextOpeningTag<'a> {
+    Tag {
+        tag_lower: String,
+        attrs_raw: &'a str,
+        self_closing: bool,
+        after_tag: usize,
+    },
+    UnclosedComment,
+    Done,
+}
+
+fn next_opening_tag(segment: &str, mut i: usize) -> NextOpeningTag<'_> {
+    let bytes = segment.as_bytes();
+    while i < bytes.len() {
+        let Some(rel_lt) = segment[i..].find('<') else {
+            return NextOpeningTag::Done;
+        };
+        let pos = i + rel_lt;
+        if segment[pos..].starts_with("<!--") {
+            if let Some(close) = segment[pos + 4..].find("-->") {
+                i = pos + 4 + close + 3;
+                continue;
+            }
+            return NextOpeningTag::UnclosedComment;
+        }
+        if segment[pos + 1..].starts_with(['/', '!', '?']) {
+            i = segment[pos + 1..]
+                .find('>')
+                .map_or(bytes.len(), |end| pos + 2 + end);
+            continue;
+        }
+        let name_start = pos + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric()
+                || matches!(bytes[name_end], b'-' | b'_' | b':'))
+        {
+            name_end += 1;
+        }
+        if name_end == name_start {
+            i = pos + 1;
+            continue;
+        }
+        let Some(gt_rel) = segment[name_end..].find('>') else {
+            return NextOpeningTag::Done;
+        };
+        let gt_pos = name_end + gt_rel;
+        let raw_attrs = segment[name_end..gt_pos].trim_end();
+        let (attrs_raw, self_closing) = match raw_attrs.strip_suffix('/') {
+            Some(stripped) => (stripped, true),
+            None => (raw_attrs, false),
+        };
+        return NextOpeningTag::Tag {
+            tag_lower: segment[name_start..name_end].to_ascii_lowercase(),
+            attrs_raw,
+            self_closing,
+            after_tag: gt_pos + 1,
+        };
+    }
+    NextOpeningTag::Done
+}
+
+fn extract_inline_tag_text(segment: &str, after_tag: usize, tag_lower: &str) -> String {
+    let close_pat = format!("</{tag_lower}");
+    let inner = find_ascii_ci(&segment[after_tag..], &close_pat)
+        .map_or(&segment[after_tag..], |c| &segment[after_tag..after_tag + c]);
+    strip_inline_html_tags(inner)
+}
+
+fn scan_html_markup_line(
+    line_no: usize,
+    segment: &str,
+    template_mode: bool,
+    out: &mut OutlineCollector,
+) -> (bool, bool, bool) {
+    let mut i = 0usize;
+    let mut entered_style = false;
+    let mut entered_script = false;
+    let mut entered_comment = false;
+
+    loop {
+        let (tag_lower, attrs_raw, self_closing, after_tag) = match next_opening_tag(segment, i) {
+            NextOpeningTag::Tag {
+                tag_lower,
+                attrs_raw,
+                self_closing,
+                after_tag,
+            } => (tag_lower, attrs_raw, self_closing, after_tag),
+            NextOpeningTag::UnclosedComment => {
+                entered_comment = true;
+                break;
+            }
+            NextOpeningTag::Done => break,
+        };
+
+        if !template_mode && matches!(tag_lower.as_str(), "style" | "script") {
+            out.push_with(line_no, &tag_lower, Some(1), || {
+                if tag_lower == "script"
+                    && let Some(src) = extract_tag_attr(attrs_raw, "src")
+                {
+                    format!("<script src=\"{src}\">")
+                } else {
+                    format_markup_label(&tag_lower, attrs_raw)
+                }
+            });
+            if self_closing {
+                i = after_tag;
+                continue;
+            }
+            let close_pat = format!("</{tag_lower}");
+            if let Some(close_rel) = find_ascii_ci(&segment[after_tag..], &close_pat) {
+                let close_start = after_tag + close_rel;
+                i = segment[close_start..]
+                    .find('>')
+                    .map_or(segment.len(), |gt| close_start + gt + 1);
+            } else {
+                if tag_lower == "style" {
+                    entered_style = true;
+                } else {
+                    entered_script = true;
+                }
+                break;
+            }
+            continue;
+        }
+        if !template_mode && tag_lower == "title" {
+            if !self_closing {
+                out.push_with(line_no, "title", Some(1), || {
+                    extract_inline_tag_text(segment, after_tag, "title")
+                });
+            }
+        } else if let Some(level) = heading_level(&tag_lower) {
+            let kind = if template_mode { "template" } else { "heading" };
+            let depth = Some(if template_mode { 2 } else { level });
+            out.push_with(line_no, kind, depth, || {
+                if self_closing {
+                    format_markup_label(&tag_lower, attrs_raw)
+                } else {
+                    let text = extract_inline_tag_text(segment, after_tag, &tag_lower);
+                    if text.trim().is_empty() {
+                        format_markup_label(&tag_lower, attrs_raw)
+                    } else {
+                        format!("<{tag_lower}> {}", text.trim())
+                    }
+                }
+            });
+        } else if is_html_landmark(&tag_lower) {
+            let kind = if template_mode {
+                "template"
+            } else {
+                "landmark"
+            };
+            out.push_with(line_no, kind, Some(2), || {
+                format_markup_label(&tag_lower, attrs_raw)
+            });
+        } else if extract_tag_attr(attrs_raw, "id").is_some() {
+            let kind = if template_mode { "template" } else { "element" };
+            out.push_with(line_no, kind, template_mode.then_some(2), || {
+                format_markup_label(&tag_lower, attrs_raw)
+            });
+        }
+        i = after_tag;
+    }
+
+    (entered_style, entered_script, entered_comment)
+}
+
+fn extract_html_outline(content: &str, out: &mut OutlineCollector) {
+    let mut in_style = false;
+    let mut in_script = false;
+    let mut in_comment = false;
+
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let mut line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if in_comment {
+            if let Some(end) = line.find("-->") {
+                line = &line[end + 3..];
+                in_comment = false;
+            } else {
+                continue;
+            }
+        }
+        if in_style {
+            if let Some(close) = find_ascii_ci(line, "</style") {
+                extract_css_outline_line(line_no, &line[..close], out);
+                in_style = false;
+                if let Some(gt) = line[close..].find('>') {
+                    line = &line[close + gt + 1..];
+                } else {
+                    continue;
+                }
+            } else {
+                extract_css_outline_line(line_no, line, out);
+                continue;
+            }
+        }
+        if in_script {
+            if let Some(close) = find_ascii_ci(line, "</script") {
+                extract_js_outline_line(line_no, &line[..close], out);
+                in_script = false;
+                if let Some(gt) = line[close..].find('>') {
+                    line = &line[close + gt + 1..];
+                } else {
+                    continue;
+                }
+            } else {
+                extract_js_outline_line(line_no, line, out);
+                continue;
+            }
+        }
+        let (next_style, next_script, next_comment) =
+            scan_html_markup_line(line_no, line, false, out);
+        in_style = next_style;
+        in_script = next_script;
+        in_comment = next_comment;
+    }
+}
+
+static TS_TYPE_DECL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:export\s+)?(?:interface|type|enum)\s+[A-Za-z_$][\w$]*")
+        .expect("valid TS type regex")
+});
+
+fn extract_react_outline(content: &str, out: &mut OutlineCollector) {
+    static FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)")
+            .expect("valid React fn regex")
+    });
+    static CLASS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:export\s+)?class\s+[A-Za-z_$][\w$]*").expect("valid React class regex")
+    });
+    static CONST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\(|[A-Za-z_$][\w$]*\s*=>|(?:React\.)?(?:memo|forwardRef)\s*\()",
+        )
+        .expect("valid React const fn regex")
+    });
+    static HOOK_STATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^const\s+\[[^\]]+\]\s*=\s*(?:React\.)?(?:useState|useReducer)\b")
+            .expect("valid React state hook regex")
+    });
+    static HOOK_EFFECT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:React\.)?useEffect\s*\(").expect("valid React effect hook regex")
+    });
+    static JSX_LANDMARK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^<(header|nav|main|section|article|aside|footer|form|dialog|h[1-3])\b")
+            .expect("valid JSX landmark regex")
+    });
+
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+            continue;
+        }
+        if trimmed.starts_with("import ") {
+            out.push(line_no, "import", trimmed, None);
+        } else if trimmed.starts_with("export default ") {
+            out.push(
+                line_no,
+                "export",
+                trimmed.trim_end_matches('{').trim(),
+                Some(1),
+            );
+        } else if TS_TYPE_DECL_RE.is_match(trimmed) {
+            out.push(
+                line_no,
+                "type",
+                trimmed.trim_end_matches('{').trim(),
+                Some(1),
+            );
+        } else if let Some(cap) = FN_RE.captures(trimmed) {
+            let is_comp = cap
+                .get(1)
+                .and_then(|m| m.as_str().chars().next())
+                .is_some_and(char::is_uppercase);
+            out.push(
+                line_no,
+                if is_comp { "component" } else { "function" },
+                trimmed.trim_end_matches('{').trim(),
+                Some(1),
+            );
+        } else if CLASS_RE.is_match(trimmed) {
+            out.push(
+                line_no,
+                "class",
+                trimmed.trim_end_matches('{').trim(),
+                Some(1),
+            );
+        } else if let Some(cap) = CONST_FN_RE.captures(trimmed) {
+            let is_comp = cap
+                .get(1)
+                .and_then(|m| m.as_str().chars().next())
+                .is_some_and(char::is_uppercase);
+            out.push(
+                line_no,
+                if is_comp { "component" } else { "function" },
+                trimmed.trim_end_matches('{').trim(),
+                Some(1),
+            );
+        } else if HOOK_STATE_RE.is_match(trimmed) {
+            out.push(line_no, "state", trimmed, Some(2));
+        } else if HOOK_EFFECT_RE.is_match(trimmed) {
+            out.push(line_no, "effect", trimmed, Some(2));
+        } else if JSX_LANDMARK_RE.is_match(trimmed) {
+            out.push(line_no, "jsx", trimmed, Some(2));
+        }
+    }
+}
+
+fn extract_vue_script_line(line_no: usize, line: &str, out: &mut OutlineCollector) {
+    static VUE_STATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:const|let)\s+[A-Za-z_$][\w$]*\s*=\s*(?:ref|reactive|computed|shallowRef)\b")
+            .expect("valid Vue state regex")
+    });
+    static VUE_LIFE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:watch|watchEffect|onMounted|onUnmounted)\s*\(")
+            .expect("valid Vue lifecycle regex")
+    });
+    static VUE_PROPS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:defineProps|defineEmits|withDefaults|defineModel)\b")
+            .expect("valid Vue macro regex")
+    });
+
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return;
+    }
+    if trimmed.starts_with("import ") {
+        out.push(line_no, "import", trimmed, Some(2));
+    } else if VUE_PROPS_RE.is_match(trimmed) {
+        out.push(line_no, "props", trimmed, Some(2));
+    } else if TS_TYPE_DECL_RE.is_match(trimmed) {
+        out.push(
+            line_no,
+            "type",
+            trimmed.trim_end_matches('{').trim(),
+            Some(2),
+        );
+    } else if VUE_STATE_RE.is_match(trimmed) || VUE_LIFE_RE.is_match(trimmed) {
+        out.push(line_no, "state", trimmed, Some(2));
+    } else {
+        extract_js_outline_line(line_no, trimmed, out);
+    }
+}
+
+fn extract_vue_outline(content: &str, out: &mut OutlineCollector) {
+    #[derive(Clone, Copy)]
+    enum VueSection {
+        Root,
+        Template(usize),
+        Script,
+        Style,
+    }
+
+    let mut section = VueSection::Root;
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+
+        match section {
+            VueSection::Root => {
+                if lower.starts_with("<template") {
+                    out.push(line_no, "section", trimmed, Some(1));
+                    if !lower.contains("</template>") {
+                        section = VueSection::Template(1);
+                    }
+                } else if lower.starts_with("<script") {
+                    out.push(line_no, "section", trimmed, Some(1));
+                    if !lower.contains("</script>") {
+                        section = VueSection::Script;
+                    }
+                } else if lower.starts_with("<style") {
+                    out.push(line_no, "section", trimmed, Some(1));
+                    if !lower.contains("</style>") {
+                        section = VueSection::Style;
+                    }
+                }
+            }
+            VueSection::Template(mut depth) => {
+                let opens = lower.matches("<template").count();
+                let closes = lower.matches("</template>").count();
+                depth = depth.saturating_add(opens).saturating_sub(closes);
+                if depth == 0 {
+                    section = VueSection::Root;
+                } else {
+                    section = VueSection::Template(depth);
+                    let _ = scan_html_markup_line(line_no, line, true, out);
+                }
+            }
+            VueSection::Script => {
+                if lower.contains("</script>") {
+                    section = VueSection::Root;
+                } else {
+                    extract_vue_script_line(line_no, line, out);
+                }
+            }
+            VueSection::Style => {
+                if lower.contains("</style>") {
+                    section = VueSection::Root;
+                } else {
+                    extract_css_outline_line(line_no, line, out);
+                }
+            }
+        }
+    }
+}
+
+fn extract_code_outline(content: &str, out: &mut OutlineCollector) {
+    static CODE_DECL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:pub(?:\([^)]*\))?\s+)?(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod|type|interface|class|def|func|function|macro_rules!|const\s+[A-Z_][A-Z0-9_]*|static\s+[A-Z_][A-Z0-9_]*)\b|^(?:CREATE|ALTER)\s+(?:OR\s+REPLACE\s+)?(?:TABLE|INDEX|VIEW|TRIGGER|FUNCTION|PROCEDURE)\b|^\[[^\[\]]+\]$",
+        )
+        .expect("valid code declaration regex")
+    });
+    static JS_CONST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:export\s+)?const\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s+)?\([^)]*\)\s*=>")
+            .expect("valid JS const fn regex")
+    });
+    static KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:"([^"]+)"|([A-Za-z0-9_.-]+))\s*:"#).expect("valid key regex")
+    });
+
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("--")
+        {
+            continue;
+        }
+        let indent = line.len().saturating_sub(line.trim_start().len());
+        if CODE_DECL_RE.is_match(trimmed) || JS_CONST_FN_RE.is_match(trimmed) {
+            let depth = if indent == 0 { 1 } else { 2 };
+            let kind = if trimmed.starts_with('[') {
+                "section"
+            } else {
+                "symbol"
+            };
+            out.push(
+                line_no,
+                kind,
+                trimmed.trim_end_matches('{').trim(),
+                Some(depth),
+            );
+        }
+    }
+
+    if out.total == 0 {
+        for (idx, raw_line) in content.split('\n').enumerate() {
+            let line_no = idx + 1;
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let indent = line.len().saturating_sub(line.trim_start().len());
+            if indent > 2 {
+                continue;
+            }
+            let trimmed = line.trim();
+            if let Some(cap) = KEY_RE.captures(trimmed) {
+                let key = cap
+                    .get(1)
+                    .or_else(|| cap.get(2))
+                    .map_or(trimmed, |m| m.as_str());
+                out.push(line_no, "key", key, Some(1));
+            }
+        }
+    }
+}
+
+fn format_svg_root_label(attrs_raw: &str) -> String {
+    let mut parts = vec!["<svg".to_owned()];
+    for attr in ["id", "viewBox", "width", "height"] {
+        if let Some(val) = extract_tag_attr(attrs_raw, attr) {
+            parts.push(format!("{attr}=\"{}\"", val.trim()));
+        }
+    }
+    let mut label = parts.join(" ");
+    label.push('>');
+    label
+}
+
+fn extract_svg_outline(content: &str, out: &mut OutlineCollector) {
+    let mut in_comment = false;
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let mut line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if in_comment {
+            if let Some(end) = line.find("-->") {
+                line = &line[end + 3..];
+                in_comment = false;
+            } else {
+                continue;
+            }
+        }
+        let mut i = 0usize;
+        loop {
+            let (tag_lower, attrs_raw, self_closing, after_tag) = match next_opening_tag(line, i) {
+                NextOpeningTag::Tag {
+                    tag_lower,
+                    attrs_raw,
+                    self_closing,
+                    after_tag,
+                } => (tag_lower, attrs_raw, self_closing, after_tag),
+                NextOpeningTag::UnclosedComment => {
+                    in_comment = true;
+                    break;
+                }
+                NextOpeningTag::Done => break,
+            };
+            match tag_lower.as_str() {
+                "svg" => out.push_with(line_no, "root", Some(1), || {
+                    format_svg_root_label(attrs_raw)
+                }),
+                "defs" | "style" | "title" | "desc" => {
+                    out.push_with(line_no, "meta", Some(2), || {
+                        if matches!(tag_lower.as_str(), "title" | "desc") {
+                            if self_closing {
+                                format!("<{tag_lower}>")
+                            } else {
+                                let text = extract_inline_tag_text(line, after_tag, &tag_lower);
+                                if text.trim().is_empty() {
+                                    format!("<{tag_lower}>")
+                                } else {
+                                    format!("<{tag_lower}> {}", text.trim())
+                                }
+                            }
+                        } else {
+                            format_markup_label(&tag_lower, attrs_raw)
+                        }
+                    });
+                }
+                "g" | "symbol" | "lineargradient" | "radialgradient" | "clippath" | "mask"
+                | "filter" | "pattern" => {
+                    let kind = if tag_lower == "g" { "group" } else { "def" };
+                    out.push_with(line_no, kind, Some(2), || {
+                        format_markup_label(&tag_lower, attrs_raw)
+                    });
+                }
+                "text" => {
+                    out.push_with(line_no, "text", None, || {
+                        if self_closing {
+                            format_markup_label("text", attrs_raw)
+                        } else {
+                            let text = extract_inline_tag_text(line, after_tag, "text");
+                            if text.trim().is_empty() {
+                                format_markup_label("text", attrs_raw)
+                            } else {
+                                format!("<text> {}", text.trim())
+                            }
+                        }
+                    });
+                }
+                _ if extract_tag_attr(attrs_raw, "id").is_some() => {
+                    out.push_with(line_no, "element", None, || {
+                        format_markup_label(&tag_lower, attrs_raw)
+                    });
+                }
+                _ => {}
+            }
+            i = after_tag;
+        }
+    }
+}
+
+fn collect_json_key_lines<'a>(content: &str, targets: &[&'a str]) -> HashMap<&'a str, usize> {
+    let mut found = HashMap::with_capacity(targets.len());
+    if targets.is_empty() {
+        return found;
+    }
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let trimmed = raw_line.trim_start();
+        let Some(after_open) = trimmed.strip_prefix('"') else {
+            continue;
+        };
+        let Some((key, rest)) = after_open.split_once('"') else {
+            continue;
+        };
+        if !rest.trim_start().starts_with(':') {
+            continue;
+        }
+        if let Some(&target) = targets.iter().find(|&&t| t == key) {
+            found.entry(target).or_insert(idx + 1);
+            if found.len() == targets.len() {
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn extract_chart_outline(content: &str, out: &mut OutlineCollector) {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(content) else {
+        extract_code_outline(content, out);
+        return;
+    };
+
+    let scalar_keys = [
+        "chartType",
+        "title",
+        "subtitle",
+        "xField",
+        "yField",
+        "seriesField",
+        "labelField",
+        "valueField",
+        "idField",
+        "parentField",
+        "sourceField",
+        "targetField",
+    ];
+    let mut needed_keys: Vec<&str> = scalar_keys
+        .iter()
+        .copied()
+        .filter(|key| map.contains_key(*key))
+        .collect();
+    if matches!(map.get("options"), Some(Value::Object(_))) {
+        needed_keys.push("options");
+    }
+    if matches!(map.get("data"), Some(Value::Array(_))) {
+        needed_keys.push("data");
+    }
+    if matches!(map.get("links"), Some(Value::Array(_))) {
+        needed_keys.push("links");
+    }
+    let key_lines = collect_json_key_lines(content, &needed_keys);
+    let line_of = |key: &str| key_lines.get(key).copied().unwrap_or(1);
+
+    let mut rows: Vec<(usize, usize, &'static str, String)> = Vec::new();
+    for (order, key) in scalar_keys.iter().enumerate() {
+        if let Some(val) = map.get(*key) {
+            let rendered = match val {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            rows.push((line_of(key), order, "field", format!("{key}: {rendered}")));
+        }
+    }
+    if let Some(Value::Object(opts)) = map.get("options") {
+        let keys: Vec<&str> = opts.keys().map(String::as_str).collect();
+        rows.push((
+            line_of("options"),
+            scalar_keys.len(),
+            "options",
+            format!("options: {{{}}}", keys.join(", ")),
+        ));
+    }
+    if let Some(Value::Array(items)) = map.get("data") {
+        let sample_keys = items
+            .first()
+            .and_then(Value::as_object)
+            .map(|obj| {
+                let keys: Vec<&str> = obj.keys().map(String::as_str).take(6).collect();
+                format!(" [{}]", keys.join(", "))
+            })
+            .unwrap_or_default();
+        rows.push((
+            line_of("data"),
+            scalar_keys.len() + 1,
+            "data",
+            format!("data: {} items{sample_keys}", items.len()),
+        ));
+    }
+    if let Some(Value::Array(links)) = map.get("links") {
+        rows.push((
+            line_of("links"),
+            scalar_keys.len() + 2,
+            "links",
+            format!("links: {} items", links.len()),
+        ));
+    }
+
+    rows.sort_by_key(|(line, order, _, _)| (*line, *order));
+    for (line, _, kind, label) in rows {
+        out.push(line, kind, &label, Some(1));
+    }
+}
+
+fn extract_mermaid_outline(content: &str, out: &mut OutlineCollector) {
+    let mut header_seen = false;
+    let mut body_lines: Vec<(usize, &str)> = Vec::new();
+
+    for (idx, raw_line) in content.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        if trimmed.is_empty() || trimmed.starts_with("%%") {
+            continue;
+        }
+        if !header_seen {
+            header_seen = true;
+            out.push(line_no, "diagram", trimmed, Some(1));
+            continue;
+        }
+        let first_word = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match first_word.as_str() {
+            "subgraph" => out.push(line_no, "subgraph", trimmed, Some(2)),
+            "section" | "title" => out.push(line_no, "section", trimmed, Some(2)),
+            "participant" | "actor" | "box" | "class" | "namespace" | "state" => {
+                out.push(line_no, "entity", trimmed, Some(2));
+            }
+            "alt" | "else" | "opt" | "loop" | "par" | "critical" | "rect" => {
+                out.push(line_no, "block", trimmed, Some(2));
+            }
+            "classdef" => out.push(line_no, "style", trimmed, Some(2)),
+            _ => {
+                if body_lines.len() < 20 {
+                    body_lines.push((line_no, trimmed));
+                }
+            }
+        }
+    }
+
+    if out.total <= 1 {
+        for (line_no, stmt) in body_lines {
+            out.push(line_no, "statement", stmt, Some(2));
+        }
+    }
 }
 
 pub(super) fn prepare_validated_content(
@@ -808,11 +2154,8 @@ pub(crate) fn patch_canvas(
     let change_note =
         normalize_optional_field(input.change_note.as_deref(), MAX_CHANGE_NOTE_CHARS, "变更说明")?;
 
-    let existing = match load_summary_by_id(db, root, requirement, needle)? {
-        Some(found) => found,
-        None => load_summary_by_slug(db, root, requirement, needle)?
-            .context("目标画布不存在或不属于当前会话")?,
-    };
+    let existing = load_summary_by_id_or_slug(db, root, requirement, needle)?
+        .context("目标画布不存在或不属于当前会话")?;
     check_canvas_version(&existing, Some(input.expected_version), input.author_kind)?;
 
     let title = match input.title.as_deref() {

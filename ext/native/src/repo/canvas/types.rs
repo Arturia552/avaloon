@@ -59,21 +59,92 @@ pub(crate) struct CanvasDetail {
     pub versions: Vec<CanvasVersionMeta>,
 }
 
-/// UTF-8 character- or line-paginated canvas read slice used by MCP `canvas_read`.
-#[allow(dead_code)]
+/// View mode supported by MCP `canvas_read`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CanvasReadView {
+    #[default]
+    Source,
+    Render,
+    Outline,
+    Search,
+    Diff,
+}
+
+impl CanvasReadView {
+    pub(crate) const ALL: &'static [Self] = &[
+        Self::Source,
+        Self::Render,
+        Self::Outline,
+        Self::Search,
+        Self::Diff,
+    ];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Render => "render",
+            Self::Outline => "outline",
+            Self::Search => "search",
+            Self::Diff => "diff",
+        }
+    }
+}
+
+impl fmt::Display for CanvasReadView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CanvasReadView {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "source" => Ok(Self::Source),
+            "render" => Ok(Self::Render),
+            "outline" => Ok(Self::Outline),
+            "search" => Ok(Self::Search),
+            "diff" => Ok(Self::Diff),
+            _ => bail!("不支持的画布读取视图: {raw}"),
+        }
+    }
+}
+
+/// Optional metadata toggles shared across `canvas_read` views.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CanvasReadOptions {
+    pub include_versions: bool,
+    pub include_ui_state: Option<bool>,
+}
+
+/// Shared metadata envelope returned by all `canvas_read` views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasReadHeader {
+    #[serde(flatten)]
+    pub summary: CanvasSummary,
+    pub view: CanvasReadView,
+    pub version: i64,
+    pub version_count: usize,
+    pub total_chars: usize,
+    pub total_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_state: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<Vec<CanvasVersionMeta>>,
+}
+
+/// UTF-8 character- or line-paginated canvas read slice used by MCP `canvas_read` (`view="source"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CanvasReadPage {
     #[serde(flatten)]
-    pub summary: CanvasSummary,
-    pub version: i64,
+    pub header: CanvasReadHeader,
     pub content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ui_state: Option<serde_json::Value>,
     pub offset_chars: usize,
     pub returned_chars: usize,
-    pub total_chars: usize,
-    pub total_lines: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,9 +153,65 @@ pub(crate) struct CanvasReadPage {
     pub next_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_numbers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
     pub has_more: bool,
-    pub versions: Vec<CanvasVersionMeta>,
+}
+
+/// Single structural entry with a 1-based line number returned by `canvas_read(view="outline")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasOutlineEntry {
+    pub line: usize,
+    pub kind: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u8>,
+}
+
+/// Compact structural outline view returned by `canvas_read(view="outline")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasOutlineRead {
+    #[serde(flatten)]
+    pub header: CanvasReadHeader,
+    pub outline: Vec<CanvasOutlineEntry>,
+    pub total_entries: usize,
+    pub truncated: bool,
+}
+
+/// Single matching line entry returned by `canvas_read(view="search")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasSearchMatch {
+    pub line: usize,
+    pub text: String,
+    pub match_count: usize,
+}
+
+/// Case-insensitive in-canvas line search result returned by `canvas_read(view="search")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasSearchRead {
+    #[serde(flatten)]
+    pub header: CanvasReadHeader,
+    pub query: String,
+    pub matches: Vec<CanvasSearchMatch>,
+    pub total_matches: usize,
+    pub truncated: bool,
+}
+
+/// Line-level diff result returned by `canvas_read(view="diff")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasDiffRead {
+    #[serde(flatten)]
+    pub header: CanvasReadHeader,
+    pub base_version: Option<i64>,
+    pub changed: bool,
+    pub hunks: Vec<CanvasDiffHunk>,
+    pub total_hunks: usize,
+    pub truncated: bool,
 }
 
 /// Input accepted by [`super::patch_canvas`].

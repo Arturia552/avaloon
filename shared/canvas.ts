@@ -68,8 +68,8 @@ export const CANVAS_BRIDGE_COOLDOWN_MS=1000;
 export const CANVAS_BRIDGE_GESTURE_WINDOW_MS=1500;
 export const CANVAS_SANDBOX_HOST='canvas.avaloon.invalid';
 export const CANVAS_SANDBOX_ORIGIN='https://canvas.avaloon.invalid/';
-export const CANVAS_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
-export const CANVAS_APP_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://esm.sh https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://esm.sh https://cdn.jsdelivr.net; img-src data: blob: https:; font-src data: https:; connect-src https://esm.sh https://cdn.jsdelivr.net; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
+export const CANVAS_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://esm.sh https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://esm.sh https://cdn.jsdelivr.net; img-src data: blob: https:; font-src data: https:; connect-src https://esm.sh https://cdn.jsdelivr.net; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
+export const CANVAS_APP_SANDBOX_CSP=CANVAS_SANDBOX_CSP;
 const MERMAID_CDN_ESM_URL='https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs';
 export const SANDBOX_CDN_TIMEOUT_MS=12000;
 
@@ -1006,6 +1006,7 @@ function htmlPreamble(theme:CanvasTheme,mobileStage:boolean):string{
     +`});`
     +`try{Object.defineProperty(window,'avaloon',{value:avaloonApi,writable:false,configurable:false,enumerable:true});}catch(_){try{window.avaloon=avaloonApi;}catch(_){}}`
     +`window.addEventListener('message',function(e){var d=e&&e.data;if(typeof d==='string'){try{d=JSON.parse(d);}catch(_){return;}}if(!d||typeof d!=='object')return;if(d.type==='avaloon_theme'&&(d.theme==='dark'||d.theme==='light')){applyTheme(d.theme);if(bridgeContext.theme!==d.theme){bridgeContext.theme=d.theme;notifyContext();}return;}if(d.type==='avaloon_context'&&isPlainObj(d.context)){var c=d.context;var nextCtx={canvasId:typeof c.canvasId==='string'?c.canvasId:bridgeContext.canvasId,slug:typeof c.slug==='string'?c.slug:bridgeContext.slug,title:typeof c.title==='string'?c.title:bridgeContext.title,kind:typeof c.kind==='string'?c.kind:bridgeContext.kind,version:typeof c.version==='number'&&isFinite(c.version)?c.version:bridgeContext.version,theme:(c.theme==='dark'||c.theme==='light')?c.theme:bridgeContext.theme,viewMode:(c.viewMode==='stage'||c.viewMode==='inspector'||c.viewMode==='standalone')?c.viewMode:bridgeContext.viewMode,sessionBusy:!!c.sessionBusy,sessionState:typeof c.sessionState==='string'?c.sessionState:bridgeContext.sessionState,readOnly:!!c.readOnly};if(typeof c.lastReplyExcerpt==='string')nextCtx.lastReplyExcerpt=c.lastReplyExcerpt;var changed=JSON.stringify(nextCtx)!==JSON.stringify(bridgeContext);bridgeContext=nextCtx;if(changed)notifyContext();return;}if(d.type==='avaloon_state_sync'){if(d.state===null||isPlainObj(d.state))setLocalState(d.state);return;}if(d.type==='avaloon_bridge_ack'&&typeof d.requestId==='string'){var entry=pending[d.requestId];if(!entry)return;delete pending[d.requestId];clearTimeout(entry.timer);var ack={ok:!!d.ok,status:typeof d.status==='string'?d.status:(d.ok?'sent':'rejected')};if(typeof d.reason==='string'&&d.reason)ack.reason=d.reason;var hasState=d.state===null||isPlainObj(d.state);if(hasState)ack.state=cloneJson(d.state);if(entry.isStateSet&&ack.ok){setLocalState(hasState?ack.state:entry.nextState);}entry.resolve(ack);}});`
+    +`if(document.documentElement){if(INIT_THEME==='dark')document.documentElement.classList.add('dark');document.documentElement.setAttribute('data-avaloon-theme',INIT_THEME);}`
     +`function onReady(){post({type:'ready'});watchResize();}`
     +`if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',onReady);else onReady();`
     +`window.addEventListener('load',reportHeight);})();</script>`;
@@ -1098,7 +1099,10 @@ function wrapHtmlSandboxFallback(raw:string,theme:CanvasTheme,mobileStage:boolea
   let html:string;
   if(headInsert>=0)html=cleaned.slice(0,headInsert)+preamble+cleaned.slice(headInsert);
   else if(htmlInsert>=0)html=cleaned.slice(0,htmlInsert)+`<head>${preamble}</head>`+cleaned.slice(htmlInsert);
-  else html=`<!doctype html><html lang="zh-CN" data-avaloon-theme="${theme}"><head>${preamble}</head><body>${cleaned}</body></html>`;
+  else{
+    const darkClass=theme==='dark'?' class="dark"':'';
+    html=`<!doctype html><html lang="zh-CN"${darkClass} data-avaloon-theme="${theme}"><head>${preamble}</head><body>${cleaned}</body></html>`;
+  }
   return {html,warnings};
 }
 

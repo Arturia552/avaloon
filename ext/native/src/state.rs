@@ -1387,6 +1387,21 @@ impl State {
             content TEXT NOT NULL
           ) STRICT;
           CREATE INDEX IF NOT EXISTS native_queued_files_queue ON native_queued_files(queue_id);
+          CREATE TABLE IF NOT EXISTS session_canvas_snapshot_cache(
+            cache_key TEXT PRIMARY KEY,
+            canvas_id TEXT NOT NULL REFERENCES session_canvases(id) ON DELETE CASCADE,
+            version INTEGER NOT NULL CHECK(version>=1),
+            theme TEXT NOT NULL CHECK(theme IN ('light','dark')),
+            viewport TEXT NOT NULL CHECK(viewport IN ('desktop','mobile')),
+            mime TEXT NOT NULL,
+            image_base64 TEXT NOT NULL,
+            width INTEGER NOT NULL CHECK(width>=0),
+            height INTEGER NOT NULL CHECK(height>=0),
+            bytes INTEGER NOT NULL CHECK(bytes>=0),
+            diagnostics_json TEXT NOT NULL CHECK(json_valid(diagnostics_json)),
+            updated_at INTEGER NOT NULL
+          ) STRICT;
+          CREATE INDEX IF NOT EXISTS session_canvas_snapshot_cache_canvas ON session_canvas_snapshot_cache(canvas_id,version);
           DELETE FROM integration_results WHERE worktree IS NULL;
           UPDATE coordinator_threads SET valid=0 WHERE session_id IN (SELECT id FROM sessions WHERE analyzing=1);
           UPDATE messages SET analysis_state='queued' WHERE analysis_state='running';

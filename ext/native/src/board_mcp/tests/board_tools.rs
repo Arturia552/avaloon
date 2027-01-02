@@ -515,6 +515,31 @@ async fn mcp_orchestrator_scopes_writes_and_advances_coordinator_cursor() -> Res
             .contains_key("advanceCursor"),
         "orchestrator must retain advanceCursor in board_read schema"
     );
+    let canvas_read_schema = &tools
+        .iter()
+        .find(|t| t["name"] == "canvas_read")
+        .expect("canvas_read tool")["inputSchema"];
+    assert_eq!(
+        canvas_read_schema["properties"]["actions"]["maxItems"],
+        json!(crate::repo::canvas::MAX_RENDER_ACTIONS)
+    );
+    let canvas_read_validator = jsonschema::validator_for(canvas_read_schema)?;
+    assert!(canvas_read_validator.is_valid(&json!({
+        "slug": "plan",
+        "view": "render",
+        "actions": [
+            { "type": "click", "ref": "e1" },
+            { "type": "fill", "selector": "input", "nth": 0, "value": "hi" },
+            { "type": "press", "key": "Enter" },
+            { "type": "scroll", "deltaY": 200 },
+            { "type": "wait", "ms": 100 }
+        ]
+    })));
+    assert!(!canvas_read_validator.is_valid(&json!({
+        "slug": "plan",
+        "view": "render",
+        "actions": [{ "type": "click", "ref": "e1", "extra": true }]
+    })));
 
     let (_, obs_tools_res) = mcp_post(
         &obs_ep,
@@ -602,6 +627,76 @@ async fn mcp_orchestrator_scopes_writes_and_advances_coordinator_cursor() -> Res
     assert_eq!(canvas["version"], 1);
     assert_eq!(canvas["writeCount"], 1);
     assert_eq!(canvas["maxWritesPerTurn"], 6);
+
+    let (_, bad_view_actions) = mcp_post(
+        &coord_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "canvas_read",
+                "arguments": {
+                    "slug": "plan",
+                    "actions": [{ "type": "click", "ref": "e1" }]
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(bad_view_actions["result"]["isError"], true);
+
+    let (_, invalid_action_step) = mcp_post(
+        &coord_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "canvas_read",
+                "arguments": {
+                    "slug": "plan",
+                    "view": "render",
+                    "actions": [{ "type": "click" }]
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(invalid_action_step["result"]["isError"], true);
+
+    let (_, unsupported_actions_read) = mcp_post(
+        &coord_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": {
+                "name": "canvas_read",
+                "arguments": {
+                    "slug": "plan",
+                    "view": "render",
+                    "actions": [{ "type": "click", "ref": "e1" }]
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(
+        unsupported_actions_read["result"]["isError"], false,
+        "{unsupported_actions_read}"
+    );
+    assert_eq!(
+        unsupported_actions_read["result"]["structuredContent"]["render"]["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        unsupported_actions_read["result"]["structuredContent"]["render"]["imageAttached"],
+        false
+    );
 
     let (post_count, pending_mem_count) = st.read_snapshot(|db| {
         Ok((

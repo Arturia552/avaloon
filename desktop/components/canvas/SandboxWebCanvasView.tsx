@@ -675,29 +675,6 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     return '正在加载沙箱页面...';
   }
 
-  function SandboxWebView(opt:{incognito:boolean}):JSX.Element{
-    return <WebView
-      testID="canvas-sandbox-webview"
-      ref={node=>{webViewRef=node;}}
-      baseUrl={CANVAS_SANDBOX_ORIGIN}
-      html={sandboxDocument()!.html}
-      incognito={opt.incognito}
-      allowNavigation={CANVAS_SANDBOX_ALLOWED_HOSTS}
-      javaScriptEnabled={true}
-      scrollable={true}
-      accessibilityLabel={p.title+' 沙箱预览'}
-      style={{flex:1,width:'100%',minHeight:0}}
-      onMessage={handleMessage}
-      onLoad={()=>{
-        if(!disposed){
-          if(!untracked(isCdnKind))loading.set(false);
-          if(untracked(isAppKind))syncAppTheme(untracked(()=>p.theme));
-          pushBridgeFrames(false);
-        }
-      }}
-      onError={handleWebViewError}/>;
-  }
-
   return <View testID="canvas-sandbox-root" class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0,minWidth:0}}>
     <If when={!p.hideToolbar}>
       <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-0.5 border-b border-border/70 bg-card" style={{minHeight:36,minWidth:0}}>
@@ -789,9 +766,26 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
                     style={isMobileViewport()
                       ? {width:MOBILE_VIEWPORT_WIDTH,maxWidth:'100%',minHeight:0,borderRadius:radius.dialog,boxShadow:softShadow()}
                       : {width:'100%',minHeight:0,minWidth:0,flexDirection:'column'}}>
-                    <If when={p.kind==='html'} else={<SandboxWebView incognito={false}/>}>
-                      <SandboxWebView incognito={true}/>
-                    </If>
+                    <WebView
+                      testID="canvas-sandbox-webview"
+                      ref={node=>{webViewRef=node;}}
+                      baseUrl={CANVAS_SANDBOX_ORIGIN}
+                      html={sandboxDocument()!.html}
+                      incognito={false}
+                      allowNavigation={CANVAS_SANDBOX_ALLOWED_HOSTS}
+                      javaScriptEnabled={true}
+                      scrollable={true}
+                      accessibilityLabel={p.title+' 沙箱预览'}
+                      style={{flex:1,width:'100%',minHeight:0}}
+                      onMessage={handleMessage}
+                      onLoad={()=>{
+                        if(!disposed){
+                          if(!untracked(isCdnKind))loading.set(false);
+                          if(untracked(isAppKind))syncAppTheme(untracked(()=>p.theme));
+                          pushBridgeFrames(false);
+                        }
+                      }}
+                      onError={handleWebViewError}/>
                   </View>
                   <If when={showLoadingBar()}>
                     <View accessibilityLiveRegion="polite" class="px-3 py-1 bg-sidebar border-t border-border/60 flex-row items-center gap-2">

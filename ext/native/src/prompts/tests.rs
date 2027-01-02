@@ -131,6 +131,16 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
     assert!(rules.contains("通过 memory_propose 提交"));
     assert!(rules.contains("经人工审核采纳后生效"));
     assert!(rules.contains("新建用稳定 slug 调用 canvas_upsert，省略 expectedVersion"));
+    assert!(rules.contains("view=\"render\""));
+    assert!(rules.contains("\"outline\""));
+    assert!(rules.contains("\"search\""));
+    assert!(rules.contains("\"diff\""));
+    assert!(rules.contains("canvas_read(view=\"render\")"));
+    assert!(rules.contains("[e1]"));
+    assert!(rules.contains("actions"));
+    assert!(rules.contains("esm.sh、cdn.jsdelivr.net"));
+    assert!(rules.contains("https: 图片/字体"));
+    assert!(!rules.contains("html 离线内联 CSS/JS"));
     assert!(rules.contains("每轮最多写入 6 次"));
     assert!(rules.contains(
         "局部修改用 canvas_patch，整体重写用原 slug 调用 canvas_upsert，均须传 expectedVersion"
