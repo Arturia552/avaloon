@@ -574,6 +574,7 @@ export function summarizeTaskOperations(commands:readonly TaskCommand[]):TaskOpe
   const attentionCount=attentionEntries.length;
   const routineCount=totalCount-attentionCount;
   const hasFilterToggle=attentionCount>0 && routineCount>0;
+  const defaultFilter:OperationFilterMode=hasFilterToggle && issueCount>0?'attention':'all';
   const attentionFilterLabel=runningCount>0?'需关注':'仅异常';
 
   return {
@@ -585,7 +586,7 @@ export function summarizeTaskOperations(commands:readonly TaskCommand[]):TaskOpe
     counts,
     breakdownText:formatCategoryBreakdown(counts),
     hasFilterToggle,
-    defaultFilter:'all',
+    defaultFilter,
     attentionFilterLabel,
     items,
     attentionEntries,

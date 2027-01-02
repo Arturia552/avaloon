@@ -7,7 +7,7 @@ import {
 } from '../../shared/ui';
 import type {BoardPost,RepoInspectorTab,RepoStore} from '../store/repoStore';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
-import {inspectorBackLabel} from './inspectorShared';
+import {inspectorBackLabel,isTaskDiffable} from './inspectorShared';
 import {RepoInspectorBoard} from './RepoInspectorBoard';
 import {RepoInspectorCanvas} from './RepoInspectorCanvas';
 import {RepoInspectorDiff} from './RepoInspectorDiff';
@@ -236,6 +236,7 @@ export function RepoInspector(p:{
           {node}
         </View>
       : node;
+    const detailDiffTask=()=>inMobileTaskDetail() && detailTask() && isTaskDiffable(detailTask()!)?detailTask():undefined;
     return <>
       {wrap('mobile-inspector-back-island',
         <Action icon={hasPrev() || inMobileTaskDetail()?'back':'close'} size={buttonSize} centered touch={isTouch} variant="ghost" label={backLabel()} onBind={back.bind} onPress={r.stepBackInspector}/>)}
@@ -266,17 +267,23 @@ export function RepoInspector(p:{
           </View>
         </If>
       </If>
-      <If when={!inMobileTaskDetail() && showMobileTasksRetro()} else={
-        <If when={hasPrev()} else={
-          <View accessible={false} style={{width:slotSize(),height:slotSize(),flexShrink:0,...(opt.glass?{pointerEvents:'none'}:{})}}/>
+      <If when={detailDiffTask()} else={
+        <If when={!inMobileTaskDetail() && showMobileTasksRetro()} else={
+          <If when={hasPrev()} else={
+            <View accessible={false} style={{width:slotSize(),height:slotSize(),flexShrink:0,...(opt.glass?{pointerEvents:'none'}:{})}}/>
+          }>
+            {wrap('mobile-inspector-action-island',
+              <Action icon="close" size={buttonSize} centered touch={isTouch} variant="ghost" label="关闭检查器" onPress={()=>r.closeInspector()}/>)}
+          </If>
         }>
           {wrap('mobile-inspector-action-island',
-            <Action icon="close" size={buttonSize} centered touch={isTouch} variant="ghost" label="关闭检查器" onPress={()=>r.closeInspector()}/>)}
+            <Action variant="ghost" size={buttonSize} centered touch={isTouch} icon="retro" label="复盘"
+              hint="查看耗时和改进建议" onPress={p.onOpenRetro!}/>)}
         </If>
       }>
-        {wrap('mobile-inspector-action-island',
-          <Action variant="ghost" size={buttonSize} centered touch={isTouch} icon="retro" label="复盘"
-            hint="查看耗时和改进建议" onPress={p.onOpenRetro!}/>)}
+        {task=>wrap('mobile-inspector-action-island',
+          <Action icon="fileDiff" size={buttonSize} centered touch={isTouch} variant="ghost" label="查看改动"
+            hint="查看此任务代码改动" onPress={()=>{hapticSelection();r.openInspector({kind:'diff',task:task().id},{push:true});}}/>)}
       </If>
     </>;
   }

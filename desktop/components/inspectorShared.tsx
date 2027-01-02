@@ -1,6 +1,6 @@
 import {Animated,batch,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,Image,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {hasNonWorktreeWorkspace,shouldShowWorkspaceBadge,taskWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
-import {Action,EmptyState,Glyph,StatusDot,StatusHint,captionClass,codeFont,color,easeOutCurve,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,motion,spring,statusToneColor,tabular,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
+import {Action,EmptyState,Glyph,StatusDot,StatusHint,captionClass,codeFont,color,discussionBadgeSurface,isMotionActive,isMotionLifecycleActive,layoutSpace,mobileControlMetrics,mobileMinimalCardSurface,spring,statusToneColor,tabular,toneTextClass,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
 import {auroraMotion} from '../../shared/ui/auroraMotion';
 import {CoordinatorAction} from './CoordinatorAction';
 import {
@@ -202,10 +202,6 @@ export function taskTone(state:string):SemanticTone{
   return 'muted';
 }
 
-// Two periods of each SVG ribbon let the animation wrap without a visible seam.
-const silkFront=new Path2D('M0 7'+'c4 -8 8 -8 12 -1 c4 7 8 7 12 1'.repeat(2)+'V8'+'c-4 8 -8 8 -12 1 c-4 -7 -8 -7 -12 -1'.repeat(2)+'Z');
-const silkBack=new Path2D('M0 6'+'c5 7 8 7 12 1 c4 -6 8 -6 12 -1'.repeat(2)+'V8'+'c-4 -4 -8 -4 -12 1 c-4 5 -8 5 -12 -1'.repeat(2)+'Z');
-const ripple=new Path2D('M0 6'+'c4 -3 8 -3 12 0 c4 3 8 3 12 0'.repeat(2)+'V8'+'c-4 3 -8 3 -12 0 c-4 -3 -8 -3 -12 0'.repeat(2)+'Z');
 const check=new Path2D('M1.4 6.3 Q2 5.5 3 6.2 L6 9 Q9.6 4.6 14 1.9 Q15.2 1.3 14.7 2.7 Q10.8 6.6 7.1 11.6 Q6.2 12.8 5.1 11.7 L1.5 7.9 Q0.9 7.1 1.4 6.3Z');
 const fault=new Path2D('M4 3 L12 11 M12 3 L4 11');
 const paused=new Path2D('M5.5 3.5 V10.5 M10.5 3.5 V10.5');
@@ -328,130 +324,6 @@ function ExecutionTaskMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
   }}/>;
 }
 
-function TaskStatusMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
-  const id=computed(()=>p.task.requirement+'\0'+p.task.id);
-  const state=computed(()=>p.task.state);
-  const flowing=()=>state()==='running' || state()==='waiting';
-  const done=()=>isTaskComplete(state());
-  const motionAllowed=computed(()=>!reduceMotion() && isMotionLifecycleActive() && isMotionActive());
-  const width=()=>flowing()?24:done()?22:16;
-  const scale=platform.desktop?1:1.125;
-  let previousId=untracked(id),previousState=untracked(state);
-  const initialPhase=isTaskComplete(previousState)?1:0;
-  const phase=createAnimatedValue(initialPhase);
-  let lastPhase=initialPhase;
-  let phaseAnimating=false;
-  let disposed=false;
-  cleanup(()=>{disposed=true;});
-  effect(()=>{
-    const current=state();
-    const isDone=done();
-    const finish=id()===previousId && isDone && !isTaskComplete(previousState);
-    previousId=id();
-    previousState=current;
-    const animate=(finish || flowing()) && !p.muted && motionAllowed();
-    const targetPhase=isDone && !animate?1:0;
-    if(!animate && !phaseAnimating && targetPhase===lastPhase)return;
-    let active=true;
-    let animation:CompositeAnimation|null=null;
-    queueMicrotask(()=>{
-      if(!active || disposed)return;
-      lastPhase=targetPhase;
-      phase.set(targetPhase);
-      if(!animate){
-        phaseAnimating=false;
-        return;
-      }
-      phaseAnimating=true;
-      animation=finish?Animated.timing(phase,{toValue:1,duration:420,easing:'easeOut'}):
-        Animated.loop(Animated.sequence([
-          Animated.timing(phase,{toValue:1,duration:current==='waiting'?auroraMotion.waiting:auroraMotion.running,easing:'linear',frameRate:30}),
-          Animated.timing(phase,{toValue:0,duration:0})
-        ]));
-      void animation.start(res=>{
-        if(active && finish && res.finished){
-          lastPhase=1;
-          phaseAnimating=false;
-        }
-      });
-    });
-    return ()=>{active=false;animation?.stop();};
-  });
-
-  const travel=phase.mul(24),reverse=travel.mul(-1);
-  const back=travel.sub(24),undoBack=back.mul(-1);
-  const tip=phase.mul(18);
-  return <View style={{flexShrink:0,opacity:flowing() && !p.current?0.76:1,
-    ...(flowing() && !p.muted && motionAllowed()
-      ?{transitionProperty:'opacity',transitionDuration:motion.base,transitionTimingFunction:easeOutCurve}:{})}}>
-    <Canvas accessible={false} style={{width:width()*scale,height:(done()?22:14)*scale,pointerEvents:'none'}} draw={cx=>{
-      cx.scale(scale,scale);
-      const tone=taskTone(state());
-      if(isTaskSleeping(state())){
-        const ink=statusToneColor('lead');
-        cx.lineCap='round';
-        cx.lineJoin='round';
-        cx.lineWidth=1.5;
-        cx.fillStyle=withAlpha(ink,colorScheme()==='dark'?0.22:0.14);
-        cx.fill(sleepingMoon);
-        cx.strokeStyle=ink;
-        cx.stroke(sleepingMoon);
-        return;
-      }
-      if(tone==='danger' || tone==='muted'){
-        cx.lineCap='round';
-        cx.lineWidth=2;
-        cx.strokeStyle=tone==='danger'?color.error:color.muted;
-        cx.stroke(tone==='danger'?fault:paused);
-        return;
-      }
-      const dark=colorScheme()==='dark';
-      if(done()){
-        cx.beginPath();
-        cx.arc(11,11,9.4,0,2*Math.PI);
-        cx.fillStyle=withAlpha(color.success,dark?0.14:0.08);
-        cx.fill();
-        cx.strokeStyle=withAlpha(color.success,dark?0.72:0.58);
-        cx.lineWidth=1.4;
-        cx.stroke();
-        cx.translate(3,4);
-        cx.save();
-        cx.clip(check);
-        cx.translate(tip,0);
-        cx.fillStyle=color.success;
-        cx.fillRect(-18,0,18,14);
-        cx.restore();
-        return;
-      }
-      const waiting=state()==='waiting';
-      const slate=withAlpha(color.muted,dark?0.78:0.72);
-      const frontTone=waiting?withAlpha(color.accent,dark?0.72:0.64):color.accent;
-      const softRibbon=(tint:string)=>{
-        const grad=cx.createLinearGradient(0,0,24,0);
-        grad.addColorStop(0,withAlpha(tint,0));
-        grad.addColorStop(0.18,tint);
-        grad.addColorStop(0.82,tint);
-        grad.addColorStop(1,withAlpha(tint,0));
-        return grad;
-      };
-      cx.save();
-      cx.translate(back,waiting?2:0);
-      cx.clip(waiting?ripple:silkBack);
-      cx.translate(undoBack,0);
-      cx.fillStyle=softRibbon(slate);
-      cx.globalAlpha=waiting?0.26:0.34;
-      cx.fillRect(0,0,24,14);
-      cx.restore();
-      cx.translate(reverse,0);
-      cx.clip(waiting?ripple:silkFront);
-      cx.translate(travel,0);
-      cx.fillStyle=softRibbon(frontTone);
-      cx.globalAlpha=waiting?0.72:0.9;
-      cx.fillRect(0,0,24,14);
-    }}/>
-  </View>;
-}
-
 export function requirementTone(state:string|undefined):SemanticTone{
   if(!state)return 'muted';
   if(['artifact_ready','merged','applied','completed'].includes(state))return 'success';
@@ -480,6 +352,17 @@ export function formatTaskSleepSummary(task:Pick<TaskRow,'state'|'view'>):string
   return reason || prefix || '休眠等待协作消息';
 }
 
+const BADGE_TASK_STATES=new Set(['running','waiting','sleeping','failed','inspect','resume_failed']);
+
+function isTaskSleepingForUser(task:TaskRow):boolean{
+  return isTaskSleeping(task.state)
+    && (task.view?.sleep?.waitFor??[]).some(key=>key.trim().replace(/^@+/,'').toLowerCase()==='user');
+}
+
+function isTaskTerminalComplete(state:string):boolean{
+  return isTaskComplete(state) || state==='completed' || state==='merged' || state==='applied';
+}
+
 export function taskStage(task:TaskRow){
   const stage=task.stage?.trim();
   if(stage)return stage;
@@ -487,39 +370,61 @@ export function taskStage(task:TaskRow){
   if(isTaskSleeping(task.state))return '休眠等待中';
   if(task.state==='waiting')return '等待中';
   if(task.state==='stopped')return '已停止';
-  if(isTaskComplete(task.state))return '已完成';
+  if(isTaskTerminalComplete(task.state))return '已完成';
   if(taskTone(task.state)==='danger')return '执行异常';
   return task.enabled?'未开始':'已替换';
 }
 
 export function TaskStatusHint(p:{task:TaskRow;title:string;current?:boolean;detail?:boolean;muted?:boolean;execution?:boolean}){
-  const size=platform.desktop?(p.execution?22:24):mobileControlMetrics.sm.minHeight;
   const muted=computed(()=>!!p.muted || !p.task.enabled);
   const stage=()=>taskStage(p.task);
-  if(!p.detail && !p.execution){
-    return <View class="flex-row items-center gap-1" style={{minWidth:0,maxWidth:'100%'}}>
-      <StatusDot tone={muted()?'muted':taskTone(p.task.state)} activity="static"/>
-      <Text class={`${typeClass.caption} ${muted()?'text-muted-foreground':stageToneClass(p.task.state)}`}
-        style={{minWidth:0,flexShrink:1}}>{stage()}</Text>
-    </View>;
-  }
-  const description=()=>{
+  const extraDetail=computed(()=>{
+    const currentStage=stage();
     const sleepText=formatTaskSleepSummary(p.task);
-    if(sleepText && sleepText!==stage())return stage()+'\n'+sleepText;
-    return p.task.error && p.task.error!==stage()?stage()+'\n'+p.task.error:stage();
+    if(sleepText && sleepText!==currentStage)return sleepText;
+    const err=p.task.error?.trim() || '';
+    if(err && err!==currentStage)return err;
+    return '';
+  });
+  const description=()=>{
+    const detail=extraDetail();
+    return detail?stage()+'\n'+detail:stage();
   };
-  return <StatusHint label={p.title} description={description()} style={{flexShrink:p.detail?1:0,minWidth:0}}
-    trigger={<View class="flex-row items-center justify-center gap-1" style={{
-      minWidth:size,minHeight:size,opacity:muted() && !p.detail?0.55:1
-    }}>
-      <If when={p.execution} else={<TaskStatusMark task={p.task} muted={muted()} current={p.current}/>}>
+  if(p.execution){
+    const size=platform.desktop?22:mobileControlMetrics.sm.minHeight;
+    return <StatusHint label={p.title} description={description()} style={{flexShrink:p.detail?1:0,minWidth:0}}
+      trigger={<View class="flex-row items-center justify-center gap-1" style={{
+        minWidth:size,minHeight:size,opacity:muted() && !p.detail?0.55:1
+      }}>
         <ExecutionTaskMark task={p.task} muted={muted()} current={p.current}/>
-      </If>
-      <If when={p.detail}>
-        <Text class={`${typeClass.caption} ${muted()?'text-muted-foreground':stageToneClass(p.task.state)}`}
-          style={{minWidth:0,flexShrink:1}}>{stage()}</Text>
-      </If>
-    </View>}/>;
+        <If when={p.detail}>
+          <Text class={`${typeClass.caption} ${muted()?'text-muted-foreground':stageToneClass(p.task.state)}`}
+            style={{minWidth:0,flexShrink:1}}>{stage()}</Text>
+        </If>
+      </View>}/>;
+  }
+  const showBadge=computed(()=>!muted() && BADGE_TASK_STATES.has(p.task.state));
+  const badgeTone=computed<SemanticTone>(()=>isTaskSleepingForUser(p.task)?'warning':taskTone(p.task.state));
+  const renderStatus=()=><If when={showBadge()} else={
+    <Text class={`${typeClass.caption} font-normal ${!muted() && isTaskTerminalComplete(p.task.state)?'text-success':'text-muted-foreground'}`}
+      style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+      {stage()}
+    </Text>
+  }>
+    <View class="flex-row items-center gap-1 px-2 rounded-full shrink-0"
+      style={{...discussionBadgeSurface(badgeTone()),minHeight:20,maxWidth:'100%',minWidth:0}}>
+      <StatusDot tone={badgeTone()} activity={taskActivity(p.task)}/>
+      <Text class={`${typeClass.micro} font-semibold ${toneTextClass(badgeTone())}`}
+        style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+        {stage()}
+      </Text>
+    </View>
+  </If>;
+  return <If when={!!p.detail && !!extraDetail()} else={renderStatus()}>
+    <StatusHint label={p.title} description={description()}
+      style={{flexShrink:1,minWidth:0,maxWidth:'100%'}}
+      trigger={renderStatus()}/>
+  </If>;
 }
 
 export function fileKindMeta(kind:string):{label:string;cls:string}{
@@ -628,7 +533,7 @@ export function InspectorEmptyCard(p:{
       </View>
       <If when={!!branch()}>
         <View class="flex-row items-center gap-1 px-2 py-1 rounded-md bg-muted/75" style={{maxWidth:'100%',minWidth:0}}>
-          <View style={{flexShrink:0}}><Glyph name="branch" size={11} tone="muted"/></View>
+          <View style={{flexShrink:0}}><Glyph name="branch" size={12} tone="muted"/></View>
           <Text class={`${typeClass.micro} text-muted-foreground`} style={{...codeFont,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
             {base()?branch()+' · '+base().slice(0,7):branch()}
           </Text>

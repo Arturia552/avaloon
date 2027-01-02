@@ -52,7 +52,7 @@ test('consecutive routine operations fold by category while all commands fold in
   expect(summary.attentionCount).toBe(3);
   expect(summary.routineCount).toBe(11);
   expect(summary.hasFilterToggle).toBe(true);
-  expect(summary.defaultFilter).toBe('all');
+  expect(summary.defaultFilter).toBe('attention');
   expect(summary.attentionFilterLabel).toBe('需关注');
   expect(summary.attentionEntries.map(e=>
     e.kind==='group'
